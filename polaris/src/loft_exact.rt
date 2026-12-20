@@ -1,0 +1,225 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: exact orientation tests for the hull loft.
+//
+// The intersection checks ask on which side of a line or plane a point
+// lies. Plain f64 arithmetic gets the sign wrong when the point is nearly
+// on it, which happens all the time on a hull (straight runs of a
+// section, mirrored halves, flat bottoms), and a wrong sign reports a
+// crossing that is not there, or misses one that is.
+//
+// Each test first computes the value in f64 together with a bound on its
+// rounding error. If the value is larger than the bound, its sign is
+// certain. Otherwise the value is recomputed exactly with floating-point
+// expansions (sums of non-overlapping f64 terms, Shewchuk 1997): every
+// difference, product and sum is kept without rounding, so the sign is
+// the sign of the true value for the given f64 coordinates.
+//
+// Products are split with Dekker's method (no fused multiply-add). The
+// coordinates the loft passes are bounded (crate::loft::MAX_COORD), so no
+// product overflows.
+//
+// Results are -1.0, 0.0 or 1.0.
+
+const SPLITTER: f64 = 134217729.0; // 2^27 + 1
+const EPSILON: f64 = 1.1102230246251565e-16; // 2^-53
+// Generous a-priori bounds (Shewchuk's are 3e and 7e, plus higher terms).
+const BOUND2: f64 = 8.0 * EPSILON;
+const BOUND3: f64 = 16.0 * EPSILON;
+
+fn two_sum(a: f64, b: f64) -> [f64; 2] {
+    let x = a + b;
+    let bv = x - a;
+    let av = x - bv;
+    let br = b - bv;
+    let ar = a - av;
+    [ar + br, x]
+}
+
+fn split(a: f64) -> [f64; 2] {
+    let c = SPLITTER * a;
+    let big = c - a;
+    let hi = c - big;
+    [a - hi, hi]
+}
+
+fn two_product(a: f64, b: f64) -> [f64; 2] {
+    let x = a * b;
+    let sa = split(a);
+    let sb = split(b);
+    let err1 = x - sa[1] * sb[1];
+    let err2 = err1 - sa[0] * sb[1];
+    let err3 = err2 - sa[1] * sb[0];
+    [sa[0] * sb[0] - err3, x]
+}
+
+// Exact a - b as an expansion (smallest term first, zeros dropped).
+fn difference(a: f64, b: f64) -> Vec<f64> {
+    let s = two_sum(a, -b);
+    let mut e = Vec::new();
+    if s[0] != 0.0 {
+        e.push(s[0]);
+    }
+    if s[1] != 0.0 {
+        e.push(s[1]);
+    }
+    e
+}
+
+// e + b, keeping the expansion non-overlapping and increasing.
+fn grow(e: &Vec<f64>, b: f64) -> Vec<f64> {
+    let mut out = Vec::new();
+    let mut q = b;
+    for i in 0..e.len() {
+        let s = two_sum(q, e[i]);
+        if s[0] != 0.0 {
+            out.push(s[0]);
+        }
+        q = s[1];
+    }
+    if q != 0.0 {
+        out.push(q);
+    }
+    out
+}
+
+fn add(e: &Vec<f64>, f: &Vec<f64>) -> Vec<f64> {
+    let mut out = e.clone();
+    for i in 0..f.len() {
+        out = grow(&out, f[i]);
+    }
+    out
+}
+
+fn negate(e: &Vec<f64>) -> Vec<f64> {
+    let mut out = Vec::new();
+    for i in 0..e.len() {
+        out.push(-e[i]);
+    }
+    out
+}
+
+// e * b exactly (Shewchuk's scale-expansion with zero elimination).
+fn scale(e: &Vec<f64>, b: f64) -> Vec<f64> {
+    let mut out = Vec::new();
+    if e.len() == 0 || b == 0.0 {
+        return out;
+    }
+    let p = two_product(e[0], b);
+    let mut q = p[1];
+    if p[0] != 0.0 {
+        out.push(p[0]);
+    }
+    for i in 1..e.len() {
+        let t = two_product(e[i], b);
+        let s = two_sum(q, t[0]);
+        if s[0] != 0.0 {
+            out.push(s[0]);
+        }
+        let f = two_sum(t[1], s[1]);
+        if f[0] != 0.0 {
+            out.push(f[0]);
+        }
+        q = f[1];
+    }
+    if q != 0.0 {
+        out.push(q);
+    }
+    out
+}
+
+fn multiply(e: &Vec<f64>, f: &Vec<f64>) -> Vec<f64> {
+    let mut out: Vec<f64> = Vec::new();
+    for i in 0..f.len() {
+        let part = scale(e, f[i]);
+        out = add(&out, &part);
+    }
+    out
+}
+
+// Sign of an expansion: the sign of its largest (last non-zero) term.
+fn sign_of(e: &Vec<f64>) -> f64 {
+    let mut i = e.len();
+    while i > 0 {
+        i -= 1;
+        if e[i] > 0.0 {
+            return 1.0;
+        }
+        if e[i] < 0.0 {
+            return -1.0;
+        }
+    }
+    0.0
+}
+
+fn sign(x: f64) -> f64 {
+    if x > 0.0 {
+        1.0
+    } else if x < 0.0 {
+        -1.0
+    } else {
+        0.0
+    }
+}
+
+// Sign of (b - a) x (c - a): 1 when a, b, c turn counter-clockwise.
+pub fn orient2(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    let ux = b[0] - a[0];
+    let uy = b[1] - a[1];
+    let wx = c[0] - a[0];
+    let wy = c[1] - a[1];
+    let l = ux * wy;
+    let r = uy * wx;
+    let det = l - r;
+    let bound = BOUND2 * (l.abs() + r.abs());
+    if det > bound || -det > bound {
+        return sign(det);
+    }
+    let eux = difference(b[0], a[0]);
+    let euy = difference(b[1], a[1]);
+    let ewx = difference(c[0], a[0]);
+    let ewy = difference(c[1], a[1]);
+    let left = multiply(&eux, &ewy);
+    let right = multiply(&euy, &ewx);
+    sign_of(&add(&left, &negate(&right)))
+}
+
+// Sign of ((b - a) x (c - a)) . (d - a): 1 when d lies on the side the
+// normal of the counter-clockwise triangle a, b, c points to.
+pub fn orient3(a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3]) -> f64 {
+    let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let w = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    let z = [d[0] - a[0], d[1] - a[1], d[2] - a[2]];
+    let m0 = u[1] * w[2];
+    let m1 = u[2] * w[1];
+    let m2 = u[2] * w[0];
+    let m3 = u[0] * w[2];
+    let m4 = u[0] * w[1];
+    let m5 = u[1] * w[0];
+    let det = z[0] * (m0 - m1) + z[1] * (m2 - m3) + z[2] * (m4 - m5);
+    let permanent = z[0].abs() * (m0.abs() + m1.abs()) + z[1].abs() * (m2.abs() + m3.abs()) + z[2].abs() * (m4.abs() + m5.abs());
+    let bound = BOUND3 * permanent;
+    if det > bound || -det > bound {
+        return sign(det);
+    }
+    let mut eu: Vec<Vec<f64>> = Vec::new();
+    let mut ew: Vec<Vec<f64>> = Vec::new();
+    let mut ez: Vec<Vec<f64>> = Vec::new();
+    for k in 0..3 {
+        eu.push(difference(b[k], a[k]));
+        ew.push(difference(c[k], a[k]));
+        ez.push(difference(d[k], a[k]));
+    }
+    let mut total: Vec<f64> = Vec::new();
+    for k in 0..3 {
+        let i = (k + 1) % 3;
+        let j = (k + 2) % 3;
+        // (u x w)_k = u_i w_j - u_j w_i
+        let left = multiply(&eu[i], &ew[j]);
+        let right = multiply(&eu[j], &ew[i]);
+        let component = add(&left, &negate(&right));
+        let term = multiply(&component, &ez[k]);
+        total = add(&total, &term);
+    }
+    sign_of(&total)
+}

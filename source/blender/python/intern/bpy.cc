@@ -15,6 +15,10 @@
 
 #include <Python.h>
 #include <optional>
+#ifdef WITH_POLARIS_BOOLEAN
+#  include <cstring>
+#  include <vector>
+#endif
 
 #include "BLI_string.hh"
 #include "BLI_string_utils.hh"
@@ -677,7 +681,17 @@ static PyObject *bpy_wm_capabilities(PyObject *self)
 #  endif
 #endif
 
+#ifdef WITH_POLARIS_BOOLEAN
+#  include "polaris_panel.hh"
+#endif
+
 static PyMethodDef bpy_methods[] = {
+#ifdef WITH_POLARIS_BOOLEAN
+    {"polaris_panel_plan",
+     reinterpret_cast<PyCFunction>(bpy_polaris_panel_plan),
+     METH_VARARGS,
+     "Measure the first wall and fit a panel cut to face-local triangles."},
+#endif
     {"script_paths",
      reinterpret_cast<PyCFunction>(bpy_script_paths),
      METH_NOARGS,

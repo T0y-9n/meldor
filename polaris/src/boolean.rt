@@ -1,0 +1,321 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: union, difference and intersection of two closed meshes.
+//
+//   let out = boolean::boolean(&a, &b, &settings);
+//
+// The inputs are oriented closed manifold polygon meshes (every edge used
+// by two faces in opposite directions), metres. They are never modified.
+// The result is a new mesh, where every vertex and face came from, how
+// the two solids lie to each other, and what was checked.
+//
+// How (all side-of tests are exact, loft_exact.rt):
+// 1. Faces are split into triangles (ear clipping in their plane, then
+//    flipped towards Delaunay so a large face gives no long thin fan).
+// 2. Every pair of triangles, one from each mesh, whose boxes touch is
+//    tested exactly: which side of the other's plane each corner is on,
+//    where an edge meets the other triangle (inside, on an edge, on a
+//    corner). A crossing point is named by what makes it (an input
+//    vertex, an edge through a triangle, two edges crossing), so every
+//    triangle that meets it uses the same point and the cut is closed.
+//    Triangles in one plane (face contact) cut each other along both
+//    outlines.
+// 3. Each triangle is split along its cut segments by a constrained
+//    triangulation in its plane (boolean_cdt.rt).
+// 4. The pieces are grouped into patches bounded by the cut; a patch is
+//    inside or outside the other solid by an exact ray test (two points
+//    per patch, which must agree; rays run close to an axis and meet only
+//    the triangles in the grid columns under them), or lies on it (face
+//    contact) facing the same way or the opposite way.
+// 5. Union keeps what is outside the other solid, intersection what is
+//    inside, difference A - B what of A is outside B and what of B is
+//    inside A, turned over. Shared faces: kept once (from A) when the two
+//    solids lie on the same side for union and intersection, on opposite
+//    sides for difference; else dropped.
+// 6. Pieces of one input face are joined back into polygons where that
+//    keeps them simple. Shells that only touch along an edge or at a
+//    point keep separate vertices there (edge and vertex contact), so the
+//    result stays manifold.
+// 7. The result is checked before success: every face a simple polygon
+//    with area, facing the way its source faced (turned over where it
+//    should be), every edge used by two faces in opposite directions (no
+//    opening), no two faces on the same vertices, no faces crossing, and
+//    the volume within the bounds the operation allows.
+//
+// An empty result is a success when it is the right answer (the
+// intersection of solids apart, the difference of a solid inside the
+// other); `relation` says how the solids lie.
+//
+// With `open_ok`, inputs with openings are accepted: inside and outside
+// then come from the winding number (half a turn or more is inside), the
+// result keeps its openings, and the status is STATUS_PARTIAL with the
+// openings counted.
+//
+// Limits: 1..=262,144 vertices and faces per input (and 2,000,000
+// triangles in all), |coordinates| <= 1,000,000. Inputs must not cross
+// themselves. Crossing points are rounded to f64; where that would break
+// the cut (points too close to tell apart), the result is refused with
+// ERROR_NUMERIC rather than built wrong.
+
+use crate::boolean_check::{assemble, verify};
+use crate::boolean_classify::classify;
+use crate::boolean_cut::{cut, Cut};
+
+pub const NONE: usize = 1_000_000_000_000;
+
+pub const OP_UNION: usize = 0;
+pub const OP_DIFFERENCE: usize = 1; // A - B
+pub const OP_INTERSECTION: usize = 2;
+
+pub const STATUS_DONE: usize = 0; // built and verified
+pub const STATUS_PARTIAL: usize = 1; // built and verified, but open (open_ok)
+pub const STATUS_INVALID: usize = 2; // malformed input or settings
+pub const STATUS_REJECTED: usize = 3; // well-formed, but no verified result
+
+pub const ERROR_NONE: usize = 0;
+pub const ERROR_SETTINGS: usize = 1;
+pub const ERROR_COUNT: usize = 2;
+pub const ERROR_NON_FINITE: usize = 3;
+pub const ERROR_RANGE: usize = 4;
+pub const ERROR_INDEX: usize = 5;
+pub const ERROR_FACE: usize = 6; // under 3 corners, repeated vertex, no area, not simple
+pub const ERROR_NON_MANIFOLD: usize = 7; // edge in 3+ faces or twice the same way
+pub const ERROR_OPEN: usize = 8; // an edge with one face (an opening), without open_ok
+pub const ERROR_SELF_INTERSECTION: usize = 9; // an input crosses or touches itself
+pub const ERROR_ATTRIBUTE: usize = 10; // materials, UVs
+pub const ERROR_NUMERIC: usize = 11; // the cut could not be made consistently in f64
+pub const ERROR_CLASSIFY: usize = 12; // inside / outside could not be decided
+pub const ERROR_CONTACT: usize = 13; // a contact that cannot be kept manifold
+pub const ERROR_DEGENERATE: usize = 14; // a result face is not a simple polygon with area
+pub const ERROR_FLIPPED: usize = 15; // a result face faces the wrong way
+pub const ERROR_TOPOLOGY: usize = 16; // a result edge used wrongly, or an opening
+pub const ERROR_DUPLICATE: usize = 17; // two result faces on the same vertices
+pub const ERROR_INTERSECTION: usize = 18; // result faces cross
+pub const ERROR_VOLUME: usize = 19; // result volume outside the operation's bounds
+
+// How the two solids lie.
+pub const RELATION_DISJOINT: usize = 0; // apart, neither inside the other
+pub const RELATION_TOUCHING: usize = 1; // in contact (face, edge or point), no common volume
+pub const RELATION_OVERLAPPING: usize = 2; // surfaces cross
+pub const RELATION_A_IN_B: usize = 3; // A inside B (surfaces may touch)
+pub const RELATION_B_IN_A: usize = 4; // B inside A (surfaces may touch)
+pub const RELATION_EQUAL: usize = 5; // the same solid
+
+pub const KIND_KEPT: usize = 0; // a piece of an input face, as it faced
+pub const KIND_FLIPPED: usize = 1; // a piece of B turned over (difference)
+pub const KIND_SHARED: usize = 2; // where both surfaces lie (face contact), from A
+
+pub const VERTEX_INPUT: usize = 0; // an input vertex
+pub const VERTEX_EDGE_FACE: usize = 1; // an edge of one mesh through a face of the other
+pub const VERTEX_EDGE_EDGE: usize = 2; // an edge of A across an edge of B
+
+pub const MAX_ELEMENTS: usize = 262_144;
+pub const MAX_TRIANGLES: usize = 2_000_000;
+// A slender or folded mesh can put most triangles into the same grid cell.
+// Bound temporary work independently of the input size. Failure here must
+// never be mistaken for "no intersection".
+pub const MAX_TESTS: usize = 16_777_216;
+pub const MAX_CELLS: usize = 4_194_304;
+pub const MAX_PAIRS: usize = 524_288;
+pub const MAX_FACE_SIZE: usize = 512;
+pub const MAX_COORD: f64 = 1_000_000.0;
+
+pub struct Mesh {
+    pub positions: Vec<[f64; 3]>,
+    pub face_starts: Vec<usize>, // face f is corners[face_starts[f]..face_starts[f + 1]]
+    pub corners: Vec<usize>,     // counter-clockwise seen from outside
+    pub materials: Vec<usize>,   // per face, or empty
+    pub uvs: Vec<[f64; 2]>,      // per corner, or empty
+}
+
+pub struct Settings {
+    pub op: usize,
+    pub open_ok: bool,   // accept inputs with openings (winding number; PARTIAL)
+    pub near: f64,       // report pairs of faces closer than this that do not touch (m)
+    pub join_faces: bool, // join the pieces of one input face back into polygons
+}
+
+pub struct Output {
+    pub status: usize,
+    pub error: usize,
+    pub error_mesh: usize,   // 0 (A) or 1 (B), or NONE
+    pub error_face: usize,   // input face (or result face for result checks), or NONE
+    pub error_vertex: usize, // input vertex (or result vertex), or NONE
+    pub mesh: Mesh,
+    pub face_mesh: Vec<usize>,   // 0 (A) or 1 (B): where the face came from
+    pub face_origin: Vec<usize>, // its input face
+    pub face_kind: Vec<usize>,
+    pub face_cut: Vec<bool>, // the input face was cut (this is part of it)
+    pub vertex_kind: Vec<usize>,
+    // INPUT: [[mesh, vertex, -], [other mesh, its vertex here or NONE, -]];
+    // EDGE_FACE: [[mesh, edge start, edge end], [other mesh, face, -]];
+    // EDGE_EDGE: [[0, start, end], [1, start, end]]. "-" is NONE. An edge is
+    // given by its input vertices (it may be a diagonal of a polygon).
+    pub vertex_source: Vec<[[usize; 3]; 2]>,
+    pub relation: usize,
+    pub empty: bool, // the result has no faces (a correct answer when status is DONE)
+    pub shared_faces: usize, // result faces where both surfaces lay
+    pub edge_contacts: usize, // edges where shells only touch (kept apart)
+    pub point_contacts: usize, // vertices where shells only touch (kept apart)
+    pub near_pairs: usize,   // face pairs closer than `near` that do not touch
+    pub min_gap: f64,        // smallest such distance, or -1
+    pub cut_faces: [usize; 2], // input faces of A and B that were cut
+    pub curve_edges: usize,  // result edges on the cut
+    pub new_vertices: usize,
+    pub components: usize,
+    pub openings: usize, // boundary loops of the result (0 unless open_ok)
+    pub volume: [f64; 3], // A, B, result (signed, closed parts)
+}
+
+pub fn empty_mesh() -> Mesh {
+    Mesh { positions: Vec::new(), face_starts: vec![0], corners: Vec::new(), materials: Vec::new(), uvs: Vec::new() }
+}
+
+pub fn settings(op: usize) -> Settings {
+    Settings { op: op, open_ok: false, near: 1e-6, join_faces: true }
+}
+
+pub fn empty_output() -> Output {
+    Output {
+        status: STATUS_INVALID,
+        error: ERROR_NONE,
+        error_mesh: NONE,
+        error_face: NONE,
+        error_vertex: NONE,
+        mesh: empty_mesh(),
+        face_mesh: Vec::new(),
+        face_origin: Vec::new(),
+        face_kind: Vec::new(),
+        face_cut: Vec::new(),
+        vertex_kind: Vec::new(),
+        vertex_source: Vec::new(),
+        relation: RELATION_DISJOINT,
+        empty: false,
+        shared_faces: 0,
+        edge_contacts: 0,
+        point_contacts: 0,
+        near_pairs: 0,
+        min_gap: -1.0,
+        cut_faces: [0, 0],
+        curve_edges: 0,
+        new_vertices: 0,
+        components: 0,
+        openings: 0,
+        volume: [0.0; 3],
+    }
+}
+
+pub fn fail(status: usize, error: usize, mesh: usize, face: usize, vertex: usize) -> Output {
+    let mut out = empty_output();
+    out.status = status;
+    out.error = error;
+    out.error_mesh = mesh;
+    out.error_face = face;
+    out.error_vertex = vertex;
+    out
+}
+
+pub fn boolean(a: &Mesh, b: &Mesh, s: &Settings) -> Output {
+    if s.op > OP_INTERSECTION || !s.near.is_finite() || s.near < 0.0 || s.near > MAX_COORD {
+        return fail(STATUS_INVALID, ERROR_SETTINGS, NONE, NONE, NONE);
+    }
+    let meshes = [a, b];
+    for k in 0..2 {
+        let bad = validate(meshes[k], k);
+        if bad.error != ERROR_NONE {
+            return bad;
+        }
+    }
+    let c: Cut = cut(a, b, s);
+    if c.error != ERROR_NONE {
+        return fail(c.status, c.error, c.error_mesh, c.error_face, c.error_vertex);
+    }
+    let k = classify(&c, s);
+    if k.error != ERROR_NONE {
+        return fail(STATUS_REJECTED, k.error, k.error_mesh, k.error_face, NONE);
+    }
+    let mut out = assemble(a, b, &c, &k, s);
+    if out.error != ERROR_NONE {
+        return out;
+    }
+    let mut v = verify(a, b, &out, s);
+    if v[0] != ERROR_NONE && s.join_faces {
+        // Joined polygons are rounded points in one plane; if one of them
+        // fails the checks, try again with the pieces as triangles.
+        let plain = Settings { op: s.op, open_ok: s.open_ok, near: s.near, join_faces: false };
+        let again = assemble(a, b, &c, &k, &plain);
+        if again.error == ERROR_NONE {
+            let w = verify(a, b, &again, &plain);
+            if w[0] == ERROR_NONE {
+                out = again;
+                v = w;
+            }
+        }
+    }
+    if v[0] != ERROR_NONE {
+        let mut r = fail(STATUS_REJECTED, v[0], NONE, v[1], v[2]);
+        r.relation = out.relation;
+        return r;
+    }
+    out.status = if out.openings > 0 { STATUS_PARTIAL } else { STATUS_DONE };
+    out
+}
+
+// Input checks for mesh k. Returns an output whose error is NONE when all
+// is well. Openings, crossings and touching are found by the cut.
+fn validate(m: &Mesh, k: usize) -> Output {
+    let n = m.positions.len();
+    if n == 0 || n > MAX_ELEMENTS || m.face_starts.is_empty() || m.face_starts[0] != 0 {
+        return fail(STATUS_INVALID, ERROR_COUNT, k, NONE, NONE);
+    }
+    let faces = m.face_starts.len() - 1;
+    if faces == 0 || faces > MAX_ELEMENTS || m.face_starts[faces] != m.corners.len() || m.corners.len() > 8 * MAX_ELEMENTS {
+        return fail(STATUS_INVALID, ERROR_COUNT, k, NONE, NONE);
+    }
+    for v in 0..n {
+        for c in 0..3 {
+            if !m.positions[v][c].is_finite() {
+                return fail(STATUS_INVALID, ERROR_NON_FINITE, k, NONE, v);
+            }
+            if m.positions[v][c].abs() > MAX_COORD {
+                return fail(STATUS_INVALID, ERROR_RANGE, k, NONE, v);
+            }
+        }
+    }
+    for f in 0..faces {
+        let s0 = m.face_starts[f];
+        let s1 = m.face_starts[f + 1];
+        if s1 < s0 + 3 || s1 > m.corners.len() {
+            return fail(STATUS_INVALID, ERROR_FACE, k, f, NONE);
+        }
+        if s1 - s0 > MAX_FACE_SIZE {
+            return fail(STATUS_REJECTED, ERROR_COUNT, k, f, NONE);
+        }
+        for i in s0..s1 {
+            if m.corners[i] >= n {
+                return fail(STATUS_INVALID, ERROR_INDEX, k, f, NONE);
+            }
+            for j in (i + 1)..s1 {
+                if m.corners[j] == m.corners[i] {
+                    return fail(STATUS_INVALID, ERROR_FACE, k, f, m.corners[i]);
+                }
+            }
+        }
+    }
+    if !m.materials.is_empty() && m.materials.len() != faces {
+        return fail(STATUS_INVALID, ERROR_ATTRIBUTE, k, NONE, NONE);
+    }
+    if !m.uvs.is_empty() {
+        if m.uvs.len() != m.corners.len() {
+            return fail(STATUS_INVALID, ERROR_ATTRIBUTE, k, NONE, NONE);
+        }
+        for i in 0..m.uvs.len() {
+            if !m.uvs[i][0].is_finite() || !m.uvs[i][1].is_finite() || m.uvs[i][0].abs() > MAX_COORD || m.uvs[i][1].abs() > MAX_COORD {
+                return fail(STATUS_INVALID, ERROR_ATTRIBUTE, k, NONE, NONE);
+            }
+        }
+    }
+    let mut ok = empty_output();
+    ok.error = ERROR_NONE;
+    ok
+}

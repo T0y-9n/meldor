@@ -1,0 +1,627 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: which pieces of a cut boolean are kept.
+//
+// Pieces of one mesh that share an edge that is not on the cut belong to
+// one patch; the cut runs only along patch borders, so a whole patch is
+// inside the other solid, outside it, or (face contact) on its surface.
+// - On the surface: a point inside the piece lies strictly inside a
+//   triangle of the other mesh in the same plane (exact); same facing or
+//   opposite facing by the normals.
+// - Otherwise two points of the patch are tested against the other solid
+//   by an exact ray test (crossings of a ray with the other mesh's
+//   triangles, every side-of test exact; a ray that grazes an edge or a
+//   corner is replaced by another direction). The two must agree. With
+//   open inputs (open_ok), the winding number is used instead: inside
+//   from half a turn.
+//
+// Union keeps what is outside; intersection what is inside; difference
+// A - B what of A is outside B and, turned over, what of B is inside A.
+// Pieces on the other surface: kept once, from A, where both solids lie
+// on the same side (union, intersection) or on opposite sides
+// (difference); else dropped.
+
+use crate::boolean::{
+    Settings, ERROR_CLASSIFY, ERROR_NONE, NONE, OP_DIFFERENCE, OP_INTERSECTION, OP_UNION, RELATION_A_IN_B, RELATION_B_IN_A, RELATION_DISJOINT, RELATION_EQUAL, RELATION_OVERLAPPING,
+    RELATION_TOUCHING,
+};
+use crate::boolean_cut::{cell_index, proj, sort_u64, Cut};
+use crate::loft_exact::{orient2, orient3};
+use crate::numeric::{angle, real, root, TAU};
+
+pub const AT_OUTSIDE: usize = 0;
+pub const AT_INSIDE: usize = 1;
+pub const AT_SAME: usize = 2; // on the other surface, facing the same way
+pub const AT_OPPOSITE: usize = 3; // on the other surface, facing the other way
+
+pub struct Class {
+    pub error: usize,
+    pub error_mesh: usize,
+    pub error_face: usize,
+    pub at: Vec<usize>,    // per piece: AT_*
+    pub keep: Vec<bool>,   // per piece
+    pub flip: Vec<bool>,   // per piece: turned over
+    pub patch: Vec<usize>, // per piece
+    pub patches: usize,
+    pub relation: usize,
+}
+
+fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn norm(a: [f64; 3]) -> f64 {
+    root(dot3(a, a))
+}
+
+fn find(parent: &mut Vec<usize>, v: usize) -> usize {
+    let mut r = v;
+    while parent[r] != r {
+        r = parent[r];
+    }
+    let mut x = v;
+    while parent[x] != r {
+        let next = parent[x];
+        parent[x] = r;
+        x = next;
+    }
+    r
+}
+
+fn is_cut(c: &Cut, a: usize, b: usize) -> bool {
+    let p = if a < b { [a, b] } else { [b, a] };
+    let mut lo = 0;
+    let mut hi = c.cut_edges.len();
+    while lo < hi {
+        let m = (lo + hi) / 2;
+        let e = c.cut_edges[m];
+        if e[0] < p[0] || (e[0] == p[0] && e[1] < p[1]) {
+            lo = m + 1;
+        } else {
+            hi = m;
+        }
+    }
+    lo < c.cut_edges.len() && c.cut_edges[lo] == p
+}
+
+// A point of piece i at barycentric weights w.
+fn point_in(c: &Cut, i: usize, w: [f64; 3]) -> [f64; 3] {
+    let t = c.subs[i];
+    let a = c.pos[t[0]];
+    let b = c.pos[t[1]];
+    let d = c.pos[t[2]];
+    [a[0] * w[0] + b[0] * w[1] + d[0] * w[2], a[1] * w[0] + b[1] * w[1] + d[1] * w[2], a[2] * w[0] + b[2] * w[1] + d[2] * w[2]]
+}
+
+fn area(c: &Cut, i: usize) -> f64 {
+    let t = c.subs[i];
+    norm(cross3(sub3(c.pos[t[1]], c.pos[t[0]]), sub3(c.pos[t[2]], c.pos[t[0]])))
+}
+
+// Whether x lies strictly inside triangle t of the cut (projected along
+// its main axis). 1 inside, 0 on its border, -1 outside.
+fn in_tri(c: &Cut, t: usize, x: [f64; 3]) -> i32 {
+    let v = c.tris[t].v;
+    let n = cross3(sub3(c.pos[v[1]], c.pos[v[0]]), sub3(c.pos[v[2]], c.pos[v[0]]));
+    let mut k = 0;
+    if n[1].abs() > n[k].abs() {
+        k = 1;
+    }
+    if n[2].abs() > n[k].abs() {
+        k = 2;
+    }
+    let a = proj(c.pos[v[0]], k);
+    let b = proj(c.pos[v[1]], k);
+    let d = proj(c.pos[v[2]], k);
+    let q = proj(x, k);
+    let s = orient2(a, b, d);
+    let o = [s * orient2(a, b, q), s * orient2(b, d, q), s * orient2(d, a, q)];
+    if o[0] > 0.0 && o[1] > 0.0 && o[2] > 0.0 {
+        return 1;
+    }
+    if o[0] >= 0.0 && o[1] >= 0.0 && o[2] >= 0.0 {
+        return 0;
+    }
+    -1
+}
+
+// Ray directions, each close to (but off) one axis, so a ray runs along a
+// thin column of the scene; the last is a diagonal, for when all the
+// others graze something.
+const DIRS: [[f64; 3]; 7] = [
+    [0.0217, 0.0389, 0.99901],
+    [0.99895, 0.0311, -0.0337],
+    [-0.0297, 0.99913, 0.0291],
+    [-0.0412, -0.0233, -0.99888],
+    [-0.99903, 0.0263, 0.0357],
+    [0.0347, -0.99884, -0.0331],
+    [0.5773502691896258, 0.6150404757638337, 0.5370914004024543],
+];
+
+fn main_axis(d: [f64; 3]) -> usize {
+    let mut k = 0;
+    if d[1].abs() > d[k].abs() {
+        k = 1;
+    }
+    if d[2].abs() > d[k].abs() {
+        k = 2;
+    }
+    k
+}
+
+// The triangles of one mesh in columns along axis k: a g x g grid over the
+// two other axes (the mesh's box), each triangle listed in every column
+// its box reaches. A ray along k then only meets the triangles of the
+// columns under its own box. Cells come from cell_index, which never
+// decreases as its argument grows, so a triangle whose box meets the
+// ray's box always shares a column with it.
+pub struct Cols {
+    g: usize, // 0: not built yet
+    lo: [f64; 2],
+    size: [f64; 2],
+    starts: Vec<usize>,
+    items: Vec<usize>,
+}
+
+pub struct Rays {
+    cols: Vec<Cols>,  // [mesh * 3 + axis]
+    lo: [[f64; 3]; 2], // box of each mesh
+    hi: [[f64; 3]; 2],
+    stamp: Vec<usize>,
+    round: usize,
+}
+
+fn other_axes(k: usize) -> [usize; 2] {
+    [(k + 1) % 3, (k + 2) % 3]
+}
+
+fn tri_box(c: &Cut, t: usize) -> [[f64; 3]; 2] {
+    let v = c.tris[t].v;
+    let mut l = c.pos[v[0]];
+    let mut h = l;
+    for i in 1..3 {
+        let q = c.pos[v[i]];
+        for k in 0..3 {
+            if q[k] < l[k] {
+                l[k] = q[k];
+            }
+            if q[k] > h[k] {
+                h[k] = q[k];
+            }
+        }
+    }
+    [l, h]
+}
+
+fn col_range(cl: &Cols, l: [f64; 2], h: [f64; 2]) -> [usize; 4] {
+    [
+        cell_index((l[0] - cl.lo[0]) / cl.size[0], cl.g),
+        cell_index((h[0] - cl.lo[0]) / cl.size[0], cl.g),
+        cell_index((l[1] - cl.lo[1]) / cl.size[1], cl.g),
+        cell_index((h[1] - cl.lo[1]) / cl.size[1], cl.g),
+    ]
+}
+
+fn build_cols(c: &Cut, r: &Rays, m: usize, k: usize) -> Cols {
+    let ax = other_axes(k);
+    let mut list: Vec<usize> = Vec::new();
+    for t in 0..c.tris.len() {
+        if c.tris[t].mesh == m {
+            list.push(t);
+        }
+    }
+    let mut g = 1;
+    while g * g * 2 < list.len() && g < 512 {
+        g += 1;
+    }
+    let mut size = [1.0; 2];
+    let mut lo = [0.0; 2];
+    for i in 0..2 {
+        lo[i] = r.lo[m][ax[i]];
+        let ext = r.hi[m][ax[i]] - r.lo[m][ax[i]];
+        if ext > 0.0 {
+            size[i] = ext / real(g);
+        }
+    }
+    let mut cl = Cols { g: g, lo: lo, size: size, starts: vec![0; g * g + 1], items: Vec::new() };
+    let mut ranges: Vec<[usize; 4]> = Vec::new();
+    let mut occupied = 0;
+    for i in 0..list.len() {
+        let b = tri_box(c, list[i]);
+        let rg = col_range(&cl, [b[0][ax[0]], b[0][ax[1]]], [b[1][ax[0]], b[1][ax[1]]]);
+        occupied += (1 + rg[1] - rg[0]) * (1 + rg[3] - rg[2]);
+        if occupied > crate::boolean::MAX_CELLS || occupied > 24 * list.len() + 100_000 {
+            // A single column still contains every candidate for each ray.
+            return Cols { g: 1, lo: lo, size: size, starts: vec![0, list.len()], items: list };
+        }
+        for x in rg[0]..(rg[1] + 1) {
+            for y in rg[2]..(rg[3] + 1) {
+                cl.starts[x * g + y + 1] += 1;
+            }
+        }
+        ranges.push(rg);
+    }
+    for i in 0..(g * g) {
+        cl.starts[i + 1] += cl.starts[i];
+    }
+    let mut fill = cl.starts.clone();
+    cl.items = vec![0; cl.starts[g * g]];
+    for i in 0..list.len() {
+        let rg = ranges[i];
+        for x in rg[0]..(rg[1] + 1) {
+            for y in rg[2]..(rg[3] + 1) {
+                cl.items[fill[x * g + y]] = list[i];
+                fill[x * g + y] += 1;
+            }
+        }
+    }
+    cl
+}
+
+pub fn new_rays(c: &Cut) -> Rays {
+    let mut lo = [[1e300; 3]; 2];
+    let mut hi = [[-1e300; 3]; 2];
+    for t in 0..c.tris.len() {
+        let m = c.tris[t].mesh;
+        let b = tri_box(c, t);
+        for k in 0..3 {
+            if b[0][k] < lo[m][k] {
+                lo[m][k] = b[0][k];
+            }
+            if b[1][k] > hi[m][k] {
+                hi[m][k] = b[1][k];
+            }
+        }
+    }
+    let mut cols: Vec<Cols> = Vec::new();
+    for _ in 0..6 {
+        cols.push(Cols { g: 0, lo: [0.0; 2], size: [1.0; 2], starts: Vec::new(), items: Vec::new() });
+    }
+    Rays { cols: cols, lo: lo, hi: hi, stamp: vec![0; c.tris.len()], round: 0 }
+}
+
+// Exact ray parity of x against mesh m: 1 inside, 0 outside, -1 when
+// every direction grazed something. Each ray ends just outside the box of
+// mesh m (so its end is outside the solid) and meets only the triangles
+// listed in the columns under it.
+fn ray_inside(c: &Cut, r: &mut Rays, m: usize, x: [f64; 3]) -> i32 {
+    for di in 0..7 {
+        let d = DIRS[di];
+        let k = main_axis(d);
+        let ext = r.hi[m][k] - r.lo[m][k];
+        let bound = if d[k] > 0.0 { r.hi[m][k] + 1.0 + ext } else { r.lo[m][k] - 1.0 - ext };
+        let mut reach = (bound - x[k]) / d[k];
+        if !(reach >= 1.0) {
+            reach = 1.0;
+        }
+        let far = [x[0] + d[0] * reach, x[1] + d[1] * reach, x[2] + d[2] * reach];
+        let mut lo = x;
+        let mut hi = x;
+        for q in 0..3 {
+            if far[q] < lo[q] {
+                lo[q] = far[q];
+            }
+            if far[q] > hi[q] {
+                hi[q] = far[q];
+            }
+        }
+        if r.cols[m * 3 + k].g == 0 {
+            let built = build_cols(c, r, m, k);
+            r.cols[m * 3 + k] = built;
+        }
+        r.round += 1;
+        let round = r.round;
+        let ax = other_axes(k);
+        let rg = col_range(&r.cols[m * 3 + k], [lo[ax[0]], lo[ax[1]]], [hi[ax[0]], hi[ax[1]]]);
+        let g = r.cols[m * 3 + k].g;
+        let mut count = 0;
+        let mut bad = false;
+        for cx in rg[0]..(rg[1] + 1) {
+            for cy in rg[2]..(rg[3] + 1) {
+                let cell = cx * g + cy;
+                let from = r.cols[m * 3 + k].starts[cell];
+                let to = r.cols[m * 3 + k].starts[cell + 1];
+                for at in from..to {
+                    let t = r.cols[m * 3 + k].items[at];
+                    if !bad && r.stamp[t] != round {
+                        r.stamp[t] = round;
+                        let v = c.tris[t].v;
+                        let a = c.pos[v[0]];
+                        let b = c.pos[v[1]];
+                        let e = c.pos[v[2]];
+                        let bx = tri_box(c, t);
+                        let mut skip = false;
+                        for q in 0..3 {
+                            if bx[1][q] < lo[q] || bx[0][q] > hi[q] {
+                                skip = true;
+                            }
+                        }
+                        if !skip {
+                            let s1 = orient3(a, b, e, x);
+                            let s2 = orient3(a, b, e, far);
+                            if s1 == 0.0 {
+                                if s2 == 0.0 || in_tri(c, t, x) >= 0 {
+                                    bad = true;
+                                }
+                            } else if s2 == 0.0 {
+                                // The far end is outside the box: no crossing.
+                            } else if s1 * s2 < 0.0 {
+                                let o = [orient3(x, far, a, b), orient3(x, far, b, e), orient3(x, far, e, a)];
+                                let pos = (o[0] > 0.0) as i32 + (o[1] > 0.0) as i32 + (o[2] > 0.0) as i32;
+                                let neg = (o[0] < 0.0) as i32 + (o[1] < 0.0) as i32 + (o[2] < 0.0) as i32;
+                                if pos == 3 || neg == 3 {
+                                    count += 1;
+                                } else if pos == 0 || neg == 0 {
+                                    bad = true; // through an edge or a corner
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !bad {
+            return count % 2;
+        }
+    }
+    -1
+}
+
+// Winding number of mesh m around x (solid angles over 4 pi).
+fn winding(c: &Cut, m: usize, x: [f64; 3]) -> f64 {
+    let mut total = 0.0;
+    for t in 0..c.tris.len() {
+        if c.tris[t].mesh == m {
+            let v = c.tris[t].v;
+            let a = sub3(c.pos[v[0]], x);
+            let b = sub3(c.pos[v[1]], x);
+            let d = sub3(c.pos[v[2]], x);
+            let la = norm(a);
+            let lb = norm(b);
+            let ld = norm(d);
+            let det = dot3(a, cross3(b, d));
+            let den = la * lb * ld + dot3(a, b) * ld + dot3(a, d) * lb + dot3(b, d) * la;
+            total += 2.0 * angle(det, den);
+        }
+    }
+    total / (2.0 * TAU)
+}
+
+fn inside(c: &Cut, r: &mut Rays, m: usize, x: [f64; 3], open: bool) -> i32 {
+    if open {
+        let w = winding(c, m, x);
+        if w.abs() >= 0.5 {
+            return 1;
+        }
+        return 0;
+    }
+    ray_inside(c, r, m, x)
+}
+
+pub fn classify(c: &Cut, s: &Settings) -> Class {
+    let ns = c.subs.len();
+    let mut out = Class { error: ERROR_NONE, error_mesh: NONE, error_face: NONE, at: vec![AT_OUTSIDE; ns], keep: vec![false; ns], flip: vec![false; ns], patch: vec![0; ns], patches: 0, relation: RELATION_DISJOINT };
+    // Patches: pieces of one mesh joined across edges not on the cut.
+    let np = c.pos.len() as u64;
+    let mut ek: Vec<u64> = Vec::new();
+    let mut eref: Vec<usize> = Vec::new();
+    for i in 0..ns {
+        let t = c.subs[i];
+        for k in 0..3 {
+            let a = t[k];
+            let b = t[(k + 1) % 3];
+            let lo = if a < b { a } else { b };
+            let hi = if a < b { b } else { a };
+            ek.push((c.tris[c.sub_tri[i]].mesh as u64) * np * np + (lo as u64) * np + hi as u64);
+            eref.push(i);
+        }
+    }
+    let order = sort_u64(&ek);
+    let mut parent: Vec<usize> = Vec::new();
+    for i in 0..ns {
+        parent.push(i);
+    }
+    let mut i = 0;
+    while i < order.len() {
+        let mut j = i + 1;
+        while j < order.len() && ek[order[j]] == ek[order[i]] {
+            j += 1;
+        }
+        if j - i == 2 {
+            let k = ek[order[i]] % (np * np);
+            let a = (k / np) as usize;
+            let b = (k % np) as usize;
+            if !is_cut(c, a, b) {
+                let x = find(&mut parent, eref[order[i]]);
+                let y = find(&mut parent, eref[order[i + 1]]);
+                if x != y {
+                    parent[x] = y;
+                }
+            }
+        }
+        i = j;
+    }
+    let mut root_id = vec![NONE; ns];
+    let mut count = 0;
+    for i in 0..ns {
+        let r = find(&mut parent, i);
+        if root_id[r] == NONE {
+            root_id[r] = count;
+            count += 1;
+        }
+        out.patch[i] = root_id[r];
+    }
+    out.patches = count;
+    // Pieces on the other surface.
+    let mut on: Vec<usize> = vec![NONE; ns];
+    for i in 0..ns {
+        let t = c.sub_tri[i];
+        if !c.coplanar[t].is_empty() {
+            let tries = [[1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0], [0.5, 0.3, 0.2], [0.2, 0.5, 0.3], [0.3, 0.2, 0.5]];
+            let mut done = false;
+            for w in 0..4 {
+                if !done {
+                    let x = point_in(c, i, tries[w]);
+                    let mut border = false;
+                    let mut hit = NONE;
+                    for k in 0..c.coplanar[t].len() {
+                        let tb = c.coplanar[t][k];
+                        let r = in_tri(c, tb, x);
+                        if r > 0 {
+                            hit = tb;
+                        } else if r == 0 {
+                            border = true;
+                        }
+                    }
+                    if hit != NONE {
+                        let va = c.tris[t].v;
+                        let vb = c.tris[hit].v;
+                        let na = cross3(sub3(c.pos[va[1]], c.pos[va[0]]), sub3(c.pos[va[2]], c.pos[va[0]]));
+                        let nb = cross3(sub3(c.pos[vb[1]], c.pos[vb[0]]), sub3(c.pos[vb[2]], c.pos[vb[0]]));
+                        on[i] = if dot3(na, nb) > 0.0 { AT_SAME } else { AT_OPPOSITE };
+                        done = true;
+                    } else if !border {
+                        done = true;
+                    }
+                }
+            }
+            if !done {
+                out.error = ERROR_CLASSIFY;
+                out.error_mesh = c.tris[t].mesh;
+                out.error_face = c.tris[t].face;
+                return out;
+            }
+        }
+    }
+    // One answer per patch.
+    let mut lo = [1e300; 3];
+    let mut hi = [-1e300; 3];
+    for p in 0..c.pos.len() {
+        for k in 0..3 {
+            if c.pos[p][k] < lo[k] {
+                lo[k] = c.pos[p][k];
+            }
+            if c.pos[p][k] > hi[k] {
+                hi[k] = c.pos[p][k];
+            }
+        }
+    }
+    let mut rays = new_rays(c);
+    let mut best = vec![NONE; count];
+    let mut second = vec![NONE; count];
+    for i in 0..ns {
+        let p = out.patch[i];
+        if best[p] == NONE || area(c, i) > area(c, best[p]) {
+            second[p] = best[p];
+            best[p] = i;
+        } else if second[p] == NONE || area(c, i) > area(c, second[p]) {
+            second[p] = i;
+        }
+    }
+    let mut patch_at = vec![NONE; count];
+    for p in 0..count {
+        let i = best[p];
+        let t = c.sub_tri[i];
+        let m = c.tris[t].mesh;
+        let other = 1 - m;
+        let open = s.open_ok && c.open[other] > 0;
+        let mut ans = NONE;
+        let mut fail = false;
+        let mut firsts: Vec<usize> = vec![i];
+        if second[p] != NONE {
+            firsts.push(second[p]);
+        } else {
+            firsts.push(i);
+        }
+        for q in 0..2 {
+            let j = firsts[q];
+            let a;
+            if on[j] != NONE {
+                a = on[j];
+            } else {
+                let w = if q == 0 || j != i { [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0] } else { [0.6, 0.25, 0.15] };
+                let r = inside(c, &mut rays, other, point_in(c, j, w), open);
+                if r < 0 {
+                    fail = true;
+                }
+                a = if r > 0 { AT_INSIDE } else { AT_OUTSIDE };
+            }
+            if ans == NONE {
+                ans = a;
+            } else if ans != a {
+                fail = true;
+            }
+        }
+        if fail {
+            out.error = ERROR_CLASSIFY;
+            out.error_mesh = m;
+            out.error_face = c.tris[t].face;
+            return out;
+        }
+        patch_at[p] = ans;
+    }
+    // Every piece on the other surface must agree with its patch.
+    for i in 0..ns {
+        let a = patch_at[out.patch[i]];
+        if on[i] != NONE && on[i] != a {
+            out.error = ERROR_CLASSIFY;
+            out.error_mesh = c.tris[c.sub_tri[i]].mesh;
+            out.error_face = c.tris[c.sub_tri[i]].face;
+            return out;
+        }
+        out.at[i] = a;
+    }
+    // Selection.
+    let mut sum = [[0.0f64; 4]; 2];
+    for i in 0..ns {
+        let m = c.tris[c.sub_tri[i]].mesh;
+        let a = out.at[i];
+        sum[m][a] += area(c, i);
+        let mut keep = false;
+        let mut flip = false;
+        if a == AT_SAME || a == AT_OPPOSITE {
+            if m == 0 {
+                keep = (a == AT_SAME && s.op != OP_DIFFERENCE) || (a == AT_OPPOSITE && s.op == OP_DIFFERENCE);
+            }
+        } else if s.op == OP_UNION {
+            keep = a == AT_OUTSIDE;
+        } else if s.op == OP_INTERSECTION {
+            keep = a == AT_INSIDE;
+        } else if m == 0 {
+            keep = a == AT_OUTSIDE;
+        } else {
+            keep = a == AT_INSIDE;
+            flip = true;
+        }
+        out.keep[i] = keep;
+        out.flip[i] = flip && keep;
+    }
+    // How the solids lie.
+    let a_in = sum[0][AT_INSIDE] > 0.0;
+    let b_in = sum[1][AT_INSIDE] > 0.0;
+    let a_out = sum[0][AT_OUTSIDE] > 0.0;
+    let b_out = sum[1][AT_OUTSIDE] > 0.0;
+    let shared_opposite = sum[0][AT_OPPOSITE] > 0.0;
+    if !a_in && !a_out && !b_in && !b_out && !shared_opposite {
+        out.relation = RELATION_EQUAL;
+    } else if !c.contact {
+        out.relation = if a_in { RELATION_A_IN_B } else if b_in { RELATION_B_IN_A } else { RELATION_DISJOINT };
+    } else if !a_in && !b_in {
+        out.relation = RELATION_TOUCHING;
+    } else if !a_out && !shared_opposite {
+        out.relation = RELATION_A_IN_B;
+    } else if !b_out && !shared_opposite {
+        out.relation = RELATION_B_IN_A;
+    } else {
+        out.relation = RELATION_OVERLAPPING;
+    }
+    out
+}

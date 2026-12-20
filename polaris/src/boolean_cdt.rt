@@ -1,0 +1,644 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: constrained triangulation of one triangle (or simple polygon)
+// in its plane, for the boolean.
+//
+// Input: 2D points; the boundary as a counter-clockwise loop of point
+// indices (corners and points on the sides, in order); points strictly
+// inside; and segments between points that must become edges. Output:
+// counter-clockwise triangles covering the boundary that have every
+// segment as an edge, or failure.
+//
+// The boundary is cut into triangles by ear clipping. Each inner point
+// splits the triangle it lies in (three ways) or the two triangles beside
+// the edge it lies on (two ways each); the triangle is found by walking
+// from the last change towards the point, and the new edges are flipped
+// towards the Delaunay triangulation at once (Lawson), so the triangles
+// stay small and later walks short. Each segment is then forced in: a
+// walk from one end lists the edges it crosses (or finds a point exactly
+// on it, where it is split), and those edges are flipped until it is an
+// edge (Sloan's method). Last, edges that are not segments are flipped
+// towards the Delaunay triangulation again, so points that were in one
+// line before rounding do not leave thin triangles. Each point keeps the
+// list of triangles at it, so an edge is found from its ends. Every
+// side-of test that decides validity is exact (loft_exact.rt) for the
+// given f64 points, so the result is a valid triangulation of those
+// points or a reported failure, never a broken one; where a walk cannot
+// be made, the plain search over every triangle is used instead.
+//
+// The ideas (walking to locate points and segments, keeping the
+// triangulation Delaunay while it is built) follow how Blender's exact
+// boolean and its constrained Delaunay triangulation are described in
+// Blender 5.3.1's source comments; no code was taken from it.
+
+use crate::loft_exact::orient2;
+
+fn o(p: &Vec<[f64; 2]>, a: usize, b: usize, c: usize) -> f64 {
+    orient2(p[a], p[b], p[c])
+}
+
+// Inside or on the triangle a, b, c (counter-clockwise).
+fn in_closed(p: &Vec<[f64; 2]>, a: usize, b: usize, c: usize, x: usize) -> bool {
+    o(p, a, b, x) >= 0.0 && o(p, b, c, x) >= 0.0 && o(p, c, a, x) >= 0.0
+}
+
+// Ear clipping of a simple counter-clockwise loop (collinear points
+// allowed). None when no ear can be found.
+pub fn ear_clip(p: &Vec<[f64; 2]>, loop_: &Vec<usize>) -> Option<Vec<[usize; 3]>> {
+    let mut poly = loop_.clone();
+    let mut out: Vec<[usize; 3]> = Vec::new();
+    let mut guard = 0;
+    // The search for the next ear goes on from where the last one was
+    // cut (the corners before it were not ears then, and seldom are now).
+    let mut from = 0;
+    while poly.len() > 3 {
+        let n = poly.len();
+        let mut cut = NONE_INDEX;
+        let mut step = 0;
+        while step < n && cut == NONE_INDEX {
+            let i = (from + step) % n;
+            let a = poly[(i + n - 1) % n];
+            let b = poly[i];
+            let c = poly[(i + 1) % n];
+            if o(p, a, b, c) > 0.0 {
+                let mut clear = true;
+                let tri = [a, b, c];
+                for j in 0..n {
+                    let w = poly[j];
+                    if clear && w != a && w != b && w != c && in_box(p, tri, w) && in_closed(p, a, b, c, w) {
+                        clear = false;
+                    }
+                }
+                if clear {
+                    cut = i;
+                }
+            }
+            step += 1;
+        }
+        if cut == NONE_INDEX {
+            return None;
+        }
+        from = if cut == 0 { 0 } else { cut - 1 };
+        let a = poly[(cut + n - 1) % n];
+        let b = poly[cut];
+        let c = poly[(cut + 1) % n];
+        out.push([a, b, c]);
+        poly.remove(cut);
+        guard += 1;
+        if guard > 100_000_000 {
+            return None;
+        }
+    }
+    if poly.len() == 3 {
+        if o(p, poly[0], poly[1], poly[2]) > 0.0 {
+            out.push([poly[0], poly[1], poly[2]]);
+        } else {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+const NONE_INDEX: usize = usize::MAX;
+
+// x within the bounding box of triangle t (exact comparisons, so a point
+// in or on t always passes; only a cheap filter before the exact tests).
+fn in_box(p: &Vec<[f64; 2]>, t: [usize; 3], x: usize) -> bool {
+    for k in 0..2 {
+        let a = p[t[0]][k];
+        let b = p[t[1]][k];
+        let c = p[t[2]][k];
+        let v = p[x][k];
+        if (v < a && v < b && v < c) || (v > a && v > b && v > c) {
+            return false;
+        }
+    }
+    true
+}
+
+// Boxes of segments (a, b) and (u, v) overlap (closed; exact comparisons).
+fn boxes_meet(p: &Vec<[f64; 2]>, a: usize, b: usize, u: usize, v: usize) -> bool {
+    for k in 0..2 {
+        let lo1 = if p[a][k] < p[b][k] { p[a][k] } else { p[b][k] };
+        let hi1 = if p[a][k] < p[b][k] { p[b][k] } else { p[a][k] };
+        let lo2 = if p[u][k] < p[v][k] { p[u][k] } else { p[v][k] };
+        let hi2 = if p[u][k] < p[v][k] { p[v][k] } else { p[u][k] };
+        if hi1 < lo2 || hi2 < lo1 {
+            return false;
+        }
+    }
+    true
+}
+
+fn has_edge(t: &[usize; 3], a: usize, b: usize) -> bool {
+    (t[0] == a && t[1] == b) || (t[1] == a && t[2] == b) || (t[2] == a && t[0] == b)
+}
+
+// Triangles, with the triangles at each point, so an edge is found from
+// its end instead of by looking through every triangle.
+struct Tris {
+    t: Vec<[usize; 3]>,
+    at: Vec<Vec<usize>>,
+    hint: usize, // a triangle near the last change, where walks start
+}
+
+fn tris_from(n: usize, list: Vec<[usize; 3]>) -> Tris {
+    let mut at: Vec<Vec<usize>> = Vec::new();
+    for _ in 0..n {
+        at.push(Vec::new());
+    }
+    for i in 0..list.len() {
+        for k in 0..3 {
+            at[list[i][k]].push(i);
+        }
+    }
+    Tris { t: list, at: at, hint: 0 }
+}
+
+fn set_tri(m: &mut Tris, i: usize, nt: [usize; 3]) {
+    for k in 0..3 {
+        let v = m.t[i][k];
+        let mut j = 0;
+        while j < m.at[v].len() {
+            if m.at[v][j] == i {
+                m.at[v].swap_remove(j);
+            } else {
+                j += 1;
+            }
+        }
+    }
+    m.t[i] = nt;
+    for k in 0..3 {
+        m.at[nt[k]].push(i);
+    }
+}
+
+fn push_tri(m: &mut Tris, nt: [usize; 3]) {
+    let i = m.t.len();
+    m.t.push(nt);
+    for k in 0..3 {
+        m.at[nt[k]].push(i);
+    }
+}
+
+// The triangle holding directed edge (a, b), or NONE_INDEX.
+fn holder(m: &Tris, a: usize, b: usize) -> usize {
+    for j in 0..m.at[a].len() {
+        let i = m.at[a][j];
+        if has_edge(&m.t[i], a, b) {
+            return i;
+        }
+    }
+    NONE_INDEX
+}
+
+fn edge_exists(m: &Tris, a: usize, b: usize) -> bool {
+    holder(m, a, b) != NONE_INDEX || holder(m, b, a) != NONE_INDEX
+}
+
+// The point exactly on the open segment (u, v) nearest u, or NONE_INDEX.
+fn on_segment(p: &Vec<[f64; 2]>, m: &Tris, u: usize, v: usize) -> usize {
+    let dx = p[v][0] - p[u][0];
+    let dy = p[v][1] - p[u][1];
+    let len2 = dx * dx + dy * dy;
+    let mut split = NONE_INDEX;
+    let mut best = 0.0;
+    for w in 0..m.at.len() {
+        if w != u && w != v && !m.at[w].is_empty() && boxes_meet(p, u, v, w, w) && o(p, u, v, w) == 0.0 {
+            let t = (p[w][0] - p[u][0]) * dx + (p[w][1] - p[u][1]) * dy;
+            if t > 0.0 && t < len2 && (split == NONE_INDEX || t < best) {
+                split = w;
+                best = t;
+            }
+        }
+    }
+    split
+}
+
+// Insert point x (strictly inside the region). False on failure.
+// The triangle holding x, by walking from the hint towards x (each step
+// crosses an edge x is beyond, by exact tests), or NONE_INDEX when the
+// walk leaves the region or goes on too long.
+fn locate(p: &Vec<[f64; 2]>, m: &Tris, x: usize) -> usize {
+    let mut cur = if m.hint < m.t.len() { m.hint } else { 0 };
+    let mut steps = 0;
+    let mut turn = 0;
+    while steps <= m.t.len() {
+        steps += 1;
+        let t = m.t[cur];
+        let mut next = NONE_INDEX;
+        let mut out = false;
+        // Try the three sides starting at a different one each step, so
+        // the walk does not go round in circles.
+        for j in 0..3 {
+            let k = (turn + j) % 3;
+            if !out && o(p, t[k], t[(k + 1) % 3], x) < 0.0 {
+                out = true;
+                next = holder(m, t[(k + 1) % 3], t[k]);
+            }
+        }
+        turn += 1;
+        if !out {
+            return cur;
+        }
+        if next == NONE_INDEX {
+            return NONE_INDEX;
+        }
+        cur = next;
+    }
+    NONE_INDEX
+}
+
+fn insert_point(p: &Vec<[f64; 2]>, m: &mut Tris, x: usize) -> bool {
+    let mut at = NONE_INDEX;
+    let mut on = 3;
+    let walked = locate(p, m, x);
+    for i in 0..m.t.len() {
+        if walked != NONE_INDEX && i != walked {
+            // found by the walk: only that triangle is looked at
+        } else if at == NONE_INDEX && in_box(p, m.t[i], x) {
+            let t = m.t[i];
+            let s = [o(p, t[0], t[1], x), o(p, t[1], t[2], x), o(p, t[2], t[0], x)];
+            if s[0] >= 0.0 && s[1] >= 0.0 && s[2] >= 0.0 {
+                let mut zeros = 0;
+                for k in 0..3 {
+                    if s[k] == 0.0 {
+                        zeros += 1;
+                        on = k;
+                    }
+                }
+                if zeros > 1 {
+                    return false; // on a corner: two points in one place
+                }
+                if zeros == 0 {
+                    on = 3;
+                }
+                at = i;
+            }
+        }
+    }
+    if at == NONE_INDEX {
+        return false;
+    }
+    let t = m.t[at];
+    m.hint = at;
+    let none: Vec<u64> = Vec::new();
+    if on == 3 {
+        set_tri(m, at, [t[0], t[1], x]);
+        push_tri(m, [t[1], t[2], x]);
+        push_tri(m, [t[2], t[0], x]);
+        legalize(p, m, vec![[t[0], t[1]], [t[1], t[2]], [t[2], t[0]]], &none);
+        return true;
+    }
+    // On edge (a, b) of t; c is opposite.
+    let a = t[on];
+    let b = t[(on + 1) % 3];
+    let c = t[(on + 2) % 3];
+    set_tri(m, at, [c, a, x]);
+    push_tri(m, [b, c, x]);
+    let other = holder(m, b, a);
+    if other == NONE_INDEX {
+        // On the outer boundary: the point should have been a boundary point.
+        return false;
+    }
+    let u = m.t[other];
+    let mut k = 0;
+    for j in 0..3 {
+        if u[j] == b && u[(j + 1) % 3] == a {
+            k = j;
+        }
+    }
+    let d = u[(k + 2) % 3];
+    set_tri(m, other, [d, b, x]);
+    push_tri(m, [a, d, x]);
+    legalize(p, m, vec![[c, a], [b, c], [d, b], [a, d]], &none);
+    true
+}
+
+// Lawson flips from the given edges: an edge that is not fixed, whose two
+// triangles form a strictly convex quad (exact test) with the far corner
+// clearly inside the circle of the near triangle, is flipped, and the
+// quad's four sides are looked at again. The flips only choose between
+// valid triangulations; they never move a fixed edge (`fixed`: sorted keys
+// a * n + b for both directions).
+fn legalize(p: &Vec<[f64; 2]>, m: &mut Tris, start: Vec<[usize; 2]>, fixed: &Vec<u64>) {
+    let n = p.len() as u64;
+    let mut stack = start;
+    let mut budget = 16 * m.t.len() + 1000;
+    while !stack.is_empty() && budget > 0 {
+        budget -= 1;
+        let e = stack.pop().unwrap();
+        let a = e[0];
+        let b = e[1];
+        let t1 = holder(m, a, b);
+        let t2 = holder(m, b, a);
+        if t1 != NONE_INDEX && t2 != NONE_INDEX && (fixed.is_empty() || fixed.binary_search(&((a as u64) * n + b as u64)).is_err()) {
+            let c = third_of(m.t[t1], a, b);
+            let d = third_of(m.t[t2], a, b);
+            if clearly_inside(p, a, b, c, d) && o(p, a, d, c) > 0.0 && o(p, d, b, c) > 0.0 {
+                set_tri(m, t1, [a, d, c]);
+                set_tri(m, t2, [d, b, c]);
+                stack.push([a, d]);
+                stack.push([d, b]);
+                stack.push([b, c]);
+                stack.push([c, a]);
+            }
+        }
+    }
+}
+
+// Force segment (u, v) in. False on failure. Where a point lies exactly
+// on the segment it is split there; otherwise the edges it crosses are
+// flipped until it is an edge (Sloan's method: an edge whose two
+// triangles form a strictly convex quad is flipped; a new edge that still
+// crosses waits its turn again). Every test is exact, so no triangle is
+// ever turned over, and no point is lost.
+fn insert_segment(p: &Vec<[f64; 2]>, m: &mut Tris, u0: usize, v0: usize) -> bool {
+    let mut stack: Vec<[usize; 2]> = vec![[u0, v0]];
+    let mut rounds = 0;
+    while !stack.is_empty() {
+        rounds += 1;
+        if rounds > 1_000_000 {
+            return false;
+        }
+        let sg = stack.pop().unwrap();
+        let u = sg[0];
+        let v = sg[1];
+        if u == v || edge_exists(m, u, v) {
+            // done
+        } else {
+            // A point exactly on the open segment: split there (the one
+            // nearest u).
+            let mut crossing: Vec<[usize; 2]> = Vec::new();
+            let w = walk(p, m, u, v, &mut crossing);
+            let split = if w[0] == 0 { w[1] } else if w[0] == 1 { NONE_INDEX } else { on_segment(p, m, u, v) };
+            if w[0] != 1 {
+                crossing = Vec::new();
+            }
+            if split != NONE_INDEX {
+                stack.push([split, v]);
+                stack.push([u, split]);
+            } else if !flip_in(p, m, u, v, crossing) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// Walk from u to v through the triangles. Returns [0, w] for the first
+// point w exactly on the open segment, [1, -] when the edges crossing the
+// segment have been put in `out` (each as [low, high]), and [2, -] when
+// the walk cannot be made (then the plain search over all triangles is
+// used). (u, v) must not be an edge.
+fn walk(p: &Vec<[f64; 2]>, m: &Tris, u: usize, v: usize, out: &mut Vec<[usize; 2]>) -> [usize; 2] {
+    let dx = p[v][0] - p[u][0];
+    let dy = p[v][1] - p[u][1];
+    let mut cur = NONE_INDEX;
+    let mut l = NONE_INDEX;
+    let mut r = NONE_INDEX;
+    for j in 0..m.at[u].len() {
+        let i = m.at[u][j];
+        let t = m.t[i];
+        let mut k = 0;
+        while t[k] != u {
+            k += 1;
+        }
+        let a = t[(k + 1) % 3];
+        let b = t[(k + 2) % 3];
+        for w in [a, b] {
+            if o(p, u, v, w) == 0.0 && (p[w][0] - p[u][0]) * dx + (p[w][1] - p[u][1]) * dy > 0.0 {
+                return [0, w];
+            }
+        }
+        if cur == NONE_INDEX && o(p, u, a, v) > 0.0 && o(p, u, b, v) < 0.0 {
+            cur = i;
+            r = a;
+            l = b;
+        }
+    }
+    if cur == NONE_INDEX {
+        return [2, NONE_INDEX];
+    }
+    let mut steps = 0;
+    while steps <= m.t.len() {
+        steps += 1;
+        out.push(if l < r { [l, r] } else { [r, l] });
+        let h1 = holder(m, l, r);
+        let h2 = holder(m, r, l);
+        let next = if h1 == cur { h2 } else { h1 };
+        if next == NONE_INDEX {
+            return [2, NONE_INDEX];
+        }
+        let c = third_of(m.t[next], l, r);
+        if c == v {
+            return [1, NONE_INDEX];
+        }
+        let s = o(p, u, v, c);
+        if s == 0.0 {
+            return [0, c];
+        }
+        if s > 0.0 {
+            l = c;
+        } else {
+            r = c;
+        }
+        cur = next;
+    }
+    [2, NONE_INDEX]
+}
+
+// Edge (a, b) crosses the open segment (u, v) at one inner point.
+fn crosses(p: &Vec<[f64; 2]>, u: usize, v: usize, a: usize, b: usize) -> bool {
+    if a == u || a == v || b == u || b == v {
+        return false;
+    }
+    o(p, u, v, a) * o(p, u, v, b) < 0.0 && o(p, a, b, u) * o(p, a, b, v) < 0.0
+}
+
+fn third_of(t: [usize; 3], a: usize, b: usize) -> usize {
+    for k in 0..3 {
+        if t[k] != a && t[k] != b {
+            return t[k];
+        }
+    }
+    t[0]
+}
+
+// Flip the edges crossing (u, v) until it is an edge. `found` lists the
+// crossing edges when a walk found them; else they are searched for.
+fn flip_in(p: &Vec<[f64; 2]>, m: &mut Tris, u: usize, v: usize, found: Vec<[usize; 2]>) -> bool {
+    let mut queue: Vec<[usize; 2]> = found;
+    if queue.is_empty() {
+        for i in 0..m.t.len() {
+            for k in 0..3 {
+                let a = m.t[i][k];
+                let b = m.t[i][(k + 1) % 3];
+                if a < b && boxes_meet(p, u, v, a, b) && crosses(p, u, v, a, b) {
+                    queue.push([a, b]);
+                }
+            }
+        }
+    }
+    if queue.is_empty() {
+        return false;
+    }
+    let mut head = 0;
+    let mut stall = 0;
+    while head < queue.len() {
+        if stall > queue.len() - head + 1 {
+            return false; // no crossing edge can be flipped
+        }
+        let e = queue[head];
+        head += 1;
+        let a = e[0];
+        let b = e[1];
+        let t1 = holder(m, a, b);
+        let t2 = holder(m, b, a);
+        if t1 == NONE_INDEX || t2 == NONE_INDEX {
+            return false; // a crossing edge on the outline
+        }
+        let c = third_of(m.t[t1], a, b);
+        let d = third_of(m.t[t2], a, b);
+        // t1 = (a, b, c), t2 = (b, a, d): the quad a, d, b, c.
+        if o(p, a, d, c) > 0.0 && o(p, d, b, c) > 0.0 {
+            set_tri(m, t1, [a, d, c]);
+            set_tri(m, t2, [d, b, c]);
+            m.hint = t1;
+            stall = 0;
+            if crosses(p, u, v, c, d) {
+                queue.push(if c < d { [c, d] } else { [d, c] });
+            }
+        } else {
+            queue.push(e);
+            stall += 1;
+        }
+        if queue.len() > 10_000_000 {
+            return false;
+        }
+    }
+    edge_exists(m, u, v)
+}
+
+// A simple polygon (counter-clockwise loop) cut into triangles by ear
+// clipping, then flipped towards the Delaunay triangulation, so a large
+// face is not left as a fan of long thin triangles. None if no ear is
+// found (the loop is not a simple polygon with area).
+pub fn polygon_triangles(p: &Vec<[f64; 2]>, loop_: &Vec<usize>) -> Option<Vec<[usize; 3]>> {
+    let first = match ear_clip(p, loop_) {
+        Some(t) => t,
+        None => {
+            return None;
+        }
+    };
+    if first.len() < 2 {
+        return Some(first);
+    }
+    let mut m = tris_from(p.len(), first);
+    let mut all: Vec<[usize; 2]> = Vec::new();
+    for i in 0..m.t.len() {
+        for k in 0..3 {
+            if m.t[i][k] < m.t[i][(k + 1) % 3] {
+                all.push([m.t[i][k], m.t[i][(k + 1) % 3]]);
+            }
+        }
+    }
+    let none: Vec<u64> = Vec::new();
+    legalize(p, &mut m, all, &none);
+    Some(m.t)
+}
+
+// The triangulation, or None.
+pub fn triangulate(p: &Vec<[f64; 2]>, boundary: &Vec<usize>, inner: &Vec<usize>, segments: &Vec<[usize; 2]>) -> Option<Vec<[usize; 3]>> {
+    let first = match ear_clip(p, boundary) {
+        Some(t) => t,
+        None => {
+            return None;
+        }
+    };
+    let mut m = tris_from(p.len(), first);
+    for i in 0..inner.len() {
+        if !insert_point(p, &mut m, inner[i]) {
+            return None;
+        }
+    }
+    for i in 0..segments.len() {
+        if !insert_segment(p, &mut m, segments[i][0], segments[i][1]) {
+            return None;
+        }
+    }
+    // Every segment must still be there, as one edge or as edges through
+    // points exactly on it (a later segment may not undo an earlier one).
+    let mut fixed: Vec<[usize; 2]> = Vec::new();
+    for i in 0..segments.len() {
+        if !segment_present(p, &m, segments[i][0], segments[i][1], &mut fixed) {
+            return None;
+        }
+    }
+    let n = p.len() as u64;
+    let mut fk: Vec<u64> = Vec::new();
+    for i in 0..fixed.len() {
+        fk.push((fixed[i][0] as u64) * n + fixed[i][1] as u64);
+        fk.push((fixed[i][1] as u64) * n + fixed[i][0] as u64);
+    }
+    fk.sort();
+    let mut all: Vec<[usize; 2]> = Vec::new();
+    for i in 0..m.t.len() {
+        for k in 0..3 {
+            if m.t[i][k] < m.t[i][(k + 1) % 3] {
+                all.push([m.t[i][k], m.t[i][(k + 1) % 3]]);
+            }
+        }
+    }
+    legalize(p, &mut m, all, &fk);
+    Some(m.t)
+}
+
+// Incircle test in f64 (only to choose between two valid triangulations):
+// true when d is clearly inside the circle through a, b, c (CCW).
+fn clearly_inside(p: &Vec<[f64; 2]>, a: usize, b: usize, c: usize, d: usize) -> bool {
+    let adx = p[a][0] - p[d][0];
+    let ady = p[a][1] - p[d][1];
+    let bdx = p[b][0] - p[d][0];
+    let bdy = p[b][1] - p[d][1];
+    let cdx = p[c][0] - p[d][0];
+    let cdy = p[c][1] - p[d][1];
+    let al = adx * adx + ady * ady;
+    let bl = bdx * bdx + bdy * bdy;
+    let cl = cdx * cdx + cdy * cdy;
+    let det = al * (bdx * cdy - bdy * cdx) - bl * (adx * cdy - ady * cdx) + cl * (adx * bdy - ady * bdx);
+    let mag = al * ((bdx * cdy).abs() + (bdy * cdx).abs()) + bl * ((adx * cdy).abs() + (ady * cdx).abs()) + cl * ((adx * bdy).abs() + (ady * bdx).abs());
+    det > 1e-9 * mag
+}
+
+// Edge flips towards the constrained Delaunay triangulation: thin
+// triangles (three cut points that are on one line before rounding) give
+// way to fuller ones where a flip is valid (checked exactly). Segments
+// and the outline are never flipped.
+
+fn segment_present(p: &Vec<[f64; 2]>, m: &Tris, u0: usize, v0: usize, fixed: &mut Vec<[usize; 2]>) -> bool {
+    let mut stack: Vec<[usize; 2]> = vec![[u0, v0]];
+    let mut rounds = 0;
+    while !stack.is_empty() {
+        rounds += 1;
+        if rounds > 1_000_000 {
+            return false;
+        }
+        let sg = stack.pop().unwrap();
+        let u = sg[0];
+        let v = sg[1];
+        if u != v && edge_exists(m, u, v) {
+            fixed.push([u, v]);
+        } else if u != v {
+            let mut crossing: Vec<[usize; 2]> = Vec::new();
+            let w = walk(p, m, u, v, &mut crossing);
+            let split = if w[0] == 0 { w[1] } else if w[0] == 1 { NONE_INDEX } else { on_segment(p, m, u, v) };
+            if split == NONE_INDEX {
+                return false;
+            }
+            stack.push([split, v]);
+            stack.push([u, split]);
+        }
+    }
+    true
+}

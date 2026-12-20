@@ -162,6 +162,8 @@ if(WITH_MANIFOLD)
   add_definitions(-DWITH_MANIFOLD)
 endif()
 
+include("${CMAKE_SOURCE_DIR}/polaris/native/boolean.cmake")
+
 blender_add_lib(bf_geometry "${SRC}" "${INC}" "${INC_SYS}" "${LIB}")
 add_library(bf::geometry ALIAS bf_geometry)
 

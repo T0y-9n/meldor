@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 from bpy.types import Header
+import polaris_modeling
 
 
 class STATUSBAR_HT_header(Header):
@@ -26,6 +27,9 @@ class STATUSBAR_HT_header(Header):
 
         row = layout.row()
         row.alignment = 'RIGHT'
+
+        if polaris_modeling.available:
+            row.label(text="Polaris " + polaris_modeling.version_string, translate=False)
 
         # Stats & Info
         layout.template_status_info()

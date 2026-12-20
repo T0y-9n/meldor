@@ -1,0 +1,102 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Retain the original face and point of each result across a collection.
+// Blender uses these maps to copy materials, named attributes and UV layers.
+use crate::boolean::{boolean, fail, settings, Mesh, Output, ERROR_NUMERIC, NONE, OP_UNION,
+                     STATUS_DONE, STATUS_REJECTED, VERTEX_INPUT};
+use crate::boolean_cut::planar;
+
+pub struct Tracked {
+    pub mesh: Mesh,
+    pub vertices: Vec<usize>,
+    pub faces: Vec<usize>,
+}
+
+pub fn original(mesh: Mesh, vertex: usize, face: usize) -> Tracked {
+    let mut vertices = Vec::new();
+    let mut faces = Vec::new();
+    for i in 0..mesh.positions.len() {
+        vertices.push(vertex + i);
+    }
+    for i in 0..(mesh.face_starts.len() - 1) {
+        faces.push(face + i);
+    }
+    Tracked { mesh, vertices, faces }
+}
+
+// Blender may triangulate a warped polygon along a different diagonal.
+// The cut can depend on that choice only when the other solid can reach
+// the face. Keep unrelated bevels in their original corner order.
+fn warped_in_range(subject: &Mesh, other: &Mesh) -> usize {
+    if other.positions.is_empty() { return NONE; }
+    let mut low = other.positions[0];
+    let mut high = low;
+    for p in &other.positions {
+        for axis in 0..3 {
+            if p[axis] < low[axis] { low[axis] = p[axis]; }
+            if p[axis] > high[axis] { high[axis] = p[axis]; }
+        }
+    }
+    for face in 0..(subject.face_starts.len() - 1) {
+        let ids = &subject.corners[subject.face_starts[face]..subject.face_starts[face + 1]];
+        if planar(&subject.positions, ids) { continue; }
+        let mut apart = false;
+        for axis in 0..3 {
+            let mut below = true;
+            let mut above = true;
+            for &id in ids {
+                let v = subject.positions[id][axis];
+                if v >= low[axis] { below = false; }
+                if v <= high[axis] { above = false; }
+            }
+            if below || above {
+                apart = true;
+                break;
+            }
+        }
+        if !apart { return face; }
+    }
+    NONE
+}
+
+pub fn step(a: &Tracked, b: &Tracked, op: usize) -> Output {
+    let pair = [&a.mesh, &b.mesh];
+    for side in 0..2 {
+        let face = warped_in_range(pair[side], pair[1 - side]);
+        if face != NONE {
+            return fail(STATUS_REJECTED, ERROR_NUMERIC, side, face, NONE);
+        }
+    }
+    // Proximity warnings are a design-time query. Here only true intersections count.
+    let mut params = settings(op);
+    params.near = 0.0;
+    boolean(&a.mesh, &b.mesh, &params)
+}
+
+pub fn trace(a: &Tracked, b: &Tracked, result: Output) -> Tracked {
+    assert!(result.status == STATUS_DONE && result.openings == 0);
+    let inputs = [a, b];
+    let mut faces = Vec::new();
+    let mut vertices = vec![NONE; result.mesh.positions.len()];
+    for face in 0..result.face_origin.len() {
+        let side = result.face_mesh[face];
+        faces.push(inputs[side].faces[result.face_origin[face]]);
+        for corner in result.mesh.face_starts[face]..result.mesh.face_starts[face + 1] {
+            let vertex = result.mesh.corners[corner];
+            if result.vertex_kind[vertex] != VERTEX_INPUT || vertices[vertex] != NONE {
+                continue;
+            }
+            // A point can belong to both inputs without joining their shells.
+            // Pick the source of this fan, even when the two positions coincide.
+            let pair = result.vertex_source[vertex];
+            let index = if pair[1][0] == side && pair[1][1] != NONE { 1 } else { 0 };
+            let source = pair[index];
+            vertices[vertex] = inputs[source[0]].vertices[source[1]];
+        }
+    }
+    Tracked { mesh: result.mesh, vertices, faces }
+}
+
+pub fn finished(input: &Tracked, op: usize) -> bool {
+    input.faces.is_empty() && op != OP_UNION
+}

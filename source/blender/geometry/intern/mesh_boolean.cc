@@ -6,6 +6,12 @@
  * \ingroup geo
  */
 
+#ifdef WITH_POLARIS_BOOLEAN
+#  include <algorithm>
+#  include <cstdio>
+#  include <cstdlib>
+#  include <memory>
+#endif
 #include <iostream>
 
 #include "BKE_attribute.hh"
@@ -880,6 +886,10 @@ static meshintersect::BoolOpType operation_to_mesh_arr_mode(const Operation oper
   return meshintersect::BoolOpType::None;
 }
 
+#  ifdef WITH_POLARIS_BOOLEAN
+#    include "polaris_boolean.hh"
+#  endif
+
 static Mesh *mesh_boolean_mesh_arr(Span<const Mesh *> meshes,
                                    Span<float4x4> transforms,
                                    Span<Array<short>> material_remaps,
@@ -899,6 +909,17 @@ static Mesh *mesh_boolean_mesh_arr(Span<const Mesh *> meshes,
   if (!joined_mesh) {
     return nullptr;
   }
+
+#  ifdef WITH_POLARIS_BOOLEAN
+  if (!use_self && !hole_tolerant) {
+    if (Mesh *verified = polaris::solve(
+            meshes, transforms, material_remaps, *joined_mesh, boolean_mode, r_intersecting_edges))
+    {
+      return verified;
+    }
+  }
+  polaris::trace("Exact", polaris::operation(boolean_mode), int(meshes.size()), -1);
+#  endif
 
   const int dbg_level = 0;
   if (dbg_level > 0) {

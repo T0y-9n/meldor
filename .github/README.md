@@ -1,3 +1,9 @@
+# Polaris Blender 0.1.0
+
+Blender 5.3.1 を土台にしたゲーム用の造形ツールです。ブーリアンの和・差・積に対応します。開口全体の厚さと裏の部品までの隙間を測り、板を切り抜けます。寸法を変えたら、保存した型をもう一度調整できます。
+
+Polaris Blender is a modeling tool for game assets based on Blender 5.3.1. It supports Boolean union, difference and intersection. A panel cut measures the full opening and the clearance to selected parts behind it. The cutter stays editable when dimensions change.
+
 <!--
 Keep this document short & concise,
 linking to external resources instead of including content in-line.

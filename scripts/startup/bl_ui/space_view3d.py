@@ -3508,6 +3508,18 @@ class VIEW3D_MT_object_modifiers(Menu):
         if active_object:
             if active_object.type in supported_types:
                 layout.menu("OBJECT_MT_modifier_add", text="Add Modifier")
+                if active_object.type == 'MESH' and hasattr(bpy.types, "OBJECT_OT_polaris_panel_cut"):
+                    japanese = bpy.app.translations.locale.startswith("ja")
+                    label = "板厚を測って切り抜く" if japanese else "Measured Panel Cut"
+                    layout.operator("object.polaris_panel_cut", text=label, icon='MOD_BOOLEAN')
+                    previous_context = layout.operator_context
+                    layout.operator_context = 'INVOKE_REGION_WIN'
+                    label = "面をクリックして切り抜く" if japanese else "Pick Panel Cut Position"
+                    layout.operator("object.polaris_panel_pick", text=label, icon='EYEDROPPER')
+                    layout.operator_context = previous_context
+                    if bpy.ops.object.polaris_panel_refit.poll():
+                        label = "切り抜き型を再計測" if japanese else "Refit Measured Panel Cut"
+                        layout.operator("object.polaris_panel_refit", text=label, icon='FILE_REFRESH')
 
         layout.operator("object.modifiers_copy_to_selected", text="Copy Modifiers to Selected Objects")
 

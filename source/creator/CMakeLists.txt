@@ -2092,6 +2092,13 @@ endif()
 # Setup link libraries
 
 target_link_libraries(blender PRIVATE ${LIB})
+if(TARGET polaris_boolean_kernel)
+  add_dependencies(blender polaris_boolean_kernel)
+  target_link_libraries(blender PRIVATE
+    "${CMAKE_BINARY_DIR}/polaris/polaris_boolean.lib"
+    kernel32 ntdll userenv ws2_32 dbghelp synchronization
+  )
+endif()
 unset(LIB)
 
 setup_platform_linker_flags(blender)

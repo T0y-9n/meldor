@@ -1,0 +1,199 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Face-local coordinates: x and y span the footprint, positive depth points
+// into the panel. Clip every triangle. A narrow rib can fall between rays.
+pub const OK: usize = 0;
+pub const INVALID: usize = 1;
+pub const MISSING_FRONT: usize = 2;
+pub const BROKEN_WALL: usize = 3;
+pub const NO_ROOM: usize = 4;
+pub const TOO_THIN: usize = 5;
+pub const AMBIGUOUS: usize = 6;
+
+pub struct Plan {
+    pub code: usize,
+    // thickness range, clearance to next skin (-1 for open space),
+    // front overrun, cutter depth, removed volume, retained thickness.
+    pub values: [f64; 7],
+}
+
+fn reject(code: usize) -> Plan {
+    Plan { code, values: [0.0; 7] }
+}
+
+type Point = [f64; 3];
+
+fn clip(poly: &[Point], axis: usize, sign: f64, half: f64) -> Vec<Point> {
+    let mut out = Vec::new();
+    if poly.is_empty() {
+        return out;
+    }
+    let mut a = poly[poly.len() - 1];
+    let mut da = a[axis] * sign - half;
+    for &b in poly {
+        let db = b[axis] * sign - half;
+        if (da > 0.0) != (db > 0.0) {
+            let t = da / (da - db);
+            let mut p = [0.0; 3];
+            for i in 0..3 {
+                p[i] = a[i] + t * (b[i] - a[i]);
+            }
+            p[axis] = sign * half;
+            out.push(p);
+        }
+        if db <= 0.0 {
+            out.push(b);
+        }
+        a = b;
+        da = db;
+    }
+    out
+}
+
+struct Exit {
+    near: f64,
+    far: f64,
+    area: f64,
+    integral: f64,
+}
+
+// The first host_count triangles describe the workpiece. The rest are
+// protected surfaces, which can be separate, open or turned inside out.
+pub fn measure(triangles: &[[f64; 9]], host_count: usize, width: f64, height: f64, requested: f64,
+               keep: f64, through: bool, tolerance: f64) -> Plan {
+    for x in [width, height, requested, keep, tolerance] {
+        if !x.is_finite() || x < 0.0 || x > 1000000.0 {
+            return reject(INVALID);
+        }
+    }
+    if host_count == 0 || host_count > triangles.len() || triangles.len() > 500000 || tolerance <= 0.0
+        || width <= 8.0 * tolerance || height <= 8.0 * tolerance
+        || (!through && (requested <= tolerance || keep < tolerance)) {
+        return reject(INVALID);
+    }
+    let footprint = width * height;
+    let mut front = 0.0;
+    let mut next = f64::INFINITY;
+    let mut guard = f64::INFINITY;
+    let mut outside = f64::INFINITY;
+    let mut exits: Vec<Exit> = Vec::new();
+    let mut edges: Vec<[f64; 2]> = Vec::new();
+    for index in 0..triangles.len() {
+        let tri = &triangles[index];
+        for &v in tri {
+            if !v.is_finite() || v.abs() > 1000000.0 {
+                return reject(INVALID);
+            }
+        }
+        let mut outside_xy = false;
+        for axis in 0..2 {
+            let half = if axis == 0 { width * 0.5 } else { height * 0.5 };
+            let u = tri[axis];
+            let v = tri[axis + 3];
+            let w = tri[axis + 6];
+            if (u > half && v > half && w > half) || (u < -half && v < -half && w < -half) {
+                outside_xy = true;
+            }
+        }
+        if outside_xy { continue; }
+        let mut poly = vec![[tri[0],tri[1],tri[2]], [tri[3],tri[4],tri[5]], [tri[6],tri[7],tri[8]]];
+        for axis in 0..2 {
+            let extent = if axis == 0 { width } else { height };
+            poly = clip(&poly, axis, 1.0, 0.5 * extent);
+            poly = clip(&poly, axis, -1.0, 0.5 * extent);
+        }
+        if poly.is_empty() || (index < host_count && poly.len() < 3) {
+            continue;
+        }
+        let a = poly[0];
+        let mut area = 0.0;
+        let mut integral = 0.0;
+        let mut lo = a[2];
+        let mut hi = lo;
+        for p in &poly {
+            if p[2] < lo { lo = p[2]; }
+            if p[2] > hi { hi = p[2]; }
+        }
+        if index >= host_count {
+            // Even an edge-on sheet or an isolated corner can block a cut.
+            if hi < -tolerance {
+                if -hi < outside { outside = -hi; }
+            } else if lo <= tolerance {
+                return reject(NO_ROOM);
+            } else if lo < guard {
+                guard = lo;
+            }
+            continue;
+        }
+        for i in 1..poly.len() - 1 {
+            let b = poly[i];
+            let c = poly[i + 1];
+            let da = ((b[0]-a[0])*(c[1]-a[1]) - (b[1]-a[1])*(c[0]-a[0])) * 0.5;
+            area += da;
+            integral += da * (a[2]+b[2]+c[2]) / 3.0;
+        }
+        if hi < -tolerance {
+            if -hi < outside { outside = -hi; }
+        } else if area.abs() <= footprint * 1e-14 {
+            // A wall seen edge-on can carry a step in the back of the panel.
+            if hi - lo > tolerance {
+                edges.push([lo, hi]);
+            }
+        } else if lo >= -tolerance && hi <= tolerance && area > 0.0 {
+            front += area;
+        } else if lo <= tolerance {
+            return reject(AMBIGUOUS);
+        } else if area > 0.0 {
+            if lo < next { next = lo; }
+        } else {
+            exits.push(Exit { near: lo, far: hi, area: -area, integral: -integral });
+        }
+    }
+    if (front - footprint).abs() > 0.000002 * footprint {
+        return reject(MISSING_FRONT);
+    }
+    let mut near = f64::INFINITY;
+    let mut far = 0.0;
+    let mut area = 0.0;
+    let mut volume = 0.0;
+    for e in &exits {
+        if e.near >= next { continue; }
+        if e.far + tolerance >= next { return reject(AMBIGUOUS); }
+        if e.near < near { near = e.near; }
+        if e.far > far { far = e.far; }
+        area += e.area;
+        volume += e.integral;
+    }
+    if !near.is_finite() || (area - footprint).abs() > 0.000002 * footprint
+        || near <= 2.0 * tolerance || volume <= 0.0 {
+        return reject(BROKEN_WALL);
+    }
+    for wall in &edges {
+        if wall[0] < near - tolerance && wall[1] > tolerance {
+            return reject(AMBIGUOUS);
+        }
+    }
+    let mut extra = far * 0.01;
+    if extra < 4.0 * tolerance { extra = 4.0 * tolerance; }
+    let mut lead = extra;
+    if lead > outside * 0.25 { lead = outside * 0.25; }
+    if lead < 2.0 * tolerance { return reject(NO_ROOM); }
+    if guard < next { next = guard; }
+    if next < far - tolerance { return reject(NO_ROOM); }
+    let gap = if next.is_finite() && next <= far { 0.0 }
+              else if next.is_finite() { next - far } else { -1.0 };
+    let depth;
+    let remaining;
+    if through {
+        if gap >= 0.0 && extra > gap * 0.25 { extra = gap * 0.25; }
+        if extra < 2.0 * tolerance { return reject(NO_ROOM); }
+        depth = far + extra;
+        remaining = 0.0;
+    } else {
+        if near - keep <= tolerance { return reject(TOO_THIN); }
+        depth = if requested < near - keep { requested } else { near - keep };
+        remaining = near - depth;
+        volume = footprint * depth;
+    }
+    Plan { code: OK, values: [near, far, gap, lead, depth, volume, remaining] }
+}
