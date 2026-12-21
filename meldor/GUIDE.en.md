@@ -103,3 +103,20 @@ The intersection check excludes triangles sharing a vertex and does not certify 
 ### Fixes in the Rattle implementation
 
 In Blender 5.3.1 the Exact Boolean solver dropped one cube from a union and returned an empty difference when two cubes touched at a single vertex. The Rattle implementation fixes both cases. A union of cubes touching along an edge also retains two closed shells without creating a non-manifold edge.
+
+## Station levels of detail
+
+Select a part of the near station and measure a distance level in the Meldor panel. The medium budget is 60% of the original triangle count and the far budget is 30%. Each placed instance counts even if it shares its mesh. The contour limits are one pixel at a projected height of 360 pixels and two pixels at 120 pixels.
+
+```python
+from pathlib import Path
+import meldor as m
+g = m.create("@station")
+r = m.lod.inspect_level(g, 2)
+print(r["triangles"], r["views"]["maximum_px"])
+if r["passed"]:
+    m.lod.export_level(g, 2, Path.home() / "station-far.pmz", revision=r["revision"])
+
+```
+
+Use 0 for near, 1 for medium and 2 for far. Save a design as .pma or include editable geometry in a .pmz project. Export stops if the original design or its parts have changed since measurement.

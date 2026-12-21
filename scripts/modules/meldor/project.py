@@ -149,6 +149,12 @@ def _export_geometry(objects, context, scene):
 
 def _models(group, context, directory, report):
     objects = _check_group(group)
+    # The glTF exporter changes the actual window even inside temp_override.
+    # The window may differ from the collection's temporary scene.
+    window = context.window
+    if window is None:
+        raise ValueError("A window context is required to export GLB")
+    original_scene, original_layer = window.scene, window.view_layer
     scene = bpy.data.scenes.new("Assembly")
     try:
         scene.unit_settings.system = 'METRIC'
@@ -169,6 +175,10 @@ def _models(group, context, directory, report):
         bpy.data.libraries.write(str(directory / "model.blend"), {scene},
                                  path_remap='NONE', compress=False)
     finally:
+        if window.scene != original_scene:
+            window.scene = original_scene
+        if window.view_layer != original_layer:
+            window.view_layer = original_layer
         bpy.data.scenes.remove(scene)
 
 

@@ -103,3 +103,20 @@ print(report["self_intersections"], report["issue_codes"])
 ### Rattle への置き換えで修正した点
 
 Blender 5.3.1 の正確ブーリアンで、頂点だけが触れた立方体の和から一方が消え、差では両方が消える問題を、Rattleへの置き換えで修正しました。辺だけが触れた場合の和も、非多様体の辺を作らず、二つの閉じた形を保ちます。
+
+## 宇宙ステーションを距離別に軽くする
+
+近距離用の宇宙ステーションの部品を一つ選び、Meldor の詳細度パネルで距離を選んで計測します。中距離は元の三角形数の 60% 以内、遠距離は 30% 以内を目安に、リンクで共有した部品も配置した回数だけ数えます。輪郭のずれの上限は投影高 360 画素で 1 画素、120 画素で 2 画素です。
+
+```python
+from pathlib import Path
+import meldor as m
+g = m.create("@station")
+r = m.lod.inspect_level(g, 2)
+print(r["triangles"], r["views"]["maximum_px"])
+if r["passed"]:
+    m.lod.export_level(g, 2, Path.home() / "station-far.pmz", revision=r["revision"])
+
+```
+
+近距離は 0、中距離は 1、遠距離は 2 です。結果は設計だけの .pma か編集用の形状を含む .pmz で保存できます。計測後に元の設計や部品が変わった場合は書き出しを止めます。
