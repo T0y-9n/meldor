@@ -1,0 +1,424 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: edges of a polygon mesh and what meets at each vertex, for the
+// subdivision surface (subdivision.rt).
+//
+// Edges are found by sorting the corners' (low, high) vertex pairs. Each
+// edge knows its two ends and its one or two faces, with the corner where
+// each face runs along it. Each vertex knows how many edges and faces meet
+// there; the lists of them (in edge and corner order) are made by build
+// and, for a refined level, only on request by fill_lists, since the rules
+// add up their sums straight from the edges and corners.
+// An edge with three or more faces, two faces running the same way along
+// an edge, or a vertex whose faces do not form a single fan (two cones
+// touching at a point, or more than one open fan) is reported, because
+// the subdivision rules are not defined there.
+
+pub const NONE: usize = usize::MAX;
+
+pub const TOPO_OK: usize = 0;
+pub const TOPO_EDGE: usize = 1; // an edge in 3+ faces, or twice the same way
+pub const TOPO_FAN: usize = 2; // a vertex whose faces form more than one fan
+
+pub struct Topo {
+    pub status: usize,
+    pub bad_vertex: usize,
+    pub bad_edge: [usize; 2],
+    pub corner_face: Vec<usize>,
+    pub corner_edge: Vec<usize>,      // edge from corner k to the next corner of its face
+    pub edge_ends: Vec<[usize; 2]>,   // low, high
+    pub edge_faces: Vec<[usize; 2]>,  // NONE for the missing side
+    pub edge_corner: Vec<[usize; 2]>, // corner where that face starts along the edge
+    pub vert_edge_starts: Vec<usize>, // vertex v: vert_edges[vert_edge_starts[v]..vert_edge_starts[v + 1]]
+    pub vert_edges: Vec<usize>,
+    pub vert_corner_starts: Vec<usize>, // vertex v: its corners (one per face round v)
+    pub vert_corners: Vec<usize>,
+    pub vert_boundary: Vec<bool>,
+}
+
+// Stable order of keys (bottom-up merge sort).
+pub fn order_of(keys: &Vec<u64>) -> Vec<usize> {
+    let n = keys.len();
+    let mut a: Vec<usize> = Vec::with_capacity(n);
+    for i in 0..n {
+        a.push(i);
+    }
+    let mut b = a.clone();
+    let mut width = 1;
+    while width < n {
+        let mut lo = 0;
+        while lo < n {
+            let mid = if lo + width < n { lo + width } else { n };
+            let hi = if lo + 2 * width < n { lo + 2 * width } else { n };
+            let mut i = lo;
+            let mut j = mid;
+            let mut k = lo;
+            while k < hi {
+                if i < mid && (j >= hi || keys[a[i]] <= keys[a[j]]) {
+                    b[k] = a[i];
+                    i += 1;
+                } else {
+                    b[k] = a[j];
+                    j += 1;
+                }
+                k += 1;
+            }
+            lo = hi;
+        }
+        let t = a;
+        a = b;
+        b = t;
+        width *= 2;
+    }
+    a
+}
+
+pub fn next_corner(starts: &Vec<usize>, f: usize, k: usize) -> usize {
+    if k + 1 == starts[f + 1] {
+        starts[f]
+    } else {
+        k + 1
+    }
+}
+
+pub fn prev_corner(starts: &Vec<usize>, f: usize, k: usize) -> usize {
+    if k == starts[f] {
+        starts[f + 1] - 1
+    } else {
+        k - 1
+    }
+}
+
+// The other end of edge e seen from v.
+pub fn other_end(topo: &Topo, e: usize, v: usize) -> usize {
+    let ends = topo.edge_ends[e];
+    if ends[0] == v {
+        ends[1]
+    } else {
+        ends[0]
+    }
+}
+
+pub fn build(vertex_count: usize, starts: &Vec<usize>, corners: &Vec<usize>) -> Topo {
+    let nf = starts.len() - 1;
+    let nc = corners.len();
+    let nv = vertex_count as u64;
+    let mut corner_face = vec![0; nc];
+    for f in 0..nf {
+        for k in starts[f]..starts[f + 1] {
+            corner_face[k] = f;
+        }
+    }
+    let mut keys: Vec<u64> = Vec::with_capacity(nc);
+    for k in 0..nc {
+        let a = corners[k] as u64;
+        let b = corners[next_corner(starts, corner_face[k], k)] as u64;
+        keys.push(if a < b { a * nv + b } else { b * nv + a });
+    }
+    let order = order_of(&keys);
+    let mut topo = Topo {
+        status: TOPO_OK,
+        bad_vertex: NONE,
+        bad_edge: [NONE, NONE],
+        corner_face: corner_face,
+        corner_edge: vec![NONE; nc],
+        edge_ends: Vec::new(),
+        edge_faces: Vec::new(),
+        edge_corner: Vec::new(),
+        vert_edge_starts: Vec::new(),
+        vert_edges: Vec::new(),
+        vert_corner_starts: Vec::new(),
+        vert_corners: Vec::new(),
+        vert_boundary: vec![false; vertex_count],
+    };
+    let mut i = 0;
+    while i < nc {
+        let mut j = i + 1;
+        while j < nc && keys[order[j]] == keys[order[i]] {
+            j += 1;
+        }
+        let k0 = order[i];
+        let a = corners[k0];
+        let b = corners[next_corner(starts, topo.corner_face[k0], k0)];
+        let lo = if a < b { a } else { b };
+        let hi = if a < b { b } else { a };
+        if j - i > 2 {
+            topo.status = TOPO_EDGE;
+            topo.bad_edge = [lo, hi];
+            return topo;
+        }
+        let e = topo.edge_ends.len();
+        let mut faces = [NONE, NONE];
+        let mut cs = [NONE, NONE];
+        for x in i..j {
+            let k = order[x];
+            faces[x - i] = topo.corner_face[k];
+            cs[x - i] = k;
+            topo.corner_edge[k] = e;
+        }
+        if j - i == 2 && corners[cs[0]] == corners[cs[1]] {
+            // Both faces run the same way along the edge.
+            topo.status = TOPO_EDGE;
+            topo.bad_edge = [lo, hi];
+            return topo;
+        }
+        topo.edge_ends.push([lo, hi]);
+        topo.edge_faces.push(faces);
+        topo.edge_corner.push(cs);
+        i = j;
+    }
+
+    // Edges and corners round each vertex (counting sort by vertex).
+    let ne = topo.edge_ends.len();
+    let mut count = vec![0usize; vertex_count + 1];
+    for e in 0..ne {
+        count[topo.edge_ends[e][0] + 1] += 1;
+        count[topo.edge_ends[e][1] + 1] += 1;
+    }
+    for v in 0..vertex_count {
+        count[v + 1] += count[v];
+    }
+    topo.vert_edge_starts = count.clone();
+    topo.vert_edges = vec![0; 2 * ne];
+    for e in 0..ne {
+        for s in 0..2 {
+            let v = topo.edge_ends[e][s];
+            topo.vert_edges[count[v]] = e;
+            count[v] += 1;
+        }
+    }
+    let mut ccount = vec![0usize; vertex_count + 1];
+    for k in 0..nc {
+        ccount[corners[k] + 1] += 1;
+    }
+    for v in 0..vertex_count {
+        ccount[v + 1] += ccount[v];
+    }
+    topo.vert_corner_starts = ccount.clone();
+    topo.vert_corners = vec![0; nc];
+    for k in 0..nc {
+        let v = corners[k];
+        topo.vert_corners[ccount[v]] = k;
+        ccount[v] += 1;
+    }
+
+    // One fan per vertex: walk from a corner across the edges round v and
+    // count the faces reached; an open vertex starts at its open edge.
+    for v in 0..vertex_count {
+        let c0 = topo.vert_corner_starts[v];
+        let c1 = topo.vert_corner_starts[v + 1];
+        let faces_here = c1 - c0;
+        if faces_here == 0 {
+            continue;
+        }
+        let mut open_edges = 0;
+        for x in topo.vert_edge_starts[v]..topo.vert_edge_starts[v + 1] {
+            if topo.edge_faces[topo.vert_edges[x]][1] == NONE {
+                open_edges += 1;
+            }
+        }
+        if open_edges != 0 && open_edges != 2 {
+            topo.status = TOPO_FAN;
+            topo.bad_vertex = v;
+            return topo;
+        }
+        topo.vert_boundary[v] = open_edges == 2;
+        // Start at the corner whose incoming edge is open, if any.
+        let mut start = topo.vert_corners[c0];
+        if open_edges == 2 {
+            for x in c0..c1 {
+                let k = topo.vert_corners[x];
+                let pe = topo.corner_edge[prev_corner(starts, topo.corner_face[k], k)];
+                if topo.edge_faces[pe][1] == NONE {
+                    start = k;
+                }
+            }
+        }
+        let mut k = start;
+        let mut seen = 1;
+        let mut going = true;
+        while going {
+            let f = topo.corner_face[k];
+            let e_out = topo.corner_edge[k];
+            let ef = topo.edge_faces[e_out];
+            let side = if ef[0] == f { 1 } else { 0 };
+            if ef[side] == NONE {
+                going = false;
+            } else {
+                // The neighbour runs along e_out towards v; its corner at v
+                // follows the one where it starts along the edge.
+                let nk = next_corner(starts, ef[side], topo.edge_corner[e_out][side]);
+                if nk == start || seen > faces_here {
+                    going = false;
+                } else {
+                    k = nk;
+                    seen += 1;
+                }
+            }
+        }
+        if seen != faces_here {
+            topo.status = TOPO_FAN;
+            topo.bad_vertex = v;
+            return topo;
+        }
+    }
+    topo
+}
+
+// Topology of the next level, made directly from this one (no sort).
+// Child vertices: vertex points (one per vertex), then edge points, then
+// face points. Child faces: one quad per corner k, (vertex point, edge
+// point after, face point, edge point before). Child edges: 2e and 2e + 1
+// halve edge e (at its low and its high end), 2E + k joins the edge point
+// after corner k to its face point (E = edge count).
+pub fn refine_topology(parent: &Topo, starts: &Vec<usize>, corners: &Vec<usize>, nv: usize) -> Topo {
+    let ne = parent.edge_ends.len();
+    let nf = starts.len() - 1;
+    let nc = corners.len();
+    let cv = nv + ne + nf;
+    let cne = 2 * ne + nc;
+    let mut child = Topo {
+        status: TOPO_OK,
+        bad_vertex: NONE,
+        bad_edge: [NONE, NONE],
+        corner_face: Vec::with_capacity(4 * nc),
+        corner_edge: Vec::with_capacity(4 * nc),
+        edge_ends: Vec::with_capacity(cne),
+        edge_faces: Vec::with_capacity(cne),
+        edge_corner: Vec::with_capacity(cne),
+        vert_edge_starts: Vec::new(),
+        vert_edges: Vec::new(),
+        vert_corner_starts: Vec::new(),
+        vert_corners: Vec::new(),
+        vert_boundary: Vec::with_capacity(cv),
+    };
+    // Halves 2e (at ends[0]) and 2e + 1 (at ends[1]). Parent corner c runs
+    // along e from its vertex u: the half at u lies in child face c (its
+    // corner 0), the half at the other end in child face next(c) (its
+    // corner 3). Each half lists its faces lowest first.
+    for e in 0..ne {
+        let ends = parent.edge_ends[e];
+        let mut faces = [[NONE, NONE], [NONE, NONE]];
+        let mut cs = [[NONE, NONE], [NONE, NONE]];
+        for side in 0..2 {
+            let c = parent.edge_corner[e][side];
+            if c == NONE {
+                continue;
+            }
+            let nk = next_corner(starts, parent.corner_face[c], c);
+            let at = if corners[c] == ends[0] { 0 } else { 1 };
+            // (half, child face, its corner) for both halves.
+            let fill = [[at, c, 4 * c], [1 - at, nk, 4 * nk + 3]];
+            for x in 0..2 {
+                let h = fill[x][0];
+                let face = fill[x][1];
+                let corner = fill[x][2];
+                if faces[h][0] == NONE {
+                    faces[h][0] = face;
+                    cs[h][0] = corner;
+                } else if face < faces[h][0] {
+                    faces[h] = [face, faces[h][0]];
+                    cs[h] = [corner, cs[h][0]];
+                } else {
+                    faces[h][1] = face;
+                    cs[h][1] = corner;
+                }
+            }
+        }
+        for h in 0..2 {
+            child.edge_ends.push([ends[h], nv + e]);
+            child.edge_faces.push(faces[h]);
+            child.edge_corner.push(cs[h]);
+        }
+    }
+    for f in 0..nf {
+        for k in starts[f]..starts[f + 1] {
+            let v = corners[k];
+            let pk = prev_corner(starts, f, k);
+            let nk = next_corner(starts, f, k);
+            let after = parent.corner_edge[k];
+            let before = parent.corner_edge[pk];
+            let half_after = 2 * after + if parent.edge_ends[after][0] == v { 0 } else { 1 };
+            let half_before = 2 * before + if parent.edge_ends[before][0] == v { 0 } else { 1 };
+            for _ in 0..4 {
+                child.corner_face.push(k);
+            }
+            child.corner_edge.push(half_after);
+            child.corner_edge.push(2 * ne + k);
+            child.corner_edge.push(2 * ne + pk);
+            child.corner_edge.push(half_before);
+            // Interior edge 2E + k: from the edge point after k to the face
+            // point; child face k runs along it from its corner 1, child
+            // face next(k) from its corner 2.
+            child.edge_ends.push([nv + after, nv + ne + f]);
+            child.edge_faces.push([k, nk]);
+            child.edge_corner.push([4 * k + 1, 4 * nk + 2]);
+        }
+    }
+    for v in 0..nv {
+        child.vert_boundary.push(parent.vert_boundary[v]);
+    }
+    for e in 0..ne {
+        child.vert_boundary.push(parent.edge_faces[e][1] == NONE);
+    }
+    for _ in 0..nf {
+        child.vert_boundary.push(false);
+    }
+    // How many edges and corners meet at each child vertex: a vertex point
+    // as many as its parent vertex; an edge point two halves and one inner
+    // edge per face, two corners per face; a face point one of each per
+    // corner of its face. The lists themselves are only needed by the
+    // limit; fill_lists makes them.
+    let mut es = Vec::with_capacity(cv + 1);
+    let mut cs = Vec::with_capacity(cv + 1);
+    es.push(0);
+    cs.push(0);
+    let mut et = 0;
+    let mut ct = 0;
+    for v in 0..nv {
+        et += parent.vert_edge_starts[v + 1] - parent.vert_edge_starts[v];
+        ct += parent.vert_corner_starts[v + 1] - parent.vert_corner_starts[v];
+        es.push(et);
+        cs.push(ct);
+    }
+    for e in 0..ne {
+        let faces = if parent.edge_faces[e][1] == NONE { 1 } else { 2 };
+        et += 2 + faces;
+        ct += 2 * faces;
+        es.push(et);
+        cs.push(ct);
+    }
+    for f in 0..nf {
+        let n = starts[f + 1] - starts[f];
+        et += n;
+        ct += n;
+        es.push(et);
+        cs.push(ct);
+    }
+    child.vert_edge_starts = es;
+    child.vert_corner_starts = cs;
+    child
+}
+
+// The edges and the corners round each vertex, in edge order and corner
+// order (vert_edge_starts and vert_corner_starts must be set already).
+// `corners` gives each corner's vertex.
+pub fn fill_lists(topo: &mut Topo, corners: &Vec<usize>) {
+    let ne = topo.edge_ends.len();
+    let mut at = topo.vert_edge_starts.clone();
+    topo.vert_edges = vec![0; 2 * ne];
+    for e in 0..ne {
+        for side in 0..2 {
+            let v = topo.edge_ends[e][side];
+            topo.vert_edges[at[v]] = e;
+            at[v] += 1;
+        }
+    }
+    let mut cat = topo.vert_corner_starts.clone();
+    topo.vert_corners = vec![0; corners.len()];
+    for c in 0..corners.len() {
+        let v = corners[c];
+        topo.vert_corners[cat[v]] = c;
+        cat[v] += 1;
+    }
+}

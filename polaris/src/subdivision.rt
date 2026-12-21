@@ -1,0 +1,640 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Catmull–Clark and simple subdivision with creases and face-varying UVs.
+//
+// subdivide(mesh, settings) refines the mesh `levels` times. Each level
+// turns every face of n corners into n quads (vertex point, edge point,
+// face point, edge point), with the rules in subdivision_rules.rt
+// (OpenSubdiv's Catmull–Clark with uniform creasing, as Blender's
+// Subdivision Surface modifier). With `limit`, the vertices of the last
+// level are then moved onto the limit surface; without it they stay at
+// the discrete positions of that level.
+//
+// Creases come in Blender's 0..1 values and become OpenSubdiv sharpness
+// as crease² × 10 (Blender's mapping). Sharpness 10 (crease 1) is
+// infinitely sharp; other sharpness drops by 1 per level. Open edges are
+// always sharp. With BOUNDARY_KEEP_CORNERS (Blender's "Keep Corners",
+// OpenSubdiv's edge-and-corner boundary) an open vertex with one face is
+// also sharp; with BOUNDARY_SMOOTH (OpenSubdiv's edge-only) it follows
+// the crease rule of its boundary.
+//
+// UVs (one per corner) are refined on their own mesh of "UV vertices":
+// the corners round a vertex that are joined across an edge with equal UVs
+// share one. Its open edges are the UV seams and the mesh boundary.
+// UV_LINEAR interpolates everything linearly (Blender's "None");
+// UV_KEEP_BOUNDARIES (Blender's default) keeps seam and boundary points
+// fixed and their edges straight; UV_KEEP_CORNERS makes seams creases with
+// fixed corners; UV_SMOOTH_ALL smooths seams as creases too. Interior UVs
+// use the mesh's creases.
+//
+// Result: STATUS_DONE when every level was made and checked (finite
+// coordinates, every face a quad; verify in subdivision_check.rt rebuilds
+// the edges and checks the whole result on its own); STATUS_PARTIAL when the
+// next level would pass max_faces (the last complete level is returned,
+// levels_done says which); STATUS_INVALID with a reason (nothing is made).
+// Every output face names its original face, every output vertex the
+// original vertex, edge or face it comes from. The input is not changed.
+
+use crate::numeric::root;
+use crate::subdivision_rules::{child_edge_sharpness, child_faces, child_vertex_sharpness, effective_edges, effective_vertices, limit, needs_rings, refine, INFINITE};
+use crate::subdivision_topo::{build, fill_lists, next_corner, refine_topology, Topo, NONE, TOPO_EDGE, TOPO_OK};
+
+pub const STATUS_DONE: usize = 0;
+pub const STATUS_PARTIAL: usize = 1;
+pub const STATUS_INVALID: usize = 2;
+
+pub const INVALID_NONE: usize = 0;
+pub const INVALID_SETTINGS: usize = 1;
+pub const INVALID_COUNT: usize = 2;
+pub const INVALID_COORDINATE: usize = 3;
+pub const INVALID_FACE: usize = 4; // an index out of range, under 3 corners or a vertex twice
+pub const INVALID_NON_MANIFOLD_EDGE: usize = 5;
+pub const INVALID_NON_MANIFOLD_VERTEX: usize = 6;
+pub const INVALID_ATTRIBUTE: usize = 7; // a UV or crease value out of range or not finite
+pub const INVALID_CREASE_EDGE: usize = 8; // a crease on an edge that is not in the mesh, or twice
+pub const INVALID_UNSUPPORTED: usize = 9; // a setting that is not implemented
+pub const INVALID_CHECK: usize = 10; // a level failed its own check (should not happen)
+pub const INVALID_SEAM_EDGE: usize = 11;
+pub const INVALID_SHARP_EDGE: usize = 12;
+
+const EDGE_SEAM: usize = 0;
+const EDGE_SHARP: usize = 1;
+
+pub const BOUNDARY_KEEP_CORNERS: usize = 0;
+pub const BOUNDARY_SMOOTH: usize = 1;
+
+pub const UV_LINEAR: usize = 0;
+pub const UV_KEEP_CORNERS: usize = 1;
+pub const UV_KEEP_CORNERS_AND_JUNCTIONS: usize = 2; // not implemented
+pub const UV_KEEP_CORNERS_JUNCTIONS_AND_CONCAVE: usize = 3; // not implemented
+pub const UV_KEEP_BOUNDARIES: usize = 4;
+pub const UV_SMOOTH_ALL: usize = 5;
+
+pub const ORIGIN_VERTEX: usize = 0;
+pub const ORIGIN_EDGE: usize = 1;
+pub const ORIGIN_FACE: usize = 2;
+
+pub const MAX_LEVELS: usize = 6;
+pub const MAX_COORD: f64 = 1_000_000.0;
+
+pub struct Mesh {
+    pub positions: Vec<[f64; 3]>,
+    // Face f uses corners[face_starts[f]..face_starts[f + 1]].
+    pub face_starts: Vec<usize>,
+    pub corners: Vec<usize>,
+    pub uvs: Vec<[f64; 2]>,            // one per corner, or empty
+    pub crease_edges: Vec<[usize; 2]>, // edges with a crease, either order
+    pub crease_values: Vec<f64>,       // one per crease edge, 0..=1
+    pub vertex_creases: Vec<f64>,      // one per vertex, 0..=1, or empty
+}
+
+pub struct Settings {
+    pub levels: usize,     // 0..=MAX_LEVELS
+    pub limit: bool,       // move the last level onto the limit surface
+    pub boundary: usize,   // BOUNDARY_*
+    pub uv_smooth: usize,  // UV_*
+    pub max_faces: usize,  // stop before a level with more faces
+}
+
+pub struct Output {
+    pub status: usize,
+    pub invalid: usize,
+    pub bad: [usize; 2], // the vertex (bad[0]) or edge (both) behind INVALID_NON_MANIFOLD_*, else NONE
+    pub levels_done: usize,
+    pub mesh: Mesh,
+    pub face_source: Vec<usize>,   // original face of each output face
+    pub vertex_origin: Vec<usize>, // ORIGIN_* of each output vertex
+    pub vertex_source: Vec<usize>, // original vertex, edge (index into edges) or face
+    pub edges: Vec<[usize; 2]>,    // the original mesh's edges (low, high)
+    pub seams: Vec<[usize; 2]>,    // output edges descended from original seams
+    pub sharp: Vec<[usize; 2]>,    // output edges descended from original sharp edges
+    pub faces_before: usize,
+    pub faces_after: usize,
+    pub vertices_after: usize,
+}
+
+pub fn empty_mesh() -> Mesh {
+    Mesh {
+        positions: Vec::new(),
+        face_starts: vec![0],
+        corners: Vec::new(),
+        uvs: Vec::new(),
+        crease_edges: Vec::new(),
+        crease_values: Vec::new(),
+        vertex_creases: Vec::new(),
+    }
+}
+
+// Blender's defaults: 1 level, limit surface on, Keep Corners, UVs Keep
+// Boundaries.
+pub fn settings() -> Settings {
+    Settings { levels: 1, limit: true, boundary: BOUNDARY_KEEP_CORNERS, uv_smooth: UV_KEEP_BOUNDARIES, max_faces: 4_000_000 }
+}
+
+fn invalid(why: usize, bad: [usize; 2], faces: usize) -> Output {
+    Output {
+        status: STATUS_INVALID,
+        invalid: why,
+        bad: bad,
+        levels_done: 0,
+        mesh: empty_mesh(),
+        face_source: Vec::new(),
+        vertex_origin: Vec::new(),
+        vertex_source: Vec::new(),
+        edges: Vec::new(),
+        seams: Vec::new(),
+        sharp: Vec::new(),
+        faces_before: faces,
+        faces_after: 0,
+        vertices_after: 0,
+    }
+}
+
+fn finite_within(x: f64, limit: f64) -> bool {
+    x.is_finite() && x.abs() <= limit
+}
+
+fn crease_value_ok(x: f64) -> bool {
+    x.is_finite() && x >= 0.0 && x <= 1.0
+}
+
+pub fn sharpness_of(crease: f64) -> f64 {
+    crease * crease * INFINITE
+}
+
+pub fn crease_of(sharpness: f64) -> f64 {
+    if sharpness >= INFINITE {
+        1.0
+    } else {
+        root(sharpness / INFINITE)
+    }
+}
+
+fn check_input(mesh: &Mesh, s: &Settings) -> usize {
+    if s.levels > MAX_LEVELS || s.boundary > BOUNDARY_SMOOTH || s.uv_smooth > UV_SMOOTH_ALL || s.max_faces == 0 {
+        return INVALID_SETTINGS;
+    }
+    if s.uv_smooth == UV_KEEP_CORNERS_AND_JUNCTIONS || s.uv_smooth == UV_KEEP_CORNERS_JUNCTIONS_AND_CONCAVE {
+        return INVALID_UNSUPPORTED;
+    }
+    let nv = mesh.positions.len();
+    let starts = &mesh.face_starts;
+    if starts.is_empty() || starts[0] != 0 || starts[starts.len() - 1] != mesh.corners.len() {
+        return INVALID_COUNT;
+    }
+    if !mesh.uvs.is_empty() && mesh.uvs.len() != mesh.corners.len() {
+        return INVALID_COUNT;
+    }
+    if mesh.crease_edges.len() != mesh.crease_values.len() {
+        return INVALID_COUNT;
+    }
+    if !mesh.vertex_creases.is_empty() && mesh.vertex_creases.len() != nv {
+        return INVALID_COUNT;
+    }
+    for v in 0..nv {
+        for c in 0..3 {
+            if !finite_within(mesh.positions[v][c], MAX_COORD) {
+                return INVALID_COORDINATE;
+            }
+        }
+    }
+    for f in 0..starts.len() - 1 {
+        if starts[f + 1] < starts[f] + 3 {
+            return INVALID_FACE;
+        }
+        for k in starts[f]..starts[f + 1] {
+            if mesh.corners[k] >= nv {
+                return INVALID_FACE;
+            }
+            for j in (k + 1)..starts[f + 1] {
+                if mesh.corners[j] == mesh.corners[k] {
+                    return INVALID_FACE;
+                }
+            }
+        }
+    }
+    for k in 0..mesh.uvs.len() {
+        if !finite_within(mesh.uvs[k][0], MAX_COORD) || !finite_within(mesh.uvs[k][1], MAX_COORD) {
+            return INVALID_ATTRIBUTE;
+        }
+    }
+    for i in 0..mesh.crease_values.len() {
+        if !crease_value_ok(mesh.crease_values[i]) {
+            return INVALID_ATTRIBUTE;
+        }
+        let e = mesh.crease_edges[i];
+        if e[0] >= nv || e[1] >= nv || e[0] == e[1] {
+            return INVALID_CREASE_EDGE;
+        }
+    }
+    for v in 0..mesh.vertex_creases.len() {
+        if !crease_value_ok(mesh.vertex_creases[v]) {
+            return INVALID_ATTRIBUTE;
+        }
+    }
+    INVALID_NONE
+}
+
+// Edge index of (a, b) in a topology, by a binary search over its sorted
+// (low, high) list.
+fn find_edge(topo: &Topo, a: usize, b: usize) -> usize {
+    let lo = if a < b { a } else { b };
+    let hi = if a < b { b } else { a };
+    let mut l = 0;
+    let mut h = topo.edge_ends.len();
+    while l < h {
+        let m = (l + h) / 2;
+        let e = topo.edge_ends[m];
+        if e[0] == lo && e[1] == hi {
+            return m;
+        }
+        if e[0] < lo || (e[0] == lo && e[1] < hi) {
+            l = m + 1;
+        } else {
+            h = m;
+        }
+    }
+    NONE
+}
+
+fn mark_edges(
+    topo: &Topo, pairs: &[[usize; 2]], flags: &mut [[bool; 2]], attribute: usize,
+) -> Result<(), [usize; 2]> {
+    for pair in pairs {
+        let edge = find_edge(topo, pair[0], pair[1]);
+        if edge == NONE || flags[edge][attribute] {
+            return Err(*pair);
+        }
+        flags[edge][attribute] = true;
+    }
+    Ok(())
+}
+
+// In Catmull–Clark, corners with equal UVs across an edge share a UV vertex.
+// Simple subdivision works per face, including edges split at just one UV endpoint.
+fn uv_vertices(
+    topo: &Topo, starts: &Vec<usize>, corners: &Vec<usize>, uvs: &Vec<[f64; 2]>, simple: bool,
+) -> (Vec<usize>, Vec<[f64; 3]>) {
+    let nc = corners.len();
+    let mut parent: Vec<usize> = Vec::with_capacity(nc);
+    for k in 0..nc {
+        parent.push(k);
+    }
+    if !simple {
+        for e in 0..topo.edge_ends.len() {
+            let cs = topo.edge_corner[e];
+            if cs[1] == NONE {
+                continue;
+            }
+            let f0 = topo.corner_face[cs[0]];
+            let f1 = topo.corner_face[cs[1]];
+            // Face 0 runs a -> b from cs[0]; face 1 runs b -> a from cs[1].
+            let a0 = cs[0];
+            let b0 = next_corner(starts, f0, cs[0]);
+            let b1 = cs[1];
+            let a1 = next_corner(starts, f1, cs[1]);
+            // One shared endpoint alone would weld two otherwise separate UV
+            // fans into a non-manifold vertex. Join corners only across a full edge.
+            if uvs[a0][0] == uvs[a1][0] && uvs[a0][1] == uvs[a1][1]
+                && uvs[b0][0] == uvs[b1][0] && uvs[b0][1] == uvs[b1][1] {
+                unite(&mut parent, a0, a1);
+                unite(&mut parent, b0, b1);
+            }
+        }
+    }
+    let mut id = vec![NONE; nc];
+    let mut values: Vec<[f64; 3]> = Vec::new();
+    let mut of_corner = vec![0usize; nc];
+    for k in 0..nc {
+        let r = find(&mut parent, k);
+        if id[r] == NONE {
+            id[r] = values.len();
+            values.push([uvs[r][0], uvs[r][1], 0.0]);
+        }
+        of_corner[k] = id[r];
+    }
+    (of_corner, values)
+}
+
+fn find(parent: &mut Vec<usize>, x: usize) -> usize {
+    let mut r = x;
+    while parent[r] != r {
+        r = parent[r];
+    }
+    let mut y = x;
+    while parent[y] != r {
+        let next = parent[y];
+        parent[y] = r;
+        y = next;
+    }
+    r
+}
+
+fn unite(parent: &mut Vec<usize>, a: usize, b: usize) {
+    let ra = find(parent, a);
+    let rb = find(parent, b);
+    if ra < rb {
+        parent[rb] = ra;
+    } else if rb < ra {
+        parent[ra] = rb;
+    }
+}
+
+// Sharpness of the UV mesh's edges and vertices from the mesh's, through
+// the corners (both meshes have the same faces and corners). The vertices
+// take the mesh's effective sharpness, so a mesh corner kept sharp by the
+// boundary setting is sharp for its UVs too (as in OpenSubdiv).
+fn uv_sharpness(
+    topo: &Topo,
+    uv_topo: &Topo,
+    corners: &Vec<usize>,
+    uv_corners: &Vec<usize>,
+    edge_sharp: &Vec<f64>,
+    vert_sharp: &Vec<f64>,
+    uv_count: usize,
+) -> (Vec<f64>, Vec<f64>) {
+    let mut es = vec![0.0; uv_topo.edge_ends.len()];
+    let mut vs = vec![0.0; uv_count];
+    for k in 0..corners.len() {
+        es[uv_topo.corner_edge[k]] = edge_sharp[topo.corner_edge[k]];
+        vs[uv_corners[k]] = vert_sharp[corners[k]];
+    }
+    (es, vs)
+}
+
+pub fn subdivide(mesh: &Mesh, s: &Settings) -> Output {
+    subdivide_with_edge_flags(mesh, s, false, &[], &[])
+}
+
+pub fn subdivide_with_edge_flags(
+    mesh: &Mesh, s: &Settings, simple: bool, seams: &[[usize; 2]], sharp: &[[usize; 2]],
+) -> Output {
+    let faces_before = if mesh.face_starts.is_empty() { 0 } else { mesh.face_starts.len() - 1 };
+    let why = check_input(mesh, s);
+    if why != INVALID_NONE {
+        return invalid(why, [NONE, NONE], faces_before);
+    }
+    let nv0 = mesh.positions.len();
+    let topo0 = build(nv0, &mesh.face_starts, &mesh.corners);
+    if topo0.status != TOPO_OK {
+        if topo0.status == TOPO_EDGE {
+            return invalid(INVALID_NON_MANIFOLD_EDGE, topo0.bad_edge, faces_before);
+        }
+        return invalid(INVALID_NON_MANIFOLD_VERTEX, [topo0.bad_vertex, NONE], faces_before);
+    }
+    let mut edge_flags = Vec::new();
+    if !seams.is_empty() || !sharp.is_empty() {
+        edge_flags = vec![[false; 2]; topo0.edge_ends.len()];
+        if let Err(pair) = mark_edges(&topo0, seams, &mut edge_flags, EDGE_SEAM) {
+            return invalid(INVALID_SEAM_EDGE, pair, faces_before);
+        }
+        if let Err(pair) = mark_edges(&topo0, sharp, &mut edge_flags, EDGE_SHARP) {
+            return invalid(INVALID_SHARP_EDGE, pair, faces_before);
+        }
+    }
+
+    // Crease sharpness per edge and vertex.
+    let mut edge_sharp = vec![0.0; topo0.edge_ends.len()];
+    let mut set = vec![false; topo0.edge_ends.len()];
+    for i in 0..mesh.crease_edges.len() {
+        let e = find_edge(&topo0, mesh.crease_edges[i][0], mesh.crease_edges[i][1]);
+        if e == NONE || set[e] {
+            return invalid(INVALID_CREASE_EDGE, mesh.crease_edges[i], faces_before);
+        }
+        set[e] = true;
+        edge_sharp[e] = sharpness_of(mesh.crease_values[i]);
+    }
+    let mut vert_sharp = vec![0.0; nv0];
+    for v in 0..mesh.vertex_creases.len() {
+        vert_sharp[v] = sharpness_of(mesh.vertex_creases[v]);
+    }
+    let has_uv = !mesh.uvs.is_empty();
+    let sharp_corners = s.boundary == BOUNDARY_KEEP_CORNERS;
+    let uv_mode = if simple { UV_LINEAR } else { s.uv_smooth };
+
+    // Current level.
+    let mut positions = mesh.positions.clone();
+    let mut starts = mesh.face_starts.clone();
+    let mut corners = mesh.corners.clone();
+    let mut topo = topo0;
+    let mut face_source: Vec<usize> = Vec::with_capacity(faces_before);
+    for f in 0..faces_before {
+        face_source.push(f);
+    }
+    let mut origin = vec![ORIGIN_VERTEX; nv0];
+    let mut source: Vec<usize> = Vec::with_capacity(nv0);
+    for v in 0..nv0 {
+        source.push(v);
+    }
+    let mut edge_origin = vec![ORIGIN_EDGE; topo.edge_ends.len()];
+    let mut edge_source: Vec<usize> = Vec::with_capacity(topo.edge_ends.len());
+    for e in 0..topo.edge_ends.len() {
+        edge_source.push(e);
+    }
+    let edges0 = topo.edge_ends.clone();
+    let mut uv_corners: Vec<usize> = Vec::new();
+    let mut uv_values: Vec<[f64; 3]> = Vec::new();
+    let mut uv_topo = build(0, &vec![0], &Vec::new());
+    if has_uv {
+        let pair = uv_vertices(&topo, &starts, &corners, &mesh.uvs, simple);
+        uv_corners = pair.0;
+        uv_values = pair.1;
+        uv_topo = build(uv_values.len(), &starts, &uv_corners);
+        if uv_topo.status != TOPO_OK {
+            return invalid(INVALID_CHECK, [NONE, NONE], faces_before);
+        }
+    }
+
+    let mut status = STATUS_DONE;
+    let mut done = 0;
+    while done < s.levels {
+        let next_faces = corners.len();
+        if next_faces > s.max_faces {
+            status = STATUS_PARTIAL;
+            break;
+        }
+        let nv = positions.len();
+        let ne = topo.edge_ends.len();
+        let nf = starts.len() - 1;
+        // Infinite effective sharpness gives linear interpolation while keeping stored creases separate.
+        let (es, vs) = if simple {
+            (vec![INFINITE; ne], vec![INFINITE; nv])
+        } else {
+            (effective_edges(&topo, &edge_sharp), effective_vertices(&topo, &vert_sharp, sharp_corners, false))
+        };
+        let child_positions = refine(&topo, &starts, &corners, &positions, &es, &vs);
+        let (cs, cc, parent_face, _parent_corner) = child_faces(&topo, &starts, &corners, nv);
+
+        // UVs on their own mesh.
+        let mut child_uv_corners: Vec<usize> = Vec::new();
+        let mut child_uv_values: Vec<[f64; 3]> = Vec::new();
+        let mut child_uv_topo = build(0, &vec![0], &Vec::new());
+        if has_uv {
+            let (ues, uvs_) = uv_sharpness(&topo, &uv_topo, &corners, &uv_corners, &edge_sharp, &vs, uv_values.len());
+            let (e_eff, v_eff) = uv_effective(&uv_topo, &ues, &uvs_, uv_mode);
+            child_uv_values = refine(&uv_topo, &starts, &uv_corners, &uv_values, &e_eff, &v_eff);
+            let (_s2, c2, _p2, _q2) = child_faces(&uv_topo, &starts, &uv_corners, uv_values.len());
+            child_uv_corners = c2;
+            child_uv_topo = refine_topology(&uv_topo, &starts, &uv_corners, uv_values.len());
+        }
+
+        // Provenance of the child vertices and edges.
+        let mut child_origin = Vec::with_capacity(nv + ne + nf);
+        let mut child_source = Vec::with_capacity(nv + ne + nf);
+        for v in 0..nv {
+            child_origin.push(origin[v]);
+            child_source.push(source[v]);
+        }
+        for e in 0..ne {
+            child_origin.push(edge_origin[e]);
+            child_source.push(edge_source[e]);
+        }
+        for f in 0..nf {
+            child_origin.push(ORIGIN_FACE);
+            child_source.push(face_source[f]);
+        }
+        let mut child_face_source = Vec::with_capacity(parent_face.len());
+        for i in 0..parent_face.len() {
+            child_face_source.push(face_source[parent_face[i]]);
+        }
+
+        let child_topo = refine_topology(&topo, &starts, &corners, nv);
+        let child_edge_sharp = child_edge_sharpness(child_topo.edge_ends.len(), &edge_sharp);
+        let child_vert_sharp = child_vertex_sharpness(&vert_sharp, child_positions.len());
+        // Halves keep their edge's origin; inner edges lie in their face.
+        let mut child_edge_origin = Vec::with_capacity(child_topo.edge_ends.len());
+        let mut child_edge_source = Vec::with_capacity(child_topo.edge_ends.len());
+        for e in 0..ne {
+            for _ in 0..2 {
+                child_edge_origin.push(edge_origin[e]);
+                child_edge_source.push(edge_source[e]);
+            }
+        }
+        for k in 0..corners.len() {
+            child_edge_origin.push(ORIGIN_FACE);
+            child_edge_source.push(face_source[topo.corner_face[k]]);
+        }
+
+        positions = child_positions;
+        starts = cs;
+        corners = cc;
+        topo = child_topo;
+        edge_sharp = child_edge_sharp;
+        vert_sharp = child_vert_sharp;
+        face_source = child_face_source;
+        origin = child_origin;
+        source = child_source;
+        edge_origin = child_edge_origin;
+        edge_source = child_edge_source;
+        if has_uv {
+            uv_corners = child_uv_corners;
+            uv_values = child_uv_values;
+            uv_topo = child_uv_topo;
+        }
+        done += 1;
+    }
+
+    // Limit surface.
+    if !simple && s.limit && done > 0 {
+        let es = effective_edges(&topo, &edge_sharp);
+        let vs = effective_vertices(&topo, &vert_sharp, sharp_corners, false);
+        if needs_rings(&topo, &es, &vs) {
+            fill_lists(&mut topo, &corners);
+        }
+        positions = limit(&topo, &starts, &corners, &positions, &es, &vs);
+        if has_uv && s.uv_smooth != UV_LINEAR {
+            let (ues, uvs_) = uv_sharpness(&topo, &uv_topo, &corners, &uv_corners, &edge_sharp, &vs, uv_values.len());
+            let (e_eff, v_eff) = uv_effective(&uv_topo, &ues, &uvs_, s.uv_smooth);
+            if needs_rings(&uv_topo, &e_eff, &v_eff) {
+                fill_lists(&mut uv_topo, &uv_corners);
+            }
+            uv_values = limit(&uv_topo, &starts, &uv_corners, &uv_values, &e_eff, &v_eff);
+        }
+    }
+
+    // Check the result.
+    let nf_out = starts.len() - 1;
+    for v in 0..positions.len() {
+        for c in 0..3 {
+            if !positions[v][c].is_finite() {
+                return invalid(INVALID_CHECK, [NONE, NONE], faces_before);
+            }
+        }
+    }
+    if done > 0 {
+        for f in 0..nf_out {
+            if starts[f + 1] - starts[f] != 4 {
+                return invalid(INVALID_CHECK, [NONE, NONE], faces_before);
+            }
+        }
+    }
+
+    // Output mesh, with the creases left after the levels.
+    let mut out_mesh = empty_mesh();
+    out_mesh.positions = positions;
+    out_mesh.face_starts = starts;
+    out_mesh.corners = corners;
+    if has_uv {
+        for k in 0..out_mesh.corners.len() {
+            let u = uv_values[uv_corners[k]];
+            out_mesh.uvs.push([u[0], u[1]]);
+        }
+    }
+    let mut out_seams = Vec::new();
+    let mut out_sharp = Vec::new();
+    for e in 0..topo.edge_ends.len() {
+        let ends = topo.edge_ends[e];
+        if edge_sharp[e] > 0.0 {
+            out_mesh.crease_edges.push(ends);
+            out_mesh.crease_values.push(crease_of(edge_sharp[e]));
+        }
+        if !edge_flags.is_empty() && edge_origin[e] == ORIGIN_EDGE {
+            let flags = edge_flags[edge_source[e]];
+            if flags[EDGE_SEAM] {
+                out_seams.push(ends);
+            }
+            if flags[EDGE_SHARP] {
+                out_sharp.push(ends);
+            }
+        }
+    }
+    if !mesh.vertex_creases.is_empty() {
+        for v in 0..vert_sharp.len() {
+            out_mesh.vertex_creases.push(crease_of(vert_sharp[v]));
+        }
+    }
+    let vertices_after = out_mesh.positions.len();
+    Output {
+        status: status,
+        invalid: INVALID_NONE,
+        bad: [NONE, NONE],
+        levels_done: done,
+        mesh: out_mesh,
+        face_source: face_source,
+        vertex_origin: origin,
+        vertex_source: source,
+        edges: edges0,
+        seams: out_seams,
+        sharp: out_sharp,
+        faces_before: faces_before,
+        faces_after: nf_out,
+        vertices_after: vertices_after,
+    }
+}
+
+// Sharpness of the UV mesh as the rules see it, by UV mode.
+fn uv_effective(uv_topo: &Topo, es: &Vec<f64>, vs: &Vec<f64>, mode: usize) -> (Vec<f64>, Vec<f64>) {
+    if mode == UV_LINEAR {
+        // Everything sharp: plain averages at every level.
+        return (vec![INFINITE; es.len()], vec![INFINITE; vs.len()]);
+    }
+    let e_eff = effective_edges(uv_topo, es);
+    let v_eff = if mode == UV_KEEP_BOUNDARIES {
+        effective_vertices(uv_topo, vs, true, true)
+    } else if mode == UV_KEEP_CORNERS {
+        effective_vertices(uv_topo, vs, true, false)
+    } else {
+        effective_vertices(uv_topo, vs, false, false)
+    };
+    (e_eff, v_eff)
+}

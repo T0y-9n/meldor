@@ -36,6 +36,7 @@ _modules = [
     "meldor_mesh_ui",
     "meldor_fillet",
     "meldor_reduce",
+    "meldor_subdivide",
     "presets",
     "render",
     "rigidbody",

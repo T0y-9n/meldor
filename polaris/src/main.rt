@@ -50,6 +50,11 @@ mod sight;
 mod simplify;
 mod smooth;
 mod station;
+mod subdivide_io;
+mod subdivision;
+mod subdivision_check;
+mod subdivision_rules;
+mod subdivision_topo;
 mod surface;
 mod swell;
 mod taper;
@@ -266,6 +271,7 @@ fn evaluate(src: &str) -> std::process::ExitCode {
             }
             "fillet" if a.get(1) == Some(&"mesh") => fillet_io::run(&a[1..]),
             "reduce" if a.get(1) == Some(&"mesh") => reduce_io::run(&a[1..]),
+            "subdivide" => subdivide_io::run(&a[1..]),
             "modify" | "reduce" | "fillet" | "triangulate" => {
                 assert!(!solid.is_empty());
                 if !tools.is_empty() {

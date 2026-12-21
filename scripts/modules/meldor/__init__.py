@@ -18,6 +18,8 @@ from .fillet import bevel, FilletError
 from .mesh_object import bevel_object, mesh_report
 from .reduction import reduce
 from .mesh_object import reduce_object
+from .subdivision import refine
+from .mesh_object import subdivide_object
 __version__ = VERSION
 _MAX_INPUT = 4 * 1024 * 1024
 

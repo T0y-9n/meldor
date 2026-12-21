@@ -1,0 +1,285 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use crate::num;
+use crate::subdivision::{self, Mesh, Settings};
+use crate::subdivision_check::{self, Report};
+use crate::subdivision_topo::NONE;
+
+// Bound both the line protocol and the work done by the kernel.
+const MAX_VERTICES: usize = 131_072;
+const MAX_FACES: usize = 131_072;
+const MAX_CORNERS: usize = 4 * MAX_FACES;
+const MAX_FACE_SIZE: usize = 256;
+// Limit stencils for a single sharp spoke get expensive at high valence.
+const MAX_DART_FACES: usize = 32;
+
+fn index(word: &str) -> usize {
+    if word.len() <= 7 {
+        if let Ok(value) = word.parse::<usize>() {
+            return value;
+        }
+    }
+    NONE
+}
+
+fn value(word: &str) -> f64 {
+    // num expects a valid, bounded token. Check hostile tokens before calling it.
+    if word.len() <= 21 {
+        if let Some(bits) = word.strip_prefix("~") {
+            if let Ok(bits) = bits.parse::<u64>() {
+                let real = f64::from_bits(bits);
+                if real.is_finite() && real.abs() <= subdivision::MAX_COORD {
+                    return num(word);
+                }
+            }
+        } else if let Ok(real) = word.parse::<i64>() {
+            if real >= -1_000_000 && real <= 1_000_000 {
+                return num(word);
+            }
+        }
+    }
+    // Leave range and attribute classification to the engine.
+    subdivision::MAX_COORD + 1.0
+}
+
+fn read_mesh(
+    items: &[&str], nv: usize, nf: usize, nc: usize, has_uv: bool, ne: usize, nk: usize,
+    check_dart_budget: bool,
+) -> Result<Mesh, &'static str> {
+    let mut mesh = subdivision::empty_mesh();
+    let mut k = 0;
+    for _ in 0..nv {
+        mesh.positions.push([value(items[k]), value(items[k + 1]), value(items[k + 2])]);
+        k += 3;
+    }
+    // A face cannot consume any of the following UV or crease fields.
+    let face_end = k + nf + nc;
+    let mut incident = vec![0usize; nv];
+    for _ in 0..nf {
+        if k >= face_end {
+            return Err("face_layout");
+        }
+        let size = index(items[k]);
+        k += 1;
+        if size < 3 || size > MAX_FACE_SIZE || size > face_end - k {
+            return Err("face_layout");
+        }
+        for _ in 0..size {
+            let vertex = index(items[k]);
+            if vertex >= nv {
+                return Err("face_index");
+            }
+            incident[vertex] += 1;
+            mesh.corners.push(vertex);
+            k += 1;
+        }
+        mesh.face_starts.push(mesh.corners.len());
+    }
+    if k != face_end {
+        return Err("face_layout");
+    }
+    if has_uv {
+        for _ in 0..nc {
+            mesh.uvs.push([value(items[k]), value(items[k + 1])]);
+            k += 2;
+        }
+    }
+    for _ in 0..ne {
+        let i = index(items[k]);
+        let j = index(items[k + 1]);
+        let strength = value(items[k + 2]);
+        if i >= nv || j >= nv {
+            return Err("crease_edge_index");
+        }
+        if check_dart_budget && strength == 1.0
+            && (incident[i] > MAX_DART_FACES || incident[j] > MAX_DART_FACES)
+        {
+            return Err("vertex_face_limit");
+        }
+        mesh.crease_edges.push([i, j]);
+        mesh.crease_values.push(strength);
+        k += 3;
+    }
+    if nk > 0 {
+        mesh.vertex_creases = vec![0.0; nv];
+        let mut seen = vec![false; nv];
+        for _ in 0..nk {
+            let vertex = index(items[k]);
+            if vertex >= nv || seen[vertex] {
+                return Err("corner_crease_index");
+            }
+            seen[vertex] = true;
+            mesh.vertex_creases[vertex] = value(items[k + 1]);
+            k += 2;
+        }
+    }
+    Ok(mesh)
+}
+
+fn read_edge_pairs(items: &[&str], nv: usize) -> Result<Vec<[usize; 2]>, &'static str> {
+    let mut pairs = Vec::with_capacity(items.len() / 2);
+    for k in 0..(items.len() / 2) {
+        let a = index(items[2 * k]);
+        let b = index(items[2 * k + 1]);
+        if a >= nv || b >= nv || a == b {
+            return Err("edge_flag_index");
+        }
+        pairs.push([a, b]);
+    }
+    Ok(pairs)
+}
+
+// Header: levels limit boundary uv_mode max_faces nv nf nc has_uv ne nk.
+// Payload: xyz, then (size, vertex indices) per face, UV per face corner
+// if present, (i, j, crease) per edge and (i, crease) per sharp vertex.
+// Optional suffix: flags simple seam_count sharp_count, then seam and sharp pairs.
+pub fn run(items: &[&str]) {
+    if items.len() < 11 {
+        println!("rejected layout");
+        return;
+    }
+    let levels = index(items[0]);
+    let limit = index(items[1]);
+    let boundary = index(items[2]);
+    let uv_smooth = index(items[3]);
+    let max_faces = index(items[4]);
+    let nv = index(items[5]);
+    let nf = index(items[6]);
+    let nc = index(items[7]);
+    let has_uv = index(items[8]);
+    let ne = index(items[9]);
+    let nk = index(items[10]);
+    if levels > subdivision::MAX_LEVELS || limit > 1 || boundary > subdivision::BOUNDARY_SMOOTH
+        || uv_smooth > subdivision::UV_SMOOTH_ALL || max_faces == 0 || max_faces > MAX_FACES
+    {
+        println!("rejected settings");
+        return;
+    }
+    if nv > MAX_VERTICES || nf > MAX_FACES || nc > MAX_CORNERS || nc < 3 * nf
+        || has_uv > 1 || ne > nc || nk > nv
+    {
+        println!("rejected counts");
+        return;
+    }
+    let mesh_end = 11 + 3 * nv + nf + nc + 2 * has_uv * nc + 3 * ne + 2 * nk;
+    if items.len() < mesh_end {
+        println!("rejected layout");
+        return;
+    }
+    let mut faces_needed = nf;
+    if levels > 0 {
+        faces_needed = nc;
+        for _ in 1..levels {
+            faces_needed *= 4;
+        }
+    }
+    if faces_needed > max_faces {
+        println!("rejected face_limit {} {}", faces_needed, max_faces);
+        return;
+    }
+    let extra = &items[mesh_end..];
+    let mut simple = false;
+    let mut edge_pairs = Vec::new();
+    let mut seam_count = 0;
+    if !extra.is_empty() {
+        if extra.len() < 4 || extra[0] != "flags" {
+            println!("rejected layout");
+            return;
+        }
+        let simple_flag = index(extra[1]);
+        let ns = index(extra[2]);
+        let nh = index(extra[3]);
+        if simple_flag > 1 || ns > nc || nh > nc || extra.len() != 4 + 2 * ns + 2 * nh {
+            println!("rejected edge_flag_layout");
+            return;
+        }
+        simple = simple_flag == 1;
+        seam_count = ns;
+        edge_pairs = match read_edge_pairs(&extra[4..], nv) {
+            Ok(pairs) => pairs,
+            Err(reason) => {
+                println!("rejected {}", reason);
+                return;
+            }
+        };
+    }
+    let mesh = match read_mesh(&items[11..mesh_end], nv, nf, nc, has_uv == 1, ne, nk, !simple && limit == 1 && levels > 0) {
+        Ok(mesh) => mesh,
+        Err(reason) => {
+            println!("rejected {}", reason);
+            return;
+        }
+    };
+    let settings = Settings { levels, limit: limit == 1, boundary, uv_smooth, max_faces };
+    let out = if extra.is_empty() {
+        subdivision::subdivide(&mesh, &settings)
+    } else {
+        subdivision::subdivide_with_edge_flags(
+            &mesh, &settings, simple, &edge_pairs[..seam_count], &edge_pairs[seam_count..],
+        )
+    };
+    if out.status == subdivision::STATUS_PARTIAL {
+        println!("rejected face_limit {} {}", faces_needed, max_faces);
+        return;
+    }
+    if out.status != subdivision::STATUS_DONE {
+        // An absent location is encoded as "-" regardless of the host word size.
+        let a = out.bad[0];
+        let b = out.bad[1];
+        if b != NONE {
+            println!("rejected engine {} {} {}", out.invalid, a, b);
+        } else if a != NONE {
+            println!("rejected engine {} {} -", out.invalid, a);
+        } else {
+            println!("rejected engine {} - -", out.invalid);
+        }
+        return;
+    }
+    let report = subdivision_check::verify(&mesh, &out);
+    if !report.ok {
+        println!("rejected verification");
+        return;
+    }
+    println!("result {} {} {} {}", out.levels_done, out.faces_before, out.faces_after, out.vertices_after);
+    print_report(&report);
+    let result = &out.mesh;
+    for p in &result.positions {
+        println!("v {} {} {}", p[0], p[1], p[2]);
+    }
+    for f in 0..out.faces_after {
+        let mut line = format!("f {}", out.face_source[f]);
+        for k in result.face_starts[f]..result.face_starts[f + 1] {
+            line.push_str(&format!(" {}", result.corners[k]));
+        }
+        println!("{}", line);
+    }
+    for uv in &result.uvs {
+        println!("uv {} {}", uv[0], uv[1]);
+    }
+    for e in 0..result.crease_edges.len() {
+        let ends = result.crease_edges[e];
+        println!("e {} {} {}", ends[0], ends[1], result.crease_values[e]);
+    }
+    for v in 0..result.vertex_creases.len() {
+        let sharpness = result.vertex_creases[v];
+        if sharpness > 0.0 {
+            println!("c {} {}", v, sharpness);
+        }
+    }
+    for ends in &out.seams {
+        println!("s {} {}", ends[0], ends[1]);
+    }
+    for ends in &out.sharp {
+        println!("h {} {}", ends[0], ends[1]);
+    }
+}
+
+fn print_report(report: &Report) {
+    println!(
+        "report {} {} {} {} {} {} {} {} {} {} {}",
+        report.ok as usize, report.finite as usize, report.quads as usize, report.manifold as usize,
+        report.euler as usize, report.open_edges as usize, report.sources as usize, report.uvs as usize,
+        report.open_before, report.open_after, report.edges_after
+    );
+}

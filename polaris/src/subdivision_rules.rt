@@ -1,0 +1,674 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: the Catmull–Clark rules of the subdivision surface
+// (subdivision.rt), for positions and for face-varying UVs alike.
+//
+// The rules are OpenSubdiv's (Sdc, Catmull–Clark, uniform creasing), the
+// ones Blender's Subdivision Surface modifier uses:
+// - face point: the average of the face's corners;
+// - edge point: the two ends and the two face points averaged (smooth);
+//   the midpoint when the edge is sharp (sharpness 1 or more, or an open
+//   edge); in between, sharpness s blends s × midpoint + (1 − s) × smooth;
+// - vertex point by rule: smooth (Q + 2R + (n − 3)v) / n, with Q the mean
+//   face point and R the mean edge midpoint; crease (6v + a + b) / 8 along
+//   its two sharp edges; corner v (a sharp vertex, or more than two sharp
+//   edges);
+// - children: a sharpness s > 0 below 10 becomes s − 1 (at most 0); 10 or
+//   more is infinite and stays. When a vertex's rule changes from parent
+//   to child (a sharpness runs out), the two positions are blended by the
+//   mean sharpness of what ran out, at most 1 (OpenSubdiv's fractional
+//   weight).
+// - limit (on a mesh of quads): smooth (n²v + 4Σe + Σd) / (n(n + 5)) with
+//   e the edge neighbours and d the diagonals, crease (a + 4v + b) / 6,
+//   corner v; a dart (one sharp edge) by the exact weights of its own rule.
+// Sharpness counts as "sharp" above 0, as in OpenSubdiv's rule tags.
+
+use crate::numeric::real;
+use crate::subdivision_topo::{next_corner, Topo, NONE};
+
+pub const INFINITE: f64 = 10.0;
+
+pub const RULE_SMOOTH: usize = 0;
+pub const RULE_CREASE: usize = 1;
+pub const RULE_CORNER: usize = 2;
+
+pub fn child_sharpness(s: f64) -> f64 {
+    if s >= INFINITE {
+        s
+    } else if s > 1.0 {
+        s - 1.0
+    } else {
+        0.0
+    }
+}
+
+// Sharpness of each edge as the rules see it: open edges are infinite.
+pub fn effective_edges(topo: &Topo, crease: &Vec<f64>) -> Vec<f64> {
+    let ne = topo.edge_ends.len();
+    let mut s = Vec::with_capacity(ne);
+    for e in 0..ne {
+        s.push(if topo.edge_faces[e][1] == NONE { INFINITE } else { crease[e] });
+    }
+    s
+}
+
+// Sharpness of each vertex as the rules see it. With sharp_corners, an
+// open vertex with only one face is infinitely sharp (OpenSubdiv's
+// "edge and corner" boundary, Blender's Keep Corners); with
+// sharp_boundary, every open vertex is (linear boundaries for UVs).
+pub fn effective_vertices(topo: &Topo, crease: &Vec<f64>, sharp_corners: bool, sharp_boundary: bool) -> Vec<f64> {
+    let nv = topo.vert_boundary.len();
+    let mut s = Vec::with_capacity(nv);
+    for v in 0..nv {
+        let faces = topo.vert_corner_starts[v + 1] - topo.vert_corner_starts[v];
+        let open = topo.vert_boundary[v];
+        if open && (sharp_boundary || (sharp_corners && faces == 1)) {
+            s.push(INFINITE);
+        } else {
+            s.push(crease[v]);
+        }
+    }
+    s
+}
+
+fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn mul(a: [f64; 3], k: f64) -> [f64; 3] {
+    [a[0] * k, a[1] * k, a[2] * k]
+}
+
+fn mix(a: [f64; 3], b: [f64; 3], w: f64) -> [f64; 3] {
+    // w × a + (1 − w) × b
+    [w * a[0] + (1.0 - w) * b[0], w * a[1] + (1.0 - w) * b[1], w * a[2] + (1.0 - w) * b[2]]
+}
+
+fn rule_of(vertex_sharp: f64, sharp_edges: usize) -> usize {
+    if vertex_sharp > 0.0 || sharp_edges > 2 {
+        RULE_CORNER
+    } else if sharp_edges == 2 {
+        RULE_CREASE
+    } else {
+        RULE_SMOOTH
+    }
+}
+
+// Face points: the average of each face's corners.
+pub fn face_points(starts: &Vec<usize>, corners: &Vec<usize>, values: &Vec<[f64; 3]>) -> Vec<[f64; 3]> {
+    let nf = starts.len() - 1;
+    let mut out = Vec::with_capacity(nf);
+    for f in 0..nf {
+        let mut sum = [0.0; 3];
+        for k in starts[f]..starts[f + 1] {
+            sum = add(sum, values[corners[k]]);
+        }
+        out.push(mul(sum, 1.0 / real(starts[f + 1] - starts[f])));
+    }
+    out
+}
+
+// One level of refinement. Returns the child values: vertex points
+// (one per parent vertex), then edge points, then face points.
+pub fn refine(
+    topo: &Topo,
+    starts: &Vec<usize>,
+    corners: &Vec<usize>,
+    values: &Vec<[f64; 3]>,
+    edge_sharp: &Vec<f64>,
+    vert_sharp: &Vec<f64>,
+) -> Vec<[f64; 3]> {
+    let nv = values.len();
+    let ne = topo.edge_ends.len();
+    let fp = face_points(starts, corners, values);
+    let mut out: Vec<[f64; 3]> = Vec::with_capacity(nv + ne + fp.len());
+
+    // Vertex points. The sums round each vertex are scattered from the
+    // edges (in edge order) and the corners (in corner order), the same
+    // order the vertex lists keep, so no lists are needed here.
+    let mut g: Vec<Gather> = Vec::with_capacity(nv);
+    for _ in 0..nv {
+        g.push(gather_new());
+    }
+    for e in 0..ne {
+        let a = topo.edge_ends[e][0];
+        let b = topo.edge_ends[e][1];
+        let s = edge_sharp[e];
+        gather_edge(&mut g[a], values[a], values[b], s);
+        gather_edge(&mut g[b], values[b], values[a], s);
+    }
+    for f in 0..fp.len() {
+        for k in starts[f]..starts[f + 1] {
+            gather_face(&mut g[corners[k]], fp[f]);
+        }
+    }
+    for v in 0..nv {
+        out.push(vertex_point(values[v], &g[v], vert_sharp[v]));
+    }
+
+    // Edge points.
+    for e in 0..ne {
+        let a = values[topo.edge_ends[e][0]];
+        let b = values[topo.edge_ends[e][1]];
+        let mid = mul(add(a, b), 0.5);
+        let s = edge_sharp[e];
+        if s >= 1.0 || topo.edge_faces[e][1] == NONE {
+            out.push(mid);
+        } else {
+            let f0 = fp[topo.edge_faces[e][0]];
+            let f1 = fp[topo.edge_faces[e][1]];
+            let smooth = mul(add(add(a, b), add(f0, f1)), 0.25);
+            if s > 0.0 {
+                out.push(mix(mid, smooth, s));
+            } else {
+                out.push(smooth);
+            }
+        }
+    }
+
+    // Face points.
+    for f in 0..fp.len() {
+        out.push(fp[f]);
+    }
+    out
+}
+
+fn rule_position(rule: usize, p: [f64; 3], ends: [f64; 3], smooth: [f64; 3]) -> [f64; 3] {
+    if rule == RULE_CORNER {
+        p
+    } else if rule == RULE_CREASE {
+        mul(add(mul(p, 6.0), ends), 0.125)
+    } else {
+        smooth
+    }
+}
+
+// Child faces: one quad per parent corner, (vertex point, edge point after,
+// face point, edge point before), which keeps the winding.
+pub fn child_faces(topo: &Topo, starts: &Vec<usize>, corners: &Vec<usize>, nv: usize) -> (Vec<usize>, Vec<usize>, Vec<usize>, Vec<usize>) {
+    let ne = topo.edge_ends.len();
+    let nf = starts.len() - 1;
+    let nc = corners.len();
+    let mut cs = Vec::with_capacity(nc + 1);
+    let mut cc = Vec::with_capacity(4 * nc);
+    let mut parent_face = Vec::with_capacity(nc);
+    let mut parent_corner = Vec::with_capacity(nc);
+    cs.push(0);
+    for f in 0..nf {
+        for k in starts[f]..starts[f + 1] {
+            let before = topo.corner_edge[crate::subdivision_topo::prev_corner(starts, f, k)];
+            let after = topo.corner_edge[k];
+            cc.push(corners[k]);
+            cc.push(nv + after);
+            cc.push(nv + ne + f);
+            cc.push(nv + before);
+            cs.push(cc.len());
+            parent_face.push(f);
+            parent_corner.push(k);
+        }
+    }
+    (cs, cc, parent_face, parent_corner)
+}
+
+// Sharpness of the child edges (numbered as refine_topology numbers them)
+// from the parent's creases: both halves of an edge get its child
+// sharpness, the new inner edges none. Open edges are found again from the
+// child topology.
+pub fn child_edge_sharpness(child_edges: usize, parent: &Vec<f64>) -> Vec<f64> {
+    let mut out = Vec::with_capacity(child_edges);
+    for e in 0..parent.len() {
+        let s = child_sharpness(parent[e]);
+        out.push(s);
+        out.push(s);
+    }
+    while out.len() < child_edges {
+        out.push(0.0);
+    }
+    out
+}
+
+pub fn child_vertex_sharpness(parent: &Vec<f64>, child_count: usize) -> Vec<f64> {
+    let mut out = Vec::with_capacity(child_count);
+    for v in 0..parent.len() {
+        out.push(child_sharpness(parent[v]));
+    }
+    while out.len() < child_count {
+        out.push(0.0);
+    }
+    out
+}
+
+// Sums gathered round one vertex for its vertex point: the edges' far
+// ends with their sharpness (the sum of the first two sharp ends for the crease
+// rule) and the face points.
+struct Gather {
+    n: usize,
+    mid_sum: [f64; 3],
+    faces: usize,
+    face_sum: [f64; 3],
+    sharp_parent: usize,
+    ends_parent: [f64; 3],
+    sharp_child: usize,
+    ends_child: [f64; 3],
+    moved: f64,
+    moved_count: usize,
+}
+
+fn gather_new() -> Gather {
+    Gather {
+        n: 0,
+        mid_sum: [0.0; 3],
+        faces: 0,
+        face_sum: [0.0; 3],
+        sharp_parent: 0,
+        ends_parent: [0.0; 3],
+        sharp_child: 0,
+        ends_child: [0.0; 3],
+        moved: 0.0,
+        moved_count: 0,
+    }
+}
+
+fn gather_edge(g: &mut Gather, p: [f64; 3], w: [f64; 3], s: f64) {
+    g.n += 1;
+    g.mid_sum = add(g.mid_sum, mul(add(p, w), 0.5));
+    let sc = child_sharpness(s);
+    if s > 0.0 {
+        if g.sharp_parent < 2 {
+            g.ends_parent = add(g.ends_parent, w);
+        }
+        g.sharp_parent += 1;
+    }
+    if sc > 0.0 {
+        if g.sharp_child < 2 {
+            g.ends_child = add(g.ends_child, w);
+        }
+        g.sharp_child += 1;
+    }
+    if s > 0.0 && !(sc > 0.0) {
+        g.moved += s;
+        g.moved_count += 1;
+    }
+}
+
+fn gather_face(g: &mut Gather, f: [f64; 3]) {
+    g.faces += 1;
+    g.face_sum = add(g.face_sum, f);
+}
+
+// The vertex point from the sums round v and its own sharpness vs.
+fn vertex_point(p: [f64; 3], g: &Gather, vs: f64) -> [f64; 3] {
+    if g.n == 0 {
+        return p;
+    }
+    let mut moved = g.moved;
+    let mut moved_count = g.moved_count;
+    let vsc = child_sharpness(vs);
+    if vs > 0.0 && !(vsc > 0.0) {
+        moved += vs;
+        moved_count += 1;
+    }
+    let parent_rule = rule_of(vs, g.sharp_parent);
+    let child_rule = rule_of(vsc, g.sharp_child);
+    let nn = real(g.n);
+    let smooth = if g.faces == 0 {
+        p
+    } else {
+        mul(add(add(mul(g.face_sum, 1.0 / real(g.faces)), mul(g.mid_sum, 2.0 / nn)), mul(p, nn - 3.0)), 1.0 / nn)
+    };
+    let parent_pos = rule_position(parent_rule, p, g.ends_parent, smooth);
+    if parent_rule == child_rule || parent_rule == RULE_SMOOTH {
+        return parent_pos;
+    }
+    let child_pos = rule_position(child_rule, p, g.ends_child, smooth);
+    let mut w = if moved_count > 0 { moved / real(moved_count) } else { 1.0 };
+    if w > 1.0 {
+        w = 1.0;
+    }
+    mix(parent_pos, child_pos, w)
+}
+
+fn semi_sharp(s: f64) -> bool {
+    s > 0.0 && s < INFINITE
+}
+
+// Limit positions on a mesh of quads (after at least one level).
+//
+// Where only infinite or no sharpness is round a vertex, the limit mask
+// applies at once: corner v, crease (a + 4v + b) / 6, smooth
+// (n²v + 4Σe + Σd) / (n(n + 5)). Otherwise the vertex's ring (its edges in
+// fan order and the quads between them) is refined on its own, with the
+// same rules, until no sharpness between 0 and infinite is left round it
+// (at most 12 steps: the ring of the next level is made of the vertex
+// point, the edge points and the face points of this one, so nothing
+// outside the ring is needed), and then the mask applies. A dart (one
+// infinitely sharp edge ending at a smooth vertex) has its own limit,
+// not the smooth mask's: its weights are found once per valence by
+// refining a dart ring until it agrees to rounding (dart_weights). The
+// result is the exact limit at every vertex, whatever level it is taken
+// from.
+pub fn limit(topo: &Topo, starts: &Vec<usize>, corners: &Vec<usize>, values: &Vec<[f64; 3]>, edge_sharp: &Vec<f64>, vert_sharp: &Vec<f64>) -> Vec<[f64; 3]> {
+    let nv = values.len();
+    let ne = topo.edge_ends.len();
+    // Sums for the mask, scattered from the edges and the corners in the
+    // order the vertex lists keep. A vertex with a semi-sharp vertex or
+    // edge is refined on its ring below (that path needs the lists).
+    let mut sums: Vec<LimitSums> = Vec::with_capacity(nv);
+    for v in 0..nv {
+        sums.push(LimitSums { n: 0, faces: 0, count: 0, ends: [0.0; 3], edge_sum: [0.0; 3], diag: [0.0; 3], semi: semi_sharp(vert_sharp[v]) });
+    }
+    for e in 0..ne {
+        let ab = topo.edge_ends[e];
+        let s = edge_sharp[e];
+        for side in 0..2 {
+            let g = &mut sums[ab[side]];
+            let w = values[ab[1 - side]];
+            g.n += 1;
+            g.edge_sum = add(g.edge_sum, w);
+            if s > 0.0 {
+                if g.count < 2 {
+                    g.ends = add(g.ends, w);
+                }
+                g.count += 1;
+            }
+            g.semi = g.semi || semi_sharp(s);
+        }
+    }
+    let nf = starts.len() - 1;
+    for f in 0..nf {
+        for k in starts[f]..starts[f + 1] {
+            let g = &mut sums[corners[k]];
+            g.faces += 1;
+            g.diag = add(g.diag, values[corners[next_corner(starts, f, next_corner(starts, f, k))]]);
+        }
+    }
+    let mut out = Vec::with_capacity(nv);
+    let mut darts: Vec<Vec<f64>> = Vec::new();
+    for v in 0..nv {
+        let g = &sums[v];
+        if g.faces == 0 {
+            out.push(values[v]);
+            continue;
+        }
+        if !g.semi && !(g.count == 1 && !(vert_sharp[v] > 0.0)) {
+            // Nothing left to change round v and no dart (one sharp edge):
+            // the mask applies at once.
+            out.push(limit_mask(rule_of(vert_sharp[v], g.count), values[v], g.ends, g.edge_sum, g.diag, g.n));
+            continue;
+        }
+        let c0 = topo.vert_corner_starts[v];
+        let c1 = topo.vert_corner_starts[v + 1];
+        // Corners round v in fan order, from the open edge if there is one.
+        let mut start = topo.vert_corners[c0];
+        if topo.vert_boundary[v] {
+            for x in c0..c1 {
+                let k = topo.vert_corners[x];
+                let pe = topo.corner_edge[crate::subdivision_topo::prev_corner(starts, topo.corner_face[k], k)];
+                if topo.edge_faces[pe][1] == NONE {
+                    start = k;
+                }
+            }
+        }
+        let mut ring: Vec<usize> = vec![start];
+        let mut k = start;
+        let mut going = true;
+        while going && ring.len() <= c1 - c0 {
+            let f = topo.corner_face[k];
+            let e_out = topo.corner_edge[k];
+            let ef = topo.edge_faces[e_out];
+            let side = if ef[0] == f { 1 } else { 0 };
+            if ef[side] == NONE {
+                going = false;
+            } else {
+                let nk = next_corner(starts, ef[side], topo.edge_corner[e_out][side]);
+                if nk == start {
+                    going = false;
+                } else {
+                    ring.push(nk);
+                    k = nk;
+                }
+            }
+        }
+        let m = ring.len();
+        let closed = !topo.vert_boundary[v];
+        let n = if closed { m } else { m + 1 };
+        let mut spoke: Vec<[f64; 3]> = Vec::with_capacity(n);
+        let mut sharp: Vec<f64> = Vec::with_capacity(n);
+        let mut diag: Vec<[f64; 3]> = Vec::with_capacity(m);
+        for j in 0..m {
+            let kc = ring[j];
+            let f = topo.corner_face[kc];
+            let kp = crate::subdivision_topo::prev_corner(starts, f, kc);
+            spoke.push(values[corners[kp]]);
+            sharp.push(edge_sharp[topo.corner_edge[kp]]);
+            diag.push(values[corners[next_corner(starts, f, next_corner(starts, f, kc))]]);
+        }
+        if !closed {
+            let kc = ring[m - 1];
+            let f = topo.corner_face[kc];
+            spoke.push(values[corners[next_corner(starts, f, kc)]]);
+            sharp.push(edge_sharp[topo.corner_edge[kc]]);
+        }
+        // The spokes run the other way round the faces: spoke j and spoke
+        // j + 1 (mod n) bound face j.
+        let mut p = values[v];
+        let mut vs = vert_sharp[v];
+        let mut steps = 0;
+        let mut semi = semi_sharp(vs);
+        for i in 0..n {
+            semi = semi || semi_sharp(sharp[i]);
+        }
+        while semi && steps < 12 {
+            let mut fp: Vec<[f64; 3]> = Vec::with_capacity(m);
+            for j in 0..m {
+                let a = spoke[j];
+                let b = spoke[(j + 1) % n];
+                fp.push(mul(add(add(p, a), add(diag[j], b)), 0.25));
+            }
+            let mut ep: Vec<[f64; 3]> = Vec::with_capacity(n);
+            for i in 0..n {
+                let mid = mul(add(p, spoke[i]), 0.5);
+                let open = !closed && (i == 0 || i == n - 1);
+                if open || sharp[i] >= 1.0 {
+                    ep.push(mid);
+                } else {
+                    let before = fp[(i + m - 1) % m];
+                    let after = fp[i % m];
+                    let smooth = mul(add(add(p, spoke[i]), add(before, after)), 0.25);
+                    if sharp[i] > 0.0 {
+                        ep.push(mix(mid, smooth, sharp[i]));
+                    } else {
+                        ep.push(smooth);
+                    }
+                }
+            }
+            let mut g = gather_new();
+            for i in 0..n {
+                gather_edge(&mut g, p, spoke[i], sharp[i]);
+            }
+            for j in 0..m {
+                gather_face(&mut g, fp[j]);
+            }
+            let np = vertex_point(p, &g, vs);
+            for i in 0..n {
+                sharp[i] = child_sharpness(sharp[i]);
+            }
+            vs = child_sharpness(vs);
+            p = np;
+            spoke = ep;
+            diag = fp;
+            steps += 1;
+            semi = semi_sharp(vs);
+            for i in 0..n {
+                semi = semi || semi_sharp(sharp[i]);
+            }
+        }
+        let mut count = 0;
+        let mut ends = [0.0; 3];
+        let mut edge_sum = [0.0; 3];
+        for i in 0..n {
+            edge_sum = add(edge_sum, spoke[i]);
+            if sharp[i] > 0.0 {
+                if count < 2 {
+                    ends = add(ends, spoke[i]);
+                }
+                count += 1;
+            }
+        }
+        let mut d = [0.0; 3];
+        for j in 0..m {
+            d = add(d, diag[j]);
+        }
+        if count == 1 && closed && rule_of(vs, count) == RULE_SMOOTH {
+            // A dart: one infinitely sharp edge ends here. The smooth mask
+            // is not its limit, so the exact one (the dart rule's own) is
+            // used, turned so that the sharp spoke comes first.
+            while darts.len() <= n {
+                darts.push(Vec::new());
+            }
+            if darts[n].is_empty() {
+                darts[n] = dart_weights(n);
+            }
+            let w = &darts[n];
+            let mut first = 0;
+            for i in 0..n {
+                if sharp[i] > 0.0 {
+                    first = i;
+                }
+            }
+            let mut q = mul(p, w[0]);
+            for i in 0..n {
+                q = add(q, mul(spoke[(first + i) % n], w[1 + i]));
+                q = add(q, mul(diag[(first + i) % n], w[1 + n + i]));
+            }
+            out.push(q);
+            continue;
+        }
+        out.push(limit_mask(rule_of(vs, count), p, ends, edge_sum, d, n));
+    }
+    out
+}
+
+// One step of the rules on a closed ring of valence n whose spoke 0 is
+// infinitely sharp and the rest smooth (a dart), on single numbers: the
+// centre p, the spokes and the diagonals (face j lies between spokes j and
+// j + 1).
+fn dart_step(p: f64, spoke: &Vec<f64>, diag: &Vec<f64>) -> (f64, Vec<f64>, Vec<f64>) {
+    let n = spoke.len();
+    let nn = real(n);
+    let mut fp = Vec::with_capacity(n);
+    for j in 0..n {
+        fp.push((p + spoke[j] + diag[j] + spoke[(j + 1) % n]) * 0.25);
+    }
+    let mut ep = Vec::with_capacity(n);
+    let mut q = 0.0;
+    let mut r = 0.0;
+    for i in 0..n {
+        if i == 0 {
+            ep.push((p + spoke[0]) * 0.5);
+        } else {
+            ep.push((p + spoke[i] + fp[i - 1] + fp[i]) * 0.25);
+        }
+        q += fp[i];
+        r += (p + spoke[i]) * 0.5;
+    }
+    let np = (q / nn + 2.0 * r / nn + (nn - 3.0) * p) / nn;
+    (np, ep, fp)
+}
+
+// The limit mask of a dart of valence n: weights of the centre, the n
+// spokes (sharp spoke first) and the n diagonals. Each weight is the limit
+// of the rules applied to that point alone, found by refining until the
+// whole ring agrees to rounding (the ring shrinks by a fixed factor below
+// 1 each step).
+fn dart_weights(n: usize) -> Vec<f64> {
+    let mut w = Vec::with_capacity(1 + 2 * n);
+    for basis in 0..(1 + 2 * n) {
+        let mut p = if basis == 0 { 1.0 } else { 0.0 };
+        let mut spoke = vec![0.0; n];
+        let mut diag = vec![0.0; n];
+        if basis >= 1 && basis <= n {
+            spoke[basis - 1] = 1.0;
+        } else if basis > n {
+            diag[basis - 1 - n] = 1.0;
+        }
+        let mut steps = 0;
+        let mut spread: f64 = 1.0;
+        while spread > 1e-18 && steps < 2000 {
+            let next = dart_step(p, &spoke, &diag);
+            p = next.0;
+            spoke = next.1;
+            diag = next.2;
+            spread = 0.0;
+            for i in 0..n {
+                let a = (spoke[i] - p).abs();
+                let b = (diag[i] - p).abs();
+                if a > spread {
+                    spread = a;
+                }
+                if b > spread {
+                    spread = b;
+                }
+            }
+            steps += 1;
+        }
+        w.push(p);
+    }
+    w
+}
+
+struct LimitSums {
+    n: usize,
+    faces: usize,
+    count: usize,
+    ends: [f64; 3],
+    edge_sum: [f64; 3],
+    diag: [f64; 3],
+    semi: bool,
+}
+
+// True when the limit has to refine rings and so needs the vertex lists
+// (fill_lists): some sharpness is between 0 and infinite, or a dart (a
+// vertex that is not sharp with exactly one sharp edge).
+pub fn needs_rings(topo: &Topo, edge_sharp: &Vec<f64>, vert_sharp: &Vec<f64>) -> bool {
+    for e in 0..edge_sharp.len() {
+        if semi_sharp(edge_sharp[e]) {
+            return true;
+        }
+    }
+    for v in 0..vert_sharp.len() {
+        if semi_sharp(vert_sharp[v]) {
+            return true;
+        }
+    }
+    let mut count = vec![0u8; vert_sharp.len()];
+    for e in 0..edge_sharp.len() {
+        if edge_sharp[e] > 0.0 {
+            for side in 0..2 {
+                let v = topo.edge_ends[e][side];
+                if count[v] < 2 {
+                    count[v] += 1;
+                }
+            }
+        }
+    }
+    for v in 0..vert_sharp.len() {
+        if count[v] == 1 && !(vert_sharp[v] > 0.0) {
+            return true;
+        }
+    }
+    false
+}
+
+// Limit position by rule: corner v, crease (a + 4v + b) / 6, smooth
+// (n²v + 4Σe + Σd) / (n(n + 5)).
+fn limit_mask(rule: usize, p: [f64; 3], ends: [f64; 3], edge_sum: [f64; 3], diag_sum: [f64; 3], n: usize) -> [f64; 3] {
+    if rule == RULE_CORNER {
+        p
+    } else if rule == RULE_CREASE {
+        mul(add(mul(p, 4.0), ends), 1.0 / 6.0)
+    } else {
+        let nn = real(n);
+        mul(add(add(mul(p, nn * nn), mul(edge_sum, 4.0)), diag_sum), 1.0 / (nn * (nn + 5.0)))
+    }
+}

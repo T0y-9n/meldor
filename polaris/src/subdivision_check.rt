@@ -1,0 +1,127 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: an independent check of a subdivision result (subdivision.rt).
+//
+// verify(input, output) rebuilds the output's edges from its faces and
+// checks what subdivide promises: every face a quad after a level, every
+// edge between at most two faces running opposite ways, every vertex a
+// single fan, finite coordinates, the same Euler characteristic as the
+// input, each open edge split into 2^levels open edges, one UV per corner
+// when the input has UVs, and every face and vertex naming a valid source
+// in the input. It does not trust the topology subdivide built.
+
+use crate::subdivision::{Mesh, Output, ORIGIN_EDGE, ORIGIN_FACE, ORIGIN_VERTEX, STATUS_DONE, STATUS_PARTIAL};
+use crate::subdivision_topo::{build, NONE, TOPO_OK};
+
+pub struct Report {
+    pub ok: bool,
+    pub finite: bool,
+    pub quads: bool,
+    pub manifold: bool,
+    pub euler: bool,
+    pub open_edges: bool,
+    pub sources: bool,
+    pub uvs: bool,
+    pub open_before: usize,
+    pub open_after: usize,
+    pub edges_after: usize,
+}
+
+fn open_edges(mesh: &Mesh) -> (bool, usize, usize) {
+    let topo = build(mesh.positions.len(), &mesh.face_starts, &mesh.corners);
+    if topo.status != TOPO_OK {
+        return (false, 0, topo.edge_ends.len());
+    }
+    let mut open = 0;
+    for e in 0..topo.edge_ends.len() {
+        if topo.edge_faces[e][1] == NONE {
+            open += 1;
+        }
+    }
+    (true, open, topo.edge_ends.len())
+}
+
+pub fn verify(input: &Mesh, out: &Output) -> Report {
+    let mut r = Report {
+        ok: false,
+        finite: true,
+        quads: true,
+        manifold: false,
+        euler: false,
+        open_edges: false,
+        sources: true,
+        uvs: true,
+        open_before: 0,
+        open_after: 0,
+        edges_after: 0,
+    };
+    if out.status != STATUS_DONE && out.status != STATUS_PARTIAL {
+        return r;
+    }
+    let m = &out.mesh;
+    let nf = m.face_starts.len() - 1;
+    for v in 0..m.positions.len() {
+        let p = m.positions[v];
+        if !(p[0].is_finite() && p[1].is_finite() && p[2].is_finite()) {
+            r.finite = false;
+        }
+    }
+    if out.levels_done > 0 {
+        for f in 0..nf {
+            if m.face_starts[f + 1] - m.face_starts[f] != 4 {
+                r.quads = false;
+            }
+        }
+    }
+    let (in_ok, open_in, edges_in) = open_edges(input);
+    let (out_ok, open_out, edges_out) = open_edges(m);
+    r.manifold = in_ok && out_ok;
+    r.open_before = open_in;
+    r.open_after = open_out;
+    r.edges_after = edges_out;
+    // V − E + F kept, compared without signed numbers.
+    let nf_in = input.face_starts.len() - 1;
+    r.euler = m.positions.len() + nf + edges_in == input.positions.len() + nf_in + edges_out;
+    let mut expected = open_in;
+    for _ in 0..out.levels_done {
+        expected *= 2;
+    }
+    r.open_edges = open_out == expected;
+    if out.face_source.len() != nf || out.vertex_origin.len() != m.positions.len() || out.vertex_source.len() != m.positions.len() {
+        r.sources = false;
+    } else {
+        for f in 0..nf {
+            if out.face_source[f] >= nf_in {
+                r.sources = false;
+            }
+        }
+        for v in 0..m.positions.len() {
+            let s = out.vertex_source[v];
+            let limit = if out.vertex_origin[v] == ORIGIN_VERTEX {
+                input.positions.len()
+            } else if out.vertex_origin[v] == ORIGIN_EDGE {
+                out.edges.len()
+            } else if out.vertex_origin[v] == ORIGIN_FACE {
+                nf_in
+            } else {
+                0
+            };
+            if s >= limit {
+                r.sources = false;
+            }
+        }
+    }
+    if !input.uvs.is_empty() {
+        r.uvs = m.uvs.len() == m.corners.len();
+        for k in 0..m.uvs.len() {
+            let u = m.uvs[k];
+            if !(u[0].is_finite() && u[1].is_finite()) {
+                r.uvs = false;
+            }
+        }
+    } else {
+        r.uvs = m.uvs.is_empty();
+    }
+    r.ok = r.finite && r.quads && r.manifold && r.euler && r.open_edges && r.sources && r.uvs;
+    r
+}

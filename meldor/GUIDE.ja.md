@@ -59,3 +59,15 @@ print(m.mesh_report(out)["report"])
 ```
 
 頂点グループは一つまで引き継げます。配列を渡す場合は `m.reduce(vertices, faces, mode="collapse", ratio=0.5)` を使います。面数の上限を目標にする場合は `max_faces` を追加します。保護を優先した結果、目標を超えることがあります。`status` が `partial` のときは `stop`、`skipped`、`face_goal_met` を確認してください。
+
+## 形を保つ細分割と曲面の細分割
+
+「Meldor 細分割」で段数と出力面数の上限を決めます。板の形を変えたくない場合は「元の形を保つ」を有効にします。丸める場合は、境界や UV の扱いを選び、必要に応じて極限曲面に合わせます。
+
+```python
+import bpy, meldor as m
+out = m.subdivide_object(bpy.context.active_object, levels=2, max_faces=20000, beside=True)
+print(m.mesh_report(out))
+```
+
+`simple=True` で形を保ちます。配列から計算する場合は `m.refine(vertices, faces, levels=2)` を使います。辺の折り目は `creases=[(0, 1, 0.8)]`、頂点の折り目は `corners=[(0, 1.0)]` のように指定します。元の面は `face_source` でたどれます。上限を超える場合は、結果を作成する前に停止します。

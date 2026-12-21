@@ -11,6 +11,7 @@ from mathutils import Vector
 
 from .fillet import bevel
 from .reduction import reduce
+from .subdivision import refine
 
 
 def _pair(edge):
@@ -108,6 +109,14 @@ def _finish(source, data, smooth, operation, beside):
         for key, field in (("seams", "use_seam"), ("sharp", "use_edge_sharp")):
             for pair in data.get(key, ()):
                 setattr(mesh.edges[edges[tuple(sorted(pair))]], field, True)
+        if data.get("creases"):
+            ce = mesh.attributes.new(name="crease_edge", type='FLOAT', domain='EDGE')
+            for a, b, value in data["creases"]:
+                ce.data[edges[tuple(sorted((a, b)))]].value = value
+        if data.get("corners"):
+            cv = mesh.attributes.new(name="crease_vert", type='FLOAT', domain='POINT')
+            for index, value in data["corners"]:
+                cv.data[index].value = value
         mesh.update()
         mesh.calc_loop_triangles()
         result = bpy.data.objects.new(title, mesh)
@@ -191,3 +200,15 @@ def reduce_object(obj, *, context=None, beside=False, protect_selection=False, *
                   seams=src.seams, sharp=src.sharp, **options)
     smooth = [all(src.smooth[i] for i in sources) for sources in data["face_sources"]]
     return _finish(src, data, smooth, "Reduce", beside)
+
+
+def subdivide_object(obj, *, context=None, beside=False, **options):
+    """Refine a base mesh, retaining face materials, UVs, creases and edge marks."""
+    src = _snapshot(obj, context or bpy.context)
+    data = refine(src.vertices, src.faces, uvs=src.uvs, creases=src.creases,
+                  corners=src.corners, seams=src.seams, sharp=src.sharp, **options)
+    sources = data["face_source"]
+    if src.slots:
+        data["materials"] = [src.materials[i] for i in sources]
+    smooth = [src.smooth[i] for i in sources]
+    return _finish(src, data, smooth, "Subdivision", beside)

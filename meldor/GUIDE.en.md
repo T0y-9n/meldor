@@ -59,3 +59,15 @@ print(m.mesh_report(out)["report"])
 ```
 
 The result can retain one vertex group. For arrays, use `m.reduce(vertices, faces, mode="collapse", ratio=0.5)`. Set `max_faces` to request a face budget. Protected geometry can keep the result above that target. If `status` is `partial`, check `stop`, `skipped` and `face_goal_met`.
+
+## Simple and Catmull–Clark subdivision
+
+In Meldor Subdivide Mesh, set the level and the face limit. Choose Keep Original Shape for flat panels. For a curved surface, choose how to treat boundaries and UVs and whether to move the final vertices to the limit surface.
+
+```python
+import bpy, meldor as m
+out = m.subdivide_object(bpy.context.active_object, levels=2, max_faces=20000, beside=True)
+print(m.mesh_report(out))
+```
+
+Set `simple=True` to keep the original shape. For arrays, use `m.refine(vertices, faces, levels=2)`. Specify edge weights with `creases=[(0, 1, 0.8)]` and vertex weights with `corners=[(0, 1.0)]`. The `face_source` list maps each new face to its parent. The operation stops before creating a result if it would exceed the face limit.
