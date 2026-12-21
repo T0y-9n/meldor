@@ -48,6 +48,8 @@ struct BlendFileWriteParams {
   uint use_userdef : 1 = false;
   /** This is writing a copy/paste buffer, not a regular blendfile. */
   uint is_copypaste_buffer : 1 = false;
+  /** Lossless compression effort for Meldor projects. Has no effect on .blend files. */
+  int meld_compression = 19;
   const BlendThumbnail *thumb = nullptr;
 };
 

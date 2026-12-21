@@ -2187,6 +2187,7 @@ static bool wm_file_write_check_with_report_on_failure(Main *bmain,
 static bool wm_file_write(bContext *C,
                           const char *filepath,
                           int fileflags,
+                          const int meld_compression,
                           eBLO_WritePathRemap remap_mode,
                           bool use_save_as_copy,
                           ReportList *reports)
@@ -2303,6 +2304,7 @@ static bool wm_file_write(bContext *C,
 
   BlendFileWriteParams blend_write_params{};
   blend_write_params.remap_mode = remap_mode;
+  blend_write_params.meld_compression = meld_compression;
   blend_write_params.use_save_versions = true;
   blend_write_params.use_save_as_copy = use_save_as_copy;
   blend_write_params.thumb = thumb;
@@ -2314,7 +2316,9 @@ static bool wm_file_write(bContext *C,
       STRNCPY(bmain->filepath, filepath); /* Is guaranteed current file. */
     }
 
-    SET_FLAG_FROM_TEST(G.fileflags, fileflags & G_FILE_COMPRESS, G_FILE_COMPRESS);
+    if (!use_save_as_copy) {
+      SET_FLAG_FROM_TEST(G.fileflags, fileflags & G_FILE_COMPRESS, G_FILE_COMPRESS);
+    }
 
     /* Run this function after because the file can't be written before the blend is. */
     if (ibuf_thumb) {
@@ -4018,24 +4022,36 @@ static void wm_filepath_default(const Main *bmain, char *filepath)
   if (bmain->filepath[0] == '\0') {
     char filename_untitled[FILE_MAXFILE];
     /* While a filename need not be UTF8, at this point the constructed name should be UTF8. */
-    SNPRINTF_UTF8(filename_untitled, "%s.blend", DATA_("Untitled"));
+    SNPRINTF_UTF8(filename_untitled, "%s.meld", DATA_("Untitled"));
     BLI_path_filename_ensure(filepath, FILE_MAX, filename_untitled);
   }
 }
 
+static bool save_default_compress(const bool meld)
+{
+  if (meld) {
+    return true;
+  }
+  const char *source = BKE_main_blendfile_path_from_global();
+  if (source[0] && !BLI_path_extension_check(source, ".meld")) {
+    return (G.fileflags & G_FILE_COMPRESS) != 0;
+  }
+  return (U.flag & USER_FILECOMPRESS) != 0;
+}
+
 static void save_set_compress(wmOperator *op)
 {
-  PropertyRNA *prop;
-
-  prop = RNA_struct_find_property(op->ptr, "compress");
-  if (!RNA_property_is_set(op->ptr, prop)) {
-    const char *blendfile_path = BKE_main_blendfile_path_from_global();
-    if (blendfile_path[0] != '\0') { /* Keep flag for existing file. */
-      RNA_property_boolean_set(op->ptr, prop, (G.fileflags & G_FILE_COMPRESS) != 0);
-    }
-    else { /* Use userdef for new file. */
-      RNA_property_boolean_set(op->ptr, prop, (U.flag & USER_FILECOMPRESS) != 0);
-    }
+  char path[FILE_MAX];
+  if (RNA_struct_property_is_set(op->ptr, "filepath")) {
+    RNA_string_get(op->ptr, "filepath", path);
+  }
+  else {
+    STRNCPY(path, BKE_main_blendfile_path_from_global());
+  }
+  const bool meld = BLI_path_extension_check(path, ".meld");
+  RNA_boolean_set(op->ptr, "meld_target", meld);
+  if (!RNA_struct_property_is_set(op->ptr, "compress")) {
+    RNA_boolean_set(op->ptr, "compress", save_default_compress(meld));
   }
 }
 
@@ -4085,8 +4101,8 @@ static wmOperatorStatus wm_save_as_mainfile_invoke(bContext *C,
     return OPERATOR_INTERFACE;
   }
 
-  save_set_compress(op);
   save_set_filepath(C, op);
+  save_set_compress(op);
 
   PropertyRNA *prop = RNA_struct_find_property(op->ptr, "relative_remap");
   if (!RNA_property_is_set(op->ptr, prop)) {
@@ -4184,8 +4200,9 @@ static wmOperatorStatus wm_save_as_mainfile_exec(bContext *C, wmOperator *op)
   /* Set compression flag. */
   SET_FLAG_FROM_TEST(fileflags, RNA_boolean_get(op->ptr, "compress"), G_FILE_COMPRESS);
 
+  const int level = RNA_enum_get(op->ptr, "meld_compression");
   const bool success = wm_file_write(
-      C, filepath, fileflags, remap_mode, use_save_as_copy, op->reports);
+      C, filepath, fileflags, level, remap_mode, use_save_as_copy, op->reports);
 
   if ((op->flag & OP_IS_INVOKE) == 0) {
     /* OP_IS_INVOKE is set when the operator is called from the GUI.
@@ -4245,17 +4262,24 @@ static wmOperatorStatus wm_save_as_mainfile_exec(bContext *C, wmOperator *op)
 
 static bool wm_save_mainfile_check(bContext * /*C*/, wmOperator *op)
 {
+  bool changed = false;
   char filepath[FILE_MAX];
   RNA_string_get(op->ptr, "filepath", filepath);
   if (!BKE_blendfile_extension_check(filepath)) {
     /* NOTE(@ideasman42): some users would prefer #BLI_path_extension_replace(),
      * we have had some nitpicking bug reports about this.
      * Always adding the extension as users may use '.' as part of the file-name. */
-    BLI_path_extension_ensure(filepath, FILE_MAX, ".blend");
+    BLI_path_extension_ensure(filepath, FILE_MAX, ".meld");
     RNA_string_set(op->ptr, "filepath", filepath);
-    return true;
+    changed = true;
   }
-  return false;
+  const bool meld = BLI_path_extension_check(filepath, ".meld");
+  if (meld != RNA_boolean_get(op->ptr, "meld_target")) {
+    RNA_boolean_set(op->ptr, "meld_target", meld);
+    RNA_boolean_set(op->ptr, "compress", save_default_compress(meld));
+    changed = true;
+  }
+  return changed;
 }
 
 static std::string wm_save_as_mainfile_get_name(wmOperatorType *ot, PointerRNA *ptr)
@@ -4277,6 +4301,28 @@ static std::string wm_save_as_mainfile_get_description(bContext * /*C*/,
   return "";
 }
 
+static bool wm_save_poll_property(const bContext * /*C*/, wmOperator *op, const PropertyRNA *prop)
+{
+  if (STREQ(RNA_property_identifier(prop), "meld_compression")) {
+    return RNA_boolean_get(op->ptr, "meld_target") && RNA_boolean_get(op->ptr, "compress");
+  }
+  return true;
+}
+
+static void wm_save_compression_properties(wmOperatorType *ot)
+{
+  static const EnumPropertyItem levels[] = {
+      {3, "FAST", 0, "Fast", "Prioritize save speed"},
+      {19, "HIGH", 0, "High", "Save a compact project without reducing detail"},
+      {22, "MAXIMUM", 0, "Maximum", "Spend more time looking for a smaller lossless encoding"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  ot->poll_property = wm_save_poll_property;
+  PropertyRNA *target = RNA_def_boolean(ot->srna, "meld_target", false, "Meldor Project", "");
+  RNA_def_property_flag(target, PROP_HIDDEN | PROP_SKIP_SAVE);
+  RNA_def_boolean(ot->srna, "compress", false, "Compress", "Save with lossless compression");
+  RNA_def_enum(ot->srna, "meld_compression", levels, 19, "Compression Level", "Meldor projects");
+}
 void WM_OT_save_as_mainfile(wmOperatorType *ot)
 {
   PropertyRNA *prop;
@@ -4299,7 +4345,7 @@ void WM_OT_save_as_mainfile(wmOperatorType *ot)
                                  WM_FILESEL_FILEPATH,
                                  FILE_DEFAULTDISPLAY,
                                  FILE_SORT_DEFAULT);
-  RNA_def_boolean(ot->srna, "compress", false, "Compress", "Write compressed .blend file");
+  wm_save_compression_properties(ot);
   RNA_def_boolean(ot->srna,
                   "relative_remap",
                   true,
@@ -4345,8 +4391,8 @@ static wmOperatorStatus wm_save_mainfile_invoke(bContext *C,
     return OPERATOR_INTERFACE;
   }
 
-  save_set_compress(op);
   save_set_filepath(C, op);
+  save_set_compress(op);
 
   /* If we're saving for the first time and prefer relative paths -
    * any existing paths will be absolute,
@@ -4390,9 +4436,9 @@ static std::string wm_save_mainfile_get_description(bContext * /*C*/,
 
 void WM_OT_save_mainfile(wmOperatorType *ot)
 {
-  ot->name = "Save Blender File";
+  ot->name = "Save Project";
   ot->idname = "WM_OT_save_mainfile";
-  ot->description = "Save the current Blender file";
+  ot->description = "Save the current project";
 
   ot->invoke = wm_save_mainfile_invoke;
   ot->exec = wm_save_as_mainfile_exec;
@@ -4408,7 +4454,7 @@ void WM_OT_save_mainfile(wmOperatorType *ot)
                                  WM_FILESEL_FILEPATH,
                                  FILE_DEFAULTDISPLAY,
                                  FILE_SORT_DEFAULT);
-  RNA_def_boolean(ot->srna, "compress", false, "Compress", "Write compressed .blend file");
+  wm_save_compression_properties(ot);
   RNA_def_boolean(ot->srna,
                   "relative_remap",
                   false,
@@ -4976,7 +5022,7 @@ static ui::Block *block_create_save_file_overwrite_dialog(bContext *C, ARegion *
   }
   else {
     /* While a filename need not be UTF8, at this point the constructed name should be UTF8. */
-    SNPRINTF_UTF8(filename, "%s.blend", DATA_("Untitled"));
+    SNPRINTF_UTF8(filename, "%s.meld", DATA_("Untitled"));
     /* Since this dialog should only be shown when re-saving an existing file, current filepath
      * should never be empty. */
     BLI_assert_unreachable();
@@ -5197,7 +5243,7 @@ static ui::Block *block_create__close_file_dialog(bContext *C, ARegion *region, 
   }
   else {
     /* While a filename need not be UTF8, at this point the constructed name should be UTF8. */
-    SNPRINTF_UTF8(filename, "%s.blend", DATA_("Untitled"));
+    SNPRINTF_UTF8(filename, "%s.meld", DATA_("Untitled"));
   }
   layout.label(filename, ICON_NONE);
 

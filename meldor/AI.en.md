@@ -119,3 +119,24 @@ print(m.fit_curve(path, step=2.0, extent=1.3)["inside"])
 The result has 12 vertices and 10 faces. With a spacing of 2, the third piece would start at 4. Each piece is 1.3 units wide, so only two fit entirely on the path. These checks leave the scene untouched.
 
 If you have a path and a profile in the scene, call `m.sweep_curve_object(path_obj, profile_obj, caps=True)` to build a new mesh. If inspection fails, catch `ValueError` and look at the `splines` entries in its `report` attribute. The `open_ends` count identifies ends that could not be capped. The `collapsed_segments` count identifies segments where both sections have collapsed. Correct the shape before trying again.
+
+## Make a compressed copy of the whole scene
+
+Call `archive_project(folder)` from Meldor’s Python environment with an output directory. It writes the current scene to `revision.meld`, leaves the active file unchanged and returns the file size in bytes.
+
+```python
+from pathlib import Path
+import bpy
+
+def archive_project(folder):
+    path = Path(folder).resolve() / "revision.meld"
+    if not path.parent.is_dir() or path.exists():
+        raise ValueError("Choose an existing folder without revision.meld")
+    result = bpy.ops.wm.save_as_mainfile(
+        filepath=str(path), copy=True, compress=True, meld_compression='MAXIMUM')
+    if 'FINISHED' not in result or not path.is_file():
+        raise RuntimeError("Project copy failed")
+    return path.stat().st_size
+```
+
+Use `FAST` for frequent saves, `HIGH` for the default level, or `MAXIMUM` when space matters most. The file contains a native Meldor project. To exchange a scene with Blender, use a `.blend` path and omit `meld_compression`. Keep external dependencies with the scene.

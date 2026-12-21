@@ -496,3 +496,13 @@ Under Object, open Convert and choose Sweep Curve Profile. Select the profile an
 For a round tube, choose Create Mesh from Curve Bevel in the same menu. To vary its width along the path, choose Create Mesh with Curve Taper. Use a taper curve with increasing X coordinates and nonnegative Y values.
 
 Select a part and choose Fit Array to Curve Length to create an editable straight array. Its count comes from the path length. Choose Whole Pieces Only to omit a piece that would extend past the end of an open path. To bend a mesh, use Deform Mesh Along Curve. Both operations use the first spline of a 3D path, which must be a poly or Bézier spline. You can find either command by name with F3.
+
+## Save smaller projects
+
+Choose Save in a new project to create a `.meld` file. Saving an existing `.blend` keeps its format. To keep the original and move your work into Meldor, choose Save As and change the extension to `.meld`.
+
+Compression Level defaults to High. Choose Fast for frequent saves or Maximum for an archive. Maximum tries three settings on each block, then keeps the smallest result for that block. This takes longer. Every setting preserves the precision of geometry and UVs and restores packed images byte for byte. A project made up mostly of compressed images may shrink less.
+
+With a `.meld` project open, choose Save a Blender Copy from the File menu. This writes a `.blend` file and leaves the project active. Renaming a file does not convert it. Keep external images and libraries with the copy. If a linked library is a `.meld` project, save a Blender copy of that library first and check the link in the exported scene.
+
+Use `.pma` to share just the design or `.pmz` to package an assembly with its inspection results and editable scene. Assembly revisions survive a save and reopen. The regular Undo stack lasts for the current session.

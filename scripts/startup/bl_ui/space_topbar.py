@@ -181,6 +181,14 @@ class TOPBAR_MT_file(Menu):
         save_copy = layout.operator("wm.save_as_mainfile", text="Save Copy...")
         save_copy.copy = True
         save_copy.show_save_modified_images_dialog = True
+        path = context.blend_data.filepath
+        if path.lower().endswith(".meld"):
+            title = ("Blender 用のコピーを保存..." if bpy.app.translations.locale.startswith("ja")
+                     else "Save a Blender Copy...")
+            exchange = layout.operator("wm.save_as_mainfile", text=title, translate=False)
+            exchange.filepath = path[:-5] + ".blend"
+            exchange.copy = True
+            exchange.show_save_modified_images_dialog = True
 
         sub = layout.row()
         sub.enabled = context.blend_data.is_saved

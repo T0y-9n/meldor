@@ -119,3 +119,24 @@ print(m.fit_curve(path, step=2.0, extent=1.3)["inside"])
 頂点は12個、面は10枚です。間隔2で始点から並べると3個目の開始位置は4です。幅が1.3あるので、最後まで収まるのは2個です。数値だけを調べるこの例はシーンを変更しません。
 
 経路と断面がシーンにある場合は `m.sweep_curve_object(path_obj, profile_obj, caps=True)` で新しいメッシュを作れます。検査に落ちたら `ValueError` の `report` にある `splines` を確認します。`open_ends` は閉じられなかった端、`collapsed_segments` は両側の断面がつぶれた区間の数です。形状を直してから再度実行してください。
+
+## シーン全体の圧縮コピーを作る
+
+保存先を引数にして、MeldorのPythonから `archive_project(folder)` を呼びます。手元のファイルを開いたまま、作業中のシーンを `revision.meld` に書き出します。返り値はファイルのバイト数です。
+
+```python
+from pathlib import Path
+import bpy
+
+def archive_project(folder):
+    path = Path(folder).resolve() / "revision.meld"
+    if not path.parent.is_dir() or path.exists():
+        raise ValueError("Choose an existing folder without revision.meld")
+    result = bpy.ops.wm.save_as_mainfile(
+        filepath=str(path), copy=True, compress=True, meld_compression='MAXIMUM')
+    if 'FINISHED' not in result or not path.is_file():
+        raise RuntimeError("Project copy failed")
+    return path.stat().st_size
+```
+
+作業中の頻繁な保存には `FAST`、標準の強さには `HIGH`、容量を優先する場合には `MAXIMUM` を使います。シーンのデータはMeldorの形式で記録されます。Blenderへの受け渡しには出力先を `.blend` に変更し、`meld_compression` を省きます。外部参照は別に管理してください。

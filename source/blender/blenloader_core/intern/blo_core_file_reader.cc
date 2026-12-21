@@ -14,6 +14,7 @@
 #include "BLI_fileops.hh"
 #include "BLI_filereader.hh"
 
+#include "BLO_core_blend_header.hh"
 #include "BLO_core_file_reader.hh"
 
 namespace blender {
@@ -46,7 +47,9 @@ FileReader *BLO_file_reader_uncompressed(FileReader *rawfile)
   }
   /* Rewind to the start of the file. */
   rawfile->seek(rawfile, 0, SEEK_SET);
-  if (memcmp(first_bytes, "BLENDER", sizeof(first_bytes)) == 0) {
+  if (memcmp(first_bytes, "BLENDER", sizeof(first_bytes)) == 0 ||
+      memcmp(first_bytes, MELDOR_FILE_MAGIC, sizeof(first_bytes)) == 0)
+  {
     /* The file is uncompressed. */
     return rawfile;
   }

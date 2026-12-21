@@ -239,6 +239,7 @@ class ZstdWriteWrap : public WriteWrap {
   };
 
   WriteWrap &base_wrap;
+  const int compression_level;
 
   /** Workers pool for compression tasks. */
   TaskPool *pool = nullptr;
@@ -270,7 +271,10 @@ class ZstdWriteWrap : public WriteWrap {
   std::atomic<bool> write_error = false;
 
  public:
-  ZstdWriteWrap(WriteWrap &base_wrap) : base_wrap(base_wrap) {}
+  ZstdWriteWrap(WriteWrap &base_wrap, const int compression_level)
+      : base_wrap(base_wrap), compression_level(compression_level)
+  {
+  }
 
   bool open(const char *filepath) override;
   bool close() override;
@@ -310,11 +314,49 @@ void ZstdWriteWrap::compress_task_run(TaskPool *pool, void *taskdata)
 
   size_t out_buf_len = ZSTD_compressBound(frame->uncompressed_size);
   void *out_buf = MEM_new_uninitialized(out_buf_len, "Zstd out buffer");
-  const size_t out_size = ZSTD_compress(out_buf,
-                                        out_buf_len,
-                                        frame->uncompressed_data,
-                                        frame->uncompressed_size,
-                                        ZSTD_COMPRESSION_LEVEL);
+  size_t out_size = 0;
+  if (ww->compression_level == 0) {
+    out_size = ZSTD_compress(out_buf,
+                             out_buf_len,
+                             frame->uncompressed_data,
+                             frame->uncompressed_size,
+                             ZSTD_COMPRESSION_LEVEL);
+  }
+  else {
+    /* Check each project frame when decoded, including frames read via the seek table. */
+    ZSTD_CCtx *ctx = ZSTD_createCCtx();
+    if (ctx == nullptr) {
+      ww->write_error = true;
+    }
+    else {
+      auto compress = [&](const int level, void *dst) {
+        size_t result = ZSTD_CCtx_setParameter(ctx, ZSTD_c_compressionLevel, level);
+        if (!ZSTD_isError(result)) {
+          result = ZSTD_CCtx_setParameter(ctx, ZSTD_c_checksumFlag, 1);
+        }
+        if (!ZSTD_isError(result)) {
+          result = ZSTD_compress2(
+              ctx, dst, out_buf_len, frame->uncompressed_data, frame->uncompressed_size);
+        }
+        return result;
+      };
+      /* More effort can produce a larger frame. Keep only the smallest successful encoding. */
+      const bool maximum = ww->compression_level == 22;
+      out_size = compress(maximum ? 19 : ww->compression_level, out_buf);
+      if (maximum && !ZSTD_isError(out_size)) {
+        void *candidate = MEM_new_uninitialized(out_buf_len, "Meldor compression candidate");
+        for (const int level : {3, 22}) {
+          const size_t size = compress(level, candidate);
+          if (size < out_size && !ZSTD_isError(size)) {
+            std::swap(candidate, out_buf);
+            out_size = size;
+          }
+        }
+        MEM_delete_void(candidate);
+      }
+      ZSTD_freeCCtx(ctx);
+    }
+  }
   MEM_delete_void(frame->uncompressed_data);
   frame->uncompressed_data = nullptr;
 
@@ -369,7 +411,9 @@ void ZstdWriteWrap::write_u32_le(uint32_t val)
   /* NOTE: this is endianness-sensitive.
    * This value must always be written as little-endian. */
   BLI_assert(ENDIAN_ORDER == L_ENDIAN);
-  base_wrap.write(&val, sizeof(uint32_t));
+  if (!base_wrap.write(&val, sizeof(uint32_t))) {
+    write_error = true;
+  }
 }
 
 void ZstdWriteWrap::write_seekable_frames()
@@ -397,7 +441,9 @@ void ZstdWriteWrap::write_seekable_frames()
   /* Write seek table footer (number of frames, option flags and second magic number). */
   write_u32_le(num_frames);
   const char flags = 0; /* We don't store checksums for each frame. */
-  base_wrap.write(&flags, 1);
+  if (!base_wrap.write(&flags, 1)) {
+    write_error = true;
+  }
   write_u32_le(0x8F92EAB1);
 }
 
@@ -432,6 +478,13 @@ bool ZstdWriteWrap::write(const void *buf, const size_t buf_len)
 
   frames.append(std::move(task));
   BLI_task_pool_push(pool, compress_task_run, frame_p, false, nullptr);
+  /* Bound queued source buffers when a large project serializes faster than it compresses.
+   * The background pool can be single-use without TBB, so restart it after draining. */
+  if (compression_level != 0 && frames.size() - next_frame >= 32) {
+    BLI_task_pool_work_and_wait(pool);
+    BLI_task_pool_free(pool);
+    pool = BLI_task_pool_create_background(this, TASK_PRIORITY_HIGH);
+  }
 
   write_compressed_frames();
   return true;
@@ -1659,7 +1712,7 @@ BLO_Write_IDBuffer::BLO_Write_IDBuffer(ID &id, BlendWriter *writer)
 {
 }
 
-static std::string get_blend_file_header()
+static std::string get_blend_file_header(const char *signature)
 {
   if (SYSTEM_SUPPORTS_WRITING_FILE_VERSION_1 &&
       !USER_DEVELOPER_TOOL_TEST(&U, write_legacy_blend_file_format))
@@ -1668,7 +1721,7 @@ static std::string get_blend_file_header()
 
     /* New blend file header format. */
     std::stringstream ss;
-    ss << "BLENDER";
+    ss << signature;
     ss << header_size_in_bytes;
     ss << '-';
     ss << std::setfill('0') << std::setw(2) << BLEND_FILE_FORMAT_VERSION_1;
@@ -1685,7 +1738,7 @@ static std::string get_blend_file_header()
 
   /* Legacy blend file header format. */
   std::stringstream ss;
-  ss << "BLENDER";
+  ss << signature;
   ss << pointer_size_char;
   ss << endian_char;
   ss << BLENDER_FILE_VERSION;
@@ -1696,7 +1749,9 @@ static std::string get_blend_file_header()
 
 static void write_blend_file_header(WriteData *wd)
 {
-  const std::string header = get_blend_file_header();
+  /* In-memory undo, recovery and Blender exchange files keep their original signatures. */
+  const bool meld = !wd->use_memfile && BLI_path_extension_check(wd->filepath.c_str(), ".meld");
+  const std::string header = get_blend_file_header(meld ? MELDOR_FILE_MAGIC : "BLENDER");
   mywrite(wd, header.data(), header.size());
 }
 
@@ -2182,7 +2237,8 @@ bool BLO_write_file(Main *mainvar,
   RawWriteWrap raw_wrap;
 
   if (write_flags & G_FILE_COMPRESS) {
-    ZstdWriteWrap zstd_wrap(raw_wrap);
+    const bool meld = BLI_path_extension_check(filepath, ".meld");
+    ZstdWriteWrap zstd_wrap(raw_wrap, meld ? params->meld_compression : 0);
     return BLO_write_file_impl(mainvar, filepath, write_flags, params, reports, zstd_wrap);
   }
 

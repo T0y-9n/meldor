@@ -9,6 +9,9 @@
 #include "BLO_core_bhead.hh"
 
 namespace blender {
+/** Project signature. The remaining header and data blocks follow the Blender file version. */
+inline constexpr char MELDOR_FILE_MAGIC[] = "MELDOR1";
+static_assert(sizeof(MELDOR_FILE_MAGIC) == sizeof("BLENDER"));
 
 /**
  * A low level blend file version number. Also see #decode_blender_header for how the first few

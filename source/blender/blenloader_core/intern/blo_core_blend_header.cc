@@ -35,7 +35,7 @@ BlenderHeaderVariant BLO_readfile_blender_header_decode(FileReader *file)
   if (readsize != MIN_SIZEOFBLENDERHEADER) {
     return BlenderHeaderInvalid{};
   }
-  if (!STREQLEN(header_bytes, "BLENDER", 7)) {
+  if (!STREQLEN(header_bytes, "BLENDER", 7) && !STREQLEN(header_bytes, MELDOR_FILE_MAGIC, 7)) {
     return BlenderHeaderInvalid{};
   }
   /* If the first 7 bytes are BLENDER, it is very likely that this is a newer version of the

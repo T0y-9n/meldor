@@ -1824,6 +1824,11 @@ bool filelist_cache_previews_done(FileList *filelist)
 /* would recognize .blend as well */
 static bool file_is_blend_backup(const char *str)
 {
+  /* A backup needs a numeric suffix. Do not classify similarly named files as projects. */
+  const char *ext = BLI_path_extension(str);
+  if (ext && BLI_strncasecmp(ext, ".meld", 5) == 0 && ext[5] != '\0') {
+    return strspn(ext + 5, "0123456789") == strlen(ext + 5);
+  }
   const size_t a = strlen(str);
   size_t b = 7;
   bool retval = false;
