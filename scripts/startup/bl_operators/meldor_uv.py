@@ -13,6 +13,8 @@ from bpy.props import EnumProperty, FloatProperty, IntProperty, StringProperty
 
 from meldor import uv_review
 
+from .meldor_mesh_ui import _localized_error
+
 
 _CONTEXT = "Meldor UV Review"
 _TITLE = ("Meldor UV Review", "Meldor UV検品")
@@ -48,6 +50,21 @@ _DIRECTIONS = (
 )
 _JA.update({en: ja for _key, en, ja in _DIRECTIONS})
 _ERROR_JA = {
+    "uv_map must be a UV layer name": "UVマップの名前を指定してください。",
+    "layout_size must be an integer from 64 to 2048": "UV配置図のサイズは64〜2048の整数にしてください。",
+    "normal_strength must be a finite number from 0 to 10": "法線の強さは0〜10の有限の値にしてください。",
+    "normal_image must name a local PNG file": "ローカルのPNGファイルを指定してください。",
+    "normal image file exceeds 96 MiB": "法線画像のファイルサイズは96 MiB以下にしてください。",
+    "invalid normal image PNG header": "法線画像のPNGヘッダーを読み取れません。",
+    "normal PNG must contain 8-bit or 16-bit RGB or RGBA": "法線画像には8ビットか16ビットのRGBまたはRGBAのPNGを使ってください。",
+    "expected a nonempty local path": "ローカルの保存先を指定してください。",
+    "normal_image must be a PNG path or a loaded Non-Color image":
+        "PNGのパスか、読み込み済みの色空間がNon-Colorの画像を指定してください。",
+    "normal image dimensions or color channels changed during load": "読み込み中に法線画像の寸法か色チャンネルが変わりました。",
+    "UV corner count differs from mesh loop count": "UVの角数とメッシュの面の角数が一致しません。",
+    "invalid polygon loop ranges": "面に属する角の範囲が無効です。",
+    "invalid evaluated mesh bounds": "評価後のメッシュの外接範囲を取得できません。",
+    "the output parent directory must exist": "保存先の親フォルダーが見つかりません。",
     "a render job is already running": "別のレンダーが実行中です。",
     "obj must be a mesh object": "メッシュオブジェクトを選択してください。",
     "review UVs in Object Mode": "オブジェクトモードでUVを検品してください。",
@@ -213,9 +230,9 @@ class OBJECT_OT_meldor_uv_review(bpy.types.Operator):
                                          "同じ名前の保存先がすでにあります。新しいフォルダー名を指定してください。"))
             return {'CANCELLED'}
         except _ERRORS as exc:
-            reason = str(exc) or type(exc).__name__
-            reason = _text(reason, _ERROR_JA.get(reason, reason))
-            self.report({'ERROR'}, _text("UV review failed: {reason}", "UV検品を実行できませんでした（{reason}）。")
+            reason = _localized_error(exc, (type(exc).__name__, "UVマップ、法線画像、保存先を確認してください。"),
+                                      _ERROR_JA)
+            self.report({'ERROR'}, _text("UV review failed: {reason}", "UV検品を実行できませんでした。{reason}")
                         .format(reason=reason))
             return {'CANCELLED'}
 

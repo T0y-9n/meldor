@@ -3,7 +3,22 @@
 
 import meldor as m
 
-from .meldor_mesh_ui import available, mesh_object, text
+from .meldor_mesh_ui import _localized_error, available, mesh_object, text
+
+
+_DISTANCE_ERRORS = {
+    "A distance model needs at least four triangles and four vertices":
+        "距離別モデルには三角形と頂点がそれぞれ4つ以上必要です。",
+    "Apply shear on a copy before generating distance models": "コピーでせん断変形を適用してから生成してください。",
+    "Triangle count changed during mesh conversion": "メッシュの変換中に三角形数が変わりました。",
+    "Choose a static mesh in Object Mode": "オブジェクトモードで静的なメッシュを選択してください。",
+    "Choose a static mesh without animation or rigging": "アニメーションやリグのない静的なメッシュを選んでください。",
+    "Apply modifiers and realize instances on a copy first":
+        "コピーでモディファイアーを適用し、インスタンスを実体化してください。",
+    "Distance models support up to 65,536 input triangles": "元のメッシュの三角形数は65,536以下にしてください。",
+    "Use 0 < far < medium < 1": "遠距離と中距離の割合は 0 < 遠距離 < 中距離 < 1 にしてください。",
+    "Choose a far budget of at least four triangles": "遠距離版の予算は三角形4つ以上にしてください。",
+}
 
 
 _MEDIUM = ("Medium", "中景")
@@ -87,7 +102,9 @@ def execute_levels(operator, context):
         result = m.reduce_object(source, mode="lod", medium=operator.medium / 100,
                                  far=operator.far / 100, context=context)
     except (ValueError, RuntimeError, ReferenceError, ArithmeticError, TypeError, KeyError) as exc:
-        operator.report({'ERROR'}, str(exc))
+        operator.report({'ERROR'}, _localized_error(exc, (
+            "Distance models could not be created.", "距離別モデルを作成できませんでした。元のメッシュと予算を確認してください。",
+        ), _DISTANCE_ERRORS))
         return {'CANCELLED'}
     _report_result(operator, result)
     return {'FINISHED'}

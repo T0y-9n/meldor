@@ -7,7 +7,18 @@ import bpy
 from bpy.props import EnumProperty, FloatProperty, IntProperty
 
 import meldor as md
-from .meldor_mesh_ui import text, draw_fields
+from .meldor_mesh_ui import _localized_error, text, draw_fields
+
+
+_BAKE_ERRORS = {
+    "Choose two meshes in Object Mode": "オブジェクトモードでメッシュを2つ選んでください。",
+    "Cannot bake a mesh with a singular transform": "変換に逆変換がないメッシュは焼き付けられません。尺度を確認してください。",
+    "The active target needs a UV map": "転写先にUVマップを作成してください。",
+    "Choose separate source and target meshes": "転写元と転写先には別々のメッシュを選んでください。",
+    "Margin must be between 0 and 32 pixels": "余白は0〜32ピクセルで指定してください。",
+    "Both meshes must be in the active view layer": "転写元と転写先を現在のビューレイヤーに置いてください。",
+    "Could not pack the normal map": "法線マップを画像に格納できませんでした。",
+}
 
 
 def _pair(context):
@@ -87,7 +98,9 @@ class OBJECT_OT_meldor_normals(bpy.types.Operator):
                                    max_distance=self.distance or None, margin=self.margin,
                                    mode=int(self.weight == 'ANGLE'))
         except (ValueError, RuntimeError, OverflowError, ReferenceError, OSError) as exc:
-            self.report({'ERROR'}, str(exc))
+            self.report({'ERROR'}, _localized_error(exc, (
+                "Normal map baking failed.", "法線マップを焼き付けられませんでした。転写元と転写先のUVと設定を確認してください。",
+            ), _BAKE_ERRORS))
             return {'CANCELLED'}
         count = json.loads(image["meldor_bake"])["covered"]
         self.report({'INFO'}, image.name + text(f" · {count} pixels", f" ・転写 {count} 画素"))

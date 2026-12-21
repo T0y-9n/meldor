@@ -10,6 +10,8 @@ from bpy.props import EnumProperty, FloatProperty, IntProperty, StringProperty
 from bpy_extras.io_utils import ImportHelper
 
 import meldor as pd
+
+from .meldor_mesh_ui import _localized_error
 from meldor import parts
 
 _ERRORS = (ValueError, RuntimeError, OSError, KeyError, IndexError, TypeError,
@@ -145,6 +147,61 @@ def _inspection_lines(result):
     )
 
 
+_DIMENSION_CONTEXT = "Meldor Assembly Dimensions"
+_DIMENSION_TEXT = {
+    "Hull Length": "船体の全長",
+    "Uniform Scale": "一様倍率",
+    "Design Dimension": "設計の寸法項目",
+    "Change the hull length in metres": "船体の全長をメートル単位で指定します。",
+    "Multiply the current size uniformly": "現在の大きさに全方向で同じ倍率を掛けます。",
+    "Change a numeric field in the design": "設計内の寸法項目を指定し、数値を変更します。",
+    "Length": "全長",
+    "Scale": "倍率",
+    "Field Path": "項目のパス",
+    "New Value": "変更後の値",
+    "Overall hull length": "船体の端から端までの長さです。",
+    "Multiplier relative to the current size": "現在の大きさに対する倍率です。1で元の大きさを保ちます。",
+    "Path to a numeric field in the design": "変更する設計項目のパスです。例は station.scale です。",
+    "New numeric value for the selected field": "指定した設計項目に設定する数値です。",
+}
+_ASSEMBLY_ERRORS = {
+    "Assembly history is full. Save a design and start a new assembly":
+        "履歴が上限に達しました。設計を保存し、新しい組み立てを始めてください。",
+    "Select a Meldor assembly": "組み立てを選択してください。",
+    "Incorrect assembly state": "組み立ての状態を読み取れません。元の設計を確認してください。",
+    "Damaged or unsupported Meldor assembly. The original was kept":
+        "組み立てが破損しているか、対応していない形式です。元の組み立ては保持しました。",
+    "A part was duplicated or replaced outside the design": "設計の外で複製または置換された部品があります。",
+    "A part must refer to exactly one assembly": "部品は1つの組み立てにだけ属する必要があります。",
+    "Return to Object Mode before checking a design": "設計を確認するにはオブジェクトモードへ戻ってください。",
+    "Return to Object Mode to update an assembly": "組み立てを更新するにはオブジェクトモードへ戻ってください。",
+    "A local scene is required": "ローカルのシーンで実行してください。",
+    "Designs use metres. Use a scene with unit scale 1.0":
+        "設計の長さはメートル単位です。単位の倍率が1.0のシーンを使ってください。",
+    "Edit this assembly in its local source scene": "この組み立ては元のローカルシーンで編集してください。",
+    "The assembly changed after the preview": "予告の後で組み立てが変わりました。予告をやり直してください。",
+    "The design did not place any parts": "この設計から配置できる部品がありませんでした。",
+    "Too many objects for one assembly": "1つの組み立てで扱えるオブジェクト数を超えています。",
+}
+_ASSEMBLY_PART_ERRORS = {
+    "Missing assembly part: ": "組み立てに含まれる部品が見つかりません",
+    "Hand-edited part protected: ": "手編集した部品を保護しました",
+    "Externally referenced part protected: ": "外部から参照されている部品を保護しました",
+    "Blender had to repair ": "形状の修正が必要な部品があります",
+}
+
+
+def _assembly_error(exc, fallback):
+    detail = str(exc)
+    if bpy.app.translations.locale.startswith("ja"):
+        if isinstance(exc, BadZipFile):
+            return "プロジェクトのファイルを読み取れません。保存形式とファイルの状態を確認してください。"
+        for prefix, message in _ASSEMBLY_PART_ERRORS.items():
+            if detail.startswith(prefix):
+                return f"{message}（{detail[len(prefix):]}）。"
+    return _localized_error(exc, fallback, _ASSEMBLY_ERRORS)
+
+
 class _Action:
     @classmethod
     def description(cls, _context, _properties):
@@ -163,9 +220,11 @@ class _Action:
             message = _text("A file already exists there. Choose a new name.",
                             "同じ名前のファイルがあります。別の名前を指定してください。")
         elif isinstance(exc, OSError):
-            message = _text("File access failed: ", "ファイルを操作できませんでした。") + str(exc.strerror or exc)
+            message = _text("File access failed: " + str(exc.strerror or exc),
+                            _localized_error(exc, ("", "ファイルを操作できませんでした。")))
         else:
-            message = str(exc) or _text("The operation could not be completed.", "操作を完了できませんでした。")
+            message = _assembly_error(exc, ("The operation could not be completed.",
+                                            "操作を完了できませんでした。選択中の組み立てと設定を確認してください。"))
         self.report({'ERROR'}, message)
         return {'CANCELLED'}
 
@@ -173,7 +232,9 @@ class _Action:
         try:
             _select_first(context, group)
         except _ERRORS as exc:
-            self.report({'WARNING'}, str(exc))
+            self.report({'WARNING'}, _assembly_error(exc, (
+                "The created assembly could not be selected.", "作成した組み立てを選択できませんでした。",
+            )))
         return {'FINISHED'}
 
 
@@ -257,11 +318,17 @@ class OBJECT_OT_meldor_assembly_resize(_Action, bpy.types.Operator):
         ('LENGTH', "Hull Length", "Change the hull length in metres"),
         ('SCALE', "Uniform Scale", "Multiply the current size uniformly"),
         ('FIELD', "Design Dimension", "Change a numeric field in the design"),
-    ), default='SCALE', options={'SKIP_SAVE'})
-    length: FloatProperty(subtype='DISTANCE', default=1.0, min=0.000001, precision=5, options={'SKIP_SAVE'})
-    scale: FloatProperty(default=1.0, min=0.000001, precision=5, options={'SKIP_SAVE'})
-    field: StringProperty(maxlen=200, options={'SKIP_SAVE'})
-    value: FloatProperty(precision=6, options={'SKIP_SAVE'})
+    ), translation_context=_DIMENSION_CONTEXT, default='SCALE', options={'SKIP_SAVE'})
+    length: FloatProperty(name="Length", description="Overall hull length",
+                          translation_context=_DIMENSION_CONTEXT, subtype='DISTANCE',
+                          default=1.0, min=0.000001, precision=5, options={'SKIP_SAVE'})
+    scale: FloatProperty(name="Scale", description="Multiplier relative to the current size",
+                         translation_context=_DIMENSION_CONTEXT, default=1.0, min=0.000001,
+                         precision=5, options={'SKIP_SAVE'})
+    field: StringProperty(name="Field Path", description="Path to a numeric field in the design",
+                          translation_context=_DIMENSION_CONTEXT, maxlen=200, options={'SKIP_SAVE'})
+    value: FloatProperty(name="New Value", description="New numeric value for the selected field",
+                         translation_context=_DIMENSION_CONTEXT, precision=6, options={'SKIP_SAVE'})
 
     def _options(self):
         if self.dimension == 'LENGTH':
@@ -285,7 +352,9 @@ class OBJECT_OT_meldor_assembly_resize(_Action, bpy.types.Operator):
         except _ERRORS as exc:
             self._requested = None
             self._proposal = None
-            self._preview_error = str(exc)
+            self._preview_error = _assembly_error(exc, (
+                "Preview unavailable.", "寸法変更の予告を計算できません。元の設計と入力値を確認してください。",
+            ))
 
     def invoke(self, context, _event):
         try:
@@ -361,8 +430,8 @@ class OBJECT_OT_meldor_assembly_inspect(_Action, bpy.types.Operator):
             self._lines = _inspection_lines(result)
             self._valid = result["actual"]["valid"] and result["design"]["valid"]
         except _ERRORS as exc:
-            self._lines = (str(exc) or _text("The calculation did not return a result.",
-                                              "計算結果を取得できませんでした。"),)
+            self._lines = (_assembly_error(exc, ("The calculation did not return a result.",
+                                                "計算結果を取得できませんでした。元の設計を確認してください。")),)
             self._valid = False
             return False
         return True
@@ -599,6 +668,7 @@ class VIEW3D_MT_meldor_assembly(bpy.types.Menu):
     def register(cls):
         bpy.app.translations.register(__name__, {"ja_JP": {
             ("*", "Assembly"): "組み立て",
+            **{(_DIMENSION_CONTEXT, en): ja for en, ja in _DIMENSION_TEXT.items()},
             **{("Operator", op.bl_label): op.caption[1] for op in classes if hasattr(op, "caption")},
         }})
 
@@ -634,7 +704,8 @@ class VIEW3D_PT_meldor_assembly(bpy.types.Panel):
         try:
             group = _selected_group(context)
         except _ERRORS as exc:
-            _note(layout, str(exc), 'INFO')
+            _note(layout, _assembly_error(exc, ("Select an assembly to continue.",
+                                               "操作する組み立てを選択してください。")), 'INFO')
             return
         _note(layout, group.name, 'OUTLINER_COLLECTION')
         _draw_actions(layout)

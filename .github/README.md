@@ -1,18 +1,18 @@
-# Meldor 0.12.0
+# Meldor 0.12.1
 
-[日本語の使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.12.0/meldor/GUIDE.ja.md) · [English guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.12.0/meldor/GUIDE.en.md)
+[日本語の使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.12.1/meldor/GUIDE.ja.md) · [English guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.12.1/meldor/GUIDE.en.md)
 
 Meldor はゲーム向けの 3D モデルを設計し、寸法を変えながら部品の収まりを確かめるためのソフトです。Blender 5.3.1 から派生し、形状の計算に Rattle を使います。
 
-リメッシュで元の形を残したまま四角面のコピーを作れます。部品や貫通穴の数、体積の変化を確かめてから採用できます。
+寸法を変える操作と、表示距離や保存方法を選ぶときのヒントを日本語で読めるようにしました。UV展開や保存が止まったときには、次に確認する場所を画面で案内します。
 
-面数を減らしたいときは、自動減面で画面上の大きさと許容誤差を指定します。減面率を手で変えながら輪郭や穴を見比べる手間が省けます。貨物容器の例では、元の380三角形から近景350、中景332、遠景178になりました。ガイドに各距離の条件と不採用になった例を載せています。
+自動減面は、画面上で許せるずれを指定すると複数の候補を六方向から比べます。手動で減面率を探す手間を減らせます。貨物容器の例では、元の380三角形から近景350、中景332、遠景178を採用しました。[条件と不採用の例](https://github.com/T0y-9n/meldor/blob/meldor-v0.12.1/meldor/GUIDE.ja.md#減面率を手で探す手間を減らす)もご覧ください。
 
 Meldor is a 3D modeling application for game assets. Change dimensions, inspect how the parts fit, and keep the result editable. Meldor is based on Blender 5.3.1 and uses Rattle for geometry calculations.
 
-Remesh makes an editable quad copy and keeps the original. Check the part count, openings and volume change before using the result.
+Tooltips for resizing, choosing a detail level and saving a design now follow the interface language. Messages also explain what to check when a UV or save operation stops.
 
-To reduce the triangle count, use automatic reduction. Set the projected size and error tolerance once and let Meldor try different ratios and check the outlines and openings. A cargo container with 380 triangles retained 350 up close, 332 at medium range and 178 in the distance. The guide shows the settings and why a lighter candidate failed.
+Automatic reduction saves you from adjusting the ratio by hand. Set a screen-space tolerance and Meldor compares candidates from six directions. A 380-triangle cargo container retained 350 triangles up close, 332 at medium range and 178 in the distance. See [the settings and a rejected candidate](https://github.com/T0y-9n/meldor/blob/meldor-v0.12.1/meldor/GUIDE.en.md#spend-less-time-tuning-the-reduction-ratio).
 
 Windows x64 向けのソース版です。組み立てた本体でそのまま使えます。  
 This is a source release for Windows x64. The tools are built into the application.

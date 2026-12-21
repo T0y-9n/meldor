@@ -5,6 +5,8 @@ import bpy
 
 from meldor import audit_mesh
 
+from .meldor_mesh_ui import _localized_error
+
 
 _ACTION = ("Audit Mesh Shape", "形状検査")
 _PANEL = ("Mesh Audit", "形状検査")
@@ -190,9 +192,10 @@ class OBJECT_OT_meldor_audit(bpy.types.Operator):
         try:
             result = audit_mesh(None, context=context)
         except (ValueError, RuntimeError, ReferenceError) as exc:
-            detail = str(exc)
+            detail = _localized_error(exc, ("", "選択中のメッシュとビューレイヤーを確認してください。"),
+                                      _CORE_ERRORS)
             self.report({'ERROR'}, _text("Mesh audit failed.", "形状検査に失敗しました。")
-                        + (" " + _text(detail, _CORE_ERRORS.get(detail, detail)) if detail else ""))
+                        + (" " + detail if detail else ""))
             return {'CANCELLED'}
 
         alert = result["status"] != "ok" or bool(result["warning_codes"])

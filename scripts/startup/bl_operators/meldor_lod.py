@@ -18,6 +18,8 @@ from bpy_extras.io_utils import ExportHelper
 import meldor
 from meldor import lod, parts, lod_views
 
+from .meldor_mesh_ui import _localized_error
+
 _ERRORS = (ValueError, RuntimeError, OSError, KeyError, IndexError, TypeError,
            AttributeError, ReferenceError, ArithmeticError, BadZipFile)
 _LEVEL_NAMES = {
@@ -31,7 +33,36 @@ _VIEWS = {
 _SUFFIX = {'DESIGN': ".pma", 'PROJECT': ".pmz"}
 _PREVIEWS = {}
 
+_LOD_CONTEXT = "Meldor Assembly LOD"
+_LOD_TEXT = {
+    "Near": "近距離",
+    "Medium": "中距離",
+    "Far": "遠距離",
+    "Reference detail": "基準となる近距離版です。",
+    "Up to 60% of the near triangles": "三角形数を近距離版の60％以下に抑えます。",
+    "Up to 30% of the near triangles": "三角形数を近距離版の30％以下に抑えます。",
+    "Design (.pma)": "設計 (.pma)",
+    "Project (.pmz)": "プロジェクト (.pmz)",
+    "Editable design": "後から編集できる設計を保存します。",
+    "Design, editable scene and GLB": "設計、編集可能なシーン、GLBをまとめて保存します。",
+    "Budget relative to Near": "近距離版に対する予算",
+    "Lower the default budget as a percentage of the near triangle count. Use 0 for the default":
+        "近距離版に対する割合を指定すると、既定の三角形数の上限をさらに下げられます。0で既定値を使います。",
+    "Triangle Limit": "三角形数の上限",
+    "Maximum triangle count. Use 0 for no additional cap":
+        "三角形数に絶対上限を設けます。0で追加の上限を設けません。",
+}
 _REASONS = {
+    "The generated design returned a different detail level": "生成した設計の詳細度が指定と一致しません。",
+    "Choose detail levels 0, 1 or 2": "近距離・中距離・遠距離のいずれかを選んでください。",
+    "Detail levels must be distinct": "異なる距離レベルを選んでください。",
+    "Choose a .pma or .pmz destination": "書き出し先には .pma か .pmz を指定してください。",
+    "Choose a local assembly in Object Mode": "オブジェクトモードでローカルの組み立てを選んでください。",
+    "Choose a positive triangle limit": "三角形数の上限には正の数を指定してください。",
+    "Assembly changed since measurement": "計測後に組み立てが変わりました。もう一度計測してください。",
+    "Triangle limit exceeded": "三角形数が上限を超えました。",
+    "The mesh exceeds its budget or changes the silhouette": "面数の予算を超えるか、輪郭が変わるため書き出せません。",
+    "Incomplete file write": "ファイルへの書き込みが途中で止まりました。",
     "The assembly contains hand edits or changed mesh sharing": "手編集または原型の共有状態の変化があります",
     "The assembly contains an externally controlled part": "外部から制御されている部品があります",
     "A protected part would change": "変更から保護されている部品があります",
@@ -75,13 +106,16 @@ def _failure(exc):
         return _text("A file already exists there. Choose a new name.",
                      "同じ名前のファイルがあります。別の名前を指定してください。")
     message = str(exc)
-    if isinstance(exc, OSError):
-        return _text("File access failed: ", "ファイルを操作できませんでした。") + (exc.strerror or message)
+    if isinstance(exc, OSError) and not bpy.app.translations.locale.startswith("ja"):
+        return "File access failed: " + (exc.strerror or message)
     if bpy.app.translations.locale.startswith("ja"):
+        if message in _REASONS:
+            return _REASONS[message]
         for prefix, translated in _REASONS.items():
-            if message == prefix or message.startswith((prefix + ":", prefix + " ")):
+            if message.startswith((prefix + ":", prefix + " ")):
                 return translated + message[len(prefix):]
-    return message or _text("The operation could not be completed.", "操作を完了できませんでした。")
+    return _localized_error(exc, ("The operation could not be completed.",
+                                  "LODの処理を完了できませんでした。元の組み立てと設定を確認してください。"))
 
 
 def _selected(context):
@@ -249,10 +283,17 @@ class OBJECT_OT_meldor_lod_preview(_ObjectMode, bpy.types.Operator):
         items=(('NEAR', "Near", "Reference detail"),
                ('MEDIUM', "Medium", "Up to 60% of the near triangles"),
                ('FAR', "Far", "Up to 30% of the near triangles")),
-        default='MEDIUM', options={'SKIP_SAVE'},
+        translation_context=_LOD_CONTEXT, default='MEDIUM', options={'SKIP_SAVE'},
     )
-    percent: IntProperty(default=0, min=0, max=100, subtype='PERCENTAGE', options={'SKIP_SAVE'})
-    triangle_limit: IntProperty(default=0, min=0, options={'SKIP_SAVE'})
+    percent: IntProperty(
+        name="Budget relative to Near",
+        description="Lower the default budget as a percentage of the near triangle count. Use 0 for the default",
+        translation_context=_LOD_CONTEXT, default=0, min=0, max=100, subtype='PERCENTAGE', options={'SKIP_SAVE'},
+    )
+    triangle_limit: IntProperty(
+        name="Triangle Limit", description="Maximum triangle count. Use 0 for no additional cap",
+        translation_context=_LOD_CONTEXT, default=0, min=0, options={'SKIP_SAVE'},
+    )
 
     def invoke(self, context, _event):
         try:
@@ -322,7 +363,7 @@ class OBJECT_OT_meldor_lod_export(_ObjectMode, bpy.types.Operator, ExportHelper)
     file_format: EnumProperty(
         items=(('DESIGN', "Design (.pma)", "Editable design"),
                ('PROJECT', "Project (.pmz)", "Design, editable scene and GLB")),
-        default='DESIGN', options={'SKIP_SAVE'},
+        translation_context=_LOD_CONTEXT, default='DESIGN', options={'SKIP_SAVE'},
     )
 
     @classmethod
@@ -443,6 +484,7 @@ class VIEW3D_PT_meldor_lod(bpy.types.Panel):
     def register(cls):
         bpy.app.translations.register(__name__, {"ja_JP": {
             ("*", cls.bl_label): "詳細度（LOD）",
+            **{(_LOD_CONTEXT, en): ja for en, ja in _LOD_TEXT.items()},
             **{("Operator", op.bl_label): op.caption[1]
                for op in (OBJECT_OT_meldor_lod_preview, OBJECT_OT_meldor_lod_export)},
         }})

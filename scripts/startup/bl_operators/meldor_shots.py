@@ -10,6 +10,8 @@ from bpy.props import BoolProperty, EnumProperty, FloatProperty, FloatVectorProp
 from meldor import parts
 from meldor import shots
 
+from .meldor_mesh_ui import _localized_error
+
 
 _TRANSLATION = "Meldor Shots"
 _TITLE = "Capture Review Views"
@@ -69,6 +71,19 @@ _WARNINGS = {
     "check_exposure": ("check exposure", "露出の確認が必要"),
 }
 _ERROR_JA = {
+    "width_m must be finite and at least 0.000001": "撮影範囲の幅は0.000001 m以上の有限の値にしてください。",
+    "resolution must have two integer sides from 16 to 4096": "画像の幅と高さは16〜4096ピクセルの整数で指定してください。",
+    "too many meshes in the collection": "コレクション内のメッシュが多すぎます。撮影範囲を絞ってください。",
+    "shoot from Object Mode in an open scene": "シーンを開き、オブジェクトモードで撮影してください。",
+    "invalid evaluated mesh bounds": "評価後のメッシュの外接範囲を取得できません。",
+    "an evaluated mesh became empty during capture": "撮影中に評価後のメッシュが空になりました。",
+    "the output parent directory must exist": "保存先の親フォルダーが見つかりません。",
+    "choose one target": "撮影対象を1つに絞ってください。",
+    "invalid target name": "撮影対象の名前を確認してください。",
+    "isolate requires a part or feature": "単独で撮影する部品か部位を指定してください。",
+    "unknown feature": "指定した部位が見つかりません。",
+    "center_m requires finite XYZ and width_m": "注視点のXYZと撮影範囲の幅に有限の値を指定してください。",
+    "light_passes must be an integer from 1 to 8": "照明調整の回数は1〜8の整数で指定してください。",
     "view must be a side name or a nonzero XYZ direction": "撮影方向のXYZのうち、少なくとも一つを0以外にしてください。",
     "resolution exceeds the pixel or aspect-ratio limit": "画像の総画素数か縦横比が上限を超えています。",
     "batch resolution exceeds the pixel limit": "撮影全体の総画素数が上限を超えています。",
@@ -163,7 +178,9 @@ def _error_text(exc):
         label, _, detail = reason.partition(": ")
         if detail in _ERROR_JA:
             return f"{label} — {_ERROR_JA[detail]}"
-    return reason or type(exc).__name__
+        if reason.startswith("convert visible ") and reason.endswith(" objects to meshes before shooting"):
+            return "表示中の非メッシュオブジェクトをメッシュに変換してから撮影してください。"
+    return _localized_error(exc, (type(exc).__name__, "撮影対象、画像設定、保存先を確認してください。"))
 
 
 class OBJECT_OT_meldor_shots(bpy.types.Operator):
@@ -246,7 +263,7 @@ class OBJECT_OT_meldor_shots(bpy.types.Operator):
             message = _text("That output already exists. Choose a new folder name.",
                             "同じ名前の保存先がすでにあります。新しいフォルダー名を指定してください。")
         else:
-            message = _text("Capture failed: {reason}", "撮影できませんでした（{reason}）。").format(
+            message = _text("Capture failed: {reason}", "撮影できませんでした。{reason}").format(
                 reason=_error_text(exc),
             )
         self.report({'ERROR'}, message)

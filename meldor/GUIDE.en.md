@@ -260,3 +260,7 @@ print(report["genus_before"], report["genus_after"])
 Voxel size and distances are in meters. Use `m.remesh(vertices, faces, voxel=0.1)` for arrays. Shape preservation retries on finer grids as needed and stops if the limits prevent a satisfactory result. With preservation off, a `partial` result can lose openings, parts or even every face. The source stays selected when a result is partial or parts have merged.
 
 Allow up to 250,000 vertices, 250,000 faces, 128 corners per face and one million corners overall. The grid can use up to 64 million points with an estimated working budget of two billion bytes. Work and message limits can stop a request earlier. Surface distances are sampled. Check intersections between parts separately.
+
+## Read tooltips and errors in English or Japanese
+
+Open Preferences, choose Interface and set Language to English or Japanese. For Japanese, enable translation for both the interface and tooltips. Changing languages preserves saved designs, part names and script identifiers.

@@ -8,6 +8,8 @@ import bpy
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
 import meldor as m
 
+from .meldor_mesh_ui import _localized_error
+
 
 _CONTEXT = "Meldor UV Unwrap"
 _TITLE = ("Meldor UV Unwrap and Pack", "Meldor UV展開・配置")
@@ -22,7 +24,59 @@ _WARNINGS = {
     "not_converged": ("Unwrap did not converge", "展開計算が収束しませんでした"),
     "edges_cut": ("Seams were added", "シームを追加しました"),
     "locked_outside": ("A pinned island is outside the tile", "固定された島がタイルの外にあります"),
+    "locked_border": ("A pinned island is too close to the tile border", "固定された島がタイルの境界に近すぎます"),
     "low_coverage": ("Low tile coverage", "タイルの使用率が低い"),
+}
+_OBJECT_ERRORS = {
+    "A mesh object is required": "メッシュオブジェクトを選択してください。",
+    "UV processing requires Object Mode": "オブジェクトモードに切り替えてください。",
+    "The source must be in the current view layer": "現在のビューレイヤーにあるメッシュを選択してください。",
+    "The current scene cannot receive a new object": "現在のシーンに新しいオブジェクトを追加できません。",
+    "UVs, seams and pins come from the source mesh": "UV、シーム、ピンは元のメッシュで設定してください。",
+    "The source mesh has no faces": "元のメッシュに面がありません。",
+    "The source mesh exceeds the UV input limits": "メッシュがUV処理の上限を超えています。",
+    "Pack mode requires an active UV layer": "配置だけを行うにはアクティブなUVマップが必要です。",
+    "The object transform must be finite": "オブジェクトの変換に有限でない値があります。",
+    "The object transform must have a finite, nonzero scale": "オブジェクトの尺度に0か有限でない値があります。",
+    "The scene unit scale must be finite and positive": "シーンの単位の倍率は有限の正の値にしてください。",
+    "The source contains an unsupported face size": "処理できない頂点数の面が元のメッシュにあります。",
+    "The mesh has an invalid face-corner layout": "メッシュの面と角の対応が壊れています。",
+    "A face corner references a missing edge": "面の角が存在しない辺を参照しています。",
+    "The mesh has ambiguous face edges": "面に属する辺を一意に特定できません。",
+    "The active UV layer has an invalid corner layout": "アクティブなUVマップの角の配置がメッシュと一致しません。",
+    "The UV computation returned an invalid result": "UVの計算から有効な結果を取得できませんでした。",
+    "The UV computation did not return a finite result": "計算後のUVに有限でない値があります。",
+    "The UV result changed the face count": "UV処理の前後で面数が一致しません。",
+    "The UV result changed a corner count": "UV処理の前後で面の角数が一致しません。",
+    "The UV computation moved a pinned corner": "計算結果で固定したUVの角が移動しました。",
+    "The UV result has an invalid seam list": "計算結果のシーム情報が無効です。",
+    "The UV result contains an invalid seam": "計算結果に無効なシームがあります。",
+    "The UV result contains a missing or duplicate seam edge": "計算結果のシームに存在しない辺か重複した辺があります。",
+    "The copied UV layer has an invalid corner layout": "コピーしたUVマップの角の配置がメッシュと一致しません。",
+    "The UV result is unavailable in the active view layer": "現在のビューレイヤーにUVの結果がありません。",
+}
+_UV_ERRORS = {
+    "settings": "UV処理の設定を確認してください。",
+    "integer": "整数で指定する設定を確認してください。",
+    "number": "数値で指定する設定を確認してください。",
+    "flag": "オン・オフで指定する設定を確認してください。",
+    "counts": "メッシュの要素数がUV処理の範囲外です。",
+    "request_size": "UV処理に渡すデータ量が上限を超えています。",
+    "coordinate": "頂点座標に有限でない値か範囲外の値があります。",
+    "layout": "メッシュかUVの配列の構成が無効です。",
+    "face": "処理できない面があります。",
+    "invalid_faces": "処理できない面があります。",
+    "face_layout": "面の角数か並びを確認してください。",
+    "face_index": "面から参照する頂点の番号が無効です。",
+    "uv": "UV座標に有限でない値か範囲外の値があります。",
+    "missing_uv": "配置に必要なUVがありません。",
+    "seam": "シームに指定できない辺があります。",
+    "seam_index": "シームから参照する辺の番号が無効です。",
+    "seam_duplicate": "同じシームが重複しています。",
+    "pin": "固定できないUVの角があります。",
+    "pin_index": "ピンから参照するUVの角の番号が無効です。",
+    "check": "計算結果がUVの検査条件を満たしません。",
+    "response_layout": "UVの計算結果を読み取れませんでした。",
 }
 _JA = {}
 _menu_owner = None
@@ -30,6 +84,21 @@ _menu_owner = None
 
 def _text(en, ja):
     return ja if bpy.app.translations.locale.startswith("ja") else en
+
+
+def _uv_error(exc):
+    if bpy.app.translations.locale.startswith("ja"):
+        detail = str(exc).removeprefix("UV object processing failed: ")
+        if detail in _OBJECT_ERRORS:
+            return _OBJECT_ERRORS[detail]
+        if detail.startswith("uvpack: "):
+            code, _, index = detail.removeprefix("uvpack: ").removeprefix("kernel rejected ").partition(" at index ")
+            if code in _UV_ERRORS:
+                reason = _UV_ERRORS[code]
+                if index.isascii() and index.isdecimal():
+                    return f"{reason} 対象番号 {index}"
+                return reason
+    return _localized_error(exc, ("Check the source and settings.", "元のメッシュとUV処理の設定を確認してください。"))
 
 
 def _field(en, ja, description, hint):
@@ -219,14 +288,15 @@ class OBJECT_OT_meldor_uv_unwrap(bpy.types.Operator):
             )
         except ValueError as exc:
             self.report({'ERROR'}, _text("UV processing failed: {reason}",
-                                         "UV処理に失敗しました（{reason}）。").format(reason=exc))
+                                         "UV処理に失敗しました。{reason}").format(reason=_uv_error(exc)))
             return {'CANCELLED'}
 
         try:
             _select_result(context, result)
         except (ValueError, RuntimeError, ReferenceError) as exc:
+            reason = _localized_error(exc, ("Check the current view layer.", "現在のビューレイヤーを確認してください。"))
             self.report({'WARNING'}, _text("Created a UV result, but could not select it: {reason}",
-                                           "UVの結果を作成しましたが、選択できませんでした（{reason}）。").format(reason=exc))
+                                           "UVの結果を作成しましたが、選択できませんでした。{reason}").format(reason=reason))
             return {'FINISHED'}
 
         partial = report["status"] == "partial"

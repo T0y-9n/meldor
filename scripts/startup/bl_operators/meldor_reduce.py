@@ -8,7 +8,7 @@ from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, St
 
 import meldor as m
 
-from .meldor_mesh_ui import MeshAction, available, draw_fields, enum_items, mesh_object, text
+from .meldor_mesh_ui import MeshAction, _MESH_ERRORS, _localized_error, available, draw_fields, enum_items, mesh_object, text
 
 _METHOD = (
     ('collapse', "Collapse Edges", "辺を縮約"),
@@ -32,6 +32,17 @@ _PLANAR_FLAGS = (
     ("delimit_uv", "Preserve UV Boundaries", "UV の境界を保護"),
 )
 
+_AUTO_ERRORS = {
+    **_MESH_ERRORS,
+    "Automatic reduction uses the original transform in Object Mode":
+        "自動減面はオブジェクトモードで元の変換を保持したまま実行してください。",
+    "bake_size must be an integer in 16..1024": "焼き付け解像度は16〜1024の整数で指定してください。",
+    "Use one image per requested base_color, roughness, metallic or ao map":
+        "ベースカラー・粗さ・金属度・環境遮蔽には、それぞれ画像を1つ指定してください。",
+    "Triangle count changed during conversion": "メッシュの変換中に三角形数が変わりました。",
+    "The requested map checks need an active UV map": "画像を比較するにはアクティブなUVマップが必要です。",
+    "Repair collapsed source UV triangles first": "先に元のメッシュのつぶれたUV三角形を直してください。",
+}
 _AUTO_UNAVAILABLE = (
     "Automatic reduction is unavailable in this build.",
     "このビルドでは自動減面を利用できません。",
@@ -230,7 +241,10 @@ class OBJECT_OT_meldor_reduce(MeshAction, bpy.types.Operator):
             before, triangles = result["before"], result["triangles"]
             stop, attempts = result["stop"], result["attempts"]
         except (ValueError, RuntimeError, ReferenceError, ArithmeticError, TypeError, KeyError) as exc:
-            reason = text("Automatic reduction failed. ", "自動減面に失敗しました。") + str(exc)
+            detail = _localized_error(exc, (
+                "", "元のメッシュと画面誤差の設定を確認してください。",
+            ), _AUTO_ERRORS)
+            reason = text("Automatic reduction failed. ", "自動減面に失敗しました。") + detail
             self.report({'ERROR'}, reason)
             return {'CANCELLED'}
 
