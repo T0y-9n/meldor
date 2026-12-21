@@ -1,0 +1,1268 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: texture baking (Issue #59).
+//
+// bake(low, high, cage, settings) fills an image laid out on one of the
+// low mesh's UV sets with something read off the high mesh: its normals
+// in the low mesh's tangent space, its ambient occlusion, or a colour
+// stored on its corners. Meshes are only read.
+//
+// - Pixels: every low triangle (quads split 0-2, larger faces by ear
+//   clipping, as Blender) is laid on the image by its UVs, as Blender
+//   does: first the edges of all triangles conservatively (every pixel an
+//   edge crosses, at the edge's nearest point), then the triangles filled
+//   (a pixel whose sample point, centre + (0.001, 0.002), lies inside),
+//   later triangles winning.
+// - Rays (as Blender's "selected to active"): from the low surface moved
+//   out by `extrusion` along the smooth vertex normal (the face normal on a
+//   flat face), straight back in; or with a cage (the same faces and
+//   corners, other positions) from the cage point towards the low point.
+//   The nearest hit on the high mesh within `max_distance` (0: no limit)
+//   counts; both sides of its faces. A ray that hits nothing leaves the
+//   pixel empty (the margin may fill it, as in Blender) and is counted. Copies of the high mesh moved
+//   by `repeat_offsets` count too (a tile that repeats).
+// - Normal: the high mesh's shading normal at the hit (its corner normals
+//   interpolated on a smooth face, the face normal on a flat one; turned
+//   round when the ray met the back of the face), written in the low
+//   corner's tangent space (MikkTSpace tangents from bake_tangent.rt,
+//   bitangent = sign x normal x tangent, solved as Blender does) as
+//   0.5 + 0.5 v. A miss is (0.5, 0.5, 1).
+// - Ambient occlusion: from the hit, `ao_samples` directions over the
+//   hemisphere round the shading normal (cosine-weighted, stratified, the
+//   strata turned per pixel), each open when it is above the face and
+//   meets no high face within `ao_distance`; the open share. A miss is 0.
+// - Colour: the high mesh's corner colours interpolated at the hit. With
+//   `normalize_color` the image is divided by its largest channel when that
+//   is above 1, and the factor is returned (`color_scale`) so a material
+//   can multiply it back (emission strength).
+// - Margin: Extend (Blender's) or adjacent faces (bake_margin.rt).
+// - Checks: UV triangles of the baked set that overlap (exact; "unknown"
+//   when the check ran out of work, never reported as none), triangles
+//   outside the 0..1 tile, rays that hit the back of a face (often a sign
+//   of too small an extrusion or a cage inside the high mesh), cage
+//   corners on the wrong side of the low surface. The status is done only
+//   when every ray hit and the overlap check finished (STATUS_PARTIAL,
+//   STATUS_UNCHECKED otherwise; the image is returned either way).
+
+use crate::bake_bvh::{build_checked, spend, Tree, MAX_TRIANGLES, NONE};
+use crate::bake_margin::{extend_checked, floor, sample, whole, BAKED, EMPTY, MARGIN};
+use crate::bake_tangent::tangents;
+use crate::numeric::{angle, cosine, real, root, sine, TAU};
+
+pub const STATUS_DONE: usize = 0;
+pub const STATUS_PARTIAL: usize = 1; // collapsed UVs, no covered pixels or some rays missed
+pub const STATUS_INVALID: usize = 2;
+pub const STATUS_UNCHECKED: usize = 3; // every ray hit, but the UV overlap check ran out of work
+
+pub const INVALID_NONE: usize = 0;
+pub const INVALID_SETTINGS: usize = 1;
+pub const INVALID_COUNT: usize = 2;      // array lengths, sizes, UV set, cage shape
+pub const INVALID_COORDINATE: usize = 3; // `bad` the vertex (low, then high, then cage numbering)
+pub const INVALID_FACE: usize = 4;       // `bad` the face
+pub const INVALID_TOO_BIG: usize = 5;    // pixels or work over the limits
+pub const INVALID_NO_COLOR: usize = 6;   // colour bake with no corner colours on the high mesh
+
+pub const BAKE_NORMAL: usize = 0;
+pub const BAKE_AO: usize = 1;
+pub const BAKE_COLOR: usize = 2;
+
+pub const MARGIN_EXTEND: usize = 0;
+pub const MARGIN_ADJACENT: usize = 1;
+
+pub const OVERLAP_NONE: usize = 0;
+pub const OVERLAP_FOUND: usize = 1;
+pub const OVERLAP_UNKNOWN: usize = 2; // the check ran out of work: not known to be free
+
+pub const MAX_COORD: f64 = 1_000_000.0;
+pub const MAX_PIXELS: usize = 16_777_216;     // 4096 x 4096
+pub const MAX_RAYS: usize = 4_000_000_000;    // pixels x (1 + AO samples)
+pub const OVERLAP_WORK: usize = 1_500_000_000; // the most the overlap check may do (uv_pack's budget)
+
+pub(crate) const MAX_VERTICES: usize = 1_048_576;
+const MAX_HIGH_CORNERS: usize = 1_048_576;
+const MAX_UV_SETS: usize = 64;
+const MAX_UV_VALUES: usize = 4_194_304;
+const MAX_FACE_CORNERS: usize = 96;
+const MAX_EAR_WORK: usize = 64_000_000;
+const MAX_RASTER_WORK: usize = 256_000_000;
+const MAX_REQUEST_RAYS: usize = 128_000_000;
+const MAX_TRACE_WORK: usize = 1_500_000_000;
+const MAX_SEAM_WORK: usize = 100_000_000;
+const MAX_SEAM_ROWS: usize = 4_194_304;
+
+pub struct Mesh {
+    pub positions: Vec<[f64; 3]>,
+    pub face_starts: Vec<usize>,
+    pub corners: Vec<usize>,
+    pub uvs: Vec<Vec<[f64; 2]>>, // UV sets, each per corner
+    pub normals: Vec<[f64; 3]>,  // per corner, or empty: smooth vertex normals (face normals on flat faces)
+    pub flat: Vec<bool>,         // per face, or empty: all smooth
+    pub colors: Vec<[f64; 4]>,   // per corner, or empty (high mesh, colour bake)
+}
+
+pub struct Settings {
+    pub kind: usize,
+    pub width: usize,
+    pub height: usize,
+    pub uv_set: usize,
+    pub extrusion: f64,
+    pub max_distance: f64,       // 0: no limit
+    pub margin: usize,           // pixels
+    pub margin_kind: usize,
+    pub ao_samples: usize,
+    pub ao_distance: f64,
+    pub seed: u64,
+    pub normalize_color: bool,
+    pub repeat_offsets: Vec<[f64; 3]>, // copies of the high mesh for rays
+    pub wrap_u: bool,            // the image repeats left to right (margin and adjacent reads)
+    pub flip_green: bool,        // DirectX convention (G = 1 - G)
+    pub max_pixels: usize,
+    pub overlap_work: usize,     // work allowed for the UV overlap check
+}
+
+pub fn settings(kind: usize, width: usize, height: usize) -> Settings {
+    Settings {
+        kind: kind,
+        width: width,
+        height: height,
+        uv_set: 0,
+        extrusion: 0.0,
+        max_distance: 0.0,
+        margin: 16,
+        margin_kind: MARGIN_EXTEND,
+        ao_samples: 64,
+        ao_distance: 10.0,
+        seed: 0,
+        normalize_color: false,
+        repeat_offsets: Vec::new(),
+        wrap_u: false,
+        flip_green: false,
+        max_pixels: MAX_PIXELS,
+        overlap_work: OVERLAP_WORK,
+    }
+}
+
+pub struct Report {
+    pub covered: usize,        // pixels inside low triangles
+    pub hit: usize,
+    pub missed: usize,         // rays that met nothing (left at the miss value)
+    pub backfaces: usize,      // rays that met the back of a high face
+    pub margin_filled: usize,
+    pub margin_across: usize,  // margin pixels read across a seam (adjacent faces)
+    pub overlap: usize,        // OVERLAP_*
+    pub uv_collapsed: usize,   // receiving triangles without UV area
+    pub first_collapsed_face: usize, // first such face, NONE if not found
+    pub outside: usize,        // low triangles reaching outside the 0..1 tile
+    pub cage_inside: usize,    // cage corners not outside the low surface (cage bakes)
+    pub max_hit_distance: f64,
+    pub color_scale: f64,      // multiply the image back by this (colour bakes; 1 otherwise)
+    pub ao_mean: f64,          // over baked pixels (AO bakes)
+    pub first_miss: usize,     // pixel index, NONE if none
+}
+
+pub struct Output {
+    pub status: usize,
+    pub invalid: usize,
+    pub bad: usize,
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<[f64; 4]>, // row by row from v = 0 (as Blender's image buffer), RGBA
+    pub mask: Vec<u8>,         // EMPTY, BAKED, MARGIN per pixel
+    pub face: Vec<usize>,      // low face per baked pixel, NONE elsewhere
+    pub tangents: Vec<[f64; 4]>, // low corner tangents used (normal bakes)
+    pub report: Report,
+}
+
+fn empty_report() -> Report {
+    Report { covered: 0, hit: 0, missed: 0, backfaces: 0, margin_filled: 0, margin_across: 0, overlap: OVERLAP_NONE, uv_collapsed: 0, first_collapsed_face: NONE, outside: 0, cage_inside: 0, max_hit_distance: 0.0, color_scale: 1.0, ao_mean: 0.0, first_miss: NONE }
+}
+
+pub fn invalid(why: usize, bad: usize) -> Output {
+    let mut report = empty_report();
+    report.overlap = OVERLAP_UNKNOWN;
+    Output { status: STATUS_INVALID, invalid: why, bad: bad, width: 0, height: 0, pixels: Vec::new(), mask: Vec::new(), face: Vec::new(), tangents: Vec::new(), report: report }
+}
+
+fn finite_within(x: f64, limit: f64) -> bool {
+    x.is_finite() && x.abs() <= limit
+}
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn normalize(v: [f64; 3]) -> [f64; 3] {
+    let l = root(dot(v, v));
+    if l > 0.0 {
+        [v[0] / l, v[1] / l, v[2] / l]
+    } else {
+        v
+    }
+}
+
+fn mix3(a: [f64; 3], b: [f64; 3], c: [f64; 3], w: [f64; 3]) -> [f64; 3] {
+    [w[0] * a[0] + w[1] * b[0] + w[2] * c[0], w[0] * a[1] + w[1] * b[1] + w[2] * c[1], w[0] * a[2] + w[1] * b[2] + w[2] * c[2]]
+}
+
+fn buffer<T: Clone>(n: usize, value: T) -> Option<Vec<T>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(n).ok()?;
+    out.resize(n, value);
+    Some(out)
+}
+
+fn mesh_size_ok(m: &Mesh, max_corners: usize) -> bool {
+    m.positions.len() <= MAX_VERTICES && m.corners.len() <= max_corners
+        && m.face_starts.len() <= max_corners / 3 + 1
+        && m.uvs.len() <= MAX_UV_SETS && m.corners.len() * m.uvs.len() <= MAX_UV_VALUES
+}
+
+// Mesh checks: counts, finite coordinates, faces of 3+ distinct corners.
+fn check_mesh(m: &Mesh, need_uv: usize, base: usize) -> (usize, usize) {
+    let nv = m.positions.len();
+    let st = &m.face_starts;
+    if st.is_empty() || st[0] != 0 || st[st.len() - 1] != m.corners.len() {
+        return (INVALID_COUNT, NONE);
+    }
+    let nf = st.len() - 1;
+    if (!m.normals.is_empty() && m.normals.len() != m.corners.len()) || (!m.flat.is_empty() && m.flat.len() != nf) || (!m.colors.is_empty() && m.colors.len() != m.corners.len()) {
+        return (INVALID_COUNT, NONE);
+    }
+    if m.uvs.len() < need_uv {
+        return (INVALID_COUNT, NONE);
+    }
+    for u in 0..m.uvs.len() {
+        if m.uvs[u].len() != m.corners.len() {
+            return (INVALID_COUNT, NONE);
+        }
+        for k in 0..m.corners.len() {
+            if !finite_within(m.uvs[u][k][0], MAX_COORD) || !finite_within(m.uvs[u][k][1], MAX_COORD) {
+                return (INVALID_COORDINATE, NONE);
+            }
+        }
+    }
+    for v in 0..nv {
+        for c in 0..3 {
+            if !finite_within(m.positions[v][c], MAX_COORD) {
+                return (INVALID_COORDINATE, base + v);
+            }
+        }
+    }
+    for k in 0..m.normals.len() {
+        for c in 0..3 {
+            if !finite_within(m.normals[k][c], MAX_COORD) {
+                return (INVALID_COORDINATE, NONE);
+            }
+        }
+    }
+    for k in 0..m.colors.len() {
+        for c in 0..4 {
+            if !finite_within(m.colors[k][c], MAX_COORD) {
+                return (INVALID_COORDINATE, NONE);
+            }
+        }
+    }
+    // Every face boundary is checked before its corners are read: at least
+    // three corners, rising, and inside the corner list.
+    let mut ear_work = MAX_EAR_WORK;
+    for f in 0..nf {
+        let size = st[f + 1].checked_sub(st[f]).unwrap_or(0);
+        if st[f + 1] > m.corners.len() || size < 3 {
+            return (INVALID_FACE, f);
+        }
+        if size > MAX_FACE_CORNERS || (size > 4 && spend(&mut ear_work, size * size * size).is_none()) {
+            return (INVALID_TOO_BIG, f);
+        }
+    }
+    let mut seen = match buffer(nv, NONE) {
+        Some(values) => values,
+        None => return (INVALID_TOO_BIG, NONE),
+    };
+    for f in 0..nf {
+        for k in st[f]..st[f + 1] {
+            let v = m.corners[k];
+            if v >= nv || seen[v] == f {
+                return (INVALID_FACE, f);
+            }
+            seen[v] = f;
+        }
+    }
+    (INVALID_NONE, NONE)
+}
+
+fn check_settings(s: &Settings) -> bool {
+    s.kind <= BAKE_COLOR && s.width > 0 && s.height > 0 && finite_within(s.extrusion, MAX_COORD) && s.extrusion >= 0.0
+        && finite_within(s.max_distance, MAX_COORD) && s.max_distance >= 0.0 && s.margin <= 1024 && s.margin_kind <= MARGIN_ADJACENT
+        && s.ao_samples >= 1 && s.ao_samples <= 65536 && finite_within(s.ao_distance, MAX_COORD) && s.ao_distance > 0.0
+        && s.repeat_offsets.len() <= 64 && s.repeat_offsets.iter().all(|o| finite_within(o[0], MAX_COORD) && finite_within(o[1], MAX_COORD) && finite_within(o[2], MAX_COORD))
+}
+
+// Newell normal (unit) of a face, zero for no area.
+fn face_normal(m: &Mesh, f: usize) -> [f64; 3] {
+    let s = m.face_starts[f];
+    let e = m.face_starts[f + 1];
+    let mut n = [0.0; 3];
+    for k in s..e {
+        let a = m.positions[m.corners[k]];
+        let b = m.positions[m.corners[if k + 1 == e { s } else { k + 1 }]];
+        n[0] += (a[1] - b[1]) * (a[2] + b[2]);
+        n[1] += (a[2] - b[2]) * (a[0] + b[0]);
+        n[2] += (a[0] - b[0]) * (a[1] + b[1]);
+    }
+    normalize(n)
+}
+
+// atan2 for the corner angles of vertex normals, as numeric::angle but
+// quicker: the ratio (at most 1) goes to the nearest of 33 points i/32
+// whose angles come from numeric::angle once; the rest is six terms of
+// the arctangent series of an argument under 1/63 (full precision).
+struct Arc {
+    at: Vec<f64>,
+    step: Vec<f64>,
+}
+
+fn arc_table() -> Arc {
+    let mut at = Vec::with_capacity(33);
+    let mut step = Vec::with_capacity(33);
+    for i in 0..33 {
+        let c = real(i) / 32.0;
+        step.push(c);
+        at.push(angle(c, 1.0));
+    }
+    Arc { at: at, step: step }
+}
+
+fn arc(t: &Arc, y: f64, x: f64) -> f64 {
+    let a = x.abs();
+    let b = y.abs();
+    if a + b == 0.0 {
+        return 0.0;
+    }
+    let r = if a >= b { b / a } else { a / b };
+    let i = ((r * 32.0 + 4503599627370496.0).to_bits() - 0x4330000000000000u64) as usize;
+    let c = t.step[i];
+    let u = (r - c) / (1.0 + r * c);
+    let u2 = u * u;
+    let mut sum = t.at[i] + u * (1.0 - u2 * (1.0 / 3.0 - u2 * (1.0 / 5.0 - u2 * (1.0 / 7.0 - u2 * (1.0 / 9.0 - u2 / 11.0)))));
+    if b > a {
+        sum = TAU * 0.25 - sum;
+    }
+    if x < 0.0 {
+        sum = TAU * 0.5 - sum;
+    }
+    if y < 0.0 {
+        -sum
+    } else {
+        sum
+    }
+}
+
+// Vertex normals weighted by corner angle (Blender's), and corner normals
+// (given, or the vertex normal on smooth faces and the face normal on flat
+// ones).
+fn normals_of(m: &Mesh, fnormal: &Vec<[f64; 3]>) -> (Vec<[f64; 3]>, Vec<[f64; 3]>) {
+    let nv = m.positions.len();
+    let nf = m.face_starts.len() - 1;
+    let mut vn = vec![[0.0; 3]; nv];
+    let table = arc_table();
+    for f in 0..nf {
+        let s = m.face_starts[f];
+        let e = m.face_starts[f + 1];
+        let n = fnormal[f];
+        for k in s..e {
+            let p = m.positions[m.corners[k]];
+            let a = sub(m.positions[m.corners[if k == s { e - 1 } else { k - 1 }]], p);
+            let b = sub(m.positions[m.corners[if k + 1 == e { s } else { k + 1 }]], p);
+            let cr = cross(a, b);
+            let w = arc(&table, root(dot(cr, cr)), dot(a, b));
+            let v = m.corners[k];
+            vn[v] = [vn[v][0] + w * n[0], vn[v][1] + w * n[1], vn[v][2] + w * n[2]];
+        }
+    }
+    for v in 0..nv {
+        vn[v] = normalize(vn[v]);
+    }
+    let corner = if !m.normals.is_empty() {
+        let mut c = Vec::with_capacity(m.normals.len());
+        for k in 0..m.normals.len() {
+            c.push(normalize(m.normals[k]));
+        }
+        c
+    } else {
+        let mut c = vec![[0.0; 3]; m.corners.len()];
+        for f in 0..nf {
+            let flat = !m.flat.is_empty() && m.flat[f];
+            for k in m.face_starts[f]..m.face_starts[f + 1] {
+                c[k] = if flat { fnormal[f] } else { vn[m.corners[k]] };
+            }
+        }
+        c
+    };
+    (vn, corner)
+}
+
+// The corner normals a bake of `m` uses for its tangent frames, so that a
+// viewer shades the normal map with the same frames (MikkTSpace pairs the
+// tangents in `Output.tangents` with these normals).
+pub fn corner_normals(m: &Mesh) -> Vec<[f64; 3]> {
+    if !mesh_size_ok(m, MAX_HIGH_CORNERS) || check_mesh(m, 0, 0).0 != INVALID_NONE {
+        return Vec::new();
+    }
+    let nf = m.face_starts.len() - 1;
+    let mut fnormal = Vec::with_capacity(nf);
+    for f in 0..nf {
+        fnormal.push(face_normal(m, f));
+    }
+    let (_, corner) = normals_of(m, &fnormal);
+    corner
+}
+
+// Triangles of a face as corner indices: tri as is, quad (0,1,2)(0,2,3),
+// larger faces by ear clipping in the face's plane.
+fn triangles_of(m: &Mesh, f: usize, n: [f64; 3]) -> Option<Vec<[usize; 3]>> {
+    let s = m.face_starts[f];
+    let e = m.face_starts[f + 1];
+    let c = e - s;
+    if c == 3 {
+        return Some(vec![[s, s + 1, s + 2]]);
+    }
+    if c == 4 {
+        return Some(vec![[s, s + 1, s + 2], [s, s + 2, s + 3]]);
+    }
+    // Ear clipping in 2D (drop the normal's largest axis).
+    let mut ax = 0;
+    for k in 1..3 {
+        if n[k].abs() > n[ax].abs() {
+            ax = k;
+        }
+    }
+    let (i, j) = if ax == 0 { (1, 2) } else if ax == 1 { (2, 0) } else { (0, 1) };
+    let flip = n[ax] < 0.0;
+    let pt = |k: usize| -> [f64; 2] {
+        let p = m.positions[m.corners[k]];
+        if flip { [p[j], p[i]] } else { [p[i], p[j]] }
+    };
+    let mut ring: Vec<usize> = (s..e).collect();
+    let mut out = Vec::new();
+    while ring.len() > 3 {
+        let r = ring.len();
+        let mut cut = NONE;
+        for a in 0..r {
+            let p0 = pt(ring[(a + r - 1) % r]);
+            let p1 = pt(ring[a]);
+            let p2 = pt(ring[(a + 1) % r]);
+            let turn = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]);
+            if turn <= 0.0 {
+                continue;
+            }
+            let mut empty = true;
+            for b in 0..r {
+                if b == a || b == (a + r - 1) % r || b == (a + 1) % r {
+                    continue;
+                }
+                let q = pt(ring[b]);
+                let s0 = (p1[0] - p0[0]) * (q[1] - p0[1]) - (p1[1] - p0[1]) * (q[0] - p0[0]);
+                let s1 = (p2[0] - p1[0]) * (q[1] - p1[1]) - (p2[1] - p1[1]) * (q[0] - p1[0]);
+                let s2 = (p0[0] - p2[0]) * (q[1] - p2[1]) - (p0[1] - p2[1]) * (q[0] - p2[0]);
+                if s0 >= 0.0 && s1 >= 0.0 && s2 >= 0.0 {
+                    empty = false;
+                    break;
+                }
+            }
+            if empty {
+                cut = a;
+                break;
+            }
+        }
+        if cut == NONE {
+            return None;
+        }
+        let r = ring.len();
+        out.push([ring[(cut + r - 1) % r], ring[cut], ring[(cut + 1) % r]]);
+        ring.remove(cut);
+    }
+    if area2(pt(ring[0]), pt(ring[1]), pt(ring[2])) <= 0.0 {
+        return None;
+    }
+    out.push([ring[0], ring[1], ring[2]]);
+    Some(out)
+}
+
+// Pixels whose squares the segment a-b crosses (pixel (x, y) is the
+// square [x - 0.5, x + 0.5] x [y - 0.5, y + 0.5] in these coordinates),
+// each with the parameter of its centre's nearest point on the segment.
+fn edge_pixels<F: FnMut(usize, usize, f64)>(a: [f64; 2], b: [f64; 2], w: usize, h: usize, mut put: F) {
+    if a[0].max(b[0]) < -0.5 || a[0].min(b[0]) >= real(w) - 0.5 {
+        return;
+    }
+    let miny = a[1].min(b[1]);
+    let maxy = a[1].max(b[1]);
+    let y0 = floor(miny + 0.5).max(0.0);
+    let y1 = floor(maxy + 0.5).min(real(h) - 1.0);
+    if y0 > y1 {
+        return;
+    }
+    let dir = [b[0] - a[0], b[1] - a[1]];
+    let ll = dir[0] * dir[0] + dir[1] * dir[1];
+    let (xlo, xhi) = if a[1] < b[1] { (a[0], b[0]) } else { (b[0], a[0]) };
+    let inv = if maxy - miny > 0.0 { 1.0 / (maxy - miny) } else { 0.0 };
+    for yi in whole(y0)..whole(y1) + 1 {
+        let y = real(yi as usize);
+        let ta = ((y - 0.5).max(miny).min(maxy) - miny) * inv;
+        let tb = (maxy - (y + 0.5).max(miny).min(maxy)) * inv;
+        let xa = xlo + (xhi - xlo) * ta;
+        let xb = xlo + (xhi - xlo) * (1.0 - tb);
+        let x0 = floor(xa.min(xb) + 0.5).max(0.0);
+        let x1 = floor(xa.max(xb) + 0.5).min(real(w) - 1.0);
+        if x0 > x1 {
+            continue;
+        }
+        for xi in whole(x0)..whole(x1) + 1 {
+            let x = real(xi as usize);
+            let mut t = if ll > 0.0 { ((x - a[0]) * dir[0] + (y - a[1]) * dir[1]) / ll } else { 0.0 };
+            t = t.max(0.0).min(1.0);
+            put(xi as usize, yi as usize, t);
+        }
+    }
+}
+
+// A small hash for per-pixel sample rotations.
+fn hash(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+    x ^ (x >> 31)
+}
+
+fn unit_real(x: u64) -> f64 {
+    // 53 random bits as a number in [0, 1).
+    f64::from_bits(0x3ff0000000000000u64 | (x >> 12)) - 1.0
+}
+
+// An orthonormal pair perpendicular to n (unit).
+fn basis(n: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let a = if n[0].abs() > 0.5 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] };
+    let u = normalize(cross(a, n));
+    let v = cross(n, u);
+    (u, v)
+}
+
+struct High {
+    tree: Tree,
+    tri: Vec<[usize; 3]>,     // corner indices
+    tri_face: Vec<usize>,
+    copies: usize,            // 1 + repeat offsets; caller index = copy * tris + tri
+    offsets: Vec<[f64; 3]>,
+    fnormal: Vec<[f64; 3]>,
+    corner_normal: Vec<[f64; 3]>,
+}
+
+fn high_of(h: &Mesh, s: &Settings, count: usize) -> Result<High, usize> {
+    let nf = h.face_starts.len() - 1;
+    let mut fnormal = Vec::with_capacity(nf);
+    for f in 0..nf {
+        fnormal.push(face_normal(h, f));
+    }
+    let (_, corner_normal) = normals_of(h, &fnormal);
+    let mut tri = Vec::new();
+    let mut tri_face = Vec::new();
+    tri.try_reserve_exact(count).map_err(|_| NONE)?;
+    tri_face.try_reserve_exact(count).map_err(|_| NONE)?;
+    for f in 0..nf {
+        let st = h.face_starts[f];
+        let c = h.face_starts[f + 1] - st;
+        if c == 3 {
+            tri.push([st, st + 1, st + 2]);
+            tri_face.push(f);
+        } else if c == 4 {
+            tri.push([st, st + 1, st + 2]);
+            tri.push([st, st + 2, st + 3]);
+            tri_face.push(f);
+            tri_face.push(f);
+        } else {
+            let t = triangles_of(h, f, fnormal[f]).ok_or(f)?;
+            for i in 0..t.len() {
+                tri.push(t[i]);
+                tri_face.push(f);
+            }
+        }
+    }
+    let mut offsets = vec![[0.0; 3]];
+    for i in 0..s.repeat_offsets.len() {
+        offsets.push(s.repeat_offsets[i]);
+    }
+    let mut all = Vec::new();
+    all.try_reserve_exact(count * offsets.len()).map_err(|_| NONE)?;
+    for o in 0..offsets.len() {
+        let d = offsets[o];
+        for i in 0..tri.len() {
+            let p = |k: usize| -> [f64; 3] {
+                let q = h.positions[h.corners[tri[i][k]]];
+                [q[0] + d[0], q[1] + d[1], q[2] + d[2]]
+            };
+            all.push([p(0), p(1), p(2)]);
+        }
+    }
+    let tree = build_checked(&all).ok_or(NONE)?;
+    Ok(High { tree: tree, copies: offsets.len(), offsets: offsets, tri: tri, tri_face: tri_face, fnormal: fnormal, corner_normal: corner_normal })
+}
+
+// The 2x the signed area of a UV triangle.
+fn area2(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+fn raster_box(a: [f64; 2], b: [f64; 2], c: [f64; 2], w: f64, h: f64) -> Option<(usize, usize, usize, usize)> {
+    let x0 = floor(a[0].min(b[0]).min(c[0])).max(0.0);
+    let x1 = (floor(a[0].max(b[0]).max(c[0])) + 1.0).min(w - 1.0);
+    let y0 = floor(a[1].min(b[1]).min(c[1])).max(0.0);
+    let y1 = (floor(a[1].max(b[1]).max(c[1])) + 1.0).min(h - 1.0);
+    if x0 > x1 || y0 > y1 {
+        return None;
+    }
+    Some((whole(x0) as usize, whole(x1) as usize, whole(y0) as usize, whole(y1) as usize))
+}
+
+pub fn bake(low: &Mesh, high: &Mesh, cage: Option<&Mesh>, s: &Settings) -> Output {
+    if !check_settings(s) {
+        return invalid(INVALID_SETTINGS, NONE);
+    }
+    let (w, h) = (s.width, s.height);
+    let n = match w.checked_mul(h) {
+        Some(count) if count <= s.max_pixels && count <= MAX_PIXELS => count,
+        _ => return invalid(INVALID_TOO_BIG, NONE),
+    };
+    let rays_each = if s.kind == BAKE_AO { 1 + s.ao_samples } else { 1 };
+    if n > MAX_RAYS / rays_each || n > MAX_REQUEST_RAYS / rays_each
+        || !mesh_size_ok(low, crate::bake_tangent::MAX_CORNERS)
+        || !mesh_size_ok(high, MAX_HIGH_CORNERS)
+    {
+        return invalid(INVALID_TOO_BIG, NONE);
+    }
+    if s.uv_set >= low.uvs.len() {
+        return invalid(INVALID_COUNT, NONE);
+    }
+    let (why, bad) = check_mesh(low, s.uv_set + 1, 0);
+    if why != INVALID_NONE {
+        return invalid(why, bad);
+    }
+    let (why, bad) = check_mesh(high, 0, low.positions.len());
+    if why != INVALID_NONE {
+        return invalid(why, bad);
+    }
+    if let Some(c) = cage {
+        if !mesh_size_ok(c, crate::bake_tangent::MAX_CORNERS) {
+            return invalid(INVALID_TOO_BIG, NONE);
+        }
+        if c.positions.len() != low.positions.len() || c.face_starts != low.face_starts || c.corners != low.corners {
+            return invalid(INVALID_COUNT, NONE);
+        }
+        let (why, bad) = check_mesh(c, 0, low.positions.len() + high.positions.len());
+        if why != INVALID_NONE {
+            return invalid(why, bad);
+        }
+    }
+    if s.kind == BAKE_COLOR && high.colors.is_empty() {
+        return invalid(INVALID_NO_COLOR, NONE);
+    }
+    // With checked face ranges each n-gon emits exactly n-2 triangles.
+    let high_count = high.corners.len() - 2 * (high.face_starts.len() - 1);
+    if high_count > MAX_TRIANGLES / (1 + s.repeat_offsets.len()) {
+        return invalid(INVALID_TOO_BIG, NONE);
+    }
+    let nf = low.face_starts.len() - 1;
+    let mut fnormal = Vec::with_capacity(nf);
+    for f in 0..nf {
+        fnormal.push(face_normal(low, f));
+    }
+    let (vnormal, cnormal) = normals_of(low, &fnormal);
+    let uv = &low.uvs[s.uv_set];
+    let mut tris: Vec<[usize; 3]> = Vec::new();
+    let mut tri_face: Vec<usize> = Vec::new();
+    let mut big: Vec<Vec<[usize; 3]>> = vec![Vec::new(); nf];
+    for f in 0..nf {
+        let t = match triangles_of(low, f, fnormal[f]) {
+            Some(tris) => tris,
+            None => return invalid(INVALID_FACE, f),
+        };
+        if t.len() > 2 {
+            big[f] = t.clone();
+        }
+        for i in 0..t.len() {
+            tris.push(t[i]);
+            tri_face.push(f);
+        }
+    }
+    let mut report = empty_report();
+    // UV checks: overlap (exact, budgeted) and the tile.
+    let can_check = tris.len() <= crate::uv_pack_islands::MAX_CORNERS
+        && tris.len() * 8 <= s.overlap_work.min(OVERLAP_WORK);
+    let mut uv_tris: Vec<[[f64; 2]; 3]> = Vec::new();
+    let can_check = can_check && uv_tris.try_reserve_exact(tris.len()).is_ok();
+    let mut collapsed = vec![false; tris.len()];
+    for i in 0..tris.len() {
+        let t = [uv[tris[i][0]], uv[tris[i][1]], uv[tris[i][2]]];
+        if area2(t[0], t[1], t[2]).abs() <= 1e-14 {
+            collapsed[i] = true;
+            report.uv_collapsed += 1;
+            if report.first_collapsed_face == NONE {
+                report.first_collapsed_face = tri_face[i];
+            }
+        }
+        let mut out = false;
+        for k in 0..3 {
+            if t[k][0] < 0.0 || t[k][0] > 1.0 || t[k][1] < 0.0 || t[k][1] > 1.0 {
+                out = true;
+            }
+        }
+        if out {
+            report.outside += 1;
+        }
+        if can_check {
+            uv_tris.push(t);
+        }
+    }
+    report.overlap = OVERLAP_UNKNOWN;
+    if can_check {
+        let mut budget = crate::uv_pack_islands::WorkBudget::new();
+        let allowed = s.overlap_work.min(OVERLAP_WORK);
+        if budget.take(OVERLAP_WORK - allowed) {
+            report.overlap = match crate::uv_pack_check::has_overlap(&uv_tris, &mut budget) {
+                Some(true) => OVERLAP_FOUND,
+                Some(false) => OVERLAP_NONE,
+                None => OVERLAP_UNKNOWN,
+            };
+        }
+    }
+    drop(uv_tris);
+    let wf = real(w);
+    let hf = real(h);
+    let corner_px = |k: usize| -> [f64; 2] { [uv[k][0] * wf - 0.501, uv[k][1] * hf - 0.502] };
+    // Bound the fill, edge writes and edge row walks before allocating image
+    // buffers. Clipping keeps off-tile faces from inflating the estimate.
+    let mut raster_work = MAX_RASTER_WORK;
+    for t in &tris {
+        let (a, b, c) = (corner_px(t[0]), corner_px(t[1]), corner_px(t[2]));
+        if area2(a, b, c) != 0.0 {
+            if let Some((x0, x1, y0, y1)) = raster_box(a, b, c, wf, hf) {
+                let visits = (x1 - x0 + 1) * (y1 - y0 + 1);
+                if spend(&mut raster_work, 7 * visits).is_none() {
+                    return invalid(INVALID_TOO_BIG, NONE);
+                }
+            }
+        }
+    }
+    let hi = match high_of(high, s, high_count) {
+        Ok(value) => value,
+        Err(NONE) => return invalid(INVALID_TOO_BIG, NONE),
+        Err(face) => return invalid(INVALID_FACE, face),
+    };
+    let tangent = if s.kind == BAKE_NORMAL {
+        let values = tangents(&low.positions, &low.face_starts, &low.corners, &cnormal, uv, &big);
+        if values.len() != low.corners.len() || values.iter().any(|t| t.iter().any(|c| !c.is_finite())) {
+            return invalid(INVALID_FACE, NONE);
+        }
+        values
+    } else {
+        Vec::new()
+    };
+    drop(big);
+    // Rasterize all edges first and then triangle interiors, so later
+    // triangles keep the original precedence over earlier triangles.
+    let (mut pix_tri, mut pix_w) = match (buffer(n, NONE), buffer(n, [0.0; 3])) {
+        (Some(id), Some(weights)) => (id, weights),
+        _ => return invalid(INVALID_TOO_BIG, NONE),
+    };
+    for i in 0..tris.len() {
+        let t = tris[i];
+        if collapsed[i] || area2(corner_px(t[0]), corner_px(t[1]), corner_px(t[2])) == 0.0 {
+            continue;
+        }
+        if raster_box(corner_px(t[0]), corner_px(t[1]), corner_px(t[2]), wf, hf).is_none() {
+            continue;
+        }
+        for e in 0..3 {
+            let a = corner_px(tris[i][e]);
+            let b = corner_px(tris[i][(e + 1) % 3]);
+            edge_pixels(a, b, w, h, |x, y, t| {
+                let j = y * w + x;
+                let mut bw = [0.0; 3];
+                bw[e] = 1.0 - t;
+                bw[(e + 1) % 3] = t;
+                pix_tri[j] = i;
+                pix_w[j] = bw;
+            });
+        }
+    }
+    for i in 0..tris.len() {
+        let a = corner_px(tris[i][0]);
+        let b = corner_px(tris[i][1]);
+        let c = corner_px(tris[i][2]);
+        let d = area2(a, b, c);
+        if collapsed[i] || d == 0.0 {
+            continue;
+        }
+        let (x0, x1, y0, y1) = match raster_box(a, b, c, wf, hf) {
+            Some(bounds) => bounds,
+            None => continue,
+        };
+        for y in y0..=y1 {
+            let py = real(y);
+            for x in x0..=x1 {
+                let p = [real(x), py];
+                let wa = area2(p, b, c) / d;
+                let wb = area2(a, p, c) / d;
+                let wc = 1.0 - wa - wb;
+                if wa >= 0.0 && wb >= 0.0 && wc >= 0.0 {
+                    let j = y * w + x;
+                    pix_tri[j] = i;
+                    pix_w[j] = [wa, wb, wc];
+                }
+            }
+        }
+    }
+    let ht = hi.tri.len();
+    // A UV-only rebake has exact correspondence. At zero offset, a BVH
+    // query at a shared boundary can select the adjacent wall at t ~ 0.
+    // Only reuse the known triangle if every ordered corner agrees.
+    let same_surface = cage.is_none() && s.extrusion == 0.0 && s.repeat_offsets.is_empty()
+        && low.face_starts == high.face_starts && low.corners == high.corners
+        && low.positions == high.positions && tris == hi.tri;
+    let (mut pixels, mut mask, mut face) = match (buffer(n, [0.0, 0.0, 0.0, 1.0]), buffer(n, EMPTY), buffer(n, NONE)) {
+        (Some(pixels), Some(mask), Some(face)) => (pixels, mask, face),
+        _ => return invalid(INVALID_TOO_BIG, NONE),
+    };
+    let mut trace_work = MAX_TRACE_WORK;
+    let mut ao_sum = 0.0;
+    let strata = {
+        let mut k = 1;
+        while (k + 1) * (k + 1) <= s.ao_samples {
+            k += 1;
+        }
+        k
+    };
+    let mut scale = 0.0;
+    for p in 0..low.positions.len() {
+        for c in 0..3 {
+            if low.positions[p][c].abs() > scale {
+                scale = low.positions[p][c].abs();
+            }
+        }
+    }
+    for p in 0..high.positions.len() {
+        for c in 0..3 {
+            if high.positions[p][c].abs() > scale {
+                scale = high.positions[p][c].abs();
+            }
+        }
+    }
+    let eps = 1e-9 * (scale + 1.0);
+    for j in 0..n {
+        let i = pix_tri[j];
+        if i == NONE {
+            continue;
+        }
+        report.covered += 1;
+        let f = tri_face[i];
+        let t = tris[i];
+        let mut bw = pix_w[j];
+        // Edge coverage belongs to this triangle. A ray exactly on the
+        // boundary can round onto a neighbour or leave the surface. Move
+        // only these samples a billionth of the way towards the centroid.
+        // Interior texel centres and the UV coverage mask do not move.
+        if !same_surface && (bw[0] == 0.0 || bw[1] == 0.0 || bw[2] == 0.0) {
+            for k in 0..3 {
+                bw[k] += (1.0 / 3.0 - bw[k]) * 1e-9;
+            }
+        }
+        let flat = !low.flat.is_empty() && low.flat[f];
+        let pl = mix3(low.positions[low.corners[t[0]]], low.positions[low.corners[t[1]]], low.positions[low.corners[t[2]]], bw);
+        let (origin, dir) = match cage {
+            Some(c) => {
+                let pc = mix3(c.positions[c.corners[t[0]]], c.positions[c.corners[t[1]]], c.positions[c.corners[t[2]]], bw);
+                (pc, normalize(sub(pl, pc)))
+            }
+            None => {
+                let ns = if flat { fnormal[f] } else { normalize(mix3(vnormal[low.corners[t[0]]], vnormal[low.corners[t[1]]], vnormal[low.corners[t[2]]], bw)) };
+                ([pl[0] + ns[0] * s.extrusion, pl[1] + ns[1] * s.extrusion, pl[2] + ns[2] * s.extrusion], [-ns[0], -ns[1], -ns[2]])
+            }
+        };
+        let limit = if s.max_distance > 0.0 { s.max_distance } else { f64::MAX };
+        if spend(&mut trace_work, 1).is_none() {
+            return invalid(INVALID_TOO_BIG, NONE);
+        }
+        let hit = if same_surface && fnormal[f] != [0.0; 3] {
+            crate::bake_bvh::Hit { index: i, t: 0.0, b1: bw[1], b2: bw[2] }
+        } else {
+            match hi.tree.closest_budgeted(origin, dir, -eps, limit, NONE, &mut trace_work) {
+                Some(hit) => hit,
+                None => return invalid(INVALID_TOO_BIG, NONE),
+            }
+        };
+        if hit.index == NONE {
+            // As Blender: the pixel is left empty (the margin may fill it),
+            // at the miss value.
+            report.missed += 1;
+            if report.first_miss == NONE {
+                report.first_miss = j;
+            }
+            mask[j] = EMPTY;
+            pixels[j] = match s.kind {
+                BAKE_NORMAL => [0.5, 0.5, 1.0, 1.0],
+                _ => [0.0, 0.0, 0.0, 1.0],
+            };
+            continue;
+        }
+        mask[j] = BAKED;
+        face[j] = f;
+        report.hit += 1;
+        if hit.t > report.max_hit_distance {
+            report.max_hit_distance = hit.t;
+        }
+        let k = hit.index % ht;
+        let hc = hi.tri[k];
+        let hf = hi.tri_face[k];
+        let hb = [1.0 - hit.b1 - hit.b2, hit.b1, hit.b2];
+        let hflat = !high.flat.is_empty() && high.flat[hf];
+        let p0 = high.positions[high.corners[hc[0]]];
+        let p1 = high.positions[high.corners[hc[1]]];
+        let p2 = high.positions[high.corners[hc[2]]];
+        let ngr = cross(sub(p1, p0), sub(p2, p0));
+        let ng = if s.kind == BAKE_AO || (hflat && high.normals.is_empty()) { normalize(ngr) } else { ngr };
+        let mut ns = if hflat && high.normals.is_empty() { ng } else { normalize(mix3(hi.corner_normal[hc[0]], hi.corner_normal[hc[1]], hi.corner_normal[hc[2]], hb)) };
+        let mut gn = ng;
+        if dot(ng, if same_surface { [-fnormal[f][0], -fnormal[f][1], -fnormal[f][2]] } else { dir }) > 0.0 {
+            report.backfaces += 1;
+            ns = [-ns[0], -ns[1], -ns[2]];
+            gn = [-ng[0], -ng[1], -ng[2]];
+        }
+        let copy = hit.index / ht;
+        let off = hi.offsets[copy];
+        if s.kind == BAKE_NORMAL {
+            // Low tangent space at the pixel (unnormalised, as Blender).
+            let tg = [tangent[t[0]], tangent[t[1]], tangent[t[2]]];
+            let tv = mix3([tg[0][0], tg[0][1], tg[0][2]], [tg[1][0], tg[1][1], tg[1][2]], [tg[2][0], tg[2][1], tg[2][2]], bw);
+            let nl = if flat { fnormal[f] } else { mix3(cnormal[t[0]], cnormal[t[1]], cnormal[t[2]], bw) };
+            let sign = if bw[0] * tg[0][3] + bw[1] * tg[1][3] + bw[2] * tg[2][3] < 0.0 { -1.0 } else { 1.0 };
+            let bt = cross(nl, tv);
+            let bv = [bt[0] * sign, bt[1] * sign, bt[2] * sign];
+            // Solve [T B N] x = ns.
+            let det = dot(tv, cross(bv, nl));
+            let x = if det != 0.0 && det.is_finite() {
+                // The norm cancels |det|. Scale the cofactors before
+                // normalizing so near-singular frames cannot overflow.
+                let q = [dot(ns, cross(bv, nl)), dot(tv, cross(ns, nl)), dot(tv, cross(bv, ns))];
+                let size = q[0].abs().max(q[1].abs()).max(q[2].abs());
+                if size > 0.0 && size.is_finite() {
+                    let sign = if det < 0.0 { -1.0 } else { 1.0 };
+                    normalize([sign * (q[0] / size), sign * (q[1] / size), sign * (q[2] / size)])
+                } else {
+                    [0.0, 0.0, 1.0]
+                }
+            } else {
+                [0.0, 0.0, 1.0]
+            };
+            let g = 0.5 * x[1] + 0.5;
+            pixels[j] = [0.5 * x[0] + 0.5, if s.flip_green { 1.0 - g } else { g }, 0.5 * x[2] + 0.5, 1.0];
+        } else if s.kind == BAKE_COLOR {
+            let c0 = high.colors[hc[0]];
+            let c1 = high.colors[hc[1]];
+            let c2 = high.colors[hc[2]];
+            let mut col = [0.0; 4];
+            for c in 0..4 {
+                col[c] = hb[0] * c0[c] + hb[1] * c1[c] + hb[2] * c2[c];
+            }
+            pixels[j] = col;
+        } else {
+            // AO from the hit: stratified cosine directions, turned per pixel.
+            let hp = mix3([p0[0] + off[0], p0[1] + off[1], p0[2] + off[2]], [p1[0] + off[0], p1[1] + off[1], p1[2] + off[2]], [p2[0] + off[0], p2[1] + off[1], p2[2] + off[2]], hb);
+            let start = [hp[0] + gn[0] * eps * 8.0, hp[1] + gn[1] * eps * 8.0, hp[2] + gn[2] * eps * 8.0];
+            let (u, v) = basis(ns);
+            let r = hash(s.seed ^ hash(j as u64 + 1));
+            let su = unit_real(r);
+            let sv = unit_real(hash(r));
+            let mut open = 0usize;
+            let total = s.ao_samples;
+            let sk = real(strata);
+            for q in 0..total {
+                if spend(&mut trace_work, 1).is_none() {
+                    return invalid(INVALID_TOO_BIG, NONE);
+                }
+                // Stratum q (cells of the strata x strata grid; extra samples go
+                // round the grid again), jittered by the pixel's shift.
+                let cell = q % (strata * strata);
+                let cx = cell % strata;
+                let cy = cell / strata;
+                let lap = real(q / (strata * strata));
+                let mut a = (real(cx) + su) / sk + 0.618033988749895 * lap;
+                let mut b = (real(cy) + sv) / sk + 0.7548776662466927 * lap;
+                a = a - floor(a);
+                b = b - floor(b);
+                let rr = root(a);
+                let phi = TAU * b;
+                let x = rr * cosine(phi);
+                let y = rr * sine(phi);
+                let z = root((1.0 - a).max(0.0));
+                let d = [u[0] * x + v[0] * y + ns[0] * z, u[1] * x + v[1] * y + ns[1] * z, u[2] * x + v[2] * y + ns[2] * z];
+                if dot(d, gn) <= 0.0 {
+                    continue;
+                }
+                match hi.tree.blocked_budgeted(start, d, eps, s.ao_distance, hit.index, &mut trace_work) {
+                    Some(false) => open += 1,
+                    Some(true) => (),
+                    None => return invalid(INVALID_TOO_BIG, NONE),
+                }
+            }
+            let ao = real(open) / real(total);
+            ao_sum += ao;
+            pixels[j] = [ao, ao, ao, 1.0];
+        }
+    }
+    drop(pix_tri);
+    drop(pix_w);
+    drop(hi);
+    if s.kind == BAKE_AO && report.hit > 0 {
+        report.ao_mean = ao_sum / real(report.hit);
+    }
+    if s.kind == BAKE_COLOR && s.normalize_color {
+        let mut top: f64 = 0.0;
+        for j in 0..n {
+            if mask[j] == BAKED {
+                for c in 0..3 {
+                    top = top.max(pixels[j][c]);
+                }
+            }
+        }
+        if top > 1.0 {
+            for j in 0..n {
+                for c in 0..3 {
+                    pixels[j][c] /= top;
+                }
+            }
+            report.color_scale = top;
+        }
+    }
+    // Cage check: each cage corner should be outside the low surface along
+    // the low corner normal.
+    if let Some(c) = cage {
+        for k in 0..low.corners.len() {
+            let v = low.corners[k];
+            if dot(sub(c.positions[v], low.positions[v]), cnormal[k]) <= 0.0 {
+                report.cage_inside += 1;
+            }
+        }
+    }
+    if s.margin > 0 && report.hit > 0 && report.hit < n {
+        if s.margin_kind == MARGIN_ADJACENT {
+            report.margin_across = match adjacent(low, uv, &mut pixels, &mut mask, w, h, s.margin, s.wrap_u) {
+                Some(filled) => filled,
+                None => return invalid(INVALID_TOO_BIG, NONE),
+            };
+        }
+        let extended = match extend_checked(&mut pixels, &mut mask, w, h, s.margin, s.wrap_u) {
+            Some(filled) => filled,
+            None => return invalid(INVALID_TOO_BIG, NONE),
+        };
+        report.margin_filled = report.margin_across + extended;
+    }
+    // Done only when every ray hit and the overlap check finished: a check
+    // cut short by its work limit is not a pass.
+    let status = if report.covered == 0 || report.missed > 0 || report.uv_collapsed > 0 {
+        STATUS_PARTIAL
+    } else if report.overlap == OVERLAP_UNKNOWN {
+        STATUS_UNCHECKED
+    } else {
+        STATUS_DONE
+    };
+    Output { status: status, invalid: INVALID_NONE, bad: NONE, width: w, height: h, pixels: pixels, mask: mask, face: face, tangents: tangent, report: report }
+}
+
+// Margin from across seams: for each empty pixel within `margin` of a UV
+// edge that has a face across it in 3D with other UVs, read the image at
+// the matching point inside that face.
+fn adjacent(low: &Mesh, uv: &Vec<[f64; 2]>, pixels: &mut Vec<[f64; 4]>, mask: &mut Vec<u8>, w: usize, h: usize, margin: usize, wrap_u: bool) -> Option<usize> {
+    let nf = low.face_starts.len() - 1;
+    let nv = low.positions.len();
+    // Face edges by vertex pair: (face, corner k, next corner).
+    let mut edges: Vec<(u64, usize, usize, usize)> = Vec::new();
+    for f in 0..nf {
+        let s = low.face_starts[f];
+        let e = low.face_starts[f + 1];
+        for k in s..e {
+            let k2 = if k + 1 == e { s } else { k + 1 };
+            let a = low.corners[k];
+            let b = low.corners[k2];
+            let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+            edges.push(((lo as u64) * (nv as u64) + (hi as u64), f, k, k2));
+        }
+    }
+    let mut keys: Vec<u64> = Vec::with_capacity(edges.len());
+    for i in 0..edges.len() {
+        keys.push(edges[i].0);
+    }
+    let order = crate::bake_tangent::order_of(&keys);
+    // Seam edges (two faces, different UVs on either side), in UV pixels.
+    struct Seam {
+        a: [f64; 2],
+        b: [f64; 2],
+        a2: [f64; 2], // the same edge in the other face's UVs (a2 matches a)
+        b2: [f64; 2],
+        g: usize,
+    }
+    let wf = real(w);
+    let hf = real(h);
+    let mut seams: Vec<Seam> = Vec::new();
+    let mut i = 0;
+    while i < order.len() {
+        let mut j = i;
+        while j < order.len() && keys[order[j]] == keys[order[i]] {
+            j += 1;
+        }
+        if j - i == 2 {
+            let (_, f, k, k2) = edges[order[i]];
+            let (_, g, m, m2) = edges[order[i + 1]];
+            // Corner of g on the same vertex as k.
+            let (ga, gb) = if low.corners[m] == low.corners[k] { (m, m2) } else { (m2, m) };
+            let same = uv[k] == uv[ga] && uv[k2] == uv[gb];
+            if !same {
+                let px = |q: [f64; 2]| -> [f64; 2] { [q[0] * wf, q[1] * hf] };
+                seams.push(Seam { a: px(uv[k]), b: px(uv[k2]), a2: px(uv[ga]), b2: px(uv[gb]), g: g });
+                seams.push(Seam { a: px(uv[ga]), b: px(uv[gb]), a2: px(uv[k]), b2: px(uv[k2]), g: f });
+            }
+        }
+        i = j;
+    }
+    if seams.is_empty() {
+        return Some(0);
+    }
+    let reach = real(margin);
+    let mut filled = 0;
+    let rows = |sm: &Seam| -> Option<(usize, usize)> {
+        let y0 = floor(sm.a[1].min(sm.b[1]) - reach).max(0.0);
+        let y1 = floor(sm.a[1].max(sm.b[1]) + reach).min(hf - 1.0);
+        if y0 > y1 {
+            return None;
+        }
+        Some((whole(y0) as usize, whole(y1) as usize))
+    };
+    // Count seam registrations and a worst-case pixel scan before reserving
+    // the buckets. Very tall narrow images must not allocate one Vec per row.
+    let mut row_work = MAX_SEAM_ROWS.min(MAX_SEAM_WORK / w);
+    let mut occupied_rows = 0;
+    for seam in &seams {
+        if let Some((a, b)) = rows(seam) {
+            spend(&mut row_work, b - a + 1)?;
+            occupied_rows += b - a + 1;
+        }
+    }
+    if occupied_rows == 0 {
+        return Some(0);
+    }
+    if h > MAX_SEAM_ROWS {
+        return None;
+    }
+    let mut entries: Vec<u64> = Vec::new();
+    entries.try_reserve_exact(occupied_rows).ok()?;
+    for q in 0..seams.len() {
+        if let Some((a, b)) = rows(&seams[q]) {
+            for y in a..=b {
+                entries.push((y as u64) * (seams.len() as u64) + (q as u64));
+            }
+        }
+    }
+    entries.sort_unstable();
+    let seam_count = seams.len() as u64;
+    // The source for a read is always BAKED. Writing an EMPTY pixel as
+    // MARGIN never changes that source, so no image clone is needed.
+    let mut centre = Vec::with_capacity(nf);
+    for f in 0..nf {
+        let a = low.face_starts[f];
+        let b = low.face_starts[f + 1];
+        let mut ctr = [0.0, 0.0];
+        for k in a..b {
+            ctr[0] += uv[k][0] * wf;
+            ctr[1] += uv[k][1] * hf;
+        }
+        let cnt = real(b - a);
+        centre.push([ctr[0] / cnt, ctr[1] / cnt]);
+    }
+    let mut start = 0;
+    let mut end = 0;
+    for y in 0..h {
+        while end < entries.len() && entries[end] / seam_count == y as u64 {
+            end += 1;
+        }
+        if start == end {
+            continue;
+        }
+        for x in 0..w {
+            let j = y * w + x;
+            if mask[j] != EMPTY {
+                continue;
+            }
+            let p = [real(x) + 0.5, real(y) + 0.5];
+            // Nearest seam edge (outside its own face's side).
+            let mut best = NONE;
+            let mut best_d = reach;
+            let mut best_t = 0.0;
+            for i in start..end {
+                let q = (entries[i] % seam_count) as usize;
+                let sm = &seams[q];
+                let e = [sm.b[0] - sm.a[0], sm.b[1] - sm.a[1]];
+                let ll = e[0] * e[0] + e[1] * e[1];
+                if ll == 0.0 {
+                    continue;
+                }
+                let t = ((p[0] - sm.a[0]) * e[0] + (p[1] - sm.a[1]) * e[1]) / ll;
+                if t < 0.0 || t > 1.0 {
+                    continue;
+                }
+                let cx = sm.a[0] + e[0] * t - p[0];
+                let cy = sm.a[1] + e[1] * t - p[1];
+                let d = root(cx * cx + cy * cy);
+                if d < best_d {
+                    best_d = d;
+                    best = q;
+                    best_t = t;
+                }
+            }
+            if best == NONE {
+                continue;
+            }
+            let sm = &seams[best];
+            // Across the edge in the other face's UVs: the same point along
+            // it and the same distance (scaled by the edge's length there)
+            // to the side its face lies on.
+            let e2 = [sm.b2[0] - sm.a2[0], sm.b2[1] - sm.a2[1]];
+            let l1 = root((sm.b[0] - sm.a[0]) * (sm.b[0] - sm.a[0]) + (sm.b[1] - sm.a[1]) * (sm.b[1] - sm.a[1]));
+            let l2 = root(e2[0] * e2[0] + e2[1] * e2[1]);
+            if l1 == 0.0 || l2 == 0.0 {
+                continue;
+            }
+            let base = [sm.a2[0] + e2[0] * best_t, sm.a2[1] + e2[1] * best_t];
+            // Inward normal of the other face's edge: towards the face's
+            // centre in UV.
+            let ctr = centre[sm.g];
+            let mut nrm = [-e2[1] / l2, e2[0] / l2];
+            if (ctr[0] - base[0]) * nrm[0] + (ctr[1] - base[1]) * nrm[1] < 0.0 {
+                nrm = [-nrm[0], -nrm[1]];
+            }
+            let dist = best_d * l2 / l1;
+            let q = [base[0] + nrm[0] * dist, base[1] + nrm[1] * dist];
+            if let Some(c) = sample(pixels, mask, w, h, q[0], q[1], wrap_u) {
+                pixels[j] = c;
+                mask[j] = MARGIN;
+                filled += 1;
+            }
+        }
+        start = end;
+    }
+    Some(filled)
+}

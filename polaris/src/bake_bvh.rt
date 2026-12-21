@@ -1,0 +1,350 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: rays against a triangle set for baking (bake.rt).
+//
+// A bounding volume hierarchy over triangles: nodes split at the middle of
+// the longest axis of their centroids' box (by counting, so no sort),
+// leaves of up to 4 triangles, kept in flat arrays. Rays are tested with
+// the Moller-Trumbore method in double precision; both sides of a triangle
+// count. `closest` gives the nearest hit in (t_min, t_max]; `blocked`
+// says whether anything is hit in that range (for occlusion), stopping at
+// the first one.
+
+pub const NONE: usize = usize::MAX;
+const LEAF: usize = 4;
+pub(crate) const MAX_TRIANGLES: usize = 1_048_576;
+
+pub struct Tree {
+    tri: Vec<[[f64; 3]; 3]>,  // triangles, in tree order
+    pub source: Vec<usize>,   // tree order -> caller's triangle index
+    lo: Vec<[f64; 3]>,        // per node
+    hi: Vec<[f64; 3]>,
+    first: Vec<usize>,        // leaf: first triangle; inner: left child
+    count: Vec<usize>,        // leaf: triangles (> 0); inner: 0, right child = left + 1... stored in `right`
+    right: Vec<usize>,
+}
+
+pub struct Hit {
+    pub index: usize, // caller's triangle index, NONE for a miss
+    pub t: f64,
+    pub b1: f64,      // barycentric weights of corners 1 and 2 (corner 0: 1 - b1 - b2)
+    pub b2: f64,
+}
+
+pub fn miss() -> Hit {
+    Hit { index: NONE, t: 0.0, b1: 0.0, b2: 0.0 }
+}
+
+fn bound(t: &[[f64; 3]; 3], lo: &mut [f64; 3], hi: &mut [f64; 3]) {
+    for k in 0..3 {
+        for c in 0..3 {
+            if t[k][c] < lo[c] {
+                lo[c] = t[k][c];
+            }
+            if t[k][c] > hi[c] {
+                hi[c] = t[k][c];
+            }
+        }
+    }
+}
+
+fn empty_tree() -> Tree {
+    Tree { tri: Vec::new(), source: Vec::new(), lo: Vec::new(), hi: Vec::new(),
+           first: Vec::new(), count: Vec::new(), right: Vec::new() }
+}
+
+pub fn build(tris: &Vec<[[f64; 3]; 3]>) -> Tree {
+    build_checked(tris).unwrap_or_else(empty_tree)
+}
+
+pub(crate) fn build_checked(tris: &Vec<[[f64; 3]; 3]>) -> Option<Tree> {
+    let n = tris.len();
+    if n > MAX_TRIANGLES || tris.iter().any(|t| t.iter().any(|p| p.iter().any(|x| !x.is_finite()))) {
+        return None;
+    }
+    let mut order: Vec<usize> = Vec::new();
+    let mut centre: Vec<[f64; 3]> = Vec::new();
+    order.try_reserve_exact(n).ok()?;
+    centre.try_reserve_exact(n).ok()?;
+    for i in 0..n {
+        order.push(i);
+        let t = tris[i];
+        let mut c = [0.0; 3];
+        for k in 0..3 {
+            c[k] = (t[0][k] + t[1][k] + t[2][k]) / 3.0;
+            if !c[k].is_finite() {
+                c[k] = t[0][k] / 3.0 + t[1][k] / 3.0 + t[2][k] / 3.0;
+            }
+        }
+        centre.push(c);
+    }
+    let mut tree = empty_tree();
+    if n == 0 {
+        return Some(tree);
+    }
+    tree.tri.try_reserve_exact(n).ok()?;
+    tree.source.try_reserve_exact(n).ok()?;
+    // Leaves have at least one triangle. Reserve the root and append nodes
+    // fallibly as needed rather than reserving a full maximum-sized tree.
+    tree.lo.try_reserve(1).ok()?;
+    tree.hi.try_reserve(1).ok()?;
+    tree.first.try_reserve(1).ok()?;
+    tree.count.try_reserve(1).ok()?;
+    tree.right.try_reserve(1).ok()?;
+    // Nodes made breadth-free with an explicit stack of (node, start, end).
+    tree.lo.push([0.0; 3]);
+    tree.hi.push([0.0; 3]);
+    tree.first.push(0);
+    tree.count.push(0);
+    tree.right.push(NONE);
+    let mut stack: Vec<(usize, usize, usize)> = vec![(0, 0, n)];
+    let mut scratch: Vec<usize> = Vec::new();
+    scratch.try_reserve_exact(n).ok()?;
+    scratch.resize(n, 0);
+    while let Some((node, s, e)) = stack.pop() {
+        let mut lo = [f64::MAX; 3];
+        let mut hi = [-f64::MAX; 3];
+        let mut clo = [f64::MAX; 3];
+        let mut chi = [-f64::MAX; 3];
+        for i in s..e {
+            bound(&tris[order[i]], &mut lo, &mut hi);
+            let c = centre[order[i]];
+            for k in 0..3 {
+                if c[k] < clo[k] {
+                    clo[k] = c[k];
+                }
+                if c[k] > chi[k] {
+                    chi[k] = c[k];
+                }
+            }
+        }
+        tree.lo[node] = lo;
+        tree.hi[node] = hi;
+        let mut axis = 0;
+        for k in 1..3 {
+            if chi[k] - clo[k] > chi[axis] - clo[axis] {
+                axis = k;
+            }
+        }
+        let mid = 0.5 * clo[axis] + 0.5 * chi[axis];
+        // Split by the middle; all on one side (equal centroids) is a leaf.
+        let mut left = 0;
+        for i in s..e {
+            if centre[order[i]][axis] < mid {
+                left += 1;
+            }
+        }
+        let size = e - s;
+        if size <= LEAF {
+            tree.first[node] = tree.tri.len();
+            tree.count[node] = size;
+            for i in s..e {
+                tree.tri.push(tris[order[i]]);
+                tree.source.push(order[i]);
+            }
+            continue;
+        }
+        // A midpoint split with a tiny child can produce quadratic builds
+        // and deep rays. Halve such a range in its current stable order.
+        if left < size / 4 || size - left < size / 4 {
+            left = size / 2;
+        } else {
+            let mut a = s;
+            let mut b = s + left;
+            for i in s..e {
+                if centre[order[i]][axis] < mid {
+                    scratch[a] = order[i];
+                    a += 1;
+                } else {
+                    scratch[b] = order[i];
+                    b += 1;
+                }
+            }
+            for i in s..e {
+                order[i] = scratch[i];
+            }
+        }
+        let l = tree.lo.len();
+        tree.lo.try_reserve(2).ok()?;
+        tree.hi.try_reserve(2).ok()?;
+        tree.first.try_reserve(2).ok()?;
+        tree.count.try_reserve(2).ok()?;
+        tree.right.try_reserve(2).ok()?;
+        for _ in 0..2 {
+            tree.lo.push([0.0; 3]);
+            tree.hi.push([0.0; 3]);
+            tree.first.push(0);
+            tree.count.push(0);
+            tree.right.push(NONE);
+        }
+        tree.first[node] = l;
+        tree.right[node] = l + 1;
+        tree.count[node] = 0;
+        stack.push((l + 1, s + left, e));
+        stack.push((l, s, s + left));
+    }
+    Some(tree)
+}
+
+// Entry distance over the same signed interval as the triangle test.
+fn slab(o: [f64; 3], d: [f64; 3], lo: [f64; 3], hi: [f64; 3], t_min: f64, t_max: f64) -> f64 {
+    let mut near = t_min;
+    let mut far = t_max;
+    for k in 0..3 {
+        if d[k] == 0.0 {
+            if o[k] < lo[k] || o[k] > hi[k] {
+                return f64::MAX;
+            }
+            continue;
+        }
+        let a = (lo[k] - o[k]) / d[k];
+        let b = (hi[k] - o[k]) / d[k];
+        near = near.max(a.min(b));
+        far = far.min(a.max(b));
+        if near > far {
+            return f64::MAX;
+        }
+    }
+    near
+}
+
+// Moller-Trumbore, both sides: (t, b1, b2) or None.
+pub fn intersect(o: [f64; 3], d: [f64; 3], t: &[[f64; 3]; 3]) -> Option<(f64, f64, f64)> {
+    let e1 = [t[1][0] - t[0][0], t[1][1] - t[0][1], t[1][2] - t[0][2]];
+    let e2 = [t[2][0] - t[0][0], t[2][1] - t[0][1], t[2][2] - t[0][2]];
+    let p = [d[1] * e2[2] - d[2] * e2[1], d[2] * e2[0] - d[0] * e2[2], d[0] * e2[1] - d[1] * e2[0]];
+    let det = e1[0] * p[0] + e1[1] * p[1] + e1[2] * p[2];
+    if det == 0.0 || !det.is_finite() {
+        return None;
+    }
+    let inv = 1.0 / det;
+    let s = [o[0] - t[0][0], o[1] - t[0][1], o[2] - t[0][2]];
+    let u = (s[0] * p[0] + s[1] * p[1] + s[2] * p[2]) * inv;
+    if !u.is_finite() || u < 0.0 || u > 1.0 {
+        return None;
+    }
+    let q = [s[1] * e1[2] - s[2] * e1[1], s[2] * e1[0] - s[0] * e1[2], s[0] * e1[1] - s[1] * e1[0]];
+    let v = (d[0] * q[0] + d[1] * q[1] + d[2] * q[2]) * inv;
+    if !v.is_finite() || v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    let tt = (e2[0] * q[0] + e2[1] * q[1] + e2[2] * q[2]) * inv;
+    if tt.is_finite() { Some((tt, u, v)) } else { None }
+}
+
+fn valid_ray(o: [f64; 3], d: [f64; 3], t_min: f64, t_max: f64) -> bool {
+    t_min.is_finite() && !t_max.is_nan() && t_min <= t_max
+        && o.iter().all(|x| x.is_finite()) && d.iter().all(|x| x.is_finite())
+        && d != [0.0; 3]
+}
+
+pub(crate) fn spend(work: &mut usize, units: usize) -> Option<()> {
+    *work = work.checked_sub(units)?;
+    Some(())
+}
+
+impl Tree {
+    pub fn is_empty(&self) -> bool {
+        self.tri.is_empty()
+    }
+
+    pub fn closest(&self, o: [f64; 3], d: [f64; 3], t_min: f64, t_max: f64, skip: usize) -> Hit {
+        let mut work = usize::MAX;
+        self.closest_budgeted(o, d, t_min, t_max, skip, &mut work).unwrap_or_else(miss)
+    }
+
+    pub(crate) fn closest_budgeted(&self, o: [f64; 3], d: [f64; 3], t_min: f64, t_max: f64, skip: usize, work: &mut usize) -> Option<Hit> {
+        let mut best = miss();
+        if self.tri.is_empty() || self.source.len() != self.tri.len() || !valid_ray(o, d, t_min, t_max) {
+            return Some(best);
+        }
+        let mut limit = t_max;
+        // A split removes at least a quarter (rounded down) on either side,
+        // and MAX_TRIANGLES bounds every tree constructed here.
+        let mut stack = [0usize; 128];
+        let mut top = 1;
+        while top > 0 {
+            spend(work, 1)?;
+            top -= 1;
+            let node = stack[top];
+            if slab(o, d, self.lo[node], self.hi[node], t_min, limit) == f64::MAX {
+                continue;
+            }
+            if self.count[node] > 0 {
+                spend(work, self.count[node])?;
+                let f = self.first[node];
+                for i in f..f + self.count[node] {
+                    if self.source[i] == skip {
+                        continue;
+                    }
+                    if let Some((t, b1, b2)) = intersect(o, d, &self.tri[i]) {
+                        if t > t_min && (t < limit || (t == limit && self.source[i] < best.index)) {
+                            limit = t;
+                            best = Hit { index: self.source[i], t: t, b1: b1, b2: b2 };
+                        }
+                    }
+                }
+            } else {
+                spend(work, 2)?;
+                let a = self.first[node];
+                let b = self.right[node];
+                let ta = slab(o, d, self.lo[a], self.hi[a], t_min, limit);
+                let tb = slab(o, d, self.lo[b], self.hi[b], t_min, limit);
+                if top + 2 > stack.len() {
+                    return None;
+                }
+                let (first, second) = if ta <= tb { ((a, ta), (b, tb)) } else { ((b, tb), (a, ta)) };
+                for (child, entry) in [second, first] {
+                    if entry != f64::MAX {
+                        stack[top] = child;
+                        top += 1;
+                    }
+                }
+            }
+        }
+        Some(best)
+    }
+
+    pub fn blocked(&self, o: [f64; 3], d: [f64; 3], t_min: f64, t_max: f64, skip: usize) -> bool {
+        let mut work = usize::MAX;
+        self.blocked_budgeted(o, d, t_min, t_max, skip, &mut work).unwrap_or(false)
+    }
+
+    pub(crate) fn blocked_budgeted(&self, o: [f64; 3], d: [f64; 3], t_min: f64, t_max: f64, skip: usize, work: &mut usize) -> Option<bool> {
+        if self.tri.is_empty() || self.source.len() != self.tri.len() || !valid_ray(o, d, t_min, t_max) {
+            return Some(false);
+        }
+        let mut stack = [0usize; 128];
+        let mut top = 1;
+        while top > 0 {
+            spend(work, 1)?;
+            top -= 1;
+            let node = stack[top];
+            if slab(o, d, self.lo[node], self.hi[node], t_min, t_max) == f64::MAX {
+                continue;
+            }
+            if self.count[node] > 0 {
+                let f = self.first[node];
+                for i in f..f + self.count[node] {
+                    spend(work, 1)?;
+                    if self.source[i] == skip {
+                        continue;
+                    }
+                    if let Some((t, _, _)) = intersect(o, d, &self.tri[i]) {
+                        if t > t_min && t <= t_max {
+                            return Some(true);
+                        }
+                    }
+                }
+            } else {
+                if top + 2 > stack.len() {
+                    return None;
+                }
+                stack[top] = self.first[node];
+                stack[top + 1] = self.right[node];
+                top += 2;
+            }
+        }
+        Some(false)
+    }
+}

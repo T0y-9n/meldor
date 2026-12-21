@@ -1,6 +1,12 @@
 #![dialect(Rust)]
 // SPDX-License-Identifier: GPL-3.0-or-later
 mod apertures;
+mod bake;
+mod bake_band;
+mod bake_bvh;
+mod bake_io;
+mod bake_margin;
+mod bake_tangent;
 mod bend;
 mod batch_io;
 mod bevel;
@@ -178,7 +184,7 @@ fn main() -> std::process::ExitCode {
 }
 
 fn evaluate(src: &str) -> std::process::ExitCode {
-    if batch_io::dispatch(src) {
+    if batch_io::dispatch(src) || bake_io::dispatch(src) {
         println!("end");
         return std::process::ExitCode::SUCCESS;
     }

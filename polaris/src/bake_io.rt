@@ -1,0 +1,400 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use crate::bake::{self, Mesh, Settings};
+use crate::bake_band::{self, Band};
+use crate::bake_margin::{BAKED, EMPTY, MARGIN};
+
+const MAX_REQUEST: usize = 32 * 1024 * 1024 - 1;
+const MAX_RESPONSE: usize = 96 * 1024 * 1024;
+const MAX_ITEMS: usize = 65_536;
+const MAX_HIGH_TRIANGLES: u64 = 65_536;
+const MAX_SIDE: usize = 2048;
+const MAX_PIXELS: usize = 1_048_576;
+const MAX_MARGIN: usize = 64;
+const MAX_OVERLAP: usize = 2_000_000;
+const PIXEL_BATCH: usize = 128;
+
+type InputResult<T> = Result<T, &'static str>;
+
+struct Input<'a> {
+    words: std::str::SplitAsciiWhitespace<'a>,
+    remaining: usize,
+}
+
+impl<'a> Input<'a> {
+    fn word(&mut self) -> InputResult<&'a str> {
+        let word = self.words.next().ok_or("truncated")?;
+        self.remaining = self.remaining.saturating_sub(word.len() + 1);
+        Ok(word)
+    }
+
+    fn count(&mut self, maximum: usize) -> InputResult<usize> {
+        let word = self.word()?;
+        if word.len() > 9 || !word.as_bytes().iter().all(|b| b.is_ascii_digit()) {
+            return Err("integer");
+        }
+        let value = word.parse::<usize>().map_err(|_| "integer")?;
+        if value > maximum {
+            return Err("range");
+        }
+        Ok(value)
+    }
+
+    fn flag(&mut self) -> InputResult<bool> {
+        Ok(self.count(1)? == 1)
+    }
+
+    fn scalar(&mut self) -> InputResult<f64> {
+        let word = self.word()?;
+        if word.len() != 16 {
+            return Err("real");
+        }
+        let mut bits = 0u64;
+        for b in word.bytes() {
+            let digit = match b {
+                b'0'..=b'9' => b - b'0',
+                b'a'..=b'f' => b - b'a' + 10,
+                _ => return Err("real"),
+            };
+            bits = (bits << 4) | digit as u64;
+        }
+        let value = f64::from_bits(bits);
+        if !value.is_finite() || value.abs() > bake::MAX_COORD {
+            return Err("coordinate");
+        }
+        Ok(value)
+    }
+
+    fn point(&mut self) -> InputResult<[f64; 3]> {
+        Ok([self.scalar()?, self.scalar()?, self.scalar()?])
+    }
+
+    fn end(&mut self) -> InputResult<()> {
+        if self.words.next().is_some() {
+            return Err("trailing_data");
+        }
+        Ok(())
+    }
+}
+
+struct Geometry {
+    mesh: Mesh,
+    triangles: u64,
+    ear_work: u64,
+}
+
+fn read_mesh(input: &mut Input) -> InputResult<Geometry> {
+    let nv = input.count(MAX_ITEMS)?;
+    let nf = input.count(MAX_ITEMS / 3)?;
+    let nc = input.count(MAX_ITEMS)?;
+    let sets = input.count(4)?;
+    let has_normals = input.flag()?;
+    let has_flat = input.flag()?;
+    let has_colors = input.flag()?;
+    if nv < 3 || nf == 0 || nc < 3 * nf || nc > 32 * nf {
+        return Err("mesh_counts");
+    }
+    // Minimum serialized size after the header, less the optional final separator.
+    let real_count = 3 * nv + (2 * sets + 3 * has_normals as usize + 4 * has_colors as usize) * nc;
+    if 17 * real_count + 2 * (nc + nf + nf * has_flat as usize) > input.remaining + 1 {
+        return Err("truncated");
+    }
+    let mut positions = Vec::with_capacity(nv);
+    for _ in 0..nv {
+        positions.push(input.point()?);
+    }
+    let mut face_starts = Vec::with_capacity(nf + 1);
+    let mut corners = Vec::with_capacity(nc);
+    let mut seen = vec![nf; nv];
+    let mut ear_work = 0u64;
+    face_starts.push(0);
+    for f in 0..nf {
+        let n = input.count(32)?;
+        if n < 3 || n > nc - corners.len() {
+            return Err("face_size");
+        }
+        for _ in 0..n {
+            let v = input.count(nv - 1)?;
+            if seen[v] == f {
+                return Err("repeated_vertex");
+            }
+            seen[v] = f;
+            corners.push(v);
+        }
+        face_starts.push(corners.len());
+        if n > 4 {
+            let n = n as u64;
+            ear_work += n * n * n;
+        }
+    }
+    if corners.len() != nc {
+        return Err("corner_count");
+    }
+    let mut uvs = Vec::with_capacity(sets);
+    for _ in 0..sets {
+        let mut uv = Vec::with_capacity(nc);
+        for _ in 0..nc {
+            uv.push([input.scalar()?, input.scalar()?]);
+        }
+        uvs.push(uv);
+    }
+    let mut normals = Vec::new();
+    if has_normals {
+        normals = Vec::with_capacity(nc);
+        for _ in 0..nc {
+            normals.push(input.point()?);
+        }
+    }
+    let mut flat = Vec::new();
+    if has_flat {
+        flat = Vec::with_capacity(nf);
+        for _ in 0..nf {
+            flat.push(input.flag()?);
+        }
+    }
+    let mut colors = Vec::new();
+    if has_colors {
+        colors = Vec::with_capacity(nc);
+        for _ in 0..nc {
+            colors.push([input.scalar()?, input.scalar()?, input.scalar()?, input.scalar()?]);
+        }
+    }
+    Ok(Geometry {
+        mesh: Mesh { positions, face_starts, corners, uvs, normals, flat, colors },
+        triangles: (nc - 2 * nf) as u64,
+        ear_work,
+    })
+}
+
+fn read_settings(input: &mut Input) -> InputResult<(Settings, bool)> {
+    let kind = input.count(2)?;
+    let w = input.count(MAX_SIDE)?;
+    let h = input.count(MAX_SIDE)?;
+    if w == 0 || h == 0 || w * h > MAX_PIXELS {
+        return Err("image_size");
+    }
+    let mut settings = bake::settings(kind, w, h);
+    settings.uv_set = input.count(3)?;
+    settings.extrusion = input.scalar()?;
+    settings.max_distance = input.scalar()?;
+    settings.margin = input.count(MAX_MARGIN)?;
+    settings.margin_kind = input.count(1)?;
+    settings.ao_samples = input.count(1024)?;
+    settings.ao_distance = input.scalar()?;
+    let seed = input.word()?;
+    if seed.len() > 20 || !seed.as_bytes().iter().all(|b| b.is_ascii_digit()) {
+        return Err("seed");
+    }
+    settings.seed = seed.parse::<u64>().map_err(|_| "seed")?;
+    settings.normalize_color = input.flag()?;
+    settings.wrap_u = input.flag()?;
+    settings.flip_green = input.flag()?;
+    settings.overlap_work = input.count(MAX_OVERLAP)?;
+    settings.max_pixels = MAX_PIXELS;
+    let cage = input.flag()?;
+    let copies = input.count(64)?;
+    if settings.extrusion < 0.0 || settings.max_distance < 0.0
+        || settings.ao_samples == 0 || settings.ao_distance <= 0.0 {
+        return Err("settings");
+    }
+    for _ in 0..copies {
+        settings.repeat_offsets.push(input.point()?);
+    }
+    Ok((settings, cage))
+}
+
+fn check_work(low: &Geometry, high: &Geometry, s: &Settings) -> InputResult<()> {
+    let n = (s.width * s.height) as u64;
+    let nc = low.mesh.corners.len() as u64;
+    let repeated = high.triangles * (1 + s.repeat_offsets.len() as u64);
+    // Bound expanded geometry before allocation. The kernel measures actual
+    // raster, trace, and seam work and checks the image before allocating it.
+    if low.ear_work + high.ear_work > 32_000_000 || repeated > MAX_HIGH_TRIANGLES {
+        return Err("work_limit");
+    }
+    let frames = if s.kind == bake::BAKE_NORMAL { nc } else { 0 };
+    if 74 * n + 3 * ((n + 127) / 128) + 114 * frames + 256 > MAX_RESPONSE as u64 {
+        return Err("response_size");
+    }
+    Ok(())
+}
+
+fn push_hex(out: &mut String, value: u64, digits: usize) {
+    let hex = b"0123456789abcdef";
+    for i in (0..digits).rev() {
+        out.push(hex[((value >> (4 * i)) & 15) as usize] as char);
+    }
+}
+
+fn push_real(out: &mut String, value: f64) {
+    push_hex(out, value.to_bits(), 16);
+}
+
+fn index(value: usize) -> i64 {
+    if value == usize::MAX { -1 } else { value as i64 }
+}
+
+fn valid_real32(value: f64) -> bool {
+    value.is_finite() && value.abs() <= 3.4028234663852886e38
+}
+
+fn emit_texture(out: &bake::Output, normals: &Vec<[f64; 3]>, face_count: usize) -> InputResult<()> {
+    let n = out.width * out.height;
+    let r = &out.report;
+    if out.pixels.len() != n || out.mask.len() != n || out.face.len() != n
+        || out.tangents.len() != normals.len() {
+        return Err("result_shape");
+    }
+    for (&mask, &face) in out.mask.iter().zip(out.face.iter()) {
+        let valid = match mask {
+            BAKED => face < face_count,
+            EMPTY | MARGIN => face == usize::MAX,
+            _ => false,
+        };
+        if !valid {
+            return Err("result_shape");
+        }
+    }
+    if !out.pixels.iter().all(|p| p.iter().all(|v| valid_real32(*v)))
+        || !out.tangents.iter().all(|p| p.iter().all(|v| v.is_finite()))
+        || !normals.iter().all(|p| p.iter().all(|v| v.is_finite()))
+        || !r.max_hit_distance.is_finite() || !r.color_scale.is_finite() || !r.ao_mean.is_finite() {
+        return Err("nonfinite_result");
+    }
+    println!("texture {} {} {} {}", out.status, out.width, out.height, out.tangents.len());
+    let mut line = String::with_capacity(2 + PIXEL_BATCH * 74);
+    for chunk in 0..(n + PIXEL_BATCH - 1) / PIXEL_BATCH {
+        line.clear();
+        line.push_str("p ");
+        for j in chunk * PIXEL_BATCH..((chunk + 1) * PIXEL_BATCH).min(n) {
+            for c in 0..4 {
+                push_real(&mut line, out.pixels[j][c]);
+            }
+            push_hex(&mut line, out.mask[j] as u64, 2);
+            let face = if out.face[j] == usize::MAX { 0xffff_ffff } else { out.face[j] as u64 };
+            push_hex(&mut line, face, 8);
+        }
+        println!("{}", line);
+    }
+    for k in 0..out.tangents.len() {
+        line.clear();
+        line.push_str("f ");
+        for c in 0..4 {
+            push_real(&mut line, out.tangents[k][c]);
+        }
+        for c in 0..3 {
+            push_real(&mut line, normals[k][c]);
+        }
+        println!("{}", line);
+    }
+    line.clear();
+    for v in [r.max_hit_distance, r.color_scale, r.ao_mean] {
+        push_real(&mut line, v);
+    }
+    println!("report {} {} {} {} {} {} {} {} {} {} {} {} {}", r.covered, r.hit, r.missed,
+        index(r.first_miss), r.backfaces, r.margin_filled, r.margin_across, r.overlap,
+        r.outside, r.cage_inside, r.uv_collapsed, index(r.first_collapsed_face), line);
+    Ok(())
+}
+
+fn texture(input: &mut Input) -> InputResult<()> {
+    let (settings, has_cage) = read_settings(input)?;
+    let low = read_mesh(input)?;
+    if settings.uv_set >= low.mesh.uvs.len() {
+        return Err("missing_uv_set");
+    }
+    let high = read_mesh(input)?;
+    if settings.kind == bake::BAKE_COLOR && high.mesh.colors.is_empty() {
+        return Err("missing_color");
+    }
+    let cage = if has_cage { Some(read_mesh(input)?) } else { None };
+    input.end()?;
+    check_work(&low, &high, &settings)?;
+    let out = bake::bake(&low.mesh, &high.mesh, cage.as_ref().map(|c| &c.mesh), &settings);
+    if out.status == bake::STATUS_INVALID {
+        println!("rejected texture {} {}", out.invalid, index(out.bad));
+        return Ok(());
+    }
+    let normals = if settings.kind == bake::BAKE_NORMAL {
+        bake::corner_normals(&low.mesh)
+    } else {
+        Vec::new()
+    };
+    emit_texture(&out, &normals, low.mesh.face_starts.len() - 1)
+}
+
+fn fit(input: &mut Input) -> InputResult<()> {
+    let set = input.count(3)?;
+    let band = Band { v0: input.scalar()?, v1: input.scalar()?, u_start: input.scalar()?, padding: input.scalar()? };
+    if !(0.0 <= band.v0 && band.v0 < band.v1 && band.v1 <= 1.0
+        && band.u_start.abs() <= 1000.0 && band.padding >= 0.0
+        && 2.0 * band.padding < band.v1 - band.v0) {
+        return Err("band_settings");
+    }
+    let geometry = read_mesh(input)?;
+    let nf = geometry.mesh.face_starts.len() - 1;
+    let count = input.count(nf)?;
+    if count == 0 || 2 * count > input.remaining + 1 {
+        return Err("band_selection");
+    }
+    let mut faces = Vec::with_capacity(count);
+    for _ in 0..count {
+        faces.push(input.count(nf - 1)?);
+    }
+    input.end()?;
+    let out = bake_band::fit_band(&geometry.mesh, set, &faces, &band);
+    if out.status == bake_band::STATUS_INVALID {
+        println!("rejected band {} {}", out.invalid, index(out.bad));
+        return Ok(());
+    }
+    if !out.u_end.is_finite() || !out.density.is_finite() || !out.stretch_max.is_finite()
+        || !out.uvs.iter().all(|uv| uv[0].is_finite() && uv[1].is_finite()) {
+        return Err("nonfinite_result");
+    }
+    let mut line = String::with_capacity(48);
+    for v in [out.u_end, out.density, out.stretch_max] {
+        push_real(&mut line, v);
+    }
+    println!("band {} {} {} {} {}", set, out.uvs.len(), out.repeats as usize, out.slanted_faces, line);
+    for uv in out.uvs {
+        line.clear();
+        line.push_str("u ");
+        push_real(&mut line, uv[0]);
+        push_real(&mut line, uv[1]);
+        println!("{}", line);
+    }
+    Ok(())
+}
+
+// Called on the full evaluation request before the ordinary tokenizer.
+pub fn dispatch(source: &str) -> bool {
+    let mut found = false;
+    let mut lines = 0;
+    for line in source.lines() {
+        if let Some(first) = line.split_whitespace().next() {
+            lines += 1;
+            found = found || first == "baketex";
+        }
+    }
+    if !found {
+        return false;
+    }
+    let result = if source.len() > MAX_REQUEST {
+        Err("request_size")
+    } else if lines != 1 || !source.is_ascii() || source.as_bytes().contains(&0) {
+        Err("request_layout")
+    } else {
+        let mut input = Input { words: source.split_ascii_whitespace(), remaining: source.len() };
+        let _ = input.word();
+        match input.word() {
+            Ok("texture") => texture(&mut input),
+            Ok("band") => fit(&mut input),
+            _ => Err("operation"),
+        }
+    };
+    if let Err(reason) = result {
+        println!("rejected {}", reason);
+    }
+    true
+}

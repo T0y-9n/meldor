@@ -28,6 +28,8 @@ _WARNINGS = {
     "low_coverage": ("Low tile coverage", "タイルの使用率が低い"),
 }
 _OBJECT_ERRORS = {
+    "Use a free UV name for a new layout, not Pack mode": "既存のマップと異なる名前を指定し、展開を選んでください。UVマップは8枚までです。",
+    "The requested UV map could not be created": "指定した名前でUVマップを作成できませんでした。",
     "A mesh object is required": "メッシュオブジェクトを選択してください。",
     "UV processing requires Object Mode": "オブジェクトモードに切り替えてください。",
     "The source must be in the current view layer": "現在のビューレイヤーにあるメッシュを選択してください。",
@@ -226,6 +228,11 @@ class OBJECT_OT_meldor_uv_unwrap(bpy.types.Operator):
                  "配置時にピン付きの島を固定します"),
         default=True,
     )
+    new_uv: StringProperty(
+        **_field("New UV Map", "新しいUVマップ", "Use a new map on the copy and keep the material UVs. Leave blank to update the active map on the copy.",
+                 "名前を付けると複製の材質用UVを保ち、専用のマップを作ります。空欄では複製のアクティブなマップを更新します。"),
+        default="", maxlen=63, options={'SKIP_SAVE'},
+    )
     tolerance: StringProperty(
         **_field("Tolerance", "許容誤差", "Numeric tolerance between zero and one, for example 1e-10",
                  "0より大きく1未満の数値です。1e-10のように入力できます"),
@@ -255,6 +262,8 @@ class OBJECT_OT_meldor_uv_unwrap(bpy.types.Operator):
         layout.use_property_decorate = False
         for name in ("mode", "method", "iterations", "straighten", "seam_mode", "hard_angle", "stretch_limit", "free_stretch_limit"):
             layout.prop(self, name)
+        if self.mode != "pack":
+            layout.prop(self, "new_uv")
         layout.separator()
         for name in ("orient", "rotate", "average_scale", "fit", "density",
                      "texture_width", "texture_height", "margin_px", "lock_pinned", "tolerance"):
@@ -278,7 +287,8 @@ class OBJECT_OT_meldor_uv_unwrap(bpy.types.Operator):
             return {'CANCELLED'}
         try:
             result, report = m.uv_object(
-                source, mode=self.mode, method=self.method, iterations=self.iterations,
+                source, new_uv=(self.new_uv or None) if self.mode != "pack" else None,
+                mode=self.mode, method=self.method, iterations=self.iterations,
                 straighten=self.straighten, seam_mode=self.seam_mode, hard_angle=self.hard_angle,
                 stretch_limit=self.stretch_limit, free_stretch_limit=self.free_stretch_limit,
                 orient=self.orient, rotate=self.rotate,

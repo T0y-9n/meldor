@@ -303,3 +303,34 @@ print(result["stats"], result["steps"])
 The example needs at least two faces. For a single undo step in Object Mode, replace the last two lines with `bpy.ops.object.meldor_edit_batch('EXEC_DEFAULT', True, steps_json=json.dumps(steps))`. For arrays, call `m.edit_mesh_batch(positions, faces, steps=steps)`. Each form accepts up to 16 steps.
 
 After a loop cut or a mirror that changes face winding, Meldor rebuilds the connectivity table on demand. The table lasts only for the current request and stays out of saved files.
+
+## Bake textures from a detailed mesh
+
+In Object Mode, select the detailed source first and the lighter target last. Press F3 and search for “Meldor Bake Texture”. Check the two mesh names, then choose a tangent-space normal map, ambient occlusion or an emission color. The color comes from a point or corner attribute. This operation does not evaluate a material node graph.
+
+If both sides of a model share UVs, their shadows can land on the same pixels. Enter a free name under New UV Map in Meldor UV Unwrap and Pack. This adds a separate layout on a copy. Select that map by name when baking. The original UVs and materials stay in place.
+
+If the meshes have identical geometry and corner order, a zero-offset bake without a cage or repetitions uses the matching surface directly. Otherwise the bake traces rays. Shorten their maximum distance if they reach the back of a thin panel. To set the ray origins yourself, supply a cage with the same vertex indices and face order as the target. Margins can extend nearby pixels or sample the adjacent surface across a seam.
+
+The floating-point image is packed into the file. Connect it to the material yourself. If you normalize color, multiply RGB by the reported gain to restore the original brightness. An image marked Review needs inspection. Even if a margin fills the visible gap, the report retains the missed samples. An unfinished overlap check also prevents acceptance.
+
+```python
+import bpy
+import meldor as m
+
+high = bpy.data.objects["Source"]
+low = bpy.data.objects["Target"]
+copy, layout = m.uv_object(low, new_uv="Bake", texture=(512, 512))
+if layout["status"] == "done":
+    image, result = m.bake_texture_object(high, copy, uv_map="Bake", margin=4)
+    report = result["report"]
+    if not result["accepted"]:
+        print(result["issues"], report["first_collapsed_face"])
+        if report["first_miss"] is not None:
+            y, x = divmod(report["first_miss"], result["width"])
+            print(x, y)
+```
+
+Face indices start at zero. Pixel coordinates start at the lower left. Ray distances and copy offsets are in meters. The array interface takes the target first in `m.bake_texture(low, high)`. Use `repeat_offsets` for repeated parts and `wrap_u=True` for horizontal margins. To fit selected faces to a trim strip, call `m.fit_bake_band(mesh, faces, v0=0.2, v1=0.4)`. It returns the UVs, maximum stretch and whether the strip repeats horizontally.
+
+Each mesh can have up to 65,536 vertices and 65,536 corners, with at most 32 corners per face. The image can have up to 2,048 pixels per side and 1,048,576 pixels in total. Dense overlaps and high ray counts can reach the work limit earlier.

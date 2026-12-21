@@ -162,9 +162,11 @@ def _checked_result(result, loop_rows, edges, uvs, pins, keep_pin_positions):
     return flat, seam_indices
 
 
-def _apply_uv(mesh, active_name, flat, seam_indices):
-    if active_name is None:
-        layer = mesh.uv_layers.new(name="UVMap", do_init=False)
+def _apply_uv(mesh, active_name, flat, seam_indices, new_uv=None):
+    if active_name is None or new_uv is not None:
+        layer = mesh.uv_layers.new(name=new_uv or "UVMap", do_init=False)
+        if new_uv is not None and (not layer or layer.name != new_uv):
+            raise ValueError("The requested UV map could not be created")
     else:
         layer = mesh.uv_layers.get(active_name)
     if layer is None or len(layer.uv) * 2 != len(flat):
@@ -176,11 +178,11 @@ def _apply_uv(mesh, active_name, flat, seam_indices):
     mesh.update()
 
 
-def _publish(obj, mesh, collection, active_name, flat, seam_indices, layer):
+def _publish(obj, mesh, collection, active_name, flat, seam_indices, layer, new_uv=None):
     copied_mesh = new_obj = None
     try:
         copied_mesh = mesh.copy()
-        _apply_uv(copied_mesh, active_name, flat, seam_indices)
+        _apply_uv(copied_mesh, active_name, flat, seam_indices, new_uv)
         new_obj = obj.copy()
         new_obj.data = copied_mesh
         new_obj.name = f"{obj.name} UV"
@@ -204,9 +206,11 @@ def _publish(obj, mesh, collection, active_name, flat, seam_indices, layer):
     return new_obj
 
 
-def uv_object(obj, *, context=None, **options):
+def uv_object(obj, *, context=None, new_uv=None, **options):
     """Return (new object, UV result) for a base mesh in Object Mode.
 
+    Set new_uv to a free name for a separate bake map on the copy. The
+    source UV maps and their pin flags do not constrain this new layout.
     A partial result is published as a new object so callers can inspect it.
     Pin flags are copied. Pin coordinates stay fixed in unwrap mode and
     whenever lock_pinned is enabled. The caller controls the selection.
@@ -215,6 +219,12 @@ def uv_object(obj, *, context=None, **options):
     try:
         context.view_layer.update()
         mesh, layer, collection = _prepare_source(obj, context, options)
+        if new_uv is not None:
+            if (not isinstance(new_uv, str) or not new_uv.strip() or "\0" in new_uv
+                    or len(new_uv.encode("utf-8")) > 63 or mesh.attributes.get(new_uv) is not None
+                    or len(mesh.uv_layers) >= 8 or options.get("mode") == "pack"):
+                raise ValueError("Use a free UV name for a new layout, not Pack mode")
+            layer = None
         active_name = layer.name if layer is not None else None
         vertices = _world_vertices(obj, mesh, context.scene)
         faces, loop_rows, edges = _mesh_faces(mesh)
@@ -224,7 +234,7 @@ def uv_object(obj, *, context=None, **options):
         result = uv_packing.pack_uv(vertices, faces, uvs=uvs, seams=seams, pins=pins, **options)
         keep_pin_positions = options.get("mode") == "unwrap" or options.get("lock_pinned", True)
         flat, seam_indices = _checked_result(result, loop_rows, edges, uvs, pins, keep_pin_positions)
-        new_obj = _publish(obj, mesh, collection, active_name, flat, seam_indices, context.view_layer)
+        new_obj = _publish(obj, mesh, collection, active_name, flat, seam_indices, context.view_layer, new_uv)
     except (AttributeError, OverflowError, ReferenceError, RuntimeError, TypeError) as exc:
         raise ValueError(f"UV object processing failed: {exc}") from exc
     return new_obj, result

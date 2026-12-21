@@ -303,3 +303,34 @@ print(result["stats"], result["steps"])
 元メッシュに2枚以上の面が必要な例です。オブジェクトモードで一度に取り消せる形で実行するときは、上の最後の2行を `bpy.ops.object.meldor_edit_batch('EXEC_DEFAULT', True, steps_json=json.dumps(steps))` に置き換えます。配列の場合は `m.edit_mesh_batch(positions, faces, steps=steps)` を使います。いずれも一度に16手までです。
 
 ループカットや、鏡映で面の向きが変わったときは、次に必要になった段階でつながりを調べ直します。接続表は処理が終わると破棄され、保存ファイルには入りません。
+
+## 高精細モデルからテクスチャを焼く
+
+オブジェクトモードで高精細の転写元を選び、軽い転写先を最後に選びます。F3で「Meldor テクスチャを焼く」を開き、上に表示される二つの名前を確かめます。接空間の法線、環境遮蔽、発光に使うカラー属性から一つを選んで焼きます。色は頂点か面の角に保存した値を使います。材質のノード全体を評価する機能はありません。
+
+左右で模様を共有するUVは、そのまま焼くと別の面の陰影が重なります。「Meldor UV展開・配置」の「新しいUVマップ」に名前を入れると、複製に専用のマップを作れます。焼き付けの画面でその名前を選んでください。元のUVと材質は残ります。
+
+形と面の順序が完全に一致し、ケージも反復も使わず押し出しがゼロなら、同じ面の同じ位置から転写します。形が違うときは光線で探します。細い板の裏面を拾ったら投射距離を短くします。投射の始点を自分で決めるには、転写先と同じ頂点番号と面順のケージを指定します。余白は近くの画素を延ばす方法と、縫い目をまたいで隣の面から補う方法があります。
+
+画像は浮動小数点でファイルに同梱します。材質への接続は手動です。発光色の正規化を使ったときは、表示された復元倍率をRGBに掛けると元の明るさに戻ります。画像の「要確認」は採用を保留する印です。余白で穴が埋まって見えても、届かなかった光線の記録は消えません。検査しきれなかった場合も同じです。
+
+```python
+import bpy
+import meldor as m
+
+high = bpy.data.objects["Source"]
+low = bpy.data.objects["Target"]
+copy, layout = m.uv_object(low, new_uv="Bake", texture=(512, 512))
+if layout["status"] == "done":
+    image, result = m.bake_texture_object(high, copy, uv_map="Bake", margin=4)
+    report = result["report"]
+    if not result["accepted"]:
+        print(result["issues"], report["first_collapsed_face"])
+        if report["first_miss"] is not None:
+            y, x = divmod(report["first_miss"], result["width"])
+            print(x, y)
+```
+
+面番号は0から数え、画像の原点は左下です。投射距離と反復の移動量はメートルで指定します。配列を使う場合は `m.bake_texture(low, high)` と転写先を先に渡します。繰り返す部品には `repeat_offsets`、左右につなぐ余白には `wrap_u=True` を使います。`m.fit_bake_band(mesh, faces, v0=0.2, v1=0.4)` は指定面を帯状の模様に合わせ、UVと伸びの最大値、横に反復するかどうかを返します。
+
+この版では各メッシュの頂点と角がそれぞれ65,536個まで、1面は32角までです。画像の各辺は2,048画素まで、合計は1,048,576画素までです。光線数や面の密度によっては、その範囲内でも計算を打ち切ります。

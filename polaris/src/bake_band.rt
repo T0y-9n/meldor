@@ -1,0 +1,274 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: fitting faces into one band of a trim sheet (Issue #59, from
+// the technique guide's "Fit trim-sheet bands to selected faces").
+//
+// fit_band(mesh, set, faces, band) gives the selected faces new UVs that
+// lie in the horizontal band v0..v1 of the texture: the faces are
+// projected straight onto their mean plane (area-weighted normal), turned
+// so their longest extent runs along U (the principal axis of their
+// corners in that plane), and scaled the same in U and V so the band's
+// height is filled. Round motifs stay round; the faces may run past U = 1,
+// which the material's horizontal repeat covers (reported as `repeats`).
+// Other faces keep their UVs. The fit is measured: the largest change of
+// edge length from 3D to UV (1 = none; a bent selection stretches), faces
+// turned more than 60 degrees from the plane (seen at a slant), and the
+// texture density in UV units per metre.
+
+use crate::numeric::{real, root};
+
+pub const STATUS_DONE: usize = 0;
+pub const STATUS_INVALID: usize = 2;
+
+pub const INVALID_NONE: usize = 0;
+pub const INVALID_SETTINGS: usize = 1; // band outside 0..1, empty or reversed; padding too large
+pub const INVALID_COUNT: usize = 2;    // no faces, a face out of range or twice, a UV set missing
+pub const INVALID_FLAT: usize = 3;     // the faces have no area or no height across U
+pub const INVALID_FACE: usize = 4;     // a selected face's corner range or a corner is out of range
+pub const INVALID_COORDINATE: usize = 5; // a position of a selected face not finite or beyond 10^6
+
+pub const NONE: usize = usize::MAX;
+
+pub struct Band {
+    pub v0: f64,
+    pub v1: f64,
+    pub u_start: f64,
+    pub padding: f64, // UV units kept free at the band's top and bottom
+}
+
+pub struct Fit {
+    pub status: usize,
+    pub invalid: usize,
+    pub bad: usize,
+    pub uvs: Vec<[f64; 2]>, // the whole UV set, the selected faces changed
+    pub u_end: f64,
+    pub repeats: bool,      // u_end past 1: needs horizontal repeat
+    pub density: f64,       // UV units per metre
+    pub stretch_max: f64,   // largest |UV length / (3D length x density) - 1|
+    pub slanted_faces: usize,
+}
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn normalize(v: [f64; 3]) -> [f64; 3] {
+    let l = root(dot(v, v));
+    if l > 0.0 {
+        [v[0] / l, v[1] / l, v[2] / l]
+    } else {
+        v
+    }
+}
+
+fn fail(why: usize, bad: usize) -> Fit {
+    Fit { status: STATUS_INVALID, invalid: why, bad: bad, uvs: Vec::new(), u_end: 0.0, repeats: false, density: 0.0, stretch_max: 0.0, slanted_faces: 0 }
+}
+
+fn newell(m: &crate::bake::Mesh, f: usize) -> [f64; 3] {
+    let s = m.face_starts[f];
+    let e = m.face_starts[f + 1];
+    let mut n = [0.0; 3];
+    for k in s..e {
+        let a = m.positions[m.corners[k]];
+        let b = m.positions[m.corners[if k + 1 == e { s } else { k + 1 }]];
+        n[0] += (a[1] - b[1]) * (a[2] + b[2]);
+        n[1] += (a[2] - b[2]) * (a[0] + b[0]);
+        n[2] += (a[0] - b[0]) * (a[1] + b[1]);
+    }
+    n
+}
+
+pub fn fit_band(m: &crate::bake::Mesh, set: usize, faces: &Vec<usize>, band: &Band) -> Fit {
+    let nf = m.face_starts.len().saturating_sub(1);
+    if !(band.v0 >= 0.0 && band.v1 <= 1.0 && band.v0 < band.v1 && band.u_start.is_finite() && band.u_start.abs() <= 1000.0
+        && band.padding >= 0.0 && 2.0 * band.padding < band.v1 - band.v0)
+    {
+        return fail(INVALID_SETTINGS, NONE);
+    }
+    if faces.is_empty() || set >= m.uvs.len() || m.uvs[set].len() != m.corners.len() {
+        return fail(INVALID_COUNT, NONE);
+    }
+    let nc = m.corners.len();
+    if nc > crate::bake_tangent::MAX_CORNERS || m.positions.len() > crate::bake::MAX_VERTICES
+        || nf > crate::bake_tangent::MAX_CORNERS / 3 || faces.len() > nf || m.face_starts[0] != 0
+        || m.face_starts[nf] != nc
+    {
+        return fail(INVALID_COUNT, NONE);
+    }
+    for f in 0..nf {
+        let a = m.face_starts[f];
+        let b = m.face_starts[f + 1];
+        if b > nc || b.checked_sub(a).unwrap_or(0) < 3 {
+            return fail(INVALID_FACE, f);
+        }
+    }
+    for k in 0..nc {
+        if m.uvs[set][k].iter().any(|v| !(v.abs() <= crate::bake::MAX_COORD)) {
+            return fail(INVALID_COORDINATE, NONE);
+        }
+    }
+    let mut chosen = Vec::new();
+    let mut seen = Vec::new();
+    if chosen.try_reserve_exact(nf).is_err() || seen.try_reserve_exact(m.positions.len()).is_err() {
+        return fail(INVALID_COUNT, NONE);
+    }
+    chosen.resize(nf, false);
+    seen.resize(m.positions.len(), NONE);
+    for i in 0..faces.len() {
+        let f = faces[i];
+        if f >= nf || chosen[f] {
+            return fail(INVALID_COUNT, f);
+        }
+        chosen[f] = true;
+        let (a, b) = (m.face_starts[f], m.face_starts[f + 1]);
+        for k in a..b {
+            let v = m.corners[k];
+            if v >= m.positions.len() || seen[v] == f {
+                return fail(INVALID_FACE, f);
+            }
+            seen[v] = f;
+            for c in 0..3 {
+                let x = m.positions[v][c];
+                if !(x.is_finite() && x.abs() <= 1_000_000.0) {
+                    return fail(INVALID_COORDINATE, v);
+                }
+            }
+        }
+    }
+    // Mean plane: area-weighted normal.
+    let mut n = [0.0; 3];
+    for i in 0..faces.len() {
+        let a = newell(m, faces[i]);
+        n = [n[0] + a[0], n[1] + a[1], n[2] + a[2]];
+    }
+    if !(dot(n, n) > 0.0) {
+        return fail(INVALID_FLAT, NONE);
+    }
+    let n = normalize(n);
+    let helper = if n[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+    let e1 = normalize(cross(helper, n));
+    let e2 = cross(n, e1);
+    // Principal axis of the corners in the plane (covariance, closed form
+    // for the angle of the 2 x 2 eigenvector).
+    let mut cnt = 0usize;
+    let mut mean = [0.0, 0.0];
+    for i in 0..faces.len() {
+        let f = faces[i];
+        for k in m.face_starts[f]..m.face_starts[f + 1] {
+            let p = m.positions[m.corners[k]];
+            mean[0] += dot(p, e1);
+            mean[1] += dot(p, e2);
+            cnt += 1;
+        }
+    }
+    let c = real(cnt);
+    mean = [mean[0] / c, mean[1] / c];
+    let (mut sxx, mut syy, mut sxy) = (0.0, 0.0, 0.0);
+    for i in 0..faces.len() {
+        let f = faces[i];
+        for k in m.face_starts[f]..m.face_starts[f + 1] {
+            let p = m.positions[m.corners[k]];
+            let x = dot(p, e1) - mean[0];
+            let y = dot(p, e2) - mean[1];
+            sxx += x * x;
+            syy += y * y;
+            sxy += x * y;
+        }
+    }
+    // Major axis direction (cos, sin) of the symmetric 2 x 2 matrix.
+    let diff = sxx - syy;
+    let r = root(diff * diff + 4.0 * sxy * sxy);
+    let (ax, ay) = if r == 0.0 {
+        (1.0, 0.0)
+    } else if diff >= 0.0 {
+        let a = diff + r;
+        let l = root(a * a + 4.0 * sxy * sxy);
+        (a / l, 2.0 * sxy / l)
+    } else {
+        let a = r - diff;
+        let l = root(4.0 * sxy * sxy + a * a);
+        (2.0 * sxy / l, a / l)
+    };
+    let ua = [e1[0] * ax + e2[0] * ay, e1[1] * ax + e2[1] * ay, e1[2] * ax + e2[2] * ay];
+    let va = cross(n, ua);
+    let mut lo = [f64::MAX, f64::MAX];
+    let mut hi = [-f64::MAX, -f64::MAX];
+    for i in 0..faces.len() {
+        let f = faces[i];
+        for k in m.face_starts[f]..m.face_starts[f + 1] {
+            let p = m.positions[m.corners[k]];
+            let q = [dot(p, ua), dot(p, va)];
+            for a in 0..2 {
+                lo[a] = lo[a].min(q[a]);
+                hi[a] = hi[a].max(q[a]);
+            }
+        }
+    }
+    let height = hi[1] - lo[1];
+    if !(height > 0.0) {
+        return fail(INVALID_FLAT, NONE);
+    }
+    let room = band.v1 - band.v0 - 2.0 * band.padding;
+    let density = room / height;
+    let u_end = band.u_start + (hi[0] - lo[0]) * density;
+    if !density.is_finite() || density <= 0.0 || !(u_end.abs() <= crate::bake::MAX_COORD) {
+        return fail(INVALID_FLAT, NONE);
+    }
+    let mut uvs = Vec::new();
+    if uvs.try_reserve_exact(nc).is_err() {
+        return fail(INVALID_COUNT, NONE);
+    }
+    uvs.extend_from_slice(&m.uvs[set]);
+    for i in 0..faces.len() {
+        let f = faces[i];
+        for k in m.face_starts[f]..m.face_starts[f + 1] {
+            let p = m.positions[m.corners[k]];
+            let q = [band.u_start + (dot(p, ua) - lo[0]) * density,
+                     band.v0 + band.padding + (dot(p, va) - lo[1]) * density];
+            if q.iter().any(|v| !(v.abs() <= crate::bake::MAX_COORD)) {
+                return fail(INVALID_FLAT, f);
+            }
+            uvs[k] = q;
+        }
+    }
+    // Measures.
+    let mut stretch: f64 = 0.0;
+    let mut slanted = 0;
+    let cos60 = 0.5;
+    for i in 0..faces.len() {
+        let f = faces[i];
+        let fnorm = normalize(newell(m, f));
+        if dot(fnorm, n) < cos60 {
+            slanted += 1;
+        }
+        let s = m.face_starts[f];
+        let e = m.face_starts[f + 1];
+        for k in s..e {
+            let k2 = if k + 1 == e { s } else { k + 1 };
+            let d3 = sub(m.positions[m.corners[k2]], m.positions[m.corners[k]]);
+            let l3 = root(dot(d3, d3)) * density;
+            let du = [uvs[k2][0] - uvs[k][0], uvs[k2][1] - uvs[k][1]];
+            let l2 = root(du[0] * du[0] + du[1] * du[1]);
+            if !l3.is_finite() {
+                return fail(INVALID_FLAT, f);
+            }
+            if l3 > 0.0 {
+                let strain = (l2 / l3 - 1.0).abs();
+                if !strain.is_finite() {
+                    return fail(INVALID_FLAT, f);
+                }
+                stretch = stretch.max(strain);
+            }
+        }
+    }
+    Fit { status: STATUS_DONE, invalid: INVALID_NONE, bad: NONE, uvs: uvs, u_end: u_end, repeats: u_end > 1.0 || band.u_start < 0.0, density: density, stretch_max: stretch, slanted_faces: slanted }
+}
