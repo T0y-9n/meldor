@@ -1,7 +1,5 @@
 # Meldor 0.22.0
 
-[公式サイトとロードマップ](https://t0y-9n.github.io/meldor/) · [Website and roadmap](https://t0y-9n.github.io/meldor/en/)
-
 [日本語の使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.22.0/meldor/GUIDE.ja.md) · [English guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.22.0/meldor/GUIDE.en.md)
 
 [AI向けの使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.22.0/meldor/AI.ja.md) · [Guide for AI agents](https://github.com/T0y-9n/meldor/blob/meldor-v0.22.0/meldor/AI.en.md)
