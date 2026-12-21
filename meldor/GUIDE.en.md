@@ -372,3 +372,22 @@ print(info["mesh"]["face_sources"])
 Each entry in `face_sources` identifies the original face for one output face, starting at zero. `closed` means each edge is used twice. Check winding and intersections separately.
 
 You can keep up to four UV sets. If an operation cannot preserve modifiers, shape keys, custom normals or other attributes, it stops without changing the original.
+
+## Inspect and clean up a mesh
+
+Select a mesh in Object Mode and choose **Meldor Inspect Mesh** under **Mesh Tools**. Look for boundary loops, edges with inconsistent winding, zero-area faces and loose vertices. Check which openings the part needs before filling holes.
+
+**Meldor Clean Up Mesh** can merge vertices by distance, remove loose vertices, dissolve degenerate geometry, fill holes, recalculate normals, or split nonplanar or concave faces. Distances use local coordinates. When preserving a position, equal distances favor the lower vertex index.
+
+```python
+import bpy
+import meldor as m
+
+part = bpy.context.active_object
+_, before = m.cleanup_object(part, operation="check")
+print(before["check"])
+copy, after = m.cleanup_object(part, operation="fill_holes", sides=4, fill_material=0)
+print(after["new_faces"], after["uv_unwrap_required"])
+```
+
+This example considers openings with at most four edges. Material slots start at zero. A newly filled face has no source face. If the mesh has UVs, new corners start at (0, 0). Unwrap them before baking. A closed mesh can still contain intersections.

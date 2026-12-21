@@ -50,6 +50,7 @@ _modules = [
     "meldor_baking",
     "meldor_glb_check",
     "meldor_generating",
+    "meldor_cleanup",
     "presets",
     "render",
     "rigidbody",

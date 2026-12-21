@@ -47,6 +47,8 @@ from .bake_texture_object import bake_texture_object
 from .glb_validation import check_glb
 from .generating import mirror_mesh, array_mesh, solidify_mesh, split_edges
 from .generating_objects import mirror_object, array_object, solidify_object, split_edges_object
+from .mesh_cleanup import cleanup_mesh
+from .cleanup_object import cleanup_object
 __version__ = VERSION
 _MAX_INPUT = 4 * 1024 * 1024
 

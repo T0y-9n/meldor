@@ -372,3 +372,22 @@ print(info["mesh"]["face_sources"])
 `face_sources` の各要素は、生成した面に対応する元の面番号です。先頭は0です。`closed` は各辺が2回使われていることを示します。面の向きや食い込みは別に点検してください。
 
 UVは4組まで扱えます。モディファイアーやシェイプキー、カスタム法線などを保てないときは、元を変更せずに止まります。
+
+## メッシュを点検して直す
+
+オブジェクトモードで対象を選び、「メッシュツール」から「Meldor メッシュを点検」を開きます。穴の数、向きがそろわない辺、面積のない面、孤立した頂点などを確認できます。開口部が必要な部品は、穴の位置と用途を先に確かめてください。
+
+「Meldor メッシュを掃除」では、距離による結合、孤立頂点の削除、縮退した形の整理、穴埋め、法線の再計算、平らでない面の分割、凹面の分割を選べます。距離は物体のローカル座標で指定します。位置を残して結合する場合、候補が同じ距離にあるときは頂点番号の小さい方を優先します。
+
+```python
+import bpy
+import meldor as m
+
+part = bpy.context.active_object
+_, before = m.cleanup_object(part, operation="check")
+print(before["check"])
+copy, after = m.cleanup_object(part, operation="fill_holes", sides=4, fill_material=0)
+print(after["new_faces"], after["uv_unwrap_required"])
+```
+
+この例では4辺以下の穴だけを候補にします。材質の番号は0から始まります。新しい面は元の面番号を持ちません。UVがある場合、新しい角の値は仮に (0, 0) となるため、焼き付ける前に展開してください。閉じた形でも、面同士の交差がないことまでは保証しません。

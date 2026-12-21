@@ -1,0 +1,1013 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: mesh cleanup (Issue #64), as Blender's Mesh > Clean Up tools and
+// Recalculate Normals. Built on generate.rt (the mesh type, the merge that
+// removes collapsed and repeated faces, the edge counts) from #62.
+//
+// - merge_by_distance: vertices within `dist` clustered as Blender's
+//   Merge by Distance: in index order, an unmerged vertex with unmerged
+//   neighbours within the distance forms a cluster; the cluster merges
+//   into its most central vertex (closest to the cluster's centroid, the
+//   lower index on a tie; of two, the lower index). With `centroid` (Edit
+//   Mode's default) that vertex moves to the centroid; without, it keeps
+//   its place. Neighbours are found in hashed cubes of side 2 x dist.
+// - delete_loose: vertices no face uses.
+// - dissolve_degenerate: edges shorter than `dist` collapsed to the middle
+//   of their group, then degenerate ears clipped as Blender does (a nearer
+//   corner inserted into the longer edge of every face along it, or two
+//   corners at the same place joined), then faces with no area removed.
+// - fill_holes: every boundary loop of at most `sides` edges (0: any) gets
+//   one face, facing the same way as the faces round it.
+// - recalc_normals (cleanup_orient.rt): faces made to agree across shared
+//   edges in each connected part; a closed part then faces outwards (its
+//   signed volume positive), an open part like Blender's guess (the face
+//   farthest from the part's centre faces away from it); `inside` turns
+//   them all in.
+// - split_concave / split_nonplanar (cleanup_split.rt).
+// - check: what is wrong, counted: repeated faces, faces of no area, short
+//   edges, loose vertices, holes (boundary loops), non-manifold edges,
+//   edges where two faces disagree in direction, connected parts, closed.
+//
+// Every operation returns the new mesh, where each vertex and face came
+// from, the counts of what it changed, and check() of the result.
+
+use crate::generate::*;
+use crate::generate_order::cell_of;
+use crate::numeric::root;
+
+pub struct Changes {
+    pub merged: usize,
+    pub removed_vertices: usize,
+    pub removed_faces: usize,
+    pub added_faces: usize,
+    pub flipped_faces: usize,
+    pub split_faces: usize,
+    pub inserted_corners: usize, // corners added where a vertex was inserted into an edge
+}
+
+pub struct Check {
+    pub vertices: usize,
+    pub faces: usize,
+    pub repeated_faces: usize,    // faces with the same vertices as an earlier face
+    pub zero_area_faces: usize,   // area below the tolerance squared
+    pub short_edges: usize,       // shorter than the tolerance
+    pub loose_vertices: usize,
+    pub holes: usize,             // boundary loops
+    pub boundary_edges: usize,
+    pub nonmanifold_edges: usize,
+    pub flipped_edges: usize,     // two faces running the same way along an edge
+    pub parts: usize,
+    pub closed: bool,
+}
+
+pub struct Result {
+    pub status: usize,
+    pub invalid: usize,
+    pub bad: usize,
+    pub mesh: Mesh,
+    pub vertex_source: Vec<usize>,
+    pub face_source: Vec<usize>,
+    pub changes: Changes,
+    pub check: Check,
+}
+
+pub fn no_changes() -> Changes {
+    Changes { merged: 0, removed_vertices: 0, removed_faces: 0, added_faces: 0, flipped_faces: 0, split_faces: 0, inserted_corners: 0 }
+}
+
+fn empty_check() -> Check {
+    Check { vertices: 0, faces: 0, repeated_faces: 0, zero_area_faces: 0, short_edges: 0, loose_vertices: 0, holes: 0, boundary_edges: 0, nonmanifold_edges: 0, flipped_edges: 0, parts: 0, closed: false }
+}
+
+// Bound scratch and result storage before calling the generation helpers.
+pub(crate) fn fits_cleanup(m: &Mesh, corners: usize, faces: usize, sharp: usize) -> bool {
+    let layers = m.uvs.len();
+    let vertices = m.positions.len();
+    layers <= 32 && vertices <= MAX_ELEMENTS && corners <= MAX_ELEMENTS
+        && faces <= MAX_ELEMENTS && sharp <= MAX_ELEMENTS
+        && vertices.saturating_mul(160)
+            .saturating_add(corners.saturating_mul(144 + 64 * layers))
+            .saturating_add(faces.saturating_mul(192))
+            .saturating_add(sharp.saturating_mul(64)) <= 512 * 1024 * 1024
+}
+
+pub(crate) const WORK_LIMIT: usize = 32_000_000;
+
+pub(crate) fn spend(work: &mut usize, cost: usize) -> bool {
+    if cost > *work {
+        return false;
+    }
+    *work -= cost;
+    true
+}
+
+pub(crate) fn validate(m: &Mesh) -> (usize, usize) {
+    if !fits_cleanup(m, m.corners.len(), m.face_starts.len().saturating_sub(1), m.sharp.len()) {
+        return (INVALID_TOO_BIG, NONE);
+    }
+    check_mesh(m)
+}
+
+pub(crate) fn length(v: [f64; 3]) -> f64 {
+    let sq = dot(v, v);
+    if sq >= f64::MIN_POSITIVE {
+        return root(sq);
+    }
+    let scale = v[0].abs().max(v[1].abs()).max(v[2].abs());
+    if scale == 0.0 {
+        return 0.0;
+    }
+    let u = [v[0] / scale, v[1] / scale, v[2] / scale];
+    scale * root(dot(u, u))
+}
+
+pub(crate) fn area_vector(pos: &Vec<[f64; 3]>, corners: &[usize]) -> [f64; 3] {
+    let origin = pos[corners[0]];
+    let mut sum = [0.0; 3];
+    for k in 1..corners.len() - 1 {
+        let term = cross(sub(pos[corners[k]], origin), sub(pos[corners[k + 1]], origin));
+        for i in 0..3 {
+            sum[i] += term[i];
+        }
+    }
+    sum
+}
+
+pub fn refused(why: usize, bad: usize) -> Result {
+    Result { status: STATUS_INVALID, invalid: why, bad: bad, mesh: empty_mesh(), vertex_source: Vec::new(), face_source: Vec::new(), changes: no_changes(), check: empty_check() }
+}
+
+// Cleanup tracks source faces separately, including newly filled faces with no parent.
+pub fn copy_mesh(m: &Mesh) -> Mesh {
+    Mesh { face_sources: Vec::new(), positions: m.positions.clone(), face_starts: m.face_starts.clone(), corners: m.corners.clone(), uvs: m.uvs.clone(), sharp: m.sharp.clone() }
+}
+
+fn start(m: &Mesh) -> Output {
+    Output { status: STATUS_DONE, invalid: INVALID_NONE, bad: NONE, mesh: copy_mesh(m), vertex_source: (0..m.positions.len()).collect(), face_source: (0..m.face_starts.len() - 1).collect(), report: empty_report() }
+}
+
+pub fn finish_result(o: Output, ch: Changes, tolerance: f64) -> Result {
+    if o.status == STATUS_INVALID {
+        return refused(o.invalid, o.bad);
+    }
+    let (why, bad) = validate(&o.mesh);
+    if why != INVALID_NONE {
+        return refused(why, bad);
+    }
+    if o.vertex_source.len() != o.mesh.positions.len() || o.face_source.len() != o.mesh.face_starts.len() - 1 {
+        return refused(INVALID_COUNT, NONE);
+    }
+    if !(0.0..=MAX_COORD).contains(&tolerance) {
+        return refused(INVALID_SETTINGS, NONE);
+    }
+    let c = check_valid(&o.mesh, tolerance);
+    Result { status: o.status, invalid: o.invalid, bad: o.bad, mesh: o.mesh, vertex_source: o.vertex_source, face_source: o.face_source, changes: ch, check: c }
+}
+
+fn whole(n: usize) -> f64 {
+    f64::from_bits(0x4330000000000000u64 + n as u64) - 4503599627370496.0
+}
+
+// Vertices binned in cubes of side 2 x dist (at least 1e-6), hashed into a
+// table of buckets (counting sort, no ordering calls): a ball of radius dist
+// touches at most 8 cubes.
+pub struct Buckets {
+    pub cell: f64,
+    pub mask: usize,
+    pub start: Vec<usize>,
+    pub items: Vec<usize>,
+}
+
+pub fn bucket_of(c: [i64; 3], mask: usize) -> usize {
+    let h = (c[0] as u64).wrapping_mul(0x9E3779B97F4A7C15) ^ (c[1] as u64).wrapping_mul(0xC2B2AE3D27D4EB4F) ^ (c[2] as u64).wrapping_mul(0x165667B19E3779F9);
+    ((h ^ (h >> 29)) as usize) & mask
+}
+
+pub fn buckets(points: &Vec<[f64; 3]>, dist: f64) -> Buckets {
+    let n = points.len();
+    let cell = if 2.0 * dist > 1e-6 { 2.0 * dist } else { 1e-6 };
+    let mut size = 16;
+    while size < 2 * n {
+        size *= 2;
+    }
+    let mask = size - 1;
+    let mut start = vec![0usize; size + 1];
+    let mut slot = vec![0usize; n];
+    for i in 0..n {
+        let b = bucket_of(cell_of(points[i], cell), mask);
+        slot[i] = b;
+        start[b + 1] += 1;
+    }
+    for b in 0..size {
+        start[b + 1] += start[b];
+    }
+    let mut fill = start.clone();
+    let mut items = vec![0usize; n];
+    for i in 0..n {
+        items[fill[slot[i]]] = i;
+        fill[slot[i]] += 1;
+    }
+    Buckets { cell: cell, mask: mask, start: start, items: items }
+}
+
+/// Merge by distance, as Blender's edit-mode Merge by Distance: clusters are
+/// formed first to last; of two vertices the lower index is the target, of
+/// more the one closest to the cluster's centre (lower index on a tie). With
+/// `centroid` the target moves to the cluster's centre (Blender's default in
+/// Edit Mode); without it the target keeps its place (the Weld modifier).
+pub fn merge_by_distance(m: &Mesh, dist: f64, centroid: bool) -> Result {
+    let (why, bad) = validate(m);
+    if why != INVALID_NONE {
+        return refused(why, bad);
+    }
+    if !(dist >= 0.0 && dist <= MAX_COORD) {
+        return refused(INVALID_SETTINGS, NONE);
+    }
+    let nv = m.positions.len();
+    let cells = buckets(&m.positions, dist);
+    let mut target = vec![NONE; nv];
+    let mut in_cluster = vec![false; nv];
+    let mut cluster: Vec<usize> = Vec::new();
+    let mut moved: Vec<(usize, [f64; 3])> = Vec::new();
+    let d2 = dist * dist;
+    let small_dist = d2 < f64::MIN_POSITIVE;
+    let mut work = WORK_LIMIT;
+    for v in 0..nv {
+        if target[v] != NONE {
+            continue;
+        }
+        cluster.clear();
+        let p = m.positions[v];
+        // Every free vertex within the distance (the order does not matter:
+        // the choice below depends only on the set).
+        let (lo, hi) = (cell_of(sub(p, [dist; 3]), cells.cell), cell_of([p[0] + dist, p[1] + dist, p[2] + dist], cells.cell));
+        for cx in lo[0]..hi[0] + 1 {
+            for cy in lo[1]..hi[1] + 1 {
+                for cz in lo[2]..hi[2] + 1 {
+                    let b = bucket_of([cx, cy, cz], cells.mask);
+                    if !spend(&mut work, cells.start[b + 1] - cells.start[b]) {
+                        return refused(INVALID_TOO_BIG, NONE);
+                    }
+                    for t in cells.start[b]..cells.start[b + 1] {
+                        let i = cells.items[t];
+                        if i == v || target[i] != NONE || in_cluster[i] {
+                            continue;
+                        }
+                        let d = sub(m.positions[i], p);
+                        if if small_dist { length(d) <= dist } else { dot(d, d) <= d2 } {
+                            in_cluster[i] = true;
+                            cluster.push(i);
+                        }
+                    }
+                }
+            }
+        }
+        if cluster.is_empty() {
+            continue;
+        }
+        cluster.push(v);
+        let n = cluster.len();
+        let mut cen = [0.0; 3];
+        for i in 0..n {
+            for k in 0..3 {
+                cen[k] += m.positions[cluster[i]][k];
+            }
+        }
+        let w = whole(n);
+        cen = [cen[0] / w, cen[1] / w, cen[2] / w];
+        let pick = if n == 2 {
+            if cluster[0] < cluster[1] { cluster[0] } else { cluster[1] }
+        } else {
+            let mut best = cluster[n - 1];
+            let metric = |v| {
+                let d = sub(cen, m.positions[v]);
+                if small_dist { length(d) } else { dot(d, d) }
+            };
+            let mut bd = metric(best);
+            for i in 0..n - 1 {
+                let t = metric(cluster[i]);
+                if t < bd || (t == bd && cluster[i] < best) {
+                    bd = t;
+                    best = cluster[i];
+                }
+            }
+            best
+        };
+        for i in 0..n {
+            target[cluster[i]] = pick;
+            in_cluster[cluster[i]] = false;
+        }
+        if centroid {
+            moved.push((pick, cen));
+        }
+    }
+    let mut map = vec![NONE; nv];
+    for v in 0..nv {
+        if target[v] != NONE && target[v] != v {
+            map[v] = target[v];
+        }
+    }
+    let mut out = start(m);
+    for i in 0..moved.len() {
+        out.mesh.positions[moved[i].0] = moved[i].1;
+    }
+    let faces_before = m.face_starts.len() - 1;
+    merge(&mut out, &map);
+    let mut ch = no_changes();
+    ch.merged = out.report.merged;
+    ch.removed_faces = faces_before.saturating_sub(out.mesh.face_starts.len().saturating_sub(1));
+    finish_result(out, ch, dist)
+}
+
+pub fn delete_loose(m: &Mesh) -> Result {
+    let (why, bad) = validate(m);
+    if why != INVALID_NONE {
+        return refused(why, bad);
+    }
+    let nv = m.positions.len();
+    let mut used = vec![false; nv];
+    for k in 0..m.corners.len() {
+        used[m.corners[k]] = true;
+    }
+    let mut map = vec![NONE; nv];
+    let mut out = start(m);
+    let mut positions = Vec::new();
+    let mut vsrc = Vec::new();
+    for v in 0..nv {
+        if used[v] {
+            map[v] = positions.len();
+            positions.push(m.positions[v]);
+            vsrc.push(v);
+        }
+    }
+    for k in 0..out.mesh.corners.len() {
+        out.mesh.corners[k] = map[out.mesh.corners[k]];
+    }
+    let mut sharp = Vec::new();
+    for e in 0..m.sharp.len() {
+        let (a, b) = (map[m.sharp[e][0]], map[m.sharp[e][1]]);
+        if a != NONE && b != NONE {
+            sharp.push([a, b]);
+        }
+    }
+    let mut ch = no_changes();
+    ch.removed_vertices = nv - positions.len();
+    out.mesh.positions = positions;
+    out.mesh.sharp = sharp;
+    out.vertex_source = vsrc;
+    finish_result(out, ch, 0.0)
+}
+
+fn find(p: &mut Vec<usize>, mut x: usize) -> usize {
+    while p[x] != x {
+        p[x] = p[p[x]];
+        x = p[x];
+    }
+    x
+}
+
+/// Degenerate Dissolve, as Blender's: edges shorter than `dist` collapse to
+/// the middle of their group; then degenerate "ears" are clipped: a corner
+/// whose two neighbours lie on nearly the same ray from it (within `dist`).
+/// If both neighbours are about as far, they are joined; otherwise the
+/// nearer one is inserted into the longer edge (in every face along that
+/// edge, so no crack opens) and the spike is cut off. Faces left with an
+/// area below dist^2 are removed.
+pub fn dissolve_degenerate(m: &Mesh, dist: f64) -> Result {
+    let (why, bad) = validate(m);
+    if why != INVALID_NONE {
+        return refused(why, bad);
+    }
+    if !(dist >= 0.0 && dist <= MAX_COORD) {
+        return refused(INVALID_SETTINGS, NONE);
+    }
+    let nv = m.positions.len();
+    let nf = m.face_starts.len() - 1;
+    let mut parent: Vec<usize> = (0..nv).collect();
+    let mut short = false;
+    let d2 = dist * dist;
+    for f in 0..nf {
+        let (s, e) = (m.face_starts[f], m.face_starts[f + 1]);
+        for k in s..e {
+            let a = m.corners[k];
+            let b = m.corners[if k + 1 == e { s } else { k + 1 }];
+            let d = sub(m.positions[a], m.positions[b]);
+            let shorter = if d2 < f64::MIN_POSITIVE { length(d) < dist } else { dot(d, d) < d2 };
+            if a != b && shorter {
+                let (x, y) = (find(&mut parent, a), find(&mut parent, b));
+                if x < y {
+                    parent[y] = x;
+                } else if y < x {
+                    parent[x] = y;
+                }
+                short = true;
+            }
+        }
+    }
+    let mut out = start(m);
+    let mut merged = 0;
+    if short {
+        let map = group_to_centre(&mut out, &mut parent);
+        merge(&mut out, &map);
+        if out.status == STATUS_INVALID {
+            return refused(out.invalid, out.bad);
+        }
+        merged += out.report.merged;
+    }
+    // Clip degenerate ears, a few rounds (each face changes once a round).
+    let mut inserted = 0;
+    let mut work = WORK_LIMIT;
+    for _round in 0..8 {
+        let (o2, joined, added) = clip_ears(out, dist, &mut work);
+        out = o2;
+        if out.status == STATUS_INVALID {
+            return refused(out.invalid, out.bad);
+        }
+        merged += joined;
+        inserted += added;
+        if joined == 0 && added == 0 {
+            break;
+        }
+    }
+    // Faces whose area is left below dist^2 (e.g. three corners in a line).
+    let o = &out.mesh;
+    let nf2 = o.face_starts.len() - 1;
+    let mut keep = vec![true; nf2];
+    let mut thin = 0;
+    for f in 0..nf2 {
+        let n = area_vector(&o.positions, &o.corners[o.face_starts[f]..o.face_starts[f + 1]]);
+        let area = 0.5 * length(n);
+        if dist > 0.0 && (area == 0.0 || area < d2) {
+            keep[f] = false;
+            thin += 1;
+        }
+    }
+    if thin > 0 {
+        out = keep_faces(out, &keep);
+    }
+    let mut ch = no_changes();
+    ch.merged = merged;
+    ch.inserted_corners = inserted;
+    let nf_now = out.mesh.face_starts.len() - 1;
+    ch.removed_faces = if nf > nf_now { nf - nf_now } else { 0 };
+    finish_result(out, ch, dist)
+}
+
+// Move each group's lowest vertex to the group's centre and return the
+// merge map (others into it), as Blender's Collapse does.
+fn group_to_centre(out: &mut Output, parent: &mut Vec<usize>) -> Vec<usize> {
+    let nv = out.mesh.positions.len();
+    let mut sum = vec![[0.0; 3]; nv];
+    let mut count = vec![0usize; nv];
+    let mut map = vec![NONE; nv];
+    for v in 0..nv {
+        let r = find(parent, v);
+        if r != v {
+            map[v] = r;
+        }
+        for i in 0..3 {
+            sum[r][i] += out.mesh.positions[v][i];
+        }
+        count[r] += 1;
+    }
+    for v in 0..nv {
+        if count[v] > 1 {
+            let w = whole(count[v]);
+            out.mesh.positions[v] = [sum[v][0] / w, sum[v][1] / w, sum[v][2] / w];
+        }
+    }
+    map
+}
+
+// One round of ear clipping. Returns the mesh, the vertices joined and the
+// corners inserted into neighbouring faces.
+fn clip_ears(mut out: Output, dist: f64, work: &mut usize) -> (Output, usize, usize) {
+    let m = &out.mesh;
+    let nv = m.positions.len();
+    let nf = m.face_starts.len() - 1;
+    let ear = |a: usize, v: usize, b: usize| -> (bool, f64, f64) {
+        let p = m.positions[v];
+        let dp = sub(m.positions[a], p);
+        let dn = sub(m.positions[b], p);
+        // Quick refusal without square roots: an ear needs the two edges to
+        // point the same way, and |dp x dn| <= dist x the longer edge (the
+        // test below implies it, since |u| >= sin of the angle).
+        let (pp, nn) = (dot(dp, dp), dot(dn, dn));
+        let c = cross(dp, dn);
+        let longer = if pp > nn { pp } else { nn };
+        if longer >= f64::MIN_POSITIVE && dot(dp, dn) <= 0.0 && pp >= f64::MIN_POSITIVE && nn >= f64::MIN_POSITIVE {
+            return (false, 0.0, 0.0);
+        }
+        if dist * dist * longer >= f64::MIN_POSITIVE && dot(c, c) > dist * dist * longer {
+            return (false, 0.0, 0.0);
+        }
+        let lp = length(dp);
+        let ln = length(dn);
+        if lp == 0.0 || ln == 0.0 {
+            return (false, lp, ln);
+        }
+        let a = [dp[0] / lp, dp[1] / lp, dp[2] / lp];
+        let b = [dn[0] / ln, dn[1] / ln, dn[2] / ln];
+        (dot(a, b) > 0.0 && length(sub(a, b)) <= dist / lp.min(ln), lp, ln)
+    };
+    // Quick scan: most meshes have no ear at all.
+    let mut any = false;
+    for f in 0..nf {
+        let (s, e) = (m.face_starts[f], m.face_starts[f + 1]);
+        for k in s..e {
+            let a = m.corners[if k == s { e - 1 } else { k - 1 }];
+            let b = m.corners[if k + 1 == e { s } else { k + 1 }];
+            if a != b && ear(a, m.corners[k], b).0 {
+                any = true;
+            }
+        }
+    }
+    if !any {
+        return (out, 0, 0);
+    }
+    // Faces as lists of corner ids; new corners go to the end of the pools.
+    let mut faces_c: Vec<Vec<usize>> = Vec::with_capacity(nf);
+    for f in 0..nf {
+        faces_c.push((m.face_starts[f]..m.face_starts[f + 1]).collect());
+    }
+    let mut cv: Vec<usize> = m.corners.clone();
+    let mut cuv: Vec<Vec<[f64; 2]>> = m.uvs.clone();
+    let mut at: Vec<Vec<usize>> = vec![Vec::new(); nv];
+    for f in 0..nf {
+        for k in m.face_starts[f]..m.face_starts[f + 1] {
+            at[m.corners[k]].push(f);
+        }
+    }
+    let mut busy = vec![false; nf];
+    let mut touched = vec![false; nv];
+    let mut edge_splits = Vec::new();
+    let mut parent: Vec<usize> = (0..nv).collect();
+    let mut moved: Vec<(usize, [f64; 3])> = Vec::new();
+    let mut joined = 0;
+    let mut added = 0;
+    for f in 0..nf {
+        if busy[f] {
+            continue;
+        }
+        let n = faces_c[f].len();
+        let mut hit = NONE;
+        let mut info = (false, 0.0, 0.0);
+        for i in 0..n {
+            let a = cv[faces_c[f][(i + n - 1) % n]];
+            let v = cv[faces_c[f][i]];
+            let b = cv[faces_c[f][(i + 1) % n]];
+            if a == b || a == v || b == v {
+                continue;
+            }
+            let t = ear(a, v, b);
+            if t.0 {
+                hit = i;
+                info = t;
+                break;
+            }
+        }
+        if hit == NONE {
+            continue;
+        }
+        let (lp, ln) = (info.1, info.2);
+        let a = cv[faces_c[f][(hit + n - 1) % n]];
+        let v = cv[faces_c[f][hit]];
+        let b = cv[faces_c[f][(hit + 1) % n]];
+        // The faces along the longer edge take the nearer vertex: check
+        // that none of them is busy this round.
+        let (near, far, len_near, len_far) = if lp <= ln { (a, b, lp, ln) } else { (b, a, ln, lp) };
+        let equal = (lp - ln).abs() <= dist;
+        let mut others: Vec<usize> = Vec::new();
+        if touched[a] || touched[v] || touched[b] {
+            continue;
+        }
+        if !equal {
+            // Input faces have unique vertices. Include every adjacent face,
+            // even one edited earlier in this round, in the conflict check.
+            let mut blocked = false;
+            for &g in &at[v] {
+                if g == f {
+                    continue;
+                }
+                let (s, e) = (m.face_starts[g], m.face_starts[g + 1]);
+                if !spend(work, e - s) {
+                    return (invalid(INVALID_TOO_BIG, f), 0, 0);
+                }
+                let original = &m.corners[s..e];
+                if uses_edge(original, v, far) {
+                    if busy[g] || original.contains(&near) {
+                        blocked = true;
+                        break;
+                    }
+                    others.push(g);
+                }
+            }
+            if blocked {
+                continue;
+            }
+            let sharp_bound = if m.sharp.is_empty() { 0 } else { m.sharp.len().saturating_mul(2) };
+            if !fits_cleanup(m, cv.len() + others.len(), nf, sharp_bound) {
+                return (invalid(INVALID_TOO_BIG, f), 0, 0);
+            }
+            if !others.is_empty() && !m.sharp.is_empty() {
+                edge_splits.push((v.min(far), v.max(far), near));
+            }
+        }
+        touched[a] = true;
+        touched[b] = true;
+        touched[v] = true;
+        busy[f] = true;
+        // Cut the spike off this face.
+        faces_c[f].remove(hit);
+        if equal {
+            // Both neighbours at the same place: join them at the middle.
+            let (x, y) = (find(&mut parent, a), find(&mut parent, b));
+            if x != y {
+                let (lo, hi) = if x < y { (x, y) } else { (y, x) };
+                parent[hi] = lo;
+                let pa = m.positions[a];
+                let pb = m.positions[b];
+                moved.push((lo, [0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]), 0.5 * (pa[2] + pb[2])]));
+                joined += 1;
+            }
+            continue;
+        }
+        // Insert `near` into the edge v - far of the other faces, with its
+        // UVs at the same fraction along the edge; `near` moves to the middle
+        // between itself and that point (Blender's collapse).
+        let t = len_near / len_far;
+        let pv = m.positions[v];
+        let pf = m.positions[far];
+        let w = [pv[0] + (pf[0] - pv[0]) * t, pv[1] + (pf[1] - pv[1]) * t, pv[2] + (pf[2] - pv[2]) * t];
+        let pn = m.positions[near];
+        moved.push((near, [0.5 * (pn[0] + w[0]), 0.5 * (pn[1] + w[1]), 0.5 * (pn[2] + w[2])]));
+        for j in 0..others.len() {
+            let g = others[j];
+            busy[g] = true;
+            let c = &faces_c[g];
+            let k = c.len();
+            for i in 0..k {
+                let (c0, c1) = (c[i], c[(i + 1) % k]);
+                let (x, y) = (cv[c0], cv[c1]);
+                if (x == v && y == far) || (x == far && y == v) {
+                    let id = cv.len();
+                    cv.push(near);
+                    for u in 0..cuv.len() {
+                        // Fraction from v along the edge.
+                        let (tv, tf) = if x == v { (cuv[u][c0], cuv[u][c1]) } else { (cuv[u][c1], cuv[u][c0]) };
+                        let q = [tv[0] + (tf[0] - tv[0]) * t, tv[1] + (tf[1] - tv[1]) * t];
+                        cuv[u].push(q);
+                    }
+                    faces_c[g].insert(i + 1, id);
+                    added += 1;
+                    break;
+                }
+            }
+        }
+    }
+    // Rebuild the flat mesh, then apply the joins.
+    let mut starts = vec![0];
+    let mut corners = Vec::with_capacity(cv.len());
+    let mut uvs: Vec<Vec<[f64; 2]>> = Vec::new();
+    for _ in 0..cuv.len() {
+        uvs.push(Vec::new());
+    }
+    for f in 0..nf {
+        for i in 0..faces_c[f].len() {
+            let c = faces_c[f][i];
+            corners.push(cv[c]);
+            for u in 0..cuv.len() {
+                uvs[u].push(cuv[u][c]);
+            }
+        }
+        starts.push(corners.len());
+    }
+    if !edge_splits.is_empty() {
+        edge_splits.sort_unstable();
+        let mut sharp = Vec::with_capacity(m.sharp.len());
+        for &[a, b] in &m.sharp {
+            let key = (a.min(b), a.max(b));
+            if let Ok(i) = edge_splits.binary_search_by_key(&key, |&(x, y, _)| (x, y)) {
+                let near = edge_splits[i].2;
+                sharp.push([a, near]);
+                sharp.push([near, b]);
+            } else {
+                sharp.push([a, b]);
+            }
+        }
+        out.mesh.sharp = sharp;
+    }
+    out.mesh.face_starts = starts;
+    out.mesh.corners = corners;
+    out.mesh.uvs = uvs;
+    for i in 0..moved.len() {
+        out.mesh.positions[moved[i].0] = moved[i].1;
+    }
+    // Faces left with fewer than three corners (a clipped triangle) go.
+    {
+        let o = &out.mesh;
+        let nf2 = o.face_starts.len() - 1;
+        let mut keep = vec![true; nf2];
+        let mut drop = false;
+        for f in 0..nf2 {
+            if o.face_starts[f + 1] - o.face_starts[f] < 3 {
+                keep[f] = false;
+                drop = true;
+            }
+        }
+        if drop {
+            out = copy_kept_faces(out, &keep);
+        }
+    }
+    if joined > 0 {
+        let mut map = vec![NONE; nv];
+        for x in 0..nv {
+            let r = find(&mut parent, x);
+            if r != x {
+                map[x] = r;
+            }
+        }
+        merge(&mut out, &map);
+    }
+    (out, joined, added)
+}
+
+fn uses_edge(face: &[usize], x: usize, y: usize) -> bool {
+    let k = face.len();
+    for i in 0..k {
+        let (p, q) = (face[i], face[(i + 1) % k]);
+        if (p == x && q == y) || (p == y && q == x) {
+            return true;
+        }
+    }
+    false
+}
+
+// The faces kept, in order, with their corners' UVs; vertices unchanged.
+pub fn keep_faces(out: Output, keep: &Vec<bool>) -> Output {
+    if out.status == STATUS_INVALID {
+        return out;
+    }
+    let (why, bad) = validate(&out.mesh);
+    if why != INVALID_NONE {
+        return invalid(why, bad);
+    }
+    let nf = out.mesh.face_starts.len() - 1;
+    if keep.len() != nf || out.face_source.len() != nf || out.vertex_source.len() != out.mesh.positions.len() {
+        return invalid(INVALID_COUNT, NONE);
+    }
+    copy_kept_faces(out, keep)
+}
+
+fn copy_kept_faces(mut out: Output, keep: &[bool]) -> Output {
+    let m = &out.mesh;
+    let mut starts = vec![0];
+    let mut corners = Vec::with_capacity(m.corners.len());
+    let mut uvs: Vec<Vec<[f64; 2]>> = Vec::new();
+    for _ in 0..m.uvs.len() {
+        uvs.push(Vec::new());
+    }
+    let mut fsrc = Vec::new();
+    for f in 0..m.face_starts.len() - 1 {
+        if !keep[f] {
+            continue;
+        }
+        for k in m.face_starts[f]..m.face_starts[f + 1] {
+            corners.push(m.corners[k]);
+            for u in 0..m.uvs.len() {
+                uvs[u].push(m.uvs[u][k]);
+            }
+        }
+        starts.push(corners.len());
+        fsrc.push(out.face_source[f]);
+    }
+    out.mesh.face_starts = starts;
+    out.mesh.corners = corners;
+    out.mesh.uvs = uvs;
+    out.face_source = fsrc;
+    out
+}
+
+// Boundary half-edges (an edge used once) as a successor map: for the
+// boundary edge a -> b of a face, the hole runs b -> a.
+pub fn boundary_loops(m: &Mesh) -> Vec<Vec<usize>> {
+    if validate(m).0 != INVALID_NONE {
+        return Vec::new();
+    }
+    let uses = corner_edge_uses(m);
+    boundary_loops_valid(m, &uses)
+}
+
+fn boundary_loops_valid(m: &Mesh, uses: &[u32]) -> Vec<Vec<usize>> {
+    let nv = m.positions.len();
+    let nf = m.face_starts.len() - 1;
+    // Boundary edges in the hole's direction (from the face's edge end back
+    // to its start). A face turned round makes its edge point the other way,
+    // so the loops are walked along the edges either way.
+    let mut edges: Vec<(usize, usize)> = Vec::new();
+    let mut at_start = vec![0usize; nv + 1];
+    let mut nonmanifold = vec![false; nv];
+    for f in 0..nf {
+        let (s, e) = (m.face_starts[f], m.face_starts[f + 1]);
+        for k in s..e {
+            let a = m.corners[k];
+            let b = m.corners[if k + 1 == e { s } else { k + 1 }];
+            if uses[k] == 1 {
+                edges.push((b, a));
+                at_start[a + 1] += 1;
+                at_start[b + 1] += 1;
+            } else if uses[k] > 2 {
+                nonmanifold[a] = true;
+                nonmanifold[b] = true;
+            }
+        }
+    }
+    for v in 0..nv {
+        at_start[v + 1] += at_start[v];
+    }
+    let mut fill = at_start.clone();
+    let mut at = vec![0usize; 2 * edges.len()];
+    for i in 0..edges.len() {
+        let (x, y) = edges[i];
+        at[fill[x]] = i;
+        fill[x] += 1;
+        at[fill[y]] = i;
+        fill[y] += 1;
+    }
+    let regular = |v: usize| at_start[v + 1] - at_start[v] == 2 && !nonmanifold[v];
+    let mut taken = vec![false; edges.len()];
+    let mut loops = Vec::new();
+    for i0 in 0..edges.len() {
+        let (v, mut cur) = edges[i0];
+        if taken[i0] || !regular(v) {
+            continue;
+        }
+        let mut lp = vec![v];
+        let mut along = 1i64;
+        let mut prev = i0;
+        taken[i0] = true;
+        while cur != v && regular(cur) {
+            let i = at_start[cur];
+            let next = if at[i] == prev { at[i + 1] } else { at[i] };
+            if taken[next] {
+                break;
+            }
+            lp.push(cur);
+            taken[next] = true;
+            prev = next;
+            if edges[next].0 == cur {
+                along += 1;
+                cur = edges[next].1;
+            } else {
+                along -= 1;
+                cur = edges[next].0;
+            }
+        }
+        if cur == v && lp.len() >= 3 {
+            if along < 0 {
+                lp.reverse();
+            }
+            loops.push(lp);
+        }
+    }
+    loops
+}
+
+pub fn fill_holes(m: &Mesh, sides: usize) -> Result {
+    let (why, bad) = validate(m);
+    if why != INVALID_NONE {
+        return refused(why, bad);
+    }
+    let uses = corner_edge_uses(m);
+    let mut loops = boundary_loops_valid(m, &uses);
+    loops.retain(|lp| (sides == 0 || lp.len() <= sides) && length(area_vector(&m.positions, lp)) > 0.0);
+    if !loops.is_empty() {
+        let keys = face_keys(m);
+        loops.retain(|lp| {
+            let mut key = lp.clone();
+            key.sort_unstable();
+            keys.binary_search(&key).is_err()
+        });
+    }
+    let corners = m.corners.len() + loops.iter().map(|lp| lp.len()).sum::<usize>();
+    let faces = m.face_starts.len() - 1 + loops.len();
+    if !fits_cleanup(m, corners, faces, m.sharp.len()) {
+        return refused(INVALID_TOO_BIG, NONE);
+    }
+    let mut out = start(m);
+    let mut added = 0;
+    for lp in &loops {
+        for i in 0..lp.len() {
+            out.mesh.corners.push(lp[i]);
+            for u in 0..out.mesh.uvs.len() {
+                let t = [0.0, 0.0];
+                out.mesh.uvs[u].push(t);
+            }
+        }
+        let len = out.mesh.corners.len();
+        out.mesh.face_starts.push(len);
+        out.face_source.push(NONE);
+        added += 1;
+    }
+    let mut ch = no_changes();
+    ch.added_faces = added;
+    finish_result(out, ch, 0.0)
+}
+
+fn face_keys(m: &Mesh) -> Vec<Vec<usize>> {
+    let mut keys = Vec::with_capacity(m.face_starts.len() - 1);
+    for range in m.face_starts.windows(2) {
+        let mut key = m.corners[range[0]..range[1]].to_vec();
+        key.sort_unstable();
+        keys.push(key);
+    }
+    keys.sort_unstable();
+    keys
+}
+
+// The checks, with `tol` for short edges and areas (0: exact zero).
+// An invalid input cannot be inspected; the empty check has closed=false.
+pub fn check(m: &Mesh, tol: f64) -> Check {
+    if !(0.0..=MAX_COORD).contains(&tol) || validate(m).0 != INVALID_NONE {
+        return empty_check();
+    }
+    check_valid(m, tol)
+}
+
+fn check_valid(m: &Mesh, tol: f64) -> Check {
+    let mut c = empty_check();
+    let nv = m.positions.len();
+    let nf = m.face_starts.len() - 1;
+    c.vertices = nv;
+    c.faces = nf;
+    let mut used = vec![false; nv];
+    for k in 0..m.corners.len() {
+        used[m.corners[k]] = true;
+    }
+    for v in 0..nv {
+        if !used[v] {
+            c.loose_vertices += 1;
+        }
+    }
+    let uses = corner_edge_uses(m);
+    c.holes = boundary_loops_valid(m, &uses).len();
+    // Count each undirected edge once, including on non-manifold input.
+    let mut keys: Vec<u64> = Vec::with_capacity(m.corners.len());
+    let mut dir: Vec<bool> = Vec::with_capacity(m.corners.len());
+    for f in 0..nf {
+        let (s, e) = (m.face_starts[f], m.face_starts[f + 1]);
+        for k in s..e {
+            let a = m.corners[k] as u64;
+            let b = m.corners[if k + 1 == e { s } else { k + 1 }] as u64;
+            keys.push((a.min(b) << 32) | a.max(b));
+            dir.push(a < b);
+        }
+        let fv = area_vector(&m.positions, &m.corners[s..e]);
+        if 0.5 * length(fv) <= tol * tol {
+            c.zero_area_faces += 1;
+        }
+    }
+    let order = crate::generate_order::order_of(&keys);
+    let t2 = tol * tol;
+    let mut i = 0;
+    while i < order.len() {
+        let key = keys[order[i]];
+        let mut j = i + 1;
+        while j < order.len() && keys[order[j]] == key {
+            j += 1;
+        }
+        let d = sub(m.positions[(key >> 32) as usize], m.positions[(key & 0xffffffff) as usize]);
+        let short = if t2 < f64::MIN_POSITIVE { length(d) <= tol } else { dot(d, d) <= t2 };
+        c.short_edges += short as usize;
+        match j - i {
+            1 => c.boundary_edges += 1,
+            2 if dir[order[i]] == dir[order[i + 1]] => c.flipped_edges += 1,
+            3.. => c.nonmanifold_edges += 1,
+            _ => {}
+        }
+        i = j;
+    }
+    c.repeated_faces = face_keys(m).windows(2).filter(|pair| pair[0] == pair[1]).count();
+    // Parts count faces joined through shared vertices.
+    let mut parent: Vec<usize> = (0..nv).collect();
+    for f in 0..nf {
+        let s = m.face_starts[f];
+        for k in s + 1..m.face_starts[f + 1] {
+            let (x, y) = (find(&mut parent, m.corners[s]), find(&mut parent, m.corners[k]));
+            parent[x] = y;
+        }
+    }
+    let mut root_seen = vec![false; nv];
+    for v in 0..nv {
+        if used[v] {
+            let r = find(&mut parent, v);
+            if !root_seen[r] {
+                root_seen[r] = true;
+                c.parts += 1;
+            }
+        }
+    }
+    c.closed = nf > 0 && c.boundary_edges == 0 && c.nonmanifold_edges == 0 && c.flipped_edges == 0
+        && c.repeated_faces == 0 && c.zero_area_faces == 0;
+    c
+}

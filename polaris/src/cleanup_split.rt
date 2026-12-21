@@ -1,0 +1,590 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: split faces that are not flat or not convex (Issue #64), as
+// Blender's Split Non-Planar Faces and Split Concave Faces.
+//
+// split_nonplanar(limit): a face is split along its sharpest fold, the
+// diagonal whose two halves' normals meet at the largest angle, while that
+// angle is over `limit` (radians); the halves are split again the same
+// way. Triangles are flat.
+// split_concave: as Blender, a face with a corner turning against the
+// face's normal is triangulated (ear clipping, then Blender's beauty test
+// turns diagonals), and the triangles are joined back across their
+// diagonals while both joined corners stay convex: fewest pieces first by
+// removing diagonals that do not run between two concave corners, longest
+// first.
+// UVs follow the corners. Faces that need no split keep their corners.
+
+use crate::cleanup::*;
+use crate::generate::*;
+use crate::numeric::sine;
+
+const MAX_FACE_CORNERS: usize = 64;
+
+fn normal_unit(v: [f64; 3]) -> [f64; 3] {
+    let l = length(v);
+    if l > 0.0 { [v[0] / l, v[1] / l, v[2] / l] } else { [0.0; 3] }
+}
+
+fn turn(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+fn on_segment(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> bool {
+    (0..2).all(|i| a[i].min(b[i]) <= c[i] && c[i] <= a[i].max(b[i]))
+}
+
+fn segments_meet(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
+    let (ab_c, ab_d, cd_a, cd_b) = (turn(a, b, c), turn(a, b, d), turn(c, d, a), turn(c, d, b));
+    (ab_c == 0.0 && on_segment(a, b, c))
+        || (ab_d == 0.0 && on_segment(a, b, d))
+        || (cd_a == 0.0 && on_segment(c, d, a))
+        || (cd_b == 0.0 && on_segment(c, d, b))
+        || (ab_c != 0.0 && ab_d != 0.0 && cd_a != 0.0 && cd_b != 0.0
+            && (ab_c < 0.0) != (ab_d < 0.0) && (cd_a < 0.0) != (cd_b < 0.0))
+}
+
+// Project to the dominant plane of the polygon, relative to its first corner.
+fn projection(m: &Mesh, start: usize, end: usize, normal: [f64; 3]) -> Vec<[f64; 2]> {
+    let mut axis = 0;
+    for i in 1..3 {
+        if normal[i].abs() > normal[axis].abs() {
+            axis = i;
+        }
+    }
+    let origin = m.positions[m.corners[start]];
+    m.corners[start..end].iter().map(|&v| {
+        let d = sub(m.positions[v], origin);
+        [d[(axis + 1) % 3], d[(axis + 2) % 3]]
+    }).collect()
+}
+
+fn simple_polygon(poly: &[[f64; 2]]) -> bool {
+    let n = poly.len();
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let (a, b) = (poly[i], poly[j]);
+        if a == b {
+            return false;
+        }
+        // Consecutive collinear edges may meet at their common endpoint,
+        // but they may not double back and overlap.
+        let prev = poly[(i + n - 1) % n];
+        if turn(prev, a, b) == 0.0 && (on_segment(prev, a, b) || on_segment(a, b, prev)) {
+            return false;
+        }
+        for k in i + 2..n {
+            let l = (k + 1) % n;
+            if l != i && segments_meet(a, b, poly[k], poly[l]) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn inside_diagonal(poly: &[usize], point: &impl Fn(usize) -> [f64; 2], i: usize, j: usize) -> bool {
+    let (a, b) = (point(poly[i]), point(poly[j]));
+    let centre = [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])];
+    let mut inside = false;
+    for k in 0..poly.len() {
+        let l = (k + 1) % poly.len();
+        let (p, q) = (point(poly[k]), point(poly[l]));
+        if k != i && k != j && l != i && l != j && segments_meet(a, b, p, q) {
+            return false;
+        }
+        let side = turn(p, q, centre);
+        if side == 0.0 && on_segment(p, q, centre) {
+            return false;
+        }
+        if (p[1] > centre[1]) != (q[1] > centre[1]) && (side > 0.0) == (q[1] > p[1]) {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+// Split a polygon (corner indices into the mesh) by its sharpest fold.
+fn split_poly(pos: &Vec<[f64; 3]>, corners: &Vec<usize>, poly: Vec<usize>,
+    point: &impl Fn(usize) -> [f64; 2], chord_limit: f64, out: &mut Vec<Vec<usize>>, work: &mut usize) -> bool {
+    let n = poly.len();
+    if n <= 3 {
+        out.push(poly);
+        return true;
+    }
+    if !spend(work, n * n * n) {
+        return false;
+    }
+    let mut best = (NONE, NONE);
+    let mut best_chord = chord_limit;
+    for i in 0..n {
+        for j in i + 2..n {
+            if (i == 0 && j == n - 1) || !inside_diagonal(&poly, point, i, j) {
+                continue;
+            }
+            let a: Vec<usize> = (i..=j).map(|k| corners[poly[k]]).collect();
+            let mut b: Vec<usize> = (j..n).map(|k| corners[poly[k]]).collect();
+            for k in 0..=i {
+                b.push(corners[poly[k]]);
+            }
+            let na = normal_unit(area_vector(pos, &a));
+            let nb = normal_unit(area_vector(pos, &b));
+            if na == [0.0; 3] || nb == [0.0; 3] {
+                continue;
+            }
+            let chord = length(sub(na, nb));
+            if chord > best_chord {
+                best_chord = chord;
+                best = (i, j);
+            }
+        }
+    }
+    if best.0 == NONE {
+        out.push(poly);
+        return true;
+    }
+    let (i, j) = best;
+    let first: Vec<usize> = (i..=j).map(|k| poly[k]).collect();
+    let mut second: Vec<usize> = (j..n).map(|k| poly[k]).collect();
+    for k in 0..=i {
+        second.push(poly[k]);
+    }
+    split_poly(pos, corners, first, point, chord_limit, out, work)
+        && split_poly(pos, corners, second, point, chord_limit, out, work)
+}
+
+// Ear clipping of a polygon in the plane of normal `nrm`; corner indices.
+fn ears(pos: &Vec<[f64; 3]>, corners: &Vec<usize>, poly: &Vec<usize>, nrm: [f64; 3], out: &mut Vec<Vec<usize>>) -> bool {
+    let mut rest = poly.clone();
+    let p = |c: usize| pos[corners[c]];
+    while rest.len() > 3 {
+        let n = rest.len();
+        let mut cut = NONE;
+        for i in 0..n {
+            let (a, b, c) = (rest[(i + n - 1) % n], rest[i], rest[(i + 1) % n]);
+            let turn = dot(cross(sub(p(b), p(a)), sub(p(c), p(b))), nrm);
+            if turn <= 0.0 {
+                continue; // reflex or straight: not an ear
+            }
+            let mut inside = false;
+            for k in 0..n {
+                let q = rest[k];
+                if q == a || q == b || q == c {
+                    continue;
+                }
+                let x = p(q);
+                let s1 = dot(cross(sub(p(b), p(a)), sub(x, p(a))), nrm);
+                let s2 = dot(cross(sub(p(c), p(b)), sub(x, p(b))), nrm);
+                let s3 = dot(cross(sub(p(a), p(c)), sub(x, p(c))), nrm);
+                if s1 >= 0.0 && s2 >= 0.0 && s3 >= 0.0 {
+                    inside = true;
+                    break;
+                }
+            }
+            if !inside {
+                cut = i;
+                break;
+            }
+        }
+        if cut == NONE {
+            return false;
+        }
+        let n = rest.len();
+        out.push(vec![rest[(cut + n - 1) % n], rest[cut], rest[(cut + 1) % n]]);
+        rest.remove(cut);
+    }
+    if dot(cross(sub(p(rest[1]), p(rest[0])), sub(p(rest[2]), p(rest[1]))), nrm) <= 0.0 {
+        return false;
+    }
+    out.push(rest);
+    true
+}
+
+// Blender's quality test for turning the diagonal of the quad v1 v2 v3 v4 from
+// 2-4 to 1-3 (area over perimeter of the two triangles, summed): negative when
+// 1-3 is better. Also returns the quad's area (half the summed doubled areas).
+fn turn_cost(v1: [f64; 3], v2: [f64; 3], v3: [f64; 3], v4: [f64; 3], nrm: [f64; 3]) -> (f64, f64) {
+    let tri = |a: [f64; 3], b: [f64; 3], c: [f64; 3]| dot(cross(sub(b, a), sub(c, b)), nrm);
+    let len = |a: [f64; 3], b: [f64; 3]| length(sub(a, b));
+    let a234 = tri(v2, v3, v4);
+    let a241 = tri(v2, v4, v1);
+    let a123 = tri(v1, v2, v3);
+    let a134 = tri(v1, v3, v4);
+    let area = (a234.abs() + a241.abs() + a123.abs() + a134.abs()) / 8.0;
+    let tiny = 1e-12;
+    if a123 <= tiny || a134 <= tiny {
+        return (f64::MAX, area);
+    }
+    if a234 <= tiny || a241 <= tiny {
+        return (-f64::MAX, area);
+    }
+    let (l12, l23, l34, l41, l13, l24) = (len(v1, v2), len(v2, v3), len(v3, v4), len(v4, v1), len(v1, v3), len(v2, v4));
+    let f24 = a234.abs() / (l23 + l34 + l24) + a241.abs() / (l41 + l12 + l24);
+    let f13 = a123.abs() / (l12 + l23 + l13) + a134.abs() / (l34 + l41 + l13);
+    (f24 - f13, area)
+}
+
+// The triangle of `tris` other than `a` that uses the edge v -> u.
+fn across(tris: &Vec<Vec<usize>>, at: &Vec<Vec<usize>>, low: usize, a: usize, u: usize, v: usize) -> (usize, usize) {
+    for k in 0..at[u - low].len() {
+        let b = at[u - low][k];
+        if b == a || tris[b].len() != 3 {
+            continue;
+        }
+        for i in 0..3 {
+            if tris[b][i] == v && tris[b][(i + 1) % 3] == u {
+                return (b, i);
+            }
+        }
+    }
+    (NONE, NONE)
+}
+
+fn drop_from(list: &mut Vec<usize>, t: usize) {
+    let mut k = 0;
+    while k < list.len() {
+        if list[k] == t {
+            list.swap_remove(k);
+        } else {
+            k += 1;
+        }
+    }
+}
+
+/// Turn diagonals of the triangulation while Blender's beauty test improves
+/// (the best turn first), as Blender does after filling a polygon.
+fn beautify(pos: &Vec<[f64; 3]>, corners: &Vec<usize>, tris: &mut Vec<Vec<usize>>, nrm: [f64; 3], work: &mut usize) -> bool {
+    let p = |c: usize| pos[corners[c]];
+    // Triangles at each corner (corner indices are only used as keys).
+    let mut keys: Vec<usize> = Vec::new();
+    for a in 0..tris.len() {
+        for i in 0..tris[a].len() {
+            keys.push(tris[a][i]);
+        }
+    }
+    // The corners of one face are consecutive: index them from the lowest.
+    let mut low = NONE;
+    let mut top = 0;
+    for i in 0..keys.len() {
+        if keys[i] < low {
+            low = keys[i];
+        }
+        if keys[i] + 1 > top {
+            top = keys[i] + 1;
+        }
+    }
+    if low == NONE {
+        return true;
+    }
+    let mut at: Vec<Vec<usize>> = vec![Vec::new(); top - low];
+    for a in 0..tris.len() {
+        for i in 0..tris[a].len() {
+            at[tris[a][i] - low].push(a);
+        }
+    }
+    let limit = 4 * tris.len() * tris.len() + 16;
+    let mut turns = 0;
+    loop {
+        if !spend(work, 6 * tris.len() * tris.len()) {
+            return false;
+        }
+        let mut best = (NONE, NONE, NONE, NONE);
+        let mut best_cost = 0.0;
+        for a in 0..tris.len() {
+            if tris[a].len() != 3 {
+                continue;
+            }
+            for i in 0..3 {
+                let (u, v, x) = (tris[a][i], tris[a][(i + 1) % 3], tris[a][(i + 2) % 3]);
+                let (b, j) = across(tris, &at, low, a, u, v);
+                if b == NONE || b < a {
+                    continue; // each diagonal once
+                }
+                let y = tris[b][(j + 2) % 3];
+                let (cost, area) = turn_cost(p(x), p(u), p(y), p(v), nrm);
+                let floor = if area > 1.0 { area } else { 1.0 };
+                if cost < -1e-6 * floor && cost < best_cost {
+                    best_cost = cost;
+                    best = (a, b, i, j);
+                }
+            }
+        }
+        if best.0 == NONE || turns >= limit {
+            break;
+        }
+        turns += 1;
+        let (a, b, i, j) = best;
+        let (u, v, x) = (tris[a][i], tris[a][(i + 1) % 3], tris[a][(i + 2) % 3]);
+        let y = tris[b][(j + 2) % 3];
+        // a = x u y, b = y v x.
+        tris[a] = vec![x, u, y];
+        tris[b] = vec![y, v, x];
+        // v leaves a, u leaves b; y joins a, x joins b.
+        drop_from(&mut at[v - low], a);
+        drop_from(&mut at[u - low], b);
+        at[y - low].push(a);
+        at[x - low].push(b);
+    }
+    true
+}
+
+/// Blender's Split Concave Faces: after triangulating, join the triangles back
+/// across their diagonals while both joined corners stay convex. Diagonals
+/// that do not run between two concave corners go first, longest first, so
+/// the ones that remain are the main dividers.
+fn join_convex(pos: &Vec<[f64; 3]>, corners: &Vec<usize>, pieces: Vec<Vec<usize>>, concave: &Vec<bool>, nrm: [f64; 3], out: &mut Vec<Vec<usize>>) {
+    let np = pieces.len();
+    let mut polys = pieces;
+    let mut alive = vec![true; np];
+    // Diagonals: corner pairs used by two pieces, in opposite directions.
+    let mut diag: Vec<(usize, usize)> = Vec::new();
+    for a in 0..np {
+        let n = polys[a].len();
+        for i in 0..n {
+            let (u, v) = (polys[a][i], polys[a][(i + 1) % n]);
+            if u < v {
+                diag.push((u, v));
+            }
+        }
+    }
+    // Keep only pairs seen in both directions (shared by two pieces).
+    let mut shared: Vec<(usize, usize)> = Vec::new();
+    for k in 0..diag.len() {
+        let (u, v) = diag[k];
+        let mut back = false;
+        for a in 0..np {
+            let n = polys[a].len();
+            for i in 0..n {
+                if polys[a][i] == v && polys[a][(i + 1) % n] == u {
+                    back = true;
+                }
+            }
+        }
+        if back {
+            shared.push((u, v));
+        }
+    }
+    let p = |c: usize| pos[corners[c]];
+    let len2 = |e: (usize, usize)| {
+        let d = sub(p(e.0), p(e.1));
+        dot(d, d)
+    };
+    // Insertion sort (n is small): non-concave diagonals first, longest first.
+    for i in 1..shared.len() {
+        let mut j = i;
+        while j > 0 {
+            let (x, y) = (shared[j - 1], shared[j]);
+            let cx = concave[x.0] && concave[x.1];
+            let cy = concave[y.0] && concave[y.1];
+            let before = if cx != cy { cy } else { len2(y) > len2(x) };
+            if !before {
+                break;
+            }
+            shared[j - 1] = y;
+            shared[j] = x;
+            j -= 1;
+        }
+    }
+    let find_edge = |polys: &Vec<Vec<usize>>, alive: &Vec<bool>, u: usize, v: usize| -> (usize, usize) {
+        for a in 0..polys.len() {
+            if !alive[a] {
+                continue;
+            }
+            let n = polys[a].len();
+            for i in 0..n {
+                if polys[a][i] == u && polys[a][(i + 1) % n] == v {
+                    return (a, i);
+                }
+            }
+        }
+        (NONE, NONE)
+    };
+    let eps = 1.1920929e-7;
+    for k in 0..shared.len() {
+        let (u, v) = shared[k];
+        let (a, ia) = find_edge(&polys, &alive, u, v);
+        let (b, ib) = find_edge(&polys, &alive, v, u);
+        if a == NONE || b == NONE || a == b {
+            continue;
+        }
+        let (na, nb) = (polys[a].len(), polys[b].len());
+        // At u: previous in a, next in b. At v: previous in b, next in a.
+        let ok_u = {
+            let (pr, nx) = (polys[a][(ia + na - 1) % na], polys[b][(ib + 2) % nb]);
+            dot(cross(sub(p(u), p(pr)), sub(p(nx), p(u))), nrm) > eps
+        };
+        let ok_v = {
+            let (pr, nx) = (polys[b][(ib + nb - 1) % nb], polys[a][(ia + 2) % na]);
+            dot(cross(sub(p(v), p(pr)), sub(p(nx), p(v))), nrm) > eps
+        };
+        if !(ok_u && ok_v) {
+            continue;
+        }
+        // a from v around to u, then b from u around to v (both ends once).
+        let mut joined = Vec::with_capacity(na + nb - 2);
+        for t in 0..na {
+            joined.push(polys[a][(ia + 1 + t) % na]);
+        }
+        for t in 0..nb - 2 {
+            joined.push(polys[b][(ib + 2 + t) % nb]);
+        }
+        polys[a] = joined;
+        alive[b] = false;
+    }
+    for a in 0..np {
+        if alive[a] {
+            out.push(polys[a].clone());
+        }
+    }
+}
+
+fn rebuild(m: &Mesh, pieces: &Vec<Vec<Vec<usize>>>) -> (Output, usize) {
+    let nf = m.face_starts.len() - 1;
+    let mut starts = vec![0];
+    let mut corners = Vec::with_capacity(m.corners.len());
+    let mut uvs: Vec<Vec<[f64; 2]>> = Vec::new();
+    for _ in 0..m.uvs.len() {
+        uvs.push(Vec::new());
+    }
+    let mut fsrc = Vec::new();
+    let mut split = 0;
+    for f in 0..nf {
+        if pieces[f].len() > 1 {
+            split += 1;
+        }
+        if pieces[f].is_empty() {
+            let (s, e) = (m.face_starts[f], m.face_starts[f + 1]);
+            corners.extend_from_slice(&m.corners[s..e]);
+            for u in 0..uvs.len() {
+                uvs[u].extend_from_slice(&m.uvs[u][s..e]);
+            }
+            starts.push(corners.len());
+            fsrc.push(f);
+            continue;
+        }
+        for q in 0..pieces[f].len() {
+            for i in 0..pieces[f][q].len() {
+                let k = pieces[f][q][i];
+                corners.push(m.corners[k]);
+                for u in 0..m.uvs.len() {
+                    uvs[u].push(m.uvs[u][k]);
+                }
+            }
+            starts.push(corners.len());
+            fsrc.push(f);
+        }
+    }
+    let mesh = Mesh { face_sources: Vec::new(), positions: m.positions.clone(), face_starts: starts, corners: corners, uvs: uvs, sharp: m.sharp.clone() };
+    (Output { status: STATUS_DONE, invalid: INVALID_NONE, bad: NONE, mesh: mesh, vertex_source: (0..m.positions.len()).collect(), face_source: fsrc, report: empty_report() }, split)
+}
+
+// Charge net growth before retaining the extra topology and rebuilding UVs.
+fn pieces_fit(m: &Mesh, out: &[Vec<usize>], old_size: usize, counts: &mut (usize, usize)) -> bool {
+    if out.len() > 1 {
+        counts.0 += out.iter().map(Vec::len).sum::<usize>() - old_size;
+        counts.1 += out.len() - 1;
+    }
+    fits_cleanup(m, counts.0, counts.1, m.sharp.len())
+}
+
+pub fn split_nonplanar(m: &Mesh, limit: f64) -> Result {
+    let (why, bad) = validate(m);
+    if why != INVALID_NONE {
+        return refused(why, bad);
+    }
+    if !(0.0..=3.141592653589793).contains(&limit) {
+        return refused(INVALID_SETTINGS, NONE);
+    }
+    // The chord between unit normals resolves very small angles without
+    // subtracting from one. Treat roundoff on coincident normals as flat.
+    let chord_limit = (2.0 * sine(0.5 * limit)).max(16.0 * f64::EPSILON);
+    let nf = m.face_starts.len() - 1;
+    let mut pieces = Vec::with_capacity(nf);
+    let mut counts = (m.corners.len(), nf);
+    let mut work = WORK_LIMIT;
+    for f in 0..nf {
+        let (s, e) = (m.face_starts[f], m.face_starts[f + 1]);
+        let n = e - s;
+        let mut out = Vec::new();
+        if n > 3 && n <= MAX_FACE_CORNERS {
+            if !spend(&mut work, n * n) {
+                return refused(INVALID_TOO_BIG, f);
+            }
+            let normal = area_vector(&m.positions, &m.corners[s..e]);
+            let projected = projection(m, s, e, normal);
+            if normal != [0.0; 3] && simple_polygon(&projected)
+                && !split_poly(&m.positions, &m.corners, (s..e).collect(),
+                    &|k| projected[k - s], chord_limit, &mut out, &mut work) {
+                return refused(INVALID_TOO_BIG, f);
+            }
+        }
+        if !pieces_fit(m, &out, n, &mut counts) {
+            return refused(INVALID_TOO_BIG, f);
+        }
+        if out.len() <= 1 {
+            out.clear();
+        }
+        pieces.push(out);
+    }
+    let (out, split) = rebuild(m, &pieces);
+    let mut ch = no_changes();
+    ch.split_faces = split;
+    ch.added_faces = counts.1 - nf;
+    finish_result(out, ch, 0.0)
+}
+
+pub fn split_concave(m: &Mesh) -> Result {
+    let (why, bad) = validate(m);
+    if why != INVALID_NONE {
+        return refused(why, bad);
+    }
+    let nf = m.face_starts.len() - 1;
+    let mut pieces = Vec::with_capacity(nf);
+    let mut flags = vec![false; m.corners.len()];
+    let mut counts = (m.corners.len(), nf);
+    let mut work = WORK_LIMIT;
+    for f in 0..nf {
+        let (s, e) = (m.face_starts[f], m.face_starts[f + 1]);
+        let n = e - s;
+        let mut out = Vec::new();
+        if n > 3 && n <= MAX_FACE_CORNERS {
+            let normal = area_vector(&m.positions, &m.corners[s..e]);
+            let nrm = normal_unit(normal);
+            for i in 0..n {
+                let a = m.positions[m.corners[s + (i + n - 1) % n]];
+                let b = m.positions[m.corners[s + i]];
+                let c = m.positions[m.corners[s + (i + 1) % n]];
+                flags[s + i] = dot(cross(sub(b, a), sub(c, b)), nrm) < 0.0;
+            }
+            if flags[s..e].iter().any(|&v| v) {
+                // Ear search and convex joins are bounded by the face size.
+                if !spend(&mut work, 2 * n * n * n) {
+                    return refused(INVALID_TOO_BIG, f);
+                }
+                let projected = projection(m, s, e, normal);
+                if simple_polygon(&projected) {
+                    let poly: Vec<usize> = (s..e).collect();
+                    let mut tris = Vec::new();
+                    if ears(&m.positions, &m.corners, &poly, nrm, &mut tris) {
+                        if !beautify(&m.positions, &m.corners, &mut tris, nrm, &mut work) {
+                            return refused(INVALID_TOO_BIG, f);
+                        }
+                        join_convex(&m.positions, &m.corners, tris, &flags, nrm, &mut out);
+                    }
+                }
+            }
+        }
+        if !pieces_fit(m, &out, n, &mut counts) {
+            return refused(INVALID_TOO_BIG, f);
+        }
+        if out.len() <= 1 {
+            out.clear();
+        }
+        pieces.push(out);
+    }
+    let (out, split) = rebuild(m, &pieces);
+    let mut ch = no_changes();
+    ch.split_faces = split;
+    ch.added_faces = counts.1 - nf;
+    finish_result(out, ch, 0.0)
+}

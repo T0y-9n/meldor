@@ -21,6 +21,10 @@ mod boolean_classify;
 mod boolean_cut;
 mod boolean_io;
 mod cast;
+mod cleanup;
+mod cleanup_io;
+mod cleanup_orient;
+mod cleanup_split;
 mod clip_plane;
 mod collapse_cost;
 mod collapse_guard;
@@ -196,7 +200,8 @@ fn main() -> std::process::ExitCode {
 }
 
 fn evaluate(src: &str) -> std::process::ExitCode {
-    if batch_io::dispatch(src) || bake_io::dispatch(src) || generate_io::dispatch(src) {
+    if batch_io::dispatch(src) || bake_io::dispatch(src)
+        || generate_io::dispatch(src) || cleanup_io::dispatch(src) {
         println!("end");
         return std::process::ExitCode::SUCCESS;
     }

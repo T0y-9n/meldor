@@ -1,0 +1,426 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use crate::cleanup::{self, Check, Result as Cleanup};
+use crate::generate::{self, Mesh, MAX_COORD, NONE};
+use crate::{cleanup_orient, cleanup_split};
+use std::fmt::Write;
+
+const MAX_REQUEST: usize = 32 * 1024 * 1024 - 1;
+const MAX_RESPONSE: u64 = 64 * 1024 * 1024;
+const MAX_VERTS_IN: usize = 100_000;
+const MAX_FACES_IN: usize = 100_000;
+const MAX_CORNERS_IN: usize = 400_000;
+const MAX_VERTS: usize = 300_000;
+const MAX_CORNERS: usize = 800_000;
+const MAX_FACE: usize = 256;
+const MAX_FACE_OUT: usize = MAX_FACE + 8;
+const MAX_UVS: usize = 4;
+const MAX_WORK: u64 = 128_000_000;
+
+#[derive(Clone, Copy)]
+struct Rejection {
+    code: &'static str,
+    invalid: usize,
+    bad: usize,
+}
+
+type Result<T> = std::result::Result<T, Rejection>;
+
+fn reject(code: &'static str, invalid: usize) -> Rejection {
+    Rejection { code, invalid, bad: NONE }
+}
+
+fn size_error() -> Rejection {
+    reject("budget", generate::INVALID_TOO_BIG)
+}
+
+struct Input<'a>(std::str::SplitAsciiWhitespace<'a>);
+
+impl<'a> Input<'a> {
+    fn word(&mut self) -> Result<&'a str> {
+        self.0.next().ok_or(reject("layout", generate::INVALID_COUNT))
+    }
+
+    fn count(&mut self, max: usize) -> Result<usize> {
+        let token = self.word()?;
+        if token.is_empty() || token.len() > 7 || !token.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(reject("integer", generate::INVALID_COUNT));
+        }
+        let n = token.parse::<usize>().map_err(|_| reject("integer", generate::INVALID_COUNT))?;
+        if n <= max { Ok(n) } else { Err(reject("count", generate::INVALID_COUNT)) }
+    }
+
+    fn real(&mut self, low: f64, high: f64) -> Result<f64> {
+        let token = self.word()?;
+        if token.len() != 16 || !token.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+            return Err(reject("number", generate::INVALID_COORDINATE));
+        }
+        let bits = u64::from_str_radix(token, 16).map_err(|_| reject("number", generate::INVALID_COORDINATE))?;
+        let value = f64::from_bits(bits);
+        if value.is_finite() && low <= value && value <= high {
+            Ok(value)
+        } else {
+            Err(reject("number", generate::INVALID_COORDINATE))
+        }
+    }
+
+    fn vector<const N: usize>(&mut self) -> Result<[f64; N]> {
+        let mut result = [0.0; N];
+        for value in &mut result {
+            *value = self.real(-MAX_COORD, MAX_COORD)?;
+        }
+        Ok(result)
+    }
+
+    fn flag(&mut self) -> Result<bool> {
+        Ok(self.count(1)? != 0)
+    }
+
+}
+
+struct Shape {
+    vertices: usize,
+    faces: usize,
+    corners: usize,
+    uv_sets: usize,
+    sharp: usize,
+}
+
+impl Shape {
+    fn of(m: &Mesh) -> Self {
+        Self {
+            vertices: m.positions.len(), faces: m.face_starts.len() - 1,
+            corners: m.corners.len(), uv_sets: m.uvs.len(), sharp: m.sharp.len(),
+        }
+    }
+
+    fn check_output(&self) -> Result<()> {
+        let bytes = 512 + 64 * self.vertices as u64 + 20 * self.faces as u64
+            + (8 + 36 * self.uv_sets as u64) * self.corners as u64 + 20 * self.sharp as u64;
+        if self.vertices > MAX_VERTS || self.corners > MAX_CORNERS || self.sharp > MAX_CORNERS
+            || bytes > MAX_RESPONSE
+        {
+            return Err(size_error());
+        }
+        Ok(())
+    }
+}
+
+fn read_mesh(input: &mut Input<'_>, shape: &Shape) -> Result<Mesh> {
+    let Shape { vertices, faces, corners, uv_sets, sharp } = *shape;
+    let words = 3 * vertices + faces + corners + 2 * uv_sets * corners + 2 * sharp;
+    if corners < 3 * faces || input.0.clone().count() != words {
+        return Err(reject("layout", generate::INVALID_COUNT));
+    }
+
+    let mut m = generate::empty_mesh();
+    m.positions.reserve(vertices);
+    m.face_starts.reserve(faces);
+    m.corners.reserve(corners);
+    m.sharp.reserve(sharp);
+    for vertex in 0..vertices {
+        let p = input.vector().map_err(|r| Rejection { bad: vertex, ..r })?;
+        m.positions.push(p);
+    }
+    let mut marks = vec![NONE; vertices];
+    for face in 0..faces {
+        let r = Rejection { code: "face", invalid: generate::INVALID_FACE, bad: face };
+        let n = input.count(MAX_FACE).map_err(|_| r)?;
+        if n < 3 || n > corners - m.corners.len() || vertices == 0 {
+            return Err(r);
+        }
+        for _ in 0..n {
+            let v = input.count(vertices - 1).map_err(|_| r)?;
+            if marks[v] == face {
+                return Err(r);
+            }
+            marks[v] = face;
+            m.corners.push(v);
+        }
+        m.face_starts.push(m.corners.len());
+    }
+    if m.corners.len() != corners || (vertices == 0 && sharp != 0) {
+        return Err(reject("layout", generate::INVALID_COUNT));
+    }
+    for _ in 0..uv_sets {
+        let mut layer = Vec::with_capacity(corners);
+        for _ in 0..corners {
+            layer.push(input.vector()?);
+        }
+        m.uvs.push(layer);
+    }
+    for _ in 0..sharp {
+        let a = input.count(vertices - 1)?;
+        let b = input.count(vertices - 1)?;
+        if a == b {
+            return Err(reject("edge", generate::INVALID_COUNT));
+        }
+        m.sharp.push([a, b]);
+    }
+    Ok(m)
+}
+
+
+enum Operation {
+    Merge(f64, bool),
+    DeleteLoose,
+    Dissolve(f64),
+    Fill(usize),
+    Orient(bool),
+    Nonplanar(f64),
+    Concave,
+    Check(f64),
+}
+
+fn settings(name: &str, input: &mut Input<'_>) -> Result<Operation> {
+    match name {
+        "merge_by_distance" => Ok(Operation::Merge(input.real(0.0, MAX_COORD)?, input.flag()?)),
+        "delete_loose" => Ok(Operation::DeleteLoose),
+        "dissolve_degenerate" => Ok(Operation::Dissolve(input.real(0.0, MAX_COORD)?)),
+        "fill_holes" => Ok(Operation::Fill(input.count(MAX_FACE)?)),
+        "recalc_normals" => Ok(Operation::Orient(input.flag()?)),
+        "split_nonplanar" => Ok(Operation::Nonplanar(input.real(0.0, 3.141592653589793)?)),
+        "split_concave" => Ok(Operation::Concave),
+        "check" => Ok(Operation::Check(input.real(0.0, MAX_COORD)?)),
+        _ => Err(reject("operation", generate::INVALID_SETTINGS)),
+    }
+}
+
+fn check_work(work: u64) -> Result<()> {
+    if work > MAX_WORK { Err(size_error()) } else { Ok(()) }
+}
+
+fn check_budget(m: &Mesh, op: &Operation) -> Result<()> {
+    let mut shape = Shape::of(m);
+    let mut degree = vec![0u64; shape.vertices];
+    for &corner in &m.corners {
+        degree[corner] += 1;
+    }
+    // Each face occurrence can contribute two boundary edges at a vertex.
+    check_work(4 * degree.iter().map(|&n| n * n).sum::<u64>())?;
+    match *op {
+        Operation::Merge(dist, _) => {
+            let buckets = cleanup::buckets(&m.positions, dist);
+            let mut largest = 0usize;
+            let mut max_incidence = 0u64;
+            for bucket in buckets.start.windows(2) {
+                largest = largest.max(bucket[1] - bucket[0]);
+                let incidence = buckets.items[bucket[0]..bucket[1]].iter()
+                    .map(|&vertex| degree[vertex]).sum();
+                max_incidence = max_incidence.max(incidence);
+            }
+            check_work(27 * shape.vertices as u64 * largest as u64)?;
+            let cluster_degree = (27 * max_incidence).min(shape.corners as u64);
+            check_work(4 * shape.corners as u64 * cluster_degree)?;
+        }
+        Operation::Dissolve(_) => {
+            // At most one insertion per surviving face per round, for eight rounds.
+            shape.corners += 8 * shape.faces;
+            let corners = shape.corners as u64;
+            check_work(8 * corners * corners)?;
+        }
+        Operation::Fill(sides) => {
+            for loop_vertices in cleanup::boundary_loops(m) {
+                let n = loop_vertices.len();
+                if sides != 0 && n > sides {
+                    continue;
+                }
+                if n > MAX_FACE {
+                    return Err(size_error());
+                }
+                shape.faces += 1;
+                shape.corners += n;
+            }
+        }
+        Operation::Nonplanar(_) | Operation::Concave => {
+            let nonplanar = matches!(op, Operation::Nonplanar(_));
+            let mut work = 0u64;
+            for bounds in m.face_starts.windows(2) {
+                let n = bounds[1] - bounds[0];
+                if n <= 3 || (nonplanar && n > 64) {
+                    continue;
+                }
+                let width = n as u64;
+                work += width * width * width * width;
+                check_work(work)?;
+                shape.faces += n - 3;
+                shape.corners += 3 * (n - 2) - n;
+            }
+        }
+        Operation::DeleteLoose | Operation::Orient(_) | Operation::Check(_) => {}
+    }
+    shape.check_output()
+}
+
+fn evaluate(m: Mesh, op: &Operation) -> Result<Cleanup> {
+    check_budget(&m, op)?;
+    let out = match *op {
+        Operation::Merge(dist, centroid) => cleanup::merge_by_distance(&m, dist, centroid),
+        Operation::DeleteLoose => cleanup::delete_loose(&m),
+        Operation::Dissolve(dist) => cleanup::dissolve_degenerate(&m, dist),
+        Operation::Fill(sides) => cleanup::fill_holes(&m, sides),
+        Operation::Orient(inside) => cleanup_orient::recalc_normals(&m, inside),
+        Operation::Nonplanar(limit) => cleanup_split::split_nonplanar(&m, limit),
+        Operation::Concave => cleanup_split::split_concave(&m),
+        Operation::Check(tol) => {
+            let check = cleanup::check(&m, tol);
+            Cleanup {
+                status: generate::STATUS_DONE, invalid: generate::INVALID_NONE, bad: NONE,
+                vertex_source: (0..check.vertices).collect(),
+                face_source: (0..check.faces).collect(),
+                mesh: m, changes: cleanup::no_changes(), check,
+            }
+        }
+    };
+    if out.status != generate::STATUS_DONE {
+        return Err(Rejection { code: "kernel", invalid: out.invalid, bad: out.bad });
+    }
+    Ok(out)
+}
+
+fn output_shape(out: &Cleanup, input: &Shape, op: &Operation) -> Result<Shape> {
+    let err = reject("output", generate::INVALID_COUNT);
+    if out.mesh.face_starts.is_empty() {
+        return Err(err);
+    }
+    let shape = Shape::of(&out.mesh);
+    shape.check_output()?;
+    let (invalid, bad) = generate::check_mesh(&out.mesh);
+    if invalid != generate::INVALID_NONE {
+        return Err(Rejection { code: "output", invalid, bad });
+    }
+    if out.mesh.face_starts.windows(2).any(|w| w[1] - w[0] > MAX_FACE_OUT) {
+        return Err(size_error());
+    }
+    let ch = &out.changes;
+    let c: &Check = &out.check;
+    if out.vertex_source.len() != shape.vertices || out.face_source.len() != shape.faces
+        || shape.uv_sets != input.uv_sets || shape.sharp > input.sharp
+        || shape.vertices > input.vertices || ch.merged > input.vertices || ch.removed_vertices > input.vertices
+        || shape.vertices + ch.merged + ch.removed_vertices != input.vertices
+        || ch.removed_faces > input.faces || ch.added_faces > shape.faces
+        || shape.faces + ch.removed_faces != input.faces + ch.added_faces
+        || ch.flipped_faces > shape.faces || ch.split_faces > input.faces
+        || ch.inserted_corners > 8 * input.faces
+        || c.vertices != shape.vertices || c.faces != shape.faces
+        || c.repeated_faces > shape.faces || c.zero_area_faces > shape.faces
+        || c.loose_vertices > shape.vertices || c.parts > shape.faces
+        || c.parts > shape.vertices - c.loose_vertices
+        || (c.parts == 0) != (shape.faces == 0)
+        || c.boundary_edges > shape.corners || c.nonmanifold_edges > shape.corners
+        || c.short_edges > shape.corners || c.flipped_edges > shape.corners
+        || c.holes > c.boundary_edges / 3
+        || c.closed != (shape.faces > 0 && c.boundary_edges == 0
+                        && c.nonmanifold_edges == 0 && c.flipped_edges == 0)
+        || out.vertex_source.iter().any(|&v| v >= input.vertices)
+        || out.vertex_source.windows(2).any(|w| w[0] >= w[1])
+    {
+        return Err(err);
+    }
+    let untracked = if matches!(op, Operation::Fill(_)) { ch.added_faces } else { 0 };
+    let known = shape.faces - untracked;
+    let mut previous = None;
+    for (face, &source) in out.face_source.iter().enumerate() {
+        let invalid = if face >= known {
+            source != NONE
+        } else {
+            let backwards = previous.map_or(false, |n| source < n);
+            let repeat = previous == Some(source) && !matches!(op, Operation::Nonplanar(_) | Operation::Concave);
+            previous = Some(source);
+            source >= input.faces || backwards || repeat
+        };
+        if invalid {
+            return Err(Rejection { code: "output", invalid: generate::INVALID_FACE, bad: face });
+        }
+    }
+    Ok(shape)
+}
+
+fn show_index(i: usize) -> String {
+    if i == NONE { "-".to_string() } else { i.to_string() }
+}
+
+fn print_output(operation: &str, out: &Cleanup, shape: &Shape) {
+    let m = &out.mesh;
+    println!("cleaned 1 {} {} {} {} {} {}", operation,
+             shape.vertices, shape.faces, shape.corners, shape.uv_sets, shape.sharp);
+    let ch = &out.changes;
+    println!("changes {} {} {} {} {} {} {}", ch.merged, ch.removed_vertices, ch.removed_faces,
+             ch.added_faces, ch.flipped_faces, ch.split_faces, ch.inserted_corners);
+    let c = &out.check;
+    println!("check {} {} {} {} {} {} {} {} {} {} {} {}", c.vertices, c.faces, c.repeated_faces,
+             c.zero_area_faces, c.short_edges, c.loose_vertices, c.holes, c.boundary_edges,
+             c.nonmanifold_edges, c.flipped_edges, c.parts, usize::from(c.closed));
+    for (p, &source) in m.positions.iter().zip(&out.vertex_source) {
+        println!("v {} {:016x} {:016x} {:016x}", source, p[0].to_bits(), p[1].to_bits(), p[2].to_bits());
+    }
+    for (f, &source) in out.face_source.iter().enumerate() {
+        let face = &m.corners[m.face_starts[f]..m.face_starts[f + 1]];
+        let mut line = format!("f {} {}", show_index(source), face.len());
+        for vertex in face {
+            let _ = write!(line, " {}", vertex);
+        }
+        println!("{}", line);
+    }
+    for layer in &m.uvs {
+        for uv in layer {
+            println!("uv {:016x} {:016x}", uv[0].to_bits(), uv[1].to_bits());
+        }
+    }
+    for edge in &m.sharp {
+        println!("sharp {} {}", edge[0], edge[1]);
+    }
+}
+
+fn run(line: &str) -> Result<()> {
+    let mut input = Input(line.split_ascii_whitespace());
+    input.word()?;
+    if input.word()? != "1" {
+        return Err(reject("version", generate::INVALID_SETTINGS));
+    }
+    let operation = input.word()?;
+    let shape = Shape {
+        vertices: input.count(MAX_VERTS_IN)?,
+        faces: input.count(MAX_FACES_IN)?,
+        corners: input.count(MAX_CORNERS_IN)?,
+        uv_sets: input.count(MAX_UVS)?,
+        sharp: input.count(MAX_CORNERS_IN)?,
+    };
+    let op = settings(operation, &mut input).map_err(|r| Rejection {
+        invalid: generate::INVALID_SETTINGS, ..r
+    })?;
+    let mesh = read_mesh(&mut input, &shape)?;
+    let out = evaluate(mesh, &op)?;
+    let result_shape = output_shape(&out, &shape, &op)?;
+    print_output(operation, &out, &result_shape);
+    Ok(())
+}
+
+pub fn dispatch(src: &str) -> bool {
+    let mut found = None;
+    let mut lines = 0;
+    for line in src.lines() {
+        if let Some(word) = line.split_whitespace().next() {
+            lines += 1;
+            if word == "cleanup" {
+                found = Some(line);
+            }
+        }
+    }
+    let line = match found {
+        Some(line) => line,
+        None => return false,
+    };
+    let result = if src.len() > MAX_REQUEST {
+        Err(size_error())
+    } else if lines != 1 || !src.is_ascii() || src.as_bytes().contains(&0) {
+        Err(reject("layout", generate::INVALID_COUNT))
+    } else {
+        run(line)
+    };
+    if let Err(r) = result {
+        println!("cleanup_rejected 1 {} {} {}", r.code, r.invalid, show_index(r.bad));
+    }
+    true
+}

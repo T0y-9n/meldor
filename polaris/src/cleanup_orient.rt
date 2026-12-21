@@ -1,0 +1,240 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: recalculate face orientation (Issue #64), as Blender's
+// Recalculate Normals Outside / Inside.
+//
+// In each part (faces joined through manifold edges), faces are turned to
+// agree with their neighbours: a breadth-first walk from a start face
+// reverses every face that runs the same way as its neighbour along their
+// shared edge. The start is chosen as Blender does, the face farthest from
+// the part's centre (area-weighted centre of the face centres), and it is
+// made to face away from that centre; for a closed part the signed volume
+// then decides (positive is outwards), which agrees with the farthest face
+// on any closed surface and stays right on shapes where the centre lies
+// outside. With `inside` every part is turned the other way. Faces across
+// non-manifold edges (three or more faces) are not used to propagate.
+
+use crate::cleanup::*;
+use crate::generate::*;
+
+const STATUS_ORIENTATION_CONFLICT: usize = 1;
+
+fn reverse_face(m: &mut Mesh, f: usize) {
+    let (a, b) = (m.face_starts[f], m.face_starts[f + 1]);
+    // Keep the first corner, reverse the rest (as Blender's face flip).
+    let mut i = a + 1;
+    let mut j = b - 1;
+    while i < j {
+        m.corners.swap(i, j);
+        for u in 0..m.uvs.len() {
+            m.uvs[u].swap(i, j);
+        }
+        i += 1;
+        j -= 1;
+    }
+}
+
+pub fn recalc_normals(m: &Mesh, inside: bool) -> Result {
+    let (why, bad) = validate(m);
+    if why != INVALID_NONE {
+        return refused(why, bad);
+    }
+    let nf = m.face_starts.len() - 1;
+    let nc = m.corners.len();
+    let mut mesh = copy_mesh(m);
+    // Edges: corners grouped by undirected edge (radix order of keys).
+    let mut keys: Vec<u64> = Vec::with_capacity(nc);
+    let mut cface = vec![0usize; nc];
+    for f in 0..nf {
+        let (s, e) = (m.face_starts[f], m.face_starts[f + 1]);
+        for k in s..e {
+            let a = m.corners[k] as u64;
+            let b = m.corners[if k + 1 == e { s } else { k + 1 }] as u64;
+            keys.push(if a < b { (a << 32) | b } else { (b << 32) | a });
+            cface[k] = f;
+        }
+    }
+    let order = crate::generate_order::order_of(&keys);
+    // For every corner of a manifold edge, the other corner.
+    let mut other = vec![NONE; nc];
+    let mut i = 0;
+    while i < order.len() {
+        let mut j = i + 1;
+        while j < order.len() && keys[order[j]] == keys[order[i]] {
+            j += 1;
+        }
+        if j - i == 2 {
+            other[order[i]] = order[i + 1];
+            other[order[i + 1]] = order[i];
+        }
+        i = j;
+    }
+    let mut flip = vec![false; nf];
+    let mut part = vec![NONE; nf];
+    let mut parts: Vec<Vec<usize>> = Vec::new();
+    let mut queue: Vec<usize> = Vec::new();
+    // First a walk that only groups faces into parts.
+    for f0 in 0..nf {
+        if part[f0] != NONE {
+            continue;
+        }
+        let p = parts.len();
+        let mut members = vec![f0];
+        part[f0] = p;
+        queue.clear();
+        queue.push(f0);
+        let mut head = 0;
+        while head < queue.len() {
+            let f = queue[head];
+            head += 1;
+            for k in m.face_starts[f]..m.face_starts[f + 1] {
+                let o = other[k];
+                if o == NONE {
+                    continue;
+                }
+                let g = cface[o];
+                if part[g] == NONE {
+                    part[g] = p;
+                    members.push(g);
+                    queue.push(g);
+                }
+            }
+        }
+        parts.push(members);
+    }
+    let mut flipped = 0;
+    let mut conflict = NONE;
+    // Parts share no faces, so one set of flags serves every walk.
+    let mut visited_flag = vec![false; nf];
+    for p in 0..parts.len() {
+        let members = &parts[p];
+        let origin = m.positions[m.corners[m.face_starts[members[0]]]];
+        // Centre of the part and the farthest face.
+        let mut centre = [0.0; 3];
+        let mut total = 0.0;
+        let mut extent = 0.0f64;
+        let mut centres = Vec::with_capacity(members.len());
+        for t in 0..members.len() {
+            let f = members[t];
+            let (s, e) = (m.face_starts[f], m.face_starts[f + 1]);
+            let mut c = [0.0; 3];
+            for k in s..e {
+                let d = sub(m.positions[m.corners[k]], origin);
+                for x in 0..3 {
+                    c[x] += d[x];
+                    extent = extent.max(d[x].abs());
+                }
+            }
+            let w = f64::from_bits(0x4330000000000000u64 + (e - s) as u64) - 4503599627370496.0;
+            c = [c[0] / w, c[1] / w, c[2] / w];
+            let fv = area_vector(&m.positions, &m.corners[s..e]);
+            let area = length(fv) * 0.5;
+            for x in 0..3 {
+                centre[x] += c[x] * area;
+            }
+            total += area;
+            centres.push(c);
+        }
+        if total > 0.0 {
+            centre = [centre[0] / total, centre[1] / total, centre[2] / total];
+        }
+        let mut start = 0;
+        let mut far = -1.0;
+        for t in 0..members.len() {
+            let d = sub(centres[t], centre);
+            let dd = dot(d, d);
+            if dd > far {
+                far = dd;
+                start = t;
+            }
+        }
+        // Walk from the start face, turning faces to agree.
+        let f0 = members[start];
+        queue.clear();
+        queue.push(f0);
+        flip[f0] = false;
+        let mut head = 0;
+        visited_flag[f0] = true;
+        let mut inconsistent = false;
+        while head < queue.len() {
+            let f = queue[head];
+            head += 1;
+            for k in m.face_starts[f]..m.face_starts[f + 1] {
+                let o = other[k];
+                if o == NONE {
+                    continue;
+                }
+                let g = cface[o];
+                // Shared edges must run in opposite directions after the flips.
+                let expected = flip[f] != (m.corners[o] == m.corners[k]);
+                if visited_flag[g] {
+                    inconsistent |= flip[g] != expected;
+                    continue;
+                }
+                visited_flag[g] = true;
+                flip[g] = expected;
+                queue.push(g);
+            }
+        }
+        // Outwards: the start face faces away from the centre, or the
+        // signed volume decides for a closed part.
+        if inconsistent {
+            if conflict == NONE {
+                conflict = f0;
+            }
+            continue;
+        }
+        let fv = area_vector(&m.positions, &m.corners[m.face_starts[f0]..m.face_starts[f0 + 1]]);
+        let mut out_sign = if dot(fv, sub(centres[start], centre)) >= 0.0 { 1.0 } else { -1.0 };
+        let mut closed = true;
+        for t in 0..members.len() {
+            let f = members[t];
+            for k in m.face_starts[f]..m.face_starts[f + 1] {
+                if other[k] == NONE {
+                    closed = false;
+                }
+            }
+        }
+        if closed && extent > 0.0 {
+            let relative = |v: usize| {
+                let d = sub(m.positions[v], origin);
+                [d[0] / extent, d[1] / extent, d[2] / extent]
+            };
+            let mut vol = 0.0;
+            let mut correction = 0.0;
+            for t in 0..members.len() {
+                let f = members[t];
+                let (s, e) = (m.face_starts[f], m.face_starts[f + 1]);
+                let a = relative(m.corners[s]);
+                let sign = if flip[f] { -1.0 } else { 1.0 };
+                for k in s + 1..e - 1 {
+                    let b = relative(m.corners[k]);
+                    let c = relative(m.corners[k + 1]);
+                    let term = sign * dot(a, cross(b, c)) - correction;
+                    let sum = vol + term;
+                    correction = (sum - vol) - term;
+                    vol = sum;
+                }
+            }
+            if vol != 0.0 {
+                out_sign = if vol > 0.0 { 1.0 } else { -1.0 };
+            }
+        }
+        let turn_all = (out_sign < 0.0) != inside;
+        for t in 0..members.len() {
+            let f = members[t];
+            let do_flip = flip[f] != turn_all;
+            if do_flip {
+                reverse_face(&mut mesh, f);
+                flipped += 1;
+            }
+        }
+    }
+    // Generation's original Mesh predates an unsafe status. Preserve its
+    // status numbering: 1 means a result that can be inspected but not adopted.
+    let status = if conflict == NONE { STATUS_DONE } else { STATUS_ORIENTATION_CONFLICT };
+    let out = Output { status: status, invalid: INVALID_NONE, bad: conflict, mesh: mesh, vertex_source: (0..m.positions.len()).collect(), face_source: (0..nf).collect(), report: empty_report() };
+    let mut ch = no_changes();
+    ch.flipped_faces = flipped;
+    finish_result(out, ch, 0.0)
+}

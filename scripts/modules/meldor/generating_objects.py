@@ -61,27 +61,27 @@ def _check_attributes(obj, mesh, layers):
                                f"保持できないメッシュ属性です（{attr.name}）"))
 
 
-def _input(obj, context):
+def _input(obj, context, *, require_writable=True):
     if (not isinstance(obj, bpy.types.Object) or obj.type != 'MESH' or obj.data is None
             or obj.mode != 'OBJECT' or context.mode != 'OBJECT' or obj.data.is_editmode):
         raise ValueError(_text("Choose a mesh in Object Mode.", "オブジェクトモードでメッシュを選んでください。"))
     if context.scene is None or context.view_layer.objects.get(obj.name) != obj:
         raise ValueError(_text("Choose a mesh in the current view layer.",
                                "現在のビューレイヤーにあるメッシュを選んでください。"))
-    if not context.scene.collection.is_editable:
+    if require_writable and not context.scene.collection.is_editable:
         raise ValueError(_text("The scene cannot receive a new mesh object.",
                                "現在のシーンには新しいメッシュを追加できません。"))
     if obj.modifiers:
-        raise ValueError(_text("Apply or remove modifiers on a working copy before generating geometry.",
+        raise ValueError(_text("Apply or remove modifiers on a working copy first.",
                                "作業用のコピーでモディファイアーを適用するか取り除いてください。"))
     mesh = obj.data
     if (len(mesh.vertices) > generating._MAX_VERTICES_IN or len(mesh.polygons) > generating._MAX_FACES_IN
             or len(mesh.loops) > generating._MAX_CORNERS_IN or len(mesh.uv_layers) > generating._MAX_UVS):
-        raise ValueError(_text("The mesh exceeds the generation input limits.",
-                               "メッシュが生成処理の入力上限を超えています。"))
+        raise ValueError(_text("The mesh exceeds the input limits.",
+                               "メッシュが入力上限を超えています。"))
     if any(edge.is_loose for edge in mesh.edges):
-        raise ValueError(_text("Loose edges cannot be preserved by mesh generation.",
-                               "生成処理では孤立辺を保持できません。"))
+        raise ValueError(_text("Loose edges cannot be preserved by this operation.",
+                               "この操作では孤立辺を保持できません。"))
     layers = tuple(mesh.uv_layers)
     _check_attributes(obj, mesh, layers)
     return mesh, layers
@@ -118,7 +118,7 @@ def _vector(row, size):
             and all(type(v) in (int, float) and -_FLOAT_MAX <= v <= _FLOAT_MAX for v in row))
 
 
-def _generated(result, source_faces, uv_count):
+def _generated(result, source_faces, uv_count, *, allow_new_faces=False):
     _valid_output(isinstance(result, dict) and result.get("status") == "done"
                   and isinstance(result.get("mesh"), dict), "status")
     mesh = result["mesh"]
@@ -135,12 +135,15 @@ def _generated(result, source_faces, uv_count):
     # Generation reports may carry face ancestry on the mesh or at result level.
     legacy = result.get("face_source")
     sources = _rows(mesh.get("face_sources", legacy), len(faces), "face_sources")
-    _valid_output(len(sources) == len(faces) and all(_index(i, source_faces) for i in sources),
+    def valid_source(index):
+        return _index(index, source_faces) or (allow_new_faces and index is None)
+
+    _valid_output(len(sources) == len(faces) and all(valid_source(i) for i in sources),
                   "face_sources")
     if "face_sources" in mesh and "face_source" in result:
         _rows(legacy, len(faces), "face_source")
         _valid_output(len(legacy) == len(sources)
-                      and all(_index(i, source_faces) for i in legacy)
+                      and all(valid_source(i) for i in legacy)
                       and all(a == b for a, b in zip(legacy, sources)), "face_sources")
     uv_sets = _rows(mesh.get("uvs"), uv_count, "uvs")
     _valid_output(len(uv_sets) == uv_count, "uvs")
@@ -179,27 +182,44 @@ def _check_pose(obj, matrix, context):
                                "元のワールド変換を独立したオブジェクトに保持できません。"))
 
 
-def _generate(obj, context, operation, label, options):
-    context = bpy.context if context is None else context
-    source, layers = _input(obj, context)
-    matrix = _world_pose(obj, context)
+def _geometry(source, layers):
     positions = tuple(tuple(vertex.co) for vertex in source.vertices)
     faces = tuple(tuple(face.vertices) for face in source.polygons)
     loop_indices = tuple(i for face in source.polygons for i in face.loop_indices)
     uvs = tuple(tuple(tuple(layer.uv[i].vector) for i in loop_indices) for layer in layers)
     sharp = tuple(_edge(*edge.vertices) for edge in source.edges if edge.use_edge_sharp)
+    return positions, faces, uvs, sharp
+
+
+def _material_settings(obj, source):
     slots = tuple((slot.link, slot.material) for slot in obj.material_slots)
     materials = tuple(source.materials)
     settings = tuple((face.material_index, face.use_smooth) for face in source.polygons)
     if len(materials) != len(slots) or any(not 0 <= i < max(1, len(slots)) for i, _ in settings):
         raise ValueError(_text("The mesh has invalid material slots.",
                                "メッシュの材質枠の参照が不正です。"))
+    return materials, slots, settings
+
+
+def _generate(obj, context, operation, label, options):
+    context = bpy.context if context is None else context
+    source, layers = _input(obj, context)
+    matrix = _world_pose(obj, context)
+    positions, faces, uvs, sharp = _geometry(source, layers)
+    materials, slots, settings = _material_settings(obj, source)
     if "uvs" in options or "sharp" in options:
         raise ValueError(_text("UV maps and sharp edges come from the source mesh.",
                                "UVマップとシャープ辺は元のメッシュから取得します。"))
 
     result = operation(positions, faces, uvs=uvs, sharp=sharp, **options)
     vertices, faces, uvs, sharp, sources = _generated(result, len(settings), len(layers))
+    created = _build_object(obj, context, label, matrix, layers, (vertices, faces, uvs, sharp),
+                            [settings[i] for i in sources], materials, slots)
+    return created, result
+
+
+def _build_object(obj, context, label, matrix, layers, geometry, face_settings, materials, slots):
+    vertices, faces, uvs, sharp = geometry
     name = f"{obj.name} · {label}"
     mesh = bpy.data.meshes.new(name)
     created = None
@@ -211,8 +231,8 @@ def _generate(obj, context, operation, label, options):
                       "face order")
         for material in materials:
             mesh.materials.append(material)
-        for poly, face_source in zip(mesh.polygons, sources):
-            poly.material_index, poly.use_smooth = settings[face_source]
+        for poly, settings in zip(mesh.polygons, face_settings, strict=True):
+            poly.material_index, poly.use_smooth = settings
         if sharp:
             remaining = set(sharp)
             for edge in mesh.edges:
@@ -221,7 +241,7 @@ def _generate(obj, context, operation, label, options):
                     edge.use_edge_sharp = True
                     remaining.discard(pair)
             _valid_output(not remaining, "sharp")
-        _apply_uvs(mesh, source, layers, uvs)
+        _apply_uvs(mesh, obj.data, layers, uvs)
         mesh.update()
         created = bpy.data.objects.new(name, mesh)
         _valid_output(len(created.material_slots) == len(slots), "material slots")
@@ -234,7 +254,7 @@ def _generate(obj, context, operation, label, options):
         context.scene.collection.objects.link(created)
         created.matrix_world = matrix
         _check_pose(created, matrix, context)
-        return created, result
+        return created
     except Exception:
         if created is not None:
             bpy.data.objects.remove(created, do_unlink=True)

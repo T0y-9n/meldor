@@ -14,6 +14,8 @@ _OPERATORS = (
     ("OBJECT_OT_meldor_array", "array_object"),
     ("OBJECT_OT_meldor_solidify", "solidify_object"),
     ("OBJECT_OT_meldor_split_edges", "split_edges_object"),
+    ("OBJECT_OT_meldor_inspect_mesh", "cleanup_object"),
+    ("OBJECT_OT_meldor_cleanup", "cleanup_object"),
     ("OBJECT_OT_meldor_fillet", "bevel_object"),
     ("OBJECT_OT_meldor_reduce", "reduce_object"),
     ("OBJECT_OT_meldor_subdivide", "subdivide_object"),
