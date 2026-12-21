@@ -26,6 +26,7 @@ from . import measures
 from .audit_mesh import audit_mesh
 from . import lod
 from . import shots
+from .mesh_lod import lod_object
 __version__ = VERSION
 _MAX_INPUT = 4 * 1024 * 1024
 

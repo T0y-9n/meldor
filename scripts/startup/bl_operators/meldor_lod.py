@@ -240,7 +240,7 @@ class _ObjectMode:
 
 class OBJECT_OT_meldor_lod_preview(_ObjectMode, bpy.types.Operator):
     bl_idname = "object.meldor_lod_preview"
-    caption = ("Measure Assembly LOD", "組み立てのLODを計測")
+    caption = ("Measure Station LOD", "宇宙ステーションのLODを計測")
     bl_label = caption[0]
     hint = ("Measure a distance level of the original assembly before export.",
             "元の組み立ての距離別LODを計測し、書き出し前に確認します。")
@@ -436,8 +436,8 @@ class VIEW3D_PT_meldor_lod(bpy.types.Panel):
             if entry["ready"]:
                 _export_button(layout)
         else:
-            _label(layout, _text("Select the original assembly to measure its LOD.",
-                                 "元の組み立てを選択してLODを計測してください。"), 'INFO')
+            _label(layout, _text("Other meshes use Reduce Mesh > Distance Models.",
+                                 "一般のメッシュは「減面」の「距離別モデル」を使います。"), 'INFO')
 
     @classmethod
     def register(cls):

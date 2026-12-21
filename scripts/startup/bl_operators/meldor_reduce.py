@@ -10,6 +10,7 @@ _METHOD = (
     ('collapse', "Collapse Edges", "辺を縮約"),
     ('unsubdivide', "Reverse Subdivision", "細分割を戻す"),
     ('planar', "Dissolve Planar Edges", "平面内の辺を溶解"),
+    ('lod', "Distance Models (LOD)", "距離別モデル（LOD）"),
 )
 _SYMMETRY = (
     ('NONE', "None", "なし"),
@@ -39,6 +40,8 @@ class OBJECT_OT_meldor_reduce(MeshAction, bpy.types.Operator):
 
     mode: EnumProperty(items=enum_items(_METHOD), default='collapse')
     protect_selection: BoolProperty(default=False, options={'SKIP_SAVE'})
+    medium: IntProperty(default=60, min=1, max=99, subtype='PERCENTAGE')
+    far: IntProperty(default=30, min=1, max=99, subtype='PERCENTAGE')
     ratio: FloatProperty(default=0.5, min=0, max=1, subtype='FACTOR')
     triangulate: BoolProperty(default=False)
     symmetry: EnumProperty(items=enum_items(_SYMMETRY), default='NONE')
@@ -58,6 +61,10 @@ class OBJECT_OT_meldor_reduce(MeshAction, bpy.types.Operator):
         layout = self.layout
         layout.use_property_split = True
         draw_fields(layout, self, (("mode", "Method", "方法"),))
+        if self.mode == 'lod':
+            from .meldor_mesh_lod import draw_levels
+            draw_levels(self, _context)
+            return
         if _context.mode == 'EDIT_MESH':
             draw_fields(layout, self, (("protect_selection", "Protect Selection", "選択箇所を保護"),))
         if self.mode == 'collapse':
@@ -79,6 +86,12 @@ class OBJECT_OT_meldor_reduce(MeshAction, bpy.types.Operator):
                 *_PLANAR_FLAGS,
             ))
         draw_fields(layout, self, (("max_faces", "Face Target (-1 omits)", "目標面数（-1 は指定なし）"),))
+
+    def execute(self, context):
+        if self.mode == 'lod':
+            from .meldor_mesh_lod import execute_levels
+            return execute_levels(self, context)
+        return super().execute(context)
 
     def _shape_options(self):
         options = dict(mode=self.mode, protect_selection=self.protect_selection,

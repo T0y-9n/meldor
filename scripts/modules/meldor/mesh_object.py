@@ -183,7 +183,13 @@ def bevel_object(obj, *, context=None, beside=False, **options):
 
 
 def reduce_object(obj, *, context=None, beside=False, protect_selection=False, **options):
-    """Reduce the base mesh, optionally protecting selected vertices or edges."""
+    """Reduce a base mesh. The lod method returns a pair of distance variants."""
+    if options.get("mode") == "lod":
+        from .mesh_lod import lod_object
+        if beside or protect_selection or set(options) - {"mode", "medium", "far"}:
+            raise ValueError("Distance levels use the original transform and two ratios")
+        del options["mode"]
+        return lod_object(obj, context=context, **options)
     src = _snapshot(obj, context or bpy.context, group=True)
     _no_creases(src)
     if protect_selection:
@@ -192,6 +198,10 @@ def reduce_object(obj, *, context=None, beside=False, protect_selection=False, *
         options["pins"] = sorted(set(options.get("pins", ())) | set(src.selected_points))
         protected = {tuple(sorted(edge)) for edge in options.get("protected_edges", ())}
         options["protected_edges"] = sorted(protected | set(src.selected_edges))
+    return _reduced(src, beside, "Reduce", options)
+
+
+def _reduced(src, beside, operation, options):
     if src.weights is not None:
         if "weights" in options:
             raise ValueError("Specify either vertex weights or one source vertex group")
@@ -199,7 +209,7 @@ def reduce_object(obj, *, context=None, beside=False, protect_selection=False, *
     data = reduce(src.vertices, src.faces, uvs=src.uvs, materials=src.materials,
                   seams=src.seams, sharp=src.sharp, **options)
     smooth = [all(src.smooth[i] for i in sources) for sources in data["face_sources"]]
-    return _finish(src, data, smooth, "Reduce", beside)
+    return _finish(src, data, smooth, operation, beside)
 
 
 def subdivide_object(obj, *, context=None, beside=False, **options):

@@ -238,13 +238,14 @@ def _axis_range(bounds, axis):
     return (low, high) if axis[i] == 1 else (-high, -low)
 
 
-def _cameras(source_bounds, candidate_bounds, pixels):
+def _cameras(source_bounds, candidate_bounds, pixels, *, longest=False):
     result = {}
     for name, (right, up) in _VIEWS.items():
         x0, x1 = _axis_range(source_bounds, right)
         y0, y1 = _axis_range(source_bounds, up)
-        _require(x1 > x0 and y1 > y0, "A reference projection has no area: " + name)
-        scale = pixels / (y1 - y0)
+        extent = max(x1 - x0, y1 - y0) if longest else y1 - y0
+        _require(extent > 0 and (longest or x1 > x0), "A reference projection has no area: " + name)
+        scale = pixels / extent
         cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
         for bounds in (source_bounds, candidate_bounds):
             xlo, xhi = _axis_range(bounds, right)
@@ -256,7 +257,7 @@ def _cameras(source_bounds, candidate_bounds, pixels):
     return result
 
 
-def _decode_frames(text, names):
+def _decode_frames(text, names, *, edge_on=False):
     lines = iter(text.splitlines())
     frames = {}
     for name in names:
@@ -276,13 +277,13 @@ def _decode_frames(text, names):
             last = (y, right)
         else:
             raise ValueError("Incomplete coverage frame")
-        _require(any(rows), "Coverage frame is empty: " + name)
+        _require(edge_on or any(rows), "Coverage frame is empty: " + name)
         frames[name] = rows
     _require(next(lines, None) is None, "Unexpected additional coverage data")
     return frames
 
 
-def _coverage(scene, cameras):
+def _coverage(scene, cameras, *, edge_on=False):
     from .dispatch import query
     from .fitting import encode_geometry
     from .modeler import encode_value
@@ -295,7 +296,7 @@ def _coverage(scene, cameras):
         lines.append("pose " + " ".join(map(encode_value, pose)))
     for camera in cameras.values():
         lines.append(f"silhouette {_WIDTH} {_HEIGHT} " + " ".join(map(encode_value, camera)))
-    return _decode_frames(query("\n".join(lines)), cameras)
+    return _decode_frames(query("\n".join(lines)), cameras, edge_on=edge_on)
 
 
 def _complement(rows):
@@ -357,16 +358,40 @@ def _mask_pair(a, b):
 
 def compare_views(reference, candidate):
     """Compare the two results at six common orthographic views and one scale."""
-    from .measures import silhouette
-
     pixels, limit, _ = _tier(candidate["detail"])
     _require(reference["detail"] == 0, "Expected the near reference")
     a, b = reference["scene"], candidate["scene"]
     cameras = _cameras(_world_bounds(a), _world_bounds(b), pixels)
-    near, detail = _coverage(a, cameras), _coverage(b, cameras)
+    return _compare_frames(_coverage(a, cameras), _coverage(b, cameras), pixels, limit)
+
+
+def compare_mesh_views(original, reduced, detail):
+    """Compare static meshes at equal projected long-side lengths per direction."""
+    def scene(mesh):
+        pose = dict(mesh="surface", position=(0, 0, 0), angle=0, mirror=1)
+        return dict(meshes={"surface": mesh}, instances={"surface": pose})
+
+    pixels, limit, _ = _tier(detail)
+    cameras = _cameras(_bounds(original["v"]), _bounds(reduced["v"]), pixels, longest=True)
+    near, far = (_coverage(scene(m), cameras, edge_on=True) for m in (original, reduced))
+    result = _compare_frames(near, far, pixels, limit)
+    result["projected_long_side_px"] = result.pop("projected_height_px")
+    return result
+
+
+def _compare_frames(near, detail, pixels, limit):
+    from .measures import silhouette
+
     views = {}
-    for name in cameras:
+    for name in near:
         original, reduced = near[name], detail[name]
+        if not any(original) or not any(reduced):
+            # Flat geometry may be exactly edge-on. Never let a vanished
+            # surface pass by treating two different projections as empty.
+            _require(not any(original) and not any(reduced), "A projection vanished: " + name)
+            views[name] = dict(outer_max_distance_px=0.0, directed={}, components=[0, 0],
+                               holes=[0, 0], edge_on=True, passed=True)
+            continue
         width, height, (x0, y0), left, right = _mask_pair(original, reduced)
         distances = silhouette(width, height, left, right)
         for direction in distances.values():
@@ -380,6 +405,7 @@ def compare_views(reference, candidate):
             "components": components, "holes": holes,
             "passed": squared <= limit * limit and components[0] == components[1] and holes[0] == holes[1],
         }
+    _require(any(v["directed"] for v in views.values()), "No measurable projection")
     return {
         "projected_height_px": pixels, "limit_px": limit,
         "maximum_px": max(row["outer_max_distance_px"] for row in views.values()),

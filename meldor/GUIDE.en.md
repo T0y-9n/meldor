@@ -139,3 +139,22 @@ for image in images:
 ```
 
 Only visible meshes in the collection are captured. To focus on a position, replace `part` and `isolate` with a center and frame width in meters, such as `center_m=(0, 0, 0), width_m=2.0`. Check each image’s warnings for clipped highlights or crushed shadows. An existing folder will never be overwritten.
+
+## Distance levels in Reduce Mesh
+
+Select a static mesh in Object Mode. Open Meldor Reduce Mesh and choose Distance Models (LOD). Enter the percentage of triangles to retain for medium and far views. Both versions come directly from the original. They start hidden at the same position, with rendering disabled. Use the Outliner to inspect one at a time.
+
+```python
+import bpy
+import meldor as m
+
+levels = m.reduce_object(bpy.context.active_object, mode="lod",
+                         medium=0.60, far=0.30)
+for key in ("medium", "far"):
+    level = levels[key]
+    print(key, level["triangles"], level["views"]["maximum_px"], level["passed"])
+```
+
+The original’s longer projected side spans 360 pixels for medium views and 120 for far views. Each candidate must stay within the triangle budget, retain the number of visible holes and connected regions, and match the outer contour within one pixel for medium views or two for far views. All six views count. Candidates that miss the limits remain available for inspection. Read `passed` and `views` to check the verdict and the measurements.
+
+Use a static mesh with at most 65,536 triangles and one UV map. Apply modifiers on a copy first. Rigged meshes and shape keys are unsupported. Set up distance switching in the game engine.
