@@ -32,3 +32,18 @@ A .pma design holds the dimensions and construction steps and can be up to 4 MiB
 Use the Windows x64 libraries for Blender 5.3.1, Visual Studio 2022 C++ tools, CMake, Python and the Rust MSVC toolchain. Put `rustc` on PATH, enable GMP and `WITH_POLARIS_BOOLEAN=ON`, and build the CMake install target in Release mode. On Windows, rustc compiles the .rt sources written in the Rust dialect of Rattle into a static library linked into the application.
 
 Start `meldor-launcher.exe` in the installation directory. To override the default settings directory, use `MELDOR_USER_CONFIG`. Other operating systems have not been tested.
+
+## Bevel edges and vertices
+
+Select a mesh and choose Meldor Bevel in the Meldor panel. Object Mode targets all edges. In Edit Mode, select vertices, edges or faces to bevel their perimeters. Widths use local mesh units, except when set to a percentage. Adjust the corner treatment, profile, segments and material slot as needed.
+
+```python
+import bpy, meldor as m
+obj = bpy.context.active_object
+rounded = m.bevel_object(obj, width=0.02, segments=3, beside=True)
+print(m.mesh_report(rounded))
+```
+
+Use zero-based indices, for example `edges=[(0, 1)]`, `points=[0]` or `face_selection=[0]`. For an array result without a scene object, call `m.bevel(vertices, faces, edges=[(0, 1)])`. In the report, `clamp` gives the width multiplier. If you allow partial work with `strict=False`, check `skipped` as well.
+
+Mesh operations create a separate object from the base mesh. The panel places it beside the original. Python keeps its position unless you set `beside=True`. Use a single UV map. Modifiers and arbitrary custom attributes stay on the original. Bevel stops if it finds vertex groups, shape keys, color attributes, custom normals or creases.

@@ -1,0 +1,419 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use crate::bevel::{self, Mesh, Output, Settings, NONE};
+use crate::bevel_build::{around, corner_faces, dot, edge_list, find_edge, newell, unit};
+use crate::num;
+
+const MAX_VERTICES: usize = 8_192;
+const MAX_FACES: usize = 8_192;
+const MAX_CORNERS: usize = 24_576;
+const MAX_FACE_SIZE: usize = 128;
+const MAX_FAN: usize = 32;
+const MAX_TRIANGLES: usize = 20_000;
+const MAX_POLYGON_WORK: usize = 48_000_000;
+const MAX_MATERIAL: usize = 2_147_483_647;
+
+fn index(word: &str) -> usize {
+    if word.len() > 10 {
+        return NONE;
+    }
+    match word.parse::<usize>() {
+        Ok(value) => value,
+        Err(_) => NONE,
+    }
+}
+
+fn real(word: &str) -> Result<f64, &'static str> {
+    if word.len() <= 21 {
+        if let Some(bits) = word.strip_prefix("~") {
+            if let Ok(bits) = bits.parse::<u64>() {
+                let value = f64::from_bits(bits);
+                if value.is_finite() && value.abs() <= bevel::MAX_COORD {
+                    return Ok(num(word));
+                }
+            }
+        } else if let Ok(value) = word.parse::<i64>() {
+            if value >= -1_000_000 && value <= 1_000_000 {
+                return Ok(num(word));
+            }
+        }
+    }
+    Err("number")
+}
+
+struct Input<'a> {
+    words: &'a [&'a str],
+    at: usize,
+}
+
+impl<'a> Input<'a> {
+    fn word(&mut self) -> &'a str {
+        // The header and declared payload length are checked before reading.
+        let word = self.words[self.at];
+        self.at += 1;
+        word
+    }
+
+    fn index(&mut self) -> usize {
+        index(self.word())
+    }
+
+    fn real(&mut self) -> Result<f64, &'static str> {
+        real(self.word())
+    }
+
+    fn flag(&mut self) -> Result<bool, &'static str> {
+        match self.word() {
+            "0" => Ok(false),
+            "1" => Ok(true),
+            _ => Err("flag"),
+        }
+    }
+
+    fn edge(&mut self) -> [usize; 2] {
+        [self.index(), self.index()]
+    }
+}
+
+// Header after "fillet mesh":
+// affect width_mode width segments profile clamp miter_outer miter_inner spread
+// fill material mark_seam mark_sharp strict nv nf nc uv materials sharp seams
+// selected weighted.
+// Payload: xyz, (face_size, indices...), optional per-corner uv, optional
+// per-face materials, sharp pairs, seam pairs, selected pairs or points,
+// optional weights in selection order. "-" means inherited material.
+fn read(items: &[&str]) -> Result<(Mesh, Settings), &'static str> {
+    if items.len() < 24 || items[0] != "mesh" {
+        return Err("layout");
+    }
+    let mut input = Input { words: items, at: 1 };
+    let affect = input.index();
+    let mode = input.index();
+    let width = input.real()?;
+    let segments = input.index();
+    let profile = input.real()?;
+    let clamp = input.flag()?;
+    let outer = input.index();
+    let inner = input.index();
+    let spread = input.real()?;
+    let fill = input.index();
+    let material = input.word();
+    let material = if material == "-" {
+        NONE
+    } else {
+        let id = index(material);
+        if id > MAX_MATERIAL {
+            return Err("material");
+        }
+        id
+    };
+    let mark_seam = input.flag()?;
+    let mark_sharp = input.flag()?;
+    let strict = input.flag()?;
+    let nv = input.index();
+    let nf = input.index();
+    let nc = input.index();
+    let uv = input.flag()?;
+    let materials = input.flag()?;
+    let sharp = input.index();
+    let seams = input.index();
+    let selected = input.index();
+    let weighted = input.flag()?;
+
+    if affect > bevel::AFFECT_VERTICES || segments == 0 || segments > bevel::MAX_SEGMENTS {
+        return Err("settings");
+    }
+    let selection_limit = if affect == bevel::AFFECT_EDGES { nc } else { nv };
+    if nv == 0 || nv > MAX_VERTICES || nf == 0 || nf > MAX_FACES
+        || nc > MAX_CORNERS || nc < 3 * nf || sharp > nc || seams > nc
+        || selected == 0 || selected > selection_limit
+    {
+        return Err("counts");
+    }
+    let selection_size = if affect == bevel::AFFECT_EDGES { 2 } else { 1 };
+    let face_end = input.at + 3 * nv + nf + nc;
+    let end = face_end + 2 * nc * uv as usize + nf * materials as usize
+        + 2 * (sharp + seams) + (selection_size + weighted as usize) * selected;
+    if items.len() != end {
+        return Err("layout");
+    }
+
+    let mut mesh = bevel::empty_mesh();
+    for _ in 0..nv {
+        mesh.positions.push([input.real()?, input.real()?, input.real()?]);
+    }
+    for _ in 0..nf {
+        let size = input.index();
+        if size < 3 || size > MAX_FACE_SIZE || input.at + size > face_end {
+            return Err("face_layout");
+        }
+        for _ in 0..size {
+            let vertex = input.index();
+            if vertex >= nv {
+                return Err("face_index");
+            }
+            mesh.corners.push(vertex);
+        }
+        mesh.face_starts.push(mesh.corners.len());
+    }
+    if input.at != face_end {
+        return Err("face_layout");
+    }
+    if uv {
+        for _ in 0..nc {
+            mesh.uvs.push([input.real()?, input.real()?]);
+        }
+    }
+    if materials {
+        for _ in 0..nf {
+            let id = input.index();
+            if id > MAX_MATERIAL {
+                return Err("material");
+            }
+            mesh.materials.push(id);
+        }
+    }
+    for _ in 0..sharp {
+        mesh.sharp.push(input.edge());
+    }
+    for _ in 0..seams {
+        mesh.seams.push(input.edge());
+    }
+
+    let mut settings = bevel::settings(affect, width);
+    settings.width_mode = mode;
+    settings.segments = segments;
+    settings.profile = profile;
+    settings.clamp = clamp;
+    settings.miter_outer = outer;
+    settings.miter_inner = inner;
+    settings.spread = spread;
+    settings.fill = fill;
+    settings.material = material;
+    settings.mark_seam = mark_seam;
+    settings.mark_sharp = mark_sharp;
+    settings.strict = strict;
+    for _ in 0..selected {
+        if affect == bevel::AFFECT_EDGES {
+            settings.edges.push(input.edge());
+        } else {
+            settings.vertices.push(input.index());
+        }
+    }
+    if weighted {
+        for _ in 0..selected {
+            settings.weights.push(input.real()?);
+        }
+    }
+    Ok((mesh, settings))
+}
+
+// The kernel checks face simplicity, ear clips, and tests triangle pairs
+// in grid cells. This estimates the expanded mesh before any retry or grid
+// allocation, including possible corner patches and large polygon loops.
+fn check_budget(mesh: &Mesh, s: &Settings) -> Result<(), &'static str> {
+    let nv = mesh.positions.len();
+    let fan = around(mesh);
+    let mut picked = vec![0usize; nv];
+    for edge in &s.edges {
+        for &v in edge {
+            if v < nv {
+                picked[v] += 1;
+            }
+        }
+    }
+    for &v in &s.vertices {
+        if v < nv {
+            picked[v] = 1;
+        }
+    }
+    let n = s.segments;
+    let vertex_mode = s.affect == bevel::AFFECT_VERTICES;
+    let grid = s.fill == bevel::FILL_GRID && n >= 2;
+    let quad_triangles = 2 * (n / 2) * ((n + 1) / 2);
+    let mut triangles = 2 * n * s.edges.len();
+    let mut polygon_work = 0;
+    for v in 0..nv {
+        let k = fan[v].len();
+        if k > MAX_FAN {
+            return Err("vertex_face_limit");
+        }
+        if picked[v] == 0 || k == 0 {
+            continue;
+        }
+        let sides = if vertex_mode { k } else { k + picked[v] + 2 };
+        let ring = if vertex_mode { n * k } else { 2 * (k + 1) + 2 * n * picked[v] };
+        if ring > 512 {
+            return Err("polygon_budget");
+        }
+        polygon_work += ring * ring * ring;
+        triangles += ring;
+        if grid && (vertex_mode || picked[v] >= 2) {
+            triangles += sides * quad_triangles;
+        }
+        if polygon_work > MAX_POLYGON_WORK || triangles > MAX_TRIANGLES {
+            return Err("work_budget");
+        }
+    }
+    for f in 0..mesh.face_starts.len() - 1 {
+        let ids = &mesh.corners[mesh.face_starts[f]..mesh.face_starts[f + 1]];
+        let mut size = ids.len();
+        for &v in ids {
+            if picked[v] != 0 {
+                let growth = if vertex_mode || picked[v] == 1 { n } else { 2 * n + 1 };
+                size += growth;
+            }
+        }
+        if size > 512 {
+            return Err("polygon_budget");
+        }
+        polygon_work += size * size * size;
+        triangles += size - 2;
+        if polygon_work > MAX_POLYGON_WORK || triangles > MAX_TRIANGLES {
+            return Err("work_budget");
+        }
+    }
+    Ok(())
+}
+
+fn face_normal(mesh: &Mesh, f: usize) -> [f64; 3] {
+    let corners = &mesh.corners[mesh.face_starts[f]..mesh.face_starts[f + 1]];
+    unit(newell(&mesh.positions, corners))
+}
+
+fn choose_source(
+    candidates: &[usize], normals: &[[f64; 3]], normal: [f64; 3],
+    materials: &[usize], material: usize,
+) -> usize {
+    let mut best = NONE;
+    let mut score = -2.0;
+    let mut same_material = false;
+    for &f in candidates {
+        if f != NONE {
+            let alignment = dot(normal, normals[f]);
+            let matches = !materials.is_empty() && materials[f] == material;
+            let tie = (alignment - score).abs() <= 1e-12;
+            if best == NONE || alignment > score + 1e-12
+                || (tie && ((matches && !same_material) || (matches == same_material && f < best)))
+            {
+                best = f;
+                score = alignment;
+                same_material = matches;
+            }
+        }
+    }
+    best
+}
+
+fn face_sources(mesh: &Mesh, s: &Settings, out: &Output) -> Vec<usize> {
+    let nf = mesh.face_starts.len() - 1;
+    let mut normals = Vec::new();
+    for f in 0..nf {
+        normals.push(face_normal(mesh, f));
+    }
+    let edges = edge_list(mesh);
+    let mut edge_faces = Vec::new();
+    for pair in &s.edges {
+        let e = find_edge(&edges, pair[0], pair[1]);
+        edge_faces.push([edges[e].ab, edges[e].ba]);
+    }
+    let cf = corner_faces(mesh);
+    let mut incident = vec![Vec::new(); mesh.positions.len()];
+    for k in 0..mesh.corners.len() {
+        incident[mesh.corners[k]].push(cf[k]);
+    }
+    let mut sources = Vec::new();
+    for f in 0..out.face_origin.len() {
+        let origin = out.face_origin[f];
+        let element = out.face_element[f];
+        let source = if origin != NONE {
+            origin
+        } else {
+            let candidates: &[usize] = if out.face_kind[f] == bevel::KIND_STRIP {
+                &edge_faces[element]
+            } else {
+                &incident[element]
+            };
+            choose_source(candidates, &normals, face_normal(&out.mesh, f),
+                          &mesh.materials, out.mesh.materials[f])
+        };
+        sources.push(source);
+    }
+    sources
+}
+
+fn slot(value: usize) -> String {
+    if value == NONE {
+        "-".to_string()
+    } else {
+        value.to_string()
+    }
+}
+
+fn print_report(out: &Output) {
+    println!(
+        "report {} {} {} {} {} {} {} {} {} {} {} {} {}",
+        out.status, out.error, slot(out.error_item), slot(out.error_vertex),
+        slot(out.error_faces[0]), slot(out.error_faces[1]), out.clamp, out.beveled,
+        out.new_vertices, out.removed_vertices, out.strip_faces, out.patch_faces, out.skipped.len()
+    );
+    for skipped in &out.skipped {
+        println!("skip {} {}", skipped[0], skipped[1]);
+    }
+}
+
+pub fn run(items: &[&str]) {
+    let (mesh, settings) = match read(items) {
+        Ok(request) => request,
+        Err(reason) => {
+            println!("rejected {}", reason);
+            return;
+        }
+    };
+    if let Err(reason) = check_budget(&mesh, &settings) {
+        println!("rejected {}", reason);
+        return;
+    }
+
+    let out = bevel::bevel(&mesh, &settings);
+    if out.status != bevel::STATUS_DONE && out.status != bevel::STATUS_PARTIAL {
+        print_report(&out);
+        return;
+    }
+    let m = &out.mesh;
+    if m.positions.iter().any(|p| !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite())
+        || m.uvs.iter().any(|uv| !uv[0].is_finite() || !uv[1].is_finite())
+    {
+        println!("rejected non_finite_output");
+        return;
+    }
+    let nv = m.positions.len();
+    let nf = m.face_starts.len() - 1;
+    let sources = face_sources(&mesh, &settings, &out);
+    println!("result {} {} {} {} {} {}", nv, nf, m.corners.len(), (!m.uvs.is_empty()) as usize,
+             m.sharp.len(), m.seams.len());
+    print_report(&out);
+    for v in 0..nv {
+        let point = m.positions[v];
+        println!("v {} {} {} {} {}", slot(out.vertex_origin[v]), slot(out.vertex_element[v]),
+                 point[0], point[1], point[2]);
+    }
+    for f in 0..nf {
+        let mut line = format!("f {} {} {} {} {}", slot(sources[f]), slot(out.face_origin[f]),
+                               out.face_kind[f], slot(out.face_element[f]), m.materials[f]);
+        for k in m.face_starts[f]..m.face_starts[f + 1] {
+            line.push_str(&format!(" {}", m.corners[k]));
+        }
+        println!("{}", line);
+    }
+    for uv in &m.uvs {
+        println!("uv {} {}", uv[0], uv[1]);
+    }
+    for edge in &m.sharp {
+        println!("sharp {} {}", edge[0], edge[1]);
+    }
+    for edge in &m.seams {
+        println!("seam {} {}", edge[0], edge[1]);
+    }
+}

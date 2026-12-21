@@ -23,6 +23,7 @@ mod decimate_mesh;
 mod decimate_planar;
 mod decimate_unsubdivide;
 mod emit;
+mod fillet_io;
 mod fit;
 mod hull;
 mod lattice;
@@ -262,6 +263,7 @@ fn evaluate(src: &str) -> std::process::ExitCode {
                     mesh::scale(v(&a, 6), TAU / 360.0),
                 ));
             }
+            "fillet" if a.get(1) == Some(&"mesh") => fillet_io::run(&a[1..]),
             "modify" | "reduce" | "fillet" | "triangulate" => {
                 assert!(!solid.is_empty());
                 if !tools.is_empty() {

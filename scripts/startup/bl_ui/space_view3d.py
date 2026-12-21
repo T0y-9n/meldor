@@ -1233,6 +1233,10 @@ class VIEW3D_MT_editor_menus(Menu):
         }:
             layout.menu("VIEW3D_MT_select_" + mode_string.lower())
 
+        if mode_string in {'OBJECT', 'EDIT_MESH'} and obj and obj.type == 'MESH':
+            if hasattr(bpy.types, "VIEW3D_MT_meldor_mesh_tools"):
+                layout.menu("VIEW3D_MT_meldor_mesh_tools")
+
         if mode_string == 'OBJECT':
             layout.menu("VIEW3D_MT_add")
             if hasattr(bpy.types, "VIEW3D_MT_meldor_assembly"):

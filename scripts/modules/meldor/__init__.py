@@ -14,6 +14,8 @@ from .dispatch import KERNEL, available
 from .modeler import generate, VERSION
 from .project import extract, open_project, save
 
+from .fillet import bevel, FilletError
+from .mesh_object import bevel_object, mesh_report
 __version__ = VERSION
 _MAX_INPUT = 4 * 1024 * 1024
 

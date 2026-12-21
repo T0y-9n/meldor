@@ -1,0 +1,164 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Read a mesh without flushing edit mode. Only link a fully checked result."""
+
+from contextlib import contextmanager
+import json
+from types import SimpleNamespace
+
+import bmesh
+import bpy
+from mathutils import Vector
+
+from .fillet import bevel
+
+
+def _pair(edge):
+    return tuple(sorted(edge.vertices))
+
+
+@contextmanager
+def _mesh(obj):
+    if obj.mode != 'EDIT':
+        yield obj.data
+        return
+    # A copy also protects selection history and unsaved edit-mode coordinates.
+    bm = bmesh.from_edit_mesh(obj.data).copy()
+    disposable = bpy.data.meshes.new("Meldor edit snapshot")
+    try:
+        bm.to_mesh(disposable)
+        yield disposable
+    finally:
+        bm.free()
+        bpy.data.meshes.remove(disposable)
+
+
+def _snapshot(obj, context):
+    if obj is None or obj.type != 'MESH' or obj.mode not in {'OBJECT', 'EDIT'}:
+        raise ValueError("Choose a mesh in Object or Edit Mode")
+    if context.scene.library or context.view_layer.objects.get(obj.name) != obj:
+        raise ValueError("Choose an object in the current local scene")
+    context.view_layer.update()
+    with _mesh(obj) as mesh:
+        if not mesh.polygons or any(e.is_loose for e in mesh.edges):
+            raise ValueError("Use a surface mesh without wire edges")
+        faces = [list(p.vertices) for p in mesh.polygons]
+        if len({i for f in faces for i in f}) != len(mesh.vertices):
+            raise ValueError("Remove isolated vertices before changing the topology")
+        if len(mesh.uv_layers) > 1:
+            raise ValueError("Use one UV map per mesh for this operation")
+        layer = mesh.uv_layers.active
+        slots = [slot.material for slot in obj.material_slots]
+        if any(m is None for m in slots):
+            raise ValueError("Remove empty material slots")
+        if mesh.shape_keys or obj.data.shape_keys or obj.vertex_groups or mesh.color_attributes:
+            raise ValueError("Use an unrigged mesh without shape keys, groups or color attributes")
+        if mesh.has_custom_normals:
+            raise ValueError("Remove custom normals on a copy before changing topology")
+        ce = mesh.attributes.get("crease_edge")
+        cv = mesh.attributes.get("crease_vert")
+        return SimpleNamespace(
+            ctx=context, obj=obj, matrix=obj.matrix_world.copy(), slots=slots,
+            vertices=[tuple(v.co) for v in mesh.vertices], faces=faces,
+            edges=[_pair(e) for e in mesh.edges],
+            selected_edges=[_pair(e) for e in mesh.edges if e.select and not e.hide],
+            selected_points=[v.index for v in mesh.vertices if v.select and not v.hide],
+            selected_faces=[p.index for p in mesh.polygons if p.select and not p.hide],
+            smooth=[p.use_smooth for p in mesh.polygons],
+            materials=[p.material_index for p in mesh.polygons] if slots else None,
+            seams=[_pair(e) for e in mesh.edges if e.use_seam],
+            sharp=[_pair(e) for e in mesh.edges if e.use_edge_sharp],
+            creases=[] if ce is None else [
+                (*_pair(e), ce.data[e.index].value) for e in mesh.edges if ce.data[e.index].value],
+            corners=[] if cv is None else [(d.index, cv.data[d.index].value)
+                                           for d in mesh.vertices if cv.data[d.index].value],
+            uv_name=layer.name if layer else None,
+            uvs=None if layer is None else [[tuple(layer.uv[i].vector) for i in p.loop_indices]
+                                            for p in mesh.polygons],
+        )
+
+
+def _finish(source, data, smooth, operation, beside):
+    title = source.obj.name + " · " + operation
+    mesh = bpy.data.meshes.new(title)
+    result = None
+    try:
+        mesh.from_pydata(data["vertices"], [], data["faces"])
+        if mesh.validate(clean_customdata=False):
+            raise ValueError("The mesh would need corrections after conversion")
+        for mat in source.slots:
+            mesh.materials.append(mat)
+        layer = mesh.uv_layers.new(name=source.uv_name, do_init=False) if source.uv_name else None
+        for face, vertices, sm in zip(mesh.polygons, data["faces"], smooth, strict=True):
+            if list(face.vertices) != list(vertices):
+                raise ValueError("Corner order changed during conversion")
+            face.use_smooth = sm
+            if source.slots:
+                index = data["materials"][face.index]
+                if not 0 <= index < len(source.slots):
+                    raise ValueError("A material slot is missing")
+                face.material_index = index
+            if layer:
+                for i, uv in zip(face.loop_indices, data["uvs"][face.index], strict=True):
+                    layer.uv[i].vector = uv
+        edges = {_pair(e): e.index for e in mesh.edges}
+        for key, field in (("seams", "use_seam"), ("sharp", "use_edge_sharp")):
+            for pair in data.get(key, ()):
+                setattr(mesh.edges[edges[tuple(sorted(pair))]], field, True)
+        mesh.update()
+        mesh.calc_loop_triangles()
+        result = bpy.data.objects.new(title, mesh)
+        transform = source.matrix.copy()
+        if beside:
+            right = max((transform @ Vector(v)).x for v in source.vertices)
+            left = min((transform @ v.co).x for v in mesh.vertices)
+            width = right - min((transform @ Vector(v)).x for v in source.vertices)
+            transform.translation.x += right - left + max(width * 0.1, 0.01)
+        result.matrix_world = transform
+        result["meldor_report"] = json.dumps({
+            "operation": operation, "source": source.obj.name, "faces": len(mesh.polygons),
+            "triangles_before": sum(len(f) - 2 for f in source.faces),
+            "triangles": len(mesh.loop_triangles), "report": data["report"],
+        }, allow_nan=False, separators=(",", ":"))
+        source.ctx.scene.collection.objects.link(result)
+        source.ctx.view_layer.update()
+        return result
+    except Exception:
+        if result is not None:
+            bpy.data.objects.remove(result, do_unlink=True)
+        if mesh.users == 0:
+            bpy.data.meshes.remove(mesh)
+        raise
+
+
+def mesh_report(obj):
+    """Read the operation report saved on a new mesh object."""
+    return json.loads(obj["meldor_report"])
+
+
+def _no_creases(src):
+    if src.creases or src.corners:
+        raise ValueError("This operation cannot preserve crease weights")
+
+
+def bevel_object(obj, *, context=None, beside=False, **options):
+    """Bevel explicit elements, the active edit selection or all edges in Object Mode."""
+    src = _snapshot(obj, context or bpy.context)
+    _no_creases(src)
+    if not {"points", "edges", "face_selection"}.intersection(options):
+        if obj.mode == 'EDIT':
+            vertex, edge, face = src.ctx.tool_settings.mesh_select_mode
+            if edge:
+                options["edges"] = src.selected_edges
+            elif face:
+                options["face_selection"] = src.selected_faces
+            elif vertex:
+                options["points"] = src.selected_points
+        else:
+            options["edges"] = src.edges
+    material = options.get("material")
+    if material is not None and not 0 <= material < len(src.slots):
+        raise ValueError("Choose a material slot on the source mesh")
+    data = bevel(src.vertices, src.faces, uvs=src.uvs, materials=src.materials,
+                 seams=src.seams, sharp=src.sharp, **options)
+    smooth = [src.smooth[i] if i is not None else True for i in data["face_origins"]]
+    return _finish(src, data, smooth, "Bevel", beside)

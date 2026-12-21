@@ -33,6 +33,8 @@ _modules = [
     "object_randomize_transform",
     "polaris_boolean",
     "meldor_assembly",
+    "meldor_mesh_ui",
+    "meldor_fillet",
     "presets",
     "render",
     "rigidbody",

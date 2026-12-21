@@ -32,3 +32,18 @@ m.restore(g, 0)
 Blender 5.3.1 用の Windows x64 ライブラリ、Visual Studio 2022 の C++ ツール、CMake、Python と Rust の MSVC ツールチェーンを用意します。`rustc` にパスを通し、GMP と `WITH_POLARIS_BOOLEAN=ON` を有効にして、CMake で Release の install ターゲットをビルドします。Windows 版では Rattle の Rust 方言で書いた .rt を rustc でコンパイルし、本体に静的リンクします。
 
 インストール先の `meldor-launcher.exe` から起動します。設定先を指定する場合は `MELDOR_USER_CONFIG` などの専用環境変数を使います。ほかの OS は未検証です。
+
+## 辺と頂点の面取り
+
+メッシュを選び、Meldor パネルの「面取り」を開きます。オブジェクトモードでは全辺、編集モードでは選択した頂点、辺、面の周囲が対象です。幅は元のメッシュのローカル座標で測ります。割合を選んだ場合は百分率です。角のつなぎ方、断面、分割数、材質枠も指定できます。
+
+```python
+import bpy, meldor as m
+obj = bpy.context.active_object
+rounded = m.bevel_object(obj, width=0.02, segments=3, beside=True)
+print(m.mesh_report(rounded))
+```
+
+番号は 0 から始まります。対象の指定には `edges=[(0, 1)]`、`points=[0]`、`face_selection=[0]` を使えます。配列から形を計算する場合は `m.bevel(vertices, faces, edges=[(0, 1)])` を使います。`report` の `clamp` は適用した幅の倍率です。`strict=False` で部分的な加工を許した場合は `skipped` も確認します。
+
+メッシュ操作は元の形状に手を加えず、基本メッシュから新しい物体を作ります。画面では比較用に隣へ置き、Python では既定で元の位置を使います。UV は一層に対応します。モディファイアーや任意の独自属性はコピーしません。頂点グループ、シェイプキー、カラー属性、カスタム法線、折り目を持つ場合は面取りを中止します。
