@@ -127,6 +127,10 @@ def register():
     space_filebrowser.register_props()
     properties_paint_common.register()
 
+    from bl_operators import meldor_curve, meldor_curve_path
+    meldor_curve.register()
+    meldor_curve_path.register()
+
     from bpy.props import (
         EnumProperty,
         StringProperty,
@@ -182,6 +186,10 @@ def register():
 
 def unregister():
     from bpy.utils import unregister_class
+
+    from bl_operators import meldor_curve, meldor_curve_path
+    meldor_curve_path.unregister()
+    meldor_curve.unregister()
 
     properties_paint_common.unregister()
 

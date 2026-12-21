@@ -1,0 +1,518 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use crate::curve::{self, Evaluated, Spline, HANDLE_ALIGN, HANDLE_VECTOR, KIND_BEZIER,
+                   KIND_CATMULL_ROM, KIND_NURBS, KNOTS_CUSTOM, NORMAL_FREE};
+use crate::curve_sample::{self, Frames};
+use crate::curve_sweep::{self, Sweep};
+use std::fmt::Write;
+
+const COMMAND: &str = "spline";
+const MAX_BYTES: usize = 6 * 1024 * 1024;
+const MAX_POINTS: usize = 16_384;
+const MAX_ROWS: usize = 32_768;
+const MAX_RESOLUTION: usize = 1_024;
+const MAX_ORDER: usize = 64;
+const MAX_SPLINE_WORDS: usize = 16 * MAX_POINTS + MAX_ORDER + 12;
+const MAX_SWEEP_WORDS: usize = 2 * MAX_SPLINE_WORDS + MAX_POINTS + 8;
+const MAX_SWEEP_VERTICES: usize = 65_536;
+const MAX_MATERIAL: usize = 65_535;
+const MAX_WORK: usize = 16_000_000;
+const MAX_NUMBER: f64 = 1.0e7;
+const RADIUS: usize = 1;
+const TILT: usize = 2;
+const NORMALS: usize = 4;
+const HANDLES: usize = 8;
+const WEIGHTS: usize = 16;
+
+type Result<T> = std::result::Result<T, &'static str>;
+
+enum Operation {
+    Evaluate,
+    SampleFactor(f64),
+    SampleLength(f64),
+    ResampleCount(usize),
+    ResampleLength(f64, bool),
+    FramesCount(usize),
+    FramesLength(f64),
+}
+
+struct Reader<'a, 'b> {
+    rest: &'a [&'b str],
+}
+
+fn integer(word: &str, max: usize) -> Result<usize> {
+    if word.is_empty() || word.len() > 6 || !word.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("integer");
+    }
+    let n = word.parse::<usize>().map_err(|_| "integer")?;
+    if n > max {
+        return Err("counts");
+    }
+    Ok(n)
+}
+
+impl<'a, 'b> Reader<'a, 'b> {
+    fn word(&mut self) -> Result<&'b str> {
+        if self.rest.is_empty() {
+            return Err("layout");
+        }
+        let word = self.rest[0];
+        self.rest = &self.rest[1..];
+        Ok(word)
+    }
+
+    fn count(&mut self, max: usize) -> Result<usize> {
+        integer(self.word()?, max)
+    }
+
+    fn flag(&mut self) -> Result<bool> {
+        match self.word()? {
+            "0" => Ok(false),
+            "1" => Ok(true),
+            _ => Err("flag"),
+        }
+    }
+
+    fn number(&mut self, limit: f64) -> Result<f64> {
+        let word = self.word()?;
+        // The evaluator's shared parser assumes that the token is already valid.
+        if word.len() > 21 {
+            return Err("number");
+        }
+        if let Some(bits) = word.strip_prefix("~") {
+            if bits.is_empty() || !bits.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("number");
+            }
+            let value = f64::from_bits(bits.parse::<u64>().map_err(|_| "number")?);
+            if !value.is_finite() || value.abs() > limit {
+                return Err("number");
+            }
+        } else {
+            let digits = word.strip_prefix("-").unwrap_or(word);
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("number");
+            }
+            let value = word.parse::<i64>().map_err(|_| "number")?;
+            if !(-10_000_000..=10_000_000).contains(&value) {
+                return Err("number");
+            }
+        }
+        let value = crate::num(word);
+        if value.abs() > limit {
+            return Err("number");
+        }
+        Ok(value)
+    }
+
+    fn vec3(&mut self) -> Result<[f64; 3]> {
+        Ok([self.number(MAX_NUMBER)?, self.number(MAX_NUMBER)?, self.number(MAX_NUMBER)?])
+    }
+}
+
+fn operation(r: &mut Reader<'_, '_>) -> Result<Operation> {
+    match r.word()? {
+        "evaluate" => Ok(Operation::Evaluate),
+        "sample_factor" => Ok(Operation::SampleFactor(r.number(MAX_NUMBER)?)),
+        "sample_length" => Ok(Operation::SampleLength(r.number(MAX_NUMBER)?)),
+        "resample_count" => Ok(Operation::ResampleCount(r.count(MAX_ROWS)?)),
+        "resample_length" => Ok(Operation::ResampleLength(r.number(MAX_NUMBER)?, r.flag()?)),
+        "frames_count" => Ok(Operation::FramesCount(r.count(MAX_ROWS)?)),
+        "frames_length" => Ok(Operation::FramesLength(r.number(MAX_NUMBER)?)),
+        _ => Err("operation"),
+    }
+}
+
+fn bezier_rows(n: usize, cyclic: bool, resolution: usize, handles: &[&str]) -> Result<usize> {
+    let segments = curve::segments(n, cyclic);
+    let mut rows = n - segments;
+    if handles.is_empty() {
+        return Ok(rows + segments * resolution);
+    }
+    // Each row ends in its left and right handle types.
+    for i in 0..n {
+        integer(handles[8 * i + 6], HANDLE_ALIGN)?;
+        integer(handles[8 * i + 7], HANDLE_ALIGN)?;
+    }
+    for i in 0..segments {
+        let j = (i + 1) % n;
+        let right = integer(handles[8 * i + 7], HANDLE_ALIGN)?;
+        let left = integer(handles[8 * j + 6], HANDLE_ALIGN)?;
+        rows += if right == HANDLE_VECTOR && left == HANDLE_VECTOR { 1 } else { resolution };
+    }
+    Ok(rows)
+}
+
+fn request(items: &[&str]) -> Result<(Operation, Spline)> {
+    if items.len() > MAX_SPLINE_WORDS {
+        return Err("request_size");
+    }
+    let mut r = Reader { rest: items };
+    let op = operation(&mut r)?;
+    let passes = match op {
+        Operation::ResampleLength(_, _) | Operation::FramesLength(_) => 2,
+        _ => 1,
+    };
+    let (spline, _, _) = read_spline(&mut r, passes)?;
+    Ok((op, spline))
+}
+
+fn read_spline(r: &mut Reader<'_, '_>, passes: usize) -> Result<(Spline, usize, usize)> {
+    let kind = r.count(KIND_CATMULL_ROM)?;
+    let cyclic = r.flag()?;
+    let resolution = r.count(MAX_RESOLUTION)?;
+    let normal_mode = r.count(NORMAL_FREE)?;
+    let n = r.count(MAX_POINTS)?;
+    let attrs = r.count(31)?;
+    if n == 0 || resolution == 0 {
+        return Err("counts");
+    }
+    if (attrs & NORMALS != 0 && normal_mode != NORMAL_FREE)
+        || (attrs & HANDLES != 0 && kind != KIND_BEZIER)
+        || (attrs & WEIGHTS != 0 && kind != KIND_NURBS)
+    {
+        return Err("attributes");
+    }
+    let (order, knots_mode) = if kind == KIND_NURBS {
+        let order = r.count(MAX_ORDER)?;
+        if order < 2 {
+            return Err("counts");
+        }
+        (order, r.count(KNOTS_CUSTOM)?)
+    } else {
+        (4, 0)
+    };
+    let radius_words = if attrs & RADIUS != 0 { n } else { 0 };
+    let tilt_words = if attrs & TILT != 0 { n } else { 0 };
+    let normal_words = if attrs & NORMALS != 0 { 3 * n } else { 0 };
+    let handle_words = if attrs & HANDLES != 0 { 8 * n } else { 0 };
+    let weight_words = if attrs & WEIGHTS != 0 { n } else { 0 };
+    let knot_words = if kind == KIND_NURBS && knots_mode == KNOTS_CUSTOM { n + order } else { 0 };
+    let handles_at = 3 * n + radius_words + tilt_words + normal_words;
+    if r.rest.len() != handles_at + handle_words + weight_words + knot_words {
+        return Err("layout");
+    }
+
+    // Check the evaluated size and work before allocating spline arrays.
+    let segments = curve::segments(n, cyclic);
+    let rows = match kind {
+        KIND_BEZIER => bezier_rows(n, cyclic, resolution, &r.rest[handles_at..handles_at + handle_words])?,
+        KIND_NURBS if n >= order => {
+            let spans = if cyclic { n } else { n - order + 1 };
+            (spans * resolution + if cyclic { 0 } else { 1 }).max(n)
+        }
+        KIND_CATMULL_ROM => segments * resolution + n - segments,
+        _ => n,
+    };
+    if rows > MAX_ROWS {
+        return Err("budget");
+    }
+    let work = if kind == KIND_NURBS && n >= order {
+        passes * rows * order * order
+    } else {
+        passes * rows
+    };
+    if work > MAX_WORK {
+        return Err("budget");
+    }
+
+    let mut positions = Vec::with_capacity(n);
+    for _ in 0..n {
+        positions.push(r.vec3()?);
+    }
+    let mut s = curve::spline(kind, positions);
+    s.cyclic = cyclic;
+    s.resolution = resolution;
+    s.normal_mode = normal_mode;
+    s.order = order;
+    s.knots_mode = knots_mode;
+    for _ in 0..radius_words {
+        s.radius.push(r.number(MAX_NUMBER)?);
+    }
+    for _ in 0..tilt_words {
+        s.tilt.push(r.number(1000.0)?);
+    }
+    for _ in 0..normal_words / 3 {
+        s.custom_normals.push(r.vec3()?);
+    }
+    for i in 0..handle_words / 8 {
+        s.handles_left[i] = r.vec3()?;
+        s.handles_right[i] = r.vec3()?;
+        s.types_left[i] = r.count(HANDLE_ALIGN)?;
+        s.types_right[i] = r.count(HANDLE_ALIGN)?;
+    }
+    for _ in 0..weight_words {
+        s.weights.push(r.number(MAX_NUMBER)?);
+    }
+    for _ in 0..knot_words {
+        let knot = r.number(MAX_NUMBER)?;
+        if let Some(previous) = s.knots.last() {
+            if knot < *previous {
+                return Err("number");
+            }
+        }
+        s.knots.push(knot);
+    }
+    Ok((s, rows, work))
+}
+
+fn curve_error(invalid: usize) -> &'static str {
+    match invalid {
+        curve::INVALID_EMPTY => "curve_empty",
+        curve::INVALID_SIZES => "curve_sizes",
+        curve::INVALID_KIND => "curve_kind",
+        curve::INVALID_NUMBER => "curve_number",
+        curve::INVALID_TOO_MANY => "budget",
+        _ => "engine",
+    }
+}
+
+fn evaluated(s: &Spline) -> Result<Evaluated> {
+    let e = curve::evaluate(s);
+    if e.status != curve::STATUS_DONE {
+        return Err(curve_error(e.invalid));
+    }
+    check_rows(e.positions.len())?;
+    Ok(e)
+}
+
+fn check_rows(n: usize) -> Result<()> {
+    if n == 0 {
+        Err("engine")
+    } else if n > MAX_ROWS {
+        Err("response_size")
+    } else {
+        Ok(())
+    }
+}
+
+fn check_step(s: &Spline, step: f64) -> Result<()> {
+    if step > 0.0 {
+        let e = evaluated(s)?;
+        if curve_sample::total_length(&e) / step >= crate::numeric::real(MAX_ROWS) {
+            return Err("budget");
+        }
+    }
+    Ok(())
+}
+
+fn emit_evaluated(e: &Evaluated) {
+    println!("result 0 evaluate {} {} {} {} {} ~{}",
+        e.positions.len(), e.cyclic as usize, e.control.len(), e.handles_left.len(),
+        e.given_normals.len(), curve_sample::total_length(e).to_bits());
+    let factors = curve_sample::parameter(e);
+    for i in 0..e.positions.len() {
+        let [x, y, z] = e.positions[i];
+        let [tx, ty, tz] = e.tangents[i];
+        let [nx, ny, nz] = e.normals[i];
+        println!("p {} ~{} ~{} ~{} ~{} ~{} ~{} ~{} ~{} ~{} ~{} ~{} ~{} ~{}", i,
+            x.to_bits(), y.to_bits(), z.to_bits(), tx.to_bits(), ty.to_bits(), tz.to_bits(),
+            nx.to_bits(), ny.to_bits(), nz.to_bits(), e.radius[i].to_bits(), e.tilt[i].to_bits(),
+            e.lengths[i].to_bits(), factors[i].to_bits());
+    }
+    for i in 0..e.control.len() {
+        println!("c {} {}", i, e.control[i]);
+    }
+    for i in 0..e.handles_left.len() {
+        let [lx, ly, lz] = e.handles_left[i];
+        let [rx, ry, rz] = e.handles_right[i];
+        println!("h {} ~{} ~{} ~{} ~{} ~{} ~{}", i,
+            lx.to_bits(), ly.to_bits(), lz.to_bits(), rx.to_bits(), ry.to_bits(), rz.to_bits());
+    }
+    emit_normals(&e.given_normals);
+}
+
+fn emit_normals(normals: &Vec<[f64; 3]>) {
+    for i in 0..normals.len() {
+        let [x, y, z] = normals[i];
+        println!("g {} ~{} ~{} ~{}", i, x.to_bits(), y.to_bits(), z.to_bits());
+    }
+}
+
+fn emit_sample(mode: &str, sample: curve_sample::Sample) {
+    let [x, y, z] = sample.position;
+    let [tx, ty, tz] = sample.tangent;
+    let [nx, ny, nz] = sample.normal;
+    println!("result 0 {} 1", mode);
+    println!("s {} ~{} ~{} ~{} ~{} ~{} ~{} ~{} ~{} ~{} ~{} ~{} ~{}", sample.segment,
+        sample.factor.to_bits(), x.to_bits(), y.to_bits(), z.to_bits(), tx.to_bits(), ty.to_bits(),
+        tz.to_bits(), nx.to_bits(), ny.to_bits(), nz.to_bits(), sample.radius.to_bits(), sample.tilt.to_bits());
+}
+
+fn emit_resampled(s: &Spline) -> Result<()> {
+    check_rows(s.positions.len())?;
+    println!("result 0 resample {} {} {} {}", s.positions.len(), s.cyclic as usize,
+        s.normal_mode, s.custom_normals.len());
+    for i in 0..s.positions.len() {
+        let [x, y, z] = s.positions[i];
+        println!("r {} ~{} ~{} ~{} ~{} ~{}", i, x.to_bits(), y.to_bits(), z.to_bits(),
+            s.radius[i].to_bits(), s.tilt[i].to_bits());
+    }
+    emit_normals(&s.custom_normals);
+    Ok(())
+}
+
+fn emit_frames(frames: &Frames) -> Result<()> {
+    check_rows(frames.positions.len())?;
+    println!("result 0 frames {}", frames.positions.len());
+    for i in 0..frames.positions.len() {
+        let [x, y, z] = frames.positions[i];
+        let [tx, ty, tz] = frames.tangents[i];
+        let [nx, ny, nz] = frames.normals[i];
+        println!("f {} ~{} ~{} ~{} ~{} ~{} ~{} ~{} ~{} ~{} ~{}", i,
+            x.to_bits(), y.to_bits(), z.to_bits(), tx.to_bits(), ty.to_bits(), tz.to_bits(),
+            nx.to_bits(), ny.to_bits(), nz.to_bits(), frames.radius[i].to_bits());
+    }
+    Ok(())
+}
+
+fn execute(op: Operation, s: &Spline) -> Result<()> {
+    match op {
+        Operation::Evaluate => emit_evaluated(&evaluated(s)?),
+        Operation::SampleFactor(factor) => {
+            emit_sample("sample_factor", curve_sample::sample_factor(&evaluated(s)?, factor));
+        }
+        Operation::SampleLength(at) => {
+            emit_sample("sample_length", curve_sample::sample_length(&evaluated(s)?, at));
+        }
+        Operation::ResampleCount(count) => emit_resampled(&curve_sample::resample_count(s, count))?,
+        Operation::ResampleLength(step, keep_last) => {
+            check_step(s, step)?;
+            emit_resampled(&curve_sample::resample_length(s, step, keep_last))?;
+        }
+        Operation::FramesCount(count) => emit_frames(&curve_sample::frames_count(s, count))?,
+        Operation::FramesLength(step) => {
+            check_step(s, step)?;
+            emit_frames(&curve_sample::frames_length(s, step))?;
+        }
+    }
+    Ok(())
+}
+
+fn sweep(items: &[&str]) -> Result<()> {
+    if items.len() > MAX_SWEEP_WORDS - 1 {
+        return Err("request_size");
+    }
+    let mut r = Reader { rest: items };
+    let mut settings = curve_sweep::sweep_settings();
+    settings.fill_caps = r.flag()?;
+    settings.scale_mode = r.count(curve_sweep::SCALE_GIVEN)?;
+    settings.miter_scale = r.flag()?;
+    settings.miter_limit_angle = r.number(crate::numeric::TAU * 0.5)?;
+    if settings.miter_limit_angle < 0.0 {
+        return Err("sweep_settings");
+    }
+    settings.materials.push(r.count(MAX_MATERIAL)?);
+    let main_words = r.count(MAX_SPLINE_WORDS)?;
+    let profile_words = r.count(MAX_SPLINE_WORDS)?;
+    let end = main_words + profile_words;
+    if end > r.rest.len() {
+        return Err("layout");
+    }
+    let given = settings.scale_mode == curve_sweep::SCALE_GIVEN;
+    let (main, rings, main_work) = read_spline(&mut Reader { rest: &r.rest[..main_words] },
+                                              if given { 2 } else { 1 })?;
+    let (profile, width, profile_work) = read_spline(&mut Reader { rest: &r.rest[main_words..end] }, 1)?;
+    if rings > MAX_SWEEP_VERTICES / width || main_work + profile_work > MAX_WORK {
+        return Err("budget");
+    }
+    r.rest = &r.rest[end..];
+    if given {
+        if r.rest.len() != main.positions.len() {
+            return Err("layout");
+        }
+        let mut scales = Vec::with_capacity(main.positions.len());
+        for _ in 0..main.positions.len() {
+            scales.push(r.number(MAX_NUMBER)?);
+        }
+        settings.scales.push(scales);
+    } else if !r.rest.is_empty() {
+        return Err("layout");
+    }
+
+    let mesh = curve_sweep::curve_to_mesh(&vec![main], &vec![profile], &settings);
+    if mesh.status != curve::STATUS_DONE {
+        return Err(match mesh.invalid {
+            curve_sweep::INVALID_CURVE => curve_error(mesh.curve_invalid),
+            curve_sweep::INVALID_SETTINGS => "sweep_settings",
+            curve_sweep::INVALID_TOO_MANY => "budget",
+            curve_sweep::INVALID_VERTEX => "sweep_vertex",
+            _ => "engine",
+        });
+    }
+    emit_sweep(&mesh)
+}
+
+fn emit_sweep(mesh: &Sweep) -> Result<()> {
+    let nv = mesh.positions.len();
+    let nf = mesh.face_kind.len();
+    let ne = mesh.edges.len();
+    let nc = mesh.corners.len();
+    if nv == 0 || nv > MAX_SWEEP_VERTICES || nf > nv + 2 || ne > nv || nc > 6 * nv {
+        return Err("response_size");
+    }
+    let checks = &mesh.checks;
+    if !checks.tightest.is_finite() || !checks.largest_twist.is_finite() {
+        return Err("engine");
+    }
+    println!("result 0 sweep {} {} {} {}", nv, nf, ne, nc);
+    println!("checks {} {} {} ~{} {} ~{} {} {} {} {} {}", checks.passed as usize, checks.rings,
+        checks.tight_bends, checks.tightest.to_bits(), checks.twist_jumps, checks.largest_twist.to_bits(),
+        checks.short_segments, checks.collapsed_segments, checks.inward_profiles,
+        checks.flat_profiles, checks.open_ends);
+    for i in 0..nv {
+        let [x, y, z] = mesh.positions[i];
+        println!("v {} ~{} ~{} ~{}", i, x.to_bits(), y.to_bits(), z.to_bits());
+    }
+    let mut row = String::new();
+    for i in 0..nf {
+        let corners = &mesh.corners[mesh.face_starts[i]..mesh.face_starts[i + 1]];
+        row.clear();
+        write!(&mut row, "face {} {} {} {} {} {} {} {}", i, mesh.face_main[i],
+            mesh.face_profile[i], mesh.face_ring[i], mesh.face_segment[i], mesh.face_kind[i],
+            mesh.face_material[i], corners.len()).unwrap();
+        for index in corners {
+            write!(&mut row, " {}", index).unwrap();
+        }
+        println!("{}", row);
+    }
+    for i in 0..ne {
+        let [a, b] = mesh.edges[i];
+        println!("edge {} {} {}", i, a, b);
+    }
+    Ok(())
+}
+
+// Receives the fields after the command name.
+pub fn run(items: &[&str]) {
+    let result = if items.first() == Some(&"sweep") {
+        sweep(&items[1..])
+    } else {
+        match request(items) {
+            Ok((op, spline)) => execute(op, &spline),
+            Err(reason) => Err(reason),
+        }
+    };
+    if let Err(reason) = result {
+        println!("rejected {}", reason);
+    }
+}
+
+// Call before collecting a line's tokens in the evaluator.
+pub fn dispatch(line: &str) -> bool {
+    let mut words = line.split_whitespace();
+    if words.next() != Some(COMMAND) {
+        return false;
+    }
+    let limit = if words.next() == Some("sweep") { MAX_SWEEP_WORDS } else { MAX_SPLINE_WORDS };
+    if line.len() > MAX_BYTES || !line.is_ascii() || line.as_bytes().contains(&0)
+        || line.as_bytes().contains(&b'\n') || line.as_bytes().contains(&b'\r')
+        || line.split_whitespace().take(limit + 2).count() > limit + 1
+    {
+        println!("rejected request_size");
+    } else {
+        let items: Vec<&str> = line.split_whitespace().collect();
+        run(&items[1..]);
+    }
+    true
+}

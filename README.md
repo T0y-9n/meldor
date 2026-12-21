@@ -1,20 +1,20 @@
-# Meldor 0.17.0
+# Meldor 0.18.0
 
-[日本語の使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.17.0/meldor/GUIDE.ja.md) · [English guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.17.0/meldor/GUIDE.en.md)
+[日本語の使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.18.0/meldor/GUIDE.ja.md) · [English guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.18.0/meldor/GUIDE.en.md)
 
-[AI向けの使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.17.0/meldor/AI.ja.md) · [Guide for AI agents](https://github.com/T0y-9n/meldor/blob/meldor-v0.17.0/meldor/AI.en.md)
+[AI向けの使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.18.0/meldor/AI.ja.md) · [Guide for AI agents](https://github.com/T0y-9n/meldor/blob/meldor-v0.18.0/meldor/AI.en.md)
 
 Meldor はゲーム向けの 3D モデルを設計し、寸法を変えながら部品の収まりを確かめるためのソフトです。Blender 5.3.1 から派生し、形状の計算に Rattle を使います。
 
-選んだメッシュに三灯を当てたときの影や白飛びを、ライトを置く前に調べられます。明るい部分のにじみを試したいときは、元画像を残したままブルームの合成画像とにじみだけの画像を作れます。
+経路と断面を選ぶと、元のカーブを残して配管を作れます。曲がりがきつすぎる場所や、閉じられなかった端を調べ、部品を並べるときは経路の端からはみ出す分を除けます。
 
-自動減面は、画面上で許せるずれを指定すると複数の候補を六方向から比べます。手動で減面率を探す手間を減らせます。貨物容器の例で画面上の基準を満たしたのは、元の380三角形に対して近景350、中景332、遠景178でした。さらに「寸法と中心を保つ」で許容差を1 mmにすると、近景350、中景332、遠景186となりました。個々の取付穴の位置は別に確かめてください。[条件と不採用の例](https://github.com/T0y-9n/meldor/blob/meldor-v0.17.0/meldor/GUIDE.ja.md#減面率を手で探す手間を減らす)もご覧ください。
+自動減面は、画面上で許せるずれを指定すると複数の候補を六方向から比べます。手動で減面率を探す手間を減らせます。貨物容器の例で画面上の基準を満たしたのは、元の380三角形に対して近景350、中景332、遠景178でした。さらに「寸法と中心を保つ」で許容差を1 mmにすると、近景350、中景332、遠景186となりました。個々の取付穴の位置は別に確かめてください。[条件と不採用の例](https://github.com/T0y-9n/meldor/blob/meldor-v0.18.0/meldor/GUIDE.ja.md#減面率を手で探す手間を減らす)もご覧ください。
 
 Meldor is a 3D modeling application for game assets. Change dimensions, inspect how the parts fit, and keep the result editable. Meldor is based on Blender 5.3.1 and uses Rattle for geometry calculations.
 
-Preview the shadows and highlights on a mesh before adding a three-point lighting rig. To try bloom, create a composite and a separate glow image while keeping the original intact.
+Choose a path and a cross section to make a pipe while keeping both curves editable. Inspect tight bends and uncapped ends, or count how many whole pieces fit along the path.
 
-Automatic reduction saves you from adjusting the ratio by hand. Set a screen-space tolerance and Meldor compares candidates from six directions. For a 380-triangle cargo container, the screen-space checks accepted 350 triangles up close, 332 at medium range and 178 in the distance. With Preserve Size and Center set to 1 mm, those counts were 350, 332 and 186. Check the positions of individual mounting holes separately. See [the settings and a rejected candidate](https://github.com/T0y-9n/meldor/blob/meldor-v0.17.0/meldor/GUIDE.en.md#spend-less-time-tuning-the-reduction-ratio).
+Automatic reduction saves you from adjusting the ratio by hand. Set a screen-space tolerance and Meldor compares candidates from six directions. For a 380-triangle cargo container, the screen-space checks accepted 350 triangles up close, 332 at medium range and 178 in the distance. With Preserve Size and Center set to 1 mm, those counts were 350, 332 and 186. Check the positions of individual mounting holes separately. See [the settings and a rejected candidate](https://github.com/T0y-9n/meldor/blob/meldor-v0.18.0/meldor/GUIDE.en.md#spend-less-time-tuning-the-reduction-ratio).
 
 Windows x64 向けのソース版です。組み立てた本体でそのまま使えます。  
 This is a source release for Windows x64. The tools are built into the application.

@@ -1,0 +1,675 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Bend mesh positions along the first legacy spline, and count copies that fit.
+//
+
+use crate::curve::{add, dot, length, scale, sub, unit, KIND_BEZIER, KIND_POLY};
+use crate::curve_legacy::{checked_list, coordinate, finite_point, interpolate, qmul, slerp, BevList, BevPoint, CurveObject, Quat, TWIST_MINIMUM};
+use crate::numeric::real;
+
+pub const AXIS_POS_X: usize = 0;
+pub const AXIS_POS_Y: usize = 1;
+pub const AXIS_POS_Z: usize = 2;
+pub const AXIS_NEG_X: usize = 3;
+pub const AXIS_NEG_Y: usize = 4;
+pub const AXIS_NEG_Z: usize = 5;
+
+pub const STATUS_DONE: usize = 0;
+pub const STATUS_NO_PATH: usize = 1; // fewer than two distinct path points
+pub const STATUS_INVALID: usize = 2;
+
+pub const INVALID_NONE: usize = 0;
+pub const INVALID_CURVE: usize = 1;    // no spline, a kind other than poly or Bezier, or refused by curve.rt
+pub const INVALID_SETTINGS: usize = 2; // unknown axis, weights of the wrong length or not finite
+pub const INVALID_POSITIONS: usize = 3; // invalid position, position count or computed geometry
+
+const FLT_EPSILON: f64 = 1.1920928955078125e-7;
+const STRAIGHT: f64 = 1.0e300; // bend radius of a straight run or an open end
+const MAX_DEFORM_POINTS: usize = 2_000_000;
+const MAX_FIT_STEPS: usize = 9_000_000;
+
+pub struct Path {
+    pub status: usize,
+    pub invalid: usize,
+    pub list: BevList,
+    pub accum: Vec<f64>,         // accumulated length at the end of each segment
+    pub bend: Vec<f64>,          // bend radius at each point (STRAIGHT where it does not bend)
+    pub toward: Vec<[f64; 3]>,   // unit direction from each point toward its bend's centre
+    pub ignored_splines: usize,  // splines after the first
+}
+
+pub struct OnPath {
+    pub position: [f64; 3],
+    pub direction: [f64; 3], // negated tangent
+    pub quat: Quat,
+    pub radius: f64,
+    pub tilt: f64,
+    pub first: usize,  // the two points the place lies between
+    pub second: usize,
+    pub frac: f64,     // 0 at first, 1 at second (beyond 0..1 past an open end)
+}
+
+fn empty_path(status: usize, invalid: usize, ignored: usize) -> Path {
+    Path {
+        status: status,
+        invalid: invalid,
+        list: BevList { points: Vec::new(), cyclic: false },
+        accum: Vec::new(),
+        bend: Vec::new(),
+        toward: Vec::new(),
+        ignored_splines: ignored,
+    }
+}
+
+// The path of a curve object: its first spline's points.
+pub fn path(c: &CurveObject) -> Path {
+    if c.splines.len() == 0 {
+        return empty_path(STATUS_INVALID, INVALID_CURVE, 0);
+    }
+    let ignored = c.splines.len() - 1;
+    if c.twist_mode > TWIST_MINIMUM || !c.twist_smooth.is_finite() || c.twist_smooth < 0.0 {
+        return empty_path(STATUS_INVALID, INVALID_SETTINGS, ignored);
+    }
+    let s = &c.splines[0];
+    if s.kind != KIND_POLY && s.kind != KIND_BEZIER {
+        return empty_path(STATUS_INVALID, INVALID_CURVE, ignored);
+    }
+    let mut list = match checked_list(s, c.twist_mode, c.twist_smooth) {
+        Ok(list) => list,
+        Err(_) => return empty_path(STATUS_INVALID, INVALID_CURVE, ignored),
+    };
+    // Distance lookup needs a strictly increasing array, even when a
+    // legacy bevel list keeps repeated vertices next to the closing seam.
+    let mut kept = 0usize;
+    for i in 0..list.points.len() {
+        if kept == 0 || list.points[i].vec != list.points[kept - 1].vec {
+            if i != kept { list.points[kept] = list.points[i].clone(); }
+            kept += 1;
+        }
+    }
+    if list.cyclic && kept > 1 && list.points[kept - 1].vec == list.points[0].vec {
+        kept -= 1;
+    }
+    list.points.truncate(kept);
+    list.cyclic = list.cyclic && kept > 1;
+    let n = list.points.len();
+    if n < 2 {
+        let mut p = empty_path(STATUS_NO_PATH, INVALID_NONE, ignored);
+        p.list = list;
+        return p;
+    }
+    let cyclic = list.cyclic;
+    let seg = if cyclic { n } else { n - 1 };
+    let mut accum = Vec::with_capacity(seg);
+    let mut total = 0.0;
+    for i in 0..seg {
+        let next = total + length(sub(list.points[(i + 1) % n].vec, list.points[i].vec));
+        if !(next.is_finite() && next > total) {
+            return empty_path(STATUS_INVALID, INVALID_CURVE, ignored);
+        }
+        total = next;
+        accum.push(total);
+    }
+    let mut bend = Vec::with_capacity(n);
+    let mut toward = Vec::with_capacity(n);
+    for i in 0..n {
+        if !cyclic && (i == 0 || i == n - 1) {
+            bend.push(STRAIGHT);
+            toward.push([0.0, 0.0, 0.0]);
+            continue;
+        }
+        let a = list.points[(i + n - 1) % n].vec;
+        let b = list.points[i].vec;
+        let c2 = list.points[(i + 1) % n].vec;
+        let l_in = length(sub(b, a));
+        let l_out = length(sub(c2, b));
+        let d = sub(unit(sub(c2, b)), unit(sub(b, a)));
+        let dl = length(d);
+        if !(dl > 1e-12) || !(l_in > 0.0) || !(l_out > 0.0) {
+            bend.push(STRAIGHT);
+            toward.push([0.0, 0.0, 0.0]);
+        } else {
+            // A chord c turning by angle t: |u_out - u_in| = 2 sin(t / 2),
+            // the circle through the points has radius c / (2 sin(t / 2)).
+            bend.push(0.5 * (l_in + l_out) / dl);
+            toward.push(scale(d, 1.0 / dl));
+        }
+    }
+    Path { status: STATUS_DONE, invalid: INVALID_NONE, list: list, accum: accum, bend: bend, toward: toward, ignored_splines: ignored }
+}
+
+// Length in the supplied coordinate space, or zero without a usable path.
+pub fn path_length(p: &Path) -> f64 {
+    let n = p.list.points.len();
+    if p.status != STATUS_DONE || n < 2 || n > crate::curve::MAX_POINTS
+        || p.accum.len() != crate::curve::segments(n, p.list.cyclic)
+    {
+        return 0.0;
+    }
+    let len = p.accum[p.accum.len() - 1];
+    if len.is_finite() && len > 0.0 { len } else { 0.0 }
+}
+
+// Finite binary64 numbers at or above 2^52 have no fractional bits.
+fn wrap_fraction(x: f64) -> f64 {
+    let bits = x.to_bits();
+    let exponent = ((bits >> 52) & 0x7ff) as i64 - 1023;
+    if exponent >= 52 { return 0.0; }
+    let mut fraction = x;
+    if exponent >= 0 {
+        let mask = (1u64 << ((52 - exponent) as u32)) - 1;
+        fraction -= f64::from_bits(bits & !mask);
+    }
+    if fraction < 0.0 { fraction + 1.0 } else { fraction }
+}
+
+fn clamp01(x: f64) -> f64 {
+    if x < 0.0 {
+        0.0
+    } else if x > 1.0 {
+        1.0
+    } else {
+        x
+    }
+}
+
+// First segment whose accumulated length is past the goal.
+fn segment_after(accum: &Vec<f64>, goal: f64) -> usize {
+    let mut lo = 0usize;
+    let mut hi = accum.len() - 1;
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if accum[mid] > goal {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    lo
+}
+
+fn four(idx: usize, n: usize, cyclic: bool) -> [usize; 4] {
+    if idx == 0 {
+        let p0 = if cyclic { n - 1 } else { 0 };
+        let p3 = if n > 2 { 2 } else { 1 };
+        return [p0, 0, 1, p3];
+    }
+    if idx == n - 2 {
+        let p3 = if cyclic { 0 } else { idx + 1 };
+        return [idx - 1, idx, idx + 1, p3];
+    }
+    if idx == n - 1 {
+        return [idx - 1, idx, 0, 1];
+    }
+    [idx - 1, idx, idx + 1, idx + 2]
+}
+
+fn segment(p: &Path, ctime: f64, len: f64) -> Option<(usize, f64)> {
+    if !ctime.is_finite() || len <= 0.0 { return None; }
+    let t = if p.list.cyclic && (ctime < 0.0 || ctime > 1.0) {
+        wrap_fraction(ctime)
+    } else { ctime };
+    let seg = p.accum.len();
+    let goal = t * len;
+    if !goal.is_finite() { return None; }
+    let idx = if t <= 0.0 {
+        0
+    } else if t >= 1.0 {
+        seg - 1
+    } else {
+        segment_after(&p.accum, goal)
+    };
+    let lo = if idx == 0 { 0.0 } else { p.accum[idx - 1] };
+    let hi = p.accum[idx];
+    if !(hi.is_finite() && lo >= 0.0 && hi > lo && hi <= len)
+        || (t > 0.0 && t < 1.0 && (goal < lo || goal > hi))
+    {
+        return None;
+    }
+    let frac = (goal - lo) / (hi - lo);
+    if frac.is_finite() { Some((idx, frac)) } else { None }
+}
+
+fn valid_point(b: &BevPoint) -> bool {
+    if !coordinate(b.vec) || !finite_point(b.dir) || !b.radius.is_finite() || !b.tilt.is_finite() {
+        return false;
+    }
+    let q = b.quat;
+    let norm2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+    norm2 >= 0.999999 && norm2 <= 1.000001
+}
+
+// The place at fraction `ctime` of the path.
+pub fn where_on_path(p: &Path, ctime: f64) -> Option<OnPath> {
+    let (idx, frac) = segment(p, ctime, path_length(p))?;
+    let pts = &p.list.points;
+    let n = pts.len();
+    let cyclic = p.list.cyclic;
+    let k = four(idx, n, cyclic);
+    let b0 = &pts[k[0]];
+    let b1 = &pts[k[1]];
+    let b2 = &pts[k[2]];
+    let b3 = &pts[k[3]];
+    if !valid_point(b0) || !valid_point(b1) || !valid_point(b2) || !valid_point(b3) {
+        return None;
+    }
+    // Direction: B-spline tangent weights, negated.
+    let t2 = frac * frac;
+    let tw = [-0.5 * t2 + frac - 0.5, 1.5 * t2 - 2.0 * frac, -1.5 * t2 + frac + 0.5, 0.5 * t2];
+    let mut dir = [0.0; 3];
+    for a in 0..3 {
+        dir[a] = -(tw[0] * (b0.vec[a] - b1.vec[a])
+            + tw[2] * (b2.vec[a] - b1.vec[a]) + tw[3] * (b3.vec[a] - b1.vec[a]));
+    }
+    // Position: linear weights (poly and Bezier), not clamped.
+    let mut pos = [0.0; 3];
+    for a in 0..3 {
+        pos[a] = interpolate(b1.vec[a], b2.vec[a], frac);
+    }
+    let f = clamp01(frac);
+    let tilt = interpolate(b1.tilt, b2.tilt, f);
+    let radius = interpolate(b1.radius, b2.radius, f);
+    let quat = slerp(b1.quat, b2.quat, f);
+    if !finite_point(pos) || !finite_point(dir) || !tilt.is_finite() || !radius.is_finite() {
+        return None;
+    }
+    Some(OnPath { position: pos, direction: dir, quat: quat, radius: radius, tilt: tilt, first: k[1], second: k[2], frac: frac })
+}
+
+pub struct DeformSettings {
+    pub axis: usize,          // AXIS_*: the mesh axis that runs along the curve
+    pub stretch: bool,        // the mesh spans the whole curve
+    pub bounds_clamp: bool,   // measure from the moving vertices' bounds
+    pub use_radius: bool,     // scale the cross-section by the curve's radius
+    pub weights: Vec<f64>,    // per vertex 0..1, or empty: all 1
+    pub invert_weights: bool,
+}
+
+// Default settings for positive X deformation.
+pub fn deform_settings() -> DeformSettings {
+    DeformSettings { axis: AXIS_POS_X, stretch: false, bounds_clamp: false, use_radius: true, weights: Vec::new(), invert_weights: false }
+}
+
+pub struct DeformChecks {
+    pub moved: usize,           // vertices with a weight above 0 that found a place on the path
+    pub folds: usize,           // vertices further inside a bend than its radius
+    pub worst_fold: f64,        // largest (distance toward the bend's centre / bend radius); 1 or more folds
+    pub before_start: usize,    // open curve: vertices before the start (continue straight)
+    pub past_end: usize,        // open curve: vertices past the end (continue straight)
+    pub wrapped: usize,         // closed curve: vertices outside one round (the mesh overlaps itself)
+    pub ignored_splines: usize,
+    pub passed: bool,
+}
+
+pub struct Deformed {
+    pub status: usize,
+    pub invalid: usize,
+    pub positions: Vec<[f64; 3]>,
+    pub checks: DeformChecks,
+}
+
+fn no_checks(ignored: usize) -> DeformChecks {
+    DeformChecks { moved: 0, folds: 0, worst_fold: 0.0, before_start: 0, past_end: 0, wrapped: 0, ignored_splines: ignored, passed: false }
+}
+
+// Fixed turns that take each deform axis onto the curve.
+fn track(axis: usize) -> Quat {
+    let h = 0.7071067811865476;
+    let base = match axis {
+        0 => [h, 0.0, -h, 0.0],
+        1 => [0.5, 0.5, 0.5, 0.5],
+        2 => [h, 0.0, 0.0, h],
+        3 => [h, 0.0, h, 0.0],
+        4 => [0.5, -0.5, -0.5, 0.5],
+        _ => [0.0, h, h, 0.0],
+    };
+    // Positive Z and negative X take a further quarter turn (their up axis
+    // differs from the first up axis).
+    if axis == 2 {
+        qmul(base, [h, 0.0, 0.0, -h])
+    } else if axis == 3 {
+        qmul(base, [h, -h, 0.0, 0.0])
+    } else {
+        base
+    }
+}
+
+// The transverse coordinates in the tracked axis basis.
+fn across(v: [f64; 3], axis: usize) -> [f64; 3] {
+    match axis {
+        0 | 3 => [0.0, v[2], -v[1]],
+        1 => [v[0], 0.0, v[2]],
+        2 => [v[0], v[1], 0.0],
+        4 => [-v[2], 0.0, v[0]],
+        _ => [-v[0], -v[1], 0.0],
+    }
+}
+
+fn weight_of(s: &DeformSettings, i: usize) -> f64 {
+    if s.weights.len() == 0 {
+        return 1.0;
+    }
+    let w = s.weights[i];
+    if s.invert_weights {
+        1.0 - w
+    } else {
+        w
+    }
+}
+
+// Sine on 0..pi/2 through degree 23 (as numeric::sine, its terms'
+// factors worked out ahead).
+fn sine_quarter(x: f64) -> f64 {
+    let x2 = x * x;
+    let mut s = -3.868170170630684e-23;
+    s = s * x2 + 1.9572941063391263e-20;
+    s = s * x2 - 8.22063524662433e-18;
+    s = s * x2 + 2.8114572543455206e-15;
+    s = s * x2 - 7.647163731819816e-13;
+    s = s * x2 + 1.6059043836821613e-10;
+    s = s * x2 - 2.505210838544172e-8;
+    s = s * x2 + 2.7557319223985893e-6;
+    s = s * x2 - 1.984126984126984e-4;
+    s = s * x2 + 8.333333333333333e-3;
+    s = s * x2 - 1.6666666666666666e-1;
+    x + x * x2 * s
+}
+
+// One segment's orientations made ready for the smallest turn between
+// them (the sine form, or a straight blend
+// when the two are within 1 - 0.0001 of each other).
+struct Turn {
+    a: Quat,
+    b: Quat,
+    straight: bool,
+    om: f64,
+    inv_s: f64,
+}
+
+fn turn(a: Quat, b: Quat) -> Turn {
+    let mut c = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+    let mut bb = b;
+    if c < 0.0 {
+        c = -c;
+        bb = [-b[0], -b[1], -b[2], -b[3]];
+    }
+    if 1.0 - c > 0.0001 {
+        let om = crate::numeric::angle(crate::numeric::root((1.0 - c * c).max(0.0)), c);
+        Turn { a: a, b: bb, straight: false, om: om, inv_s: 1.0 / sine_quarter(om) }
+    } else {
+        Turn { a: a, b: bb, straight: true, om: 0.0, inv_s: 0.0 }
+    }
+}
+
+// Where a vertex lands, shared by every vertex at the same fraction.
+struct Place {
+    position: [f64; 3],
+    m: [[f64; 3]; 3], // rotation (orientation x the axis turn)
+    radius: f64,
+    first: usize,
+    second: usize,
+}
+
+fn place(p: &Path, turns: &Vec<Turn>, q_track: Quat, ctime: f64, len: f64) -> Option<Place> {
+    let pts = &p.list.points;
+    let n = pts.len();
+    let (idx, frac) = segment(p, ctime, len)?;
+    let i1 = idx;
+    let i2 = if idx + 1 < n { idx + 1 } else { 0 };
+    let b1 = &pts[i1];
+    let b2 = &pts[i2];
+    let tc = clamp01(frac);
+    let tr = &turns[idx];
+    let (wa, wb) = if tr.straight { (1.0 - tc, tc) } else { (sine_quarter((1.0 - tc) * tr.om) * tr.inv_s, sine_quarter(tc * tr.om) * tr.inv_s) };
+    let q = [wa * tr.a[0] + wb * tr.b[0], wa * tr.a[1] + wb * tr.b[1], wa * tr.a[2] + wb * tr.b[2], wa * tr.a[3] + wb * tr.b[3]];
+    let mut r = qmul(q, q_track);
+    let l2 = r[0] * r[0] + r[1] * r[1] + r[2] * r[2] + r[3] * r[3];
+    if l2 > 0.0 {
+        let k = crate::curve::inv_root(l2);
+        r = [r[0] * k, r[1] * k, r[2] * k, r[3] * k];
+    } else {
+        r = [1.0, 0.0, 0.0, 0.0];
+    }
+    let (w, x, y, z) = (r[0], r[1], r[2], r[3]);
+    let m = [
+        [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - w * z), 2.0 * (x * z + w * y)],
+        [2.0 * (x * y + w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - w * x)],
+        [2.0 * (x * z - w * y), 2.0 * (y * z + w * x), 1.0 - 2.0 * (x * x + y * y)],
+    ];
+    let position = [
+        interpolate(b1.vec[0], b2.vec[0], frac),
+        interpolate(b1.vec[1], b2.vec[1], frac),
+        interpolate(b1.vec[2], b2.vec[2], frac),
+    ];
+    let radius = interpolate(b1.radius, b2.radius, tc);
+    if !finite_point(position) || !radius.is_finite() { return None; }
+    Some(Place { position: position, m: m, radius: radius, first: i1, second: i2 })
+}
+
+fn valid_path(p: &Path, length: f64) -> bool {
+    let n = p.list.points.len();
+    if length <= 0.0 || p.bend.len() != n || p.toward.len() != n { return false; }
+    let mut prev = 0.0;
+    for &current in &p.accum {
+        if !(current.is_finite() && current > prev) { return false; }
+        prev = current;
+    }
+    for i in 0..n {
+        if !valid_point(&p.list.points[i]) || !p.bend[i].is_finite() || p.bend[i] <= 0.0
+            || !finite_point(p.toward[i])
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn refuse_positions(mut out: Deformed, original: &Vec<[f64; 3]>) -> Deformed {
+    for i in 0..out.positions.len() { out.positions[i] = original[i]; }
+    out.status = STATUS_INVALID;
+    out.invalid = INVALID_POSITIONS;
+    out
+}
+
+// Bend `positions` (in the curve object's space) along the path.
+pub fn deform(p: &Path, positions: &Vec<[f64; 3]>, s: &DeformSettings) -> Deformed {
+    let nv = positions.len();
+    let mut out = Deformed { status: STATUS_DONE, invalid: INVALID_NONE, positions: Vec::new(), checks: no_checks(p.ignored_splines) };
+    if nv > MAX_DEFORM_POINTS || out.positions.try_reserve_exact(nv).is_err() {
+        return refuse_positions(out, positions);
+    }
+    for point in positions { out.positions.push(*point); }
+    if p.status != STATUS_DONE && p.status != STATUS_NO_PATH {
+        out.status = STATUS_INVALID;
+        out.invalid = INVALID_CURVE;
+        return out;
+    }
+    if s.axis > AXIS_NEG_Z || (s.weights.len() != 0 && s.weights.len() != nv) {
+        out.status = STATUS_INVALID;
+        out.invalid = INVALID_SETTINGS;
+        return out;
+    }
+    for i in 0..s.weights.len() {
+        if !(s.weights[i] >= 0.0 && s.weights[i] <= 1.0) {
+            out.status = STATUS_INVALID;
+            out.invalid = INVALID_SETTINGS;
+            return out;
+        }
+    }
+    for i in 0..nv {
+        if !coordinate(positions[i]) {
+            out.status = STATUS_INVALID;
+            out.invalid = INVALID_POSITIONS;
+            return out;
+        }
+    }
+    if p.status == STATUS_NO_PATH {
+        out.status = STATUS_NO_PATH;
+        return out;
+    }
+    let total = path_length(p);
+    if !valid_path(p, total) {
+        out.status = STATUS_INVALID;
+        out.invalid = INVALID_CURVE;
+        return out;
+    }
+    let neg = s.axis > 2;
+    let index = if neg { s.axis - 3 } else { s.axis };
+    // Bounds along the axis.
+    let (lo, hi) = if s.bounds_clamp {
+        let mut lo = 0.0;
+        let mut hi = 0.0;
+        let mut any = false;
+        for i in 0..nv {
+            if weight_of(s, i) > 0.0 {
+                let x = positions[i][index];
+                if !any || x < lo {
+                    lo = x;
+                }
+                if !any || x > hi {
+                    hi = x;
+                }
+                any = true;
+            }
+        }
+        (lo, hi)
+    } else if neg {
+        (-1.0, 0.0)
+    } else {
+        (0.0, 1.0)
+    };
+    let divisor = if s.stretch { hi - lo } else { total };
+    let q_track = track(s.axis);
+    let cyclic = p.list.cyclic;
+    let pts = &p.list.points;
+    let n = pts.len();
+    let mut turns = Vec::new();
+    if turns.try_reserve_exact(p.accum.len()).is_err() {
+        return refuse_positions(out, positions);
+    }
+    for i in 0..p.accum.len() {
+        turns.push(turn(pts[i].quat, pts[if i + 1 < n { i + 1 } else { 0 }].quat));
+    }
+    let mut ch = no_checks(p.ignored_splines);
+    let mut last_fac: f64 = 0.0;
+    let mut last: Option<Place> = None;
+    for i in 0..nv {
+        let w = weight_of(s, i);
+        if !(w > 0.0) {
+            continue;
+        }
+        let co = positions[i];
+        let fac = if divisor > FLT_EPSILON {
+            if neg {
+                -(co[index] - hi) / divisor
+            } else {
+                (co[index] - lo) / divisor
+            }
+        } else {
+            0.0
+        };
+        // Vertices of one cross-section share their place.
+        let reuse = match &last {
+            Some(_) => fac.to_bits() == last_fac.to_bits(),
+            None => false,
+        };
+        if !reuse {
+            last = place(p, &turns, q_track, fac, total);
+            last_fac = fac;
+        }
+        let pl = match &last {
+            Some(v) => v,
+            None => return refuse_positions(out, positions),
+        };
+        let mut cent = across(co, s.axis);
+        if s.use_radius {
+            cent = scale(cent, pl.radius);
+        }
+        let m = &pl.m;
+        let offset = [
+            m[0][0] * cent[0] + m[0][1] * cent[1] + m[0][2] * cent[2],
+            m[1][0] * cent[0] + m[1][1] * cent[1] + m[1][2] * cent[2],
+            m[2][0] * cent[0] + m[2][1] * cent[1] + m[2][2] * cent[2],
+        ];
+        let bent = add(offset, pl.position);
+        if !finite_point(bent) { return refuse_positions(out, positions); }
+        let result = [
+            interpolate(co[0], bent[0], w),
+            interpolate(co[1], bent[1], w),
+            interpolate(co[2], bent[2], w),
+        ];
+        if !finite_point(result) { return refuse_positions(out, positions); }
+        out.positions[i] = result;
+        ch.moved += 1;
+        if cyclic {
+            if fac < 0.0 || fac > 1.0 {
+                ch.wrapped += 1;
+            }
+        } else if fac < 0.0 {
+            ch.before_start += 1;
+        } else if fac > 1.0 {
+            ch.past_end += 1;
+        }
+        // Fold: reach toward the tighter bend of the segment's two points.
+        if cyclic || (fac >= 0.0 && fac <= 1.0) {
+            let mut f: f64 = 0.0;
+            for k in [pl.first, pl.second] {
+                let r = p.bend[k];
+                if r < STRAIGHT {
+                    let reach = dot(offset, p.toward[k]) / r;
+                    if !reach.is_finite() { return refuse_positions(out, positions); }
+                    f = f.max(reach);
+                }
+            }
+            if f > ch.worst_fold {
+                ch.worst_fold = f;
+            }
+            if f >= 1.0 {
+                ch.folds += 1;
+            }
+        }
+    }
+    ch.passed = ch.folds == 0 && ch.before_start == 0 && ch.past_end == 0 && ch.wrapped == 0;
+    out.checks = ch;
+    out
+}
+
+// Whole steps in the length plus the first copy. Returns one without a
+// usable path or step.
+pub fn fit_count(p: &Path, step: f64) -> usize {
+    let len = path_length(p);
+    if !(step.is_finite() && step > 1e-6 && len > 0.0) {
+        return 1;
+    }
+    steps_within((len + FLT_EPSILON) / step) + 1
+}
+
+fn steps_within(quotient: f64) -> usize {
+    if quotient >= real(MAX_FIT_STEPS) { return MAX_FIT_STEPS; }
+    let mut c = 0usize;
+    let mut bit = 1usize << 23;
+    while bit > 0 {
+        let next = c + bit;
+        if next <= MAX_FIT_STEPS && real(next) <= quotient {
+            c = next;
+        }
+        bit >>= 1;
+    }
+    c
+}
+
+// Copies of a piece `extent` long, a step apart, that lie wholly on an
+// open path. An oversized part fits zero times. A closed path uses the
+// ordinary step count.
+pub fn fit_count_inside(p: &Path, step: f64, extent: f64) -> usize {
+    let len = path_length(p);
+    if !extent.is_finite() || extent < 0.0 { return 0; }
+    if p.list.cyclic || extent == 0.0 {
+        return fit_count(p, step);
+    }
+    if len < extent { return 0; }
+    if !(step.is_finite() && step > 1e-6) { return 1; }
+    let remaining = len - extent;
+    let steps = steps_within(remaining / step);
+    if steps > 0 && real(steps) * step > remaining { steps } else { steps + 1 }
+}

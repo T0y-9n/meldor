@@ -1,0 +1,337 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Sweep profiles through evaluated spline frames, retaining face provenance.
+use crate::curve::{add, cross, dot, evaluate, is_zero, length, scale, sub, unit, Evaluated, Spline, STATUS_DONE};
+use crate::numeric::{cosine, root, TAU};
+
+pub const SCALE_ONE: usize = 0;
+pub const SCALE_RADIUS: usize = 1;
+pub const SCALE_GIVEN: usize = 2;
+
+pub struct SweepSettings {
+    pub fill_caps: bool,
+    pub scale_mode: usize,
+    // SCALE_GIVEN: one value per control point of each main curve,
+    // evaluated like the radius.
+    pub scales: Vec<Vec<f64>>,
+    pub miter_scale: bool,
+    pub miter_limit_angle: f64, // radians, 0..pi (pi: no limit)
+    // Material index for each main curve (empty: 0).
+    pub materials: Vec<usize>,
+}
+
+pub fn sweep_settings() -> SweepSettings {
+    SweepSettings { fill_caps: false, scale_mode: SCALE_ONE, scales: Vec::new(), miter_scale: false, miter_limit_angle: 0.75 * TAU * 0.5, materials: Vec::new() }
+}
+
+pub const STATUS_INVALID: usize = 2;
+
+pub const INVALID_NONE: usize = 0;
+pub const INVALID_CURVE: usize = 1;    // a curve was refused (see curve_invalid)
+pub const INVALID_SETTINGS: usize = 2; // scales of the wrong size, a bad miter limit
+pub const INVALID_TOO_MANY: usize = 3; // over MAX_VERTICES
+pub const INVALID_VERTEX: usize = 4;   // a generated vertex is not finite
+
+pub const MAX_VERTICES: usize = 20_000_000;
+
+pub const FACE_TUBE: usize = 0;
+pub const FACE_CAP_START: usize = 1;
+pub const FACE_CAP_END: usize = 2;
+
+pub struct Sweep {
+    pub status: usize,
+    pub invalid: usize,
+    pub curve_invalid: usize,   // the curve module's reason
+    pub positions: Vec<[f64; 3]>,
+    pub face_starts: Vec<usize>,
+    pub corners: Vec<usize>,
+    pub face_main: Vec<usize>,
+    pub face_profile: Vec<usize>,
+    pub face_ring: Vec<usize>,      // ring index along the main curve (caps: 0 or the last)
+    pub face_segment: Vec<usize>,   // profile segment (caps: 0)
+    pub face_kind: Vec<usize>,      // FACE_TUBE, FACE_CAP_START, FACE_CAP_END
+    pub face_material: Vec<usize>,
+    // Wires when a profile is a single point at the origin: the main
+    // curves' evaluated points joined in order (pairs of vertex indices).
+    pub edges: Vec<[usize; 2]>,
+    // The evaluated main curves.
+    pub main: Vec<Evaluated>,
+    // What the checks found (curve_check.rt); `checks.passed` is apart
+    // from `status`.
+    pub checks: crate::curve_check::SweepChecks,
+}
+
+fn refuse(why: usize, curve: usize) -> Sweep {
+    Sweep {
+        status: STATUS_INVALID,
+        invalid: why,
+        curve_invalid: curve,
+        positions: Vec::new(),
+        face_starts: vec![0],
+        corners: Vec::new(),
+        face_main: Vec::new(),
+        face_profile: Vec::new(),
+        face_ring: Vec::new(),
+        face_segment: Vec::new(),
+        face_kind: Vec::new(),
+        face_material: Vec::new(),
+        edges: Vec::new(),
+        main: Vec::new(),
+        checks: crate::curve_check::no_checks(),
+    }
+}
+
+// Segments joined along the main curve: a closed curve of 2 points has
+// one (no second edge on top of the first).
+pub(crate) fn main_segments(points: usize, cyclic: bool) -> usize {
+    if points == 0 {
+        0
+    } else if points <= 2 {
+        points - 1
+    } else if cyclic {
+        points
+    } else {
+        points - 1
+    }
+}
+
+fn profile_segments(points: usize, cyclic: bool) -> usize {
+    if cyclic && points > 1 {
+        points
+    } else {
+        points - 1
+    }
+}
+
+// The frame at ring i: x = normal, y = unit(tangent x normal), z = tangent,
+// widened at corners when a miter limit is set, then scaled.
+fn frame(e: &Evaluated, i: usize, miter: f64, s: f64) -> [[f64; 3]; 3] {
+    let n = e.positions.len();
+    let t = e.tangents[i];
+    let nm = e.normals[i];
+    let mut x = nm;
+    let mut y = unit(cross(t, nm));
+    let z = t;
+    let is_end = !e.cyclic && (i == 0 || i + 1 == n);
+    if miter > 0.0 && !is_end && n > 1 {
+        let ip = if i == 0 { n - 1 } else { i - 1 };
+        let inx = if i + 1 == n { 0 } else { i + 1 };
+        let din = sub(e.positions[i], e.positions[ip]);
+        let dout = sub(e.positions[inx], e.positions[i]);
+        let (lin, lout) = (length(din), length(dout));
+        if lin >= 1e-10 && lout >= 1e-10 {
+            let (din, dout) = (scale(din, 1.0 / lin), scale(dout, 1.0 / lout));
+            let c = dot(din, dout);
+            if c < 1.0 && c > -1.0 {
+                let widen = root(2.0 / (1.0 + c)).min(miter);
+                let b = unit(sub(dout, din));
+                x = add(x, scale(b, (widen - 1.0) * dot(x, b)));
+                y = add(y, scale(b, (widen - 1.0) * dot(y, b)));
+            }
+        }
+    }
+    [scale(x, s), scale(y, s), scale(z, s)]
+}
+
+fn place(f: [[f64; 3]; 3], origin: [f64; 3], p: [f64; 3]) -> [f64; 3] {
+    let mut o = origin;
+    for k in 0..3 {
+        o[k] += f[0][k] * p[0] + f[1][k] * p[1] + f[2][k] * p[2];
+    }
+    o
+}
+
+// Scale values of one main curve at its evaluated points.
+fn scales_for(m: &Spline, e: &Evaluated, k: usize, s: &SweepSettings) -> Vec<f64> {
+    if s.scale_mode == SCALE_RADIUS {
+        return e.radius.clone();
+    }
+    if s.scale_mode == SCALE_GIVEN {
+        let mut c = m.clone();
+        c.radius = s.scales[k].clone();
+        let ev = evaluate(&c);
+        if ev.status != STATUS_DONE {
+            return Vec::new();
+        }
+        return ev.radius;
+    }
+    vec![1.0; e.positions.len()]
+}
+
+pub fn curve_to_mesh(mains: &Vec<Spline>, profiles: &Vec<Spline>, s: &SweepSettings) -> Sweep {
+    if mains.is_empty() || profiles.is_empty() {
+        return refuse(INVALID_CURVE, crate::curve::INVALID_EMPTY);
+    }
+    if mains.len() > MAX_VERTICES / profiles.len() {
+        return refuse(INVALID_TOO_MANY, 0);
+    }
+    if s.scale_mode > SCALE_GIVEN || !(s.miter_limit_angle >= 0.0) || !(s.miter_limit_angle <= TAU) || (!s.materials.is_empty() && s.materials.len() != mains.len()) {
+        return refuse(INVALID_SETTINGS, 0);
+    }
+    if s.scale_mode == SCALE_GIVEN {
+        if s.scales.len() != mains.len() {
+            return refuse(INVALID_SETTINGS, 0);
+        }
+        for k in 0..mains.len() {
+            if s.scales[k].len() != mains[k].positions.len() {
+                return refuse(INVALID_SETTINGS, 0);
+            }
+            for scale in &s.scales[k] {
+                if !scale.is_finite() {
+                    return refuse(INVALID_SETTINGS, 0);
+                }
+            }
+        }
+    }
+    let mut out = refuse(INVALID_NONE, 0);
+    out.status = STATUS_DONE;
+    // The limit angle as the largest widening, 1 / cos(angle / 2); none past
+    // a half turn. 0: miters off.
+    let miter = if !s.miter_scale {
+        0.0
+    } else if s.miter_limit_angle >= TAU * 0.5 {
+        f64::MAX
+    } else {
+        1.0 / cosine(0.5 * s.miter_limit_angle)
+    };
+    let mut ev_profiles: Vec<Evaluated> = Vec::new();
+    let mut profile_points = 0usize;
+    let profile_budget = MAX_VERTICES / mains.len();
+    for p in 0..profiles.len() {
+        let e = evaluate(&profiles[p]);
+        if e.status != STATUS_DONE {
+            return refuse(INVALID_CURVE, e.invalid);
+        }
+        if e.positions.len() > profile_budget - profile_points {
+            return refuse(INVALID_TOO_MANY, 0);
+        }
+        profile_points += e.positions.len();
+        ev_profiles.push(e);
+    }
+    let mut total = 0usize;
+    for k in 0..mains.len() {
+        let e = evaluate(&mains[k]);
+        if e.status != STATUS_DONE {
+            return refuse(INVALID_CURVE, e.invalid);
+        }
+        if e.positions.len() > (MAX_VERTICES - total) / profile_points {
+            return refuse(INVALID_TOO_MANY, 0);
+        }
+        total += e.positions.len() * profile_points;
+        out.main.push(e);
+    }
+    // Room for everything up front (no regrowing of large lists).
+    let mut faces = 0usize;
+    let mut corners = 0usize;
+    for k in 0..out.main.len() {
+        let mn = out.main[k].positions.len();
+        for p in 0..ev_profiles.len() {
+            let pn = ev_profiles[p].positions.len();
+            if pn > 1 {
+                let f = main_segments(mn, out.main[k].cyclic) * profile_segments(pn, ev_profiles[p].cyclic);
+                faces += f + 2;
+                corners += 4 * f + 2 * pn;
+            }
+        }
+    }
+    out.positions.reserve(total);
+    out.corners.reserve(corners);
+    out.face_starts.reserve(faces + 1);
+    out.face_main.reserve(faces);
+    out.face_profile.reserve(faces);
+    out.face_ring.reserve(faces);
+    out.face_segment.reserve(faces);
+    out.face_kind.reserve(faces);
+    out.face_material.reserve(faces);
+    let mut all_scales: Vec<Vec<f64>> = Vec::new();
+    for k in 0..mains.len() {
+        let e = &out.main[k];
+        let mn = e.positions.len();
+        let scl = scales_for(&mains[k], e, k, s);
+        if scl.len() != mn {
+            return refuse(INVALID_SETTINGS, 0);
+        }
+        let mut frames: Vec<[[f64; 3]; 3]> = Vec::with_capacity(mn);
+        for i in 0..mn {
+            frames.push(frame(e, i, miter, scl[i]));
+        }
+        let material = if s.materials.is_empty() { 0 } else { s.materials[k] };
+        for p in 0..ev_profiles.len() {
+            let prof = &ev_profiles[p];
+            let pn = prof.positions.len();
+            let base = out.positions.len();
+            if pn == 1 && is_zero(prof.positions[0]) {
+                // A point at the origin: the main curve itself, as wires.
+                for i in 0..mn {
+                    out.positions.push(e.positions[i]);
+                }
+                for i in 0..mn.max(1) - 1 {
+                    out.edges.push([base + i, base + i + 1]);
+                }
+                if e.cyclic && mn > 2 {
+                    out.edges.push([base + mn - 1, base]);
+                }
+                continue;
+            }
+            for i in 0..mn {
+                for j in 0..pn {
+                    let vertex = place(frames[i], e.positions[i], prof.positions[j]);
+                    if !vertex[0].is_finite() || !vertex[1].is_finite() || !vertex[2].is_finite() {
+                        return refuse(INVALID_VERTEX, 0);
+                    }
+                    out.positions.push(vertex);
+                }
+            }
+            if pn == 1 {
+                for i in 0..mn - 1 {
+                    out.edges.push([base + i, base + i + 1]);
+                }
+                if e.cyclic && mn > 2 {
+                    out.edges.push([base + mn - 1, base]);
+                }
+                continue;
+            }
+            let msegs = main_segments(mn, e.cyclic);
+            let psegs = profile_segments(pn, prof.cyclic);
+            for i in 0..msegs {
+                let i2 = if i == mn - 1 { 0 } else { i + 1 };
+                for j in 0..psegs {
+                    let j2 = if j == pn - 1 { 0 } else { j + 1 };
+                    out.corners.push(base + i * pn + j);
+                    out.corners.push(base + i * pn + j2);
+                    out.corners.push(base + i2 * pn + j2);
+                    out.corners.push(base + i2 * pn + j);
+                    out.face_starts.push(out.corners.len());
+                    out.face_main.push(k);
+                    out.face_profile.push(p);
+                    out.face_ring.push(i);
+                    out.face_segment.push(j);
+                    out.face_kind.push(FACE_TUBE);
+                    out.face_material.push(material);
+                }
+            }
+            if s.fill_caps && !e.cyclic && mn > 1 && prof.cyclic && psegs > 2 {
+                for c in 0..2 {
+                    let ring = if c == 0 { 0 } else { mn - 1 };
+                    if scl[ring] == 0.0 {
+                        continue;
+                    }
+                    for j in 0..psegs {
+                        let corner = if c == 0 { psegs - j - 1 } else { j };
+                        out.corners.push(base + ring * pn + corner);
+                    }
+                    out.face_starts.push(out.corners.len());
+                    out.face_main.push(k);
+                    out.face_profile.push(p);
+                    out.face_ring.push(ring);
+                    out.face_segment.push(0);
+                    out.face_kind.push(if c == 0 { FACE_CAP_START } else { FACE_CAP_END });
+                    out.face_material.push(material);
+                }
+            }
+        }
+        all_scales.push(scl);
+    }
+    out.checks = crate::curve_check::check(&out.main, &all_scales, &ev_profiles, s.fill_caps);
+    out
+}

@@ -1,0 +1,160 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Diagnostics for curve sweeps. A finished mesh may still fail inspection.
+use crate::curve::{add, cross, dot, length, scale, sub, unit, Evaluated};
+use crate::numeric::{angle, cosine, root, TAU};
+
+pub struct SweepChecks {
+    pub rings: usize,
+    pub tight_bends: usize,
+    pub tightest: f64,          // smallest radius of curvature / profile reach (1: just touches)
+    pub twist_jumps: usize,
+    pub largest_twist: f64,     // radians, beyond the bend
+    pub short_segments: usize,
+    pub collapsed_segments: usize, // both rings of a surface segment have zero scale
+    pub inward_profiles: usize,
+    pub flat_profiles: usize,
+    pub open_ends: usize,
+    pub passed: bool,
+}
+
+pub fn no_checks() -> SweepChecks {
+    SweepChecks { rings: 0, tight_bends: 0, tightest: f64::MAX, twist_jumps: 0, largest_twist: 0.0, short_segments: 0, collapsed_segments: 0, inward_profiles: 0, flat_profiles: 0, open_ends: 0, passed: false }
+}
+
+pub const TWIST_JUMP: f64 = TAU / 8.0;
+
+// The profile's reach from its origin in its XY plane, and its signed area
+// there (closed profiles; positive counter-clockwise).
+pub fn profile_shape(p: &Evaluated) -> (f64, f64) {
+    let n = p.positions.len();
+    let mut reach: f64 = 0.0;
+    let mut area = 0.0;
+    for i in 0..n {
+        let a = p.positions[i];
+        reach = reach.max((a[0] * a[0] + a[1] * a[1]).max(0.0));
+        if p.cyclic {
+            let b = p.positions[(i + 1) % n];
+            area += a[0] * b[1] - b[0] * a[1];
+        }
+    }
+    (crate::numeric::root(reach), 0.5 * area)
+}
+
+// Radius of the circle through three points (f64::MAX when on a line).
+fn circumradius(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
+    let (u, v, w) = (sub(b, a), sub(c, b), sub(c, a));
+    let sine = length(cross(unit(u), unit(v)));
+    if sine <= 1e-15 {
+        return f64::MAX;
+    }
+    length(w) / (2.0 * sine)
+}
+
+// Cosine of the twist between neighbouring frames beyond the turn of
+// the tangent: n0 carried to the next tangent by the smallest turn
+// (rotation cosine = dot, sine = cross length), against n1.
+fn twist_cosine(n0: [f64; 3], t0: [f64; 3], n1: [f64; 3], t1: [f64; 3]) -> f64 {
+    let ax = cross(t0, t1);
+    let s = length(ax);
+    let carried = if s > 1e-15 {
+        let k = scale(ax, 1.0 / s);
+        let c = dot(t0, t1);
+        let along = scale(k, dot(n0, k));
+        let diff = sub(n0, along);
+        add(along, add(scale(diff, c), scale(cross(k, diff), s)))
+    } else {
+        n0
+    };
+    dot(unit(carried), unit(n1))
+}
+
+pub fn check(mains: &Vec<Evaluated>, scales: &Vec<Vec<f64>>, profiles: &Vec<Evaluated>, fill_caps: bool) -> SweepChecks {
+    let mut c = no_checks();
+    let mut reach: f64 = 0.0;
+    let mut has_surface = false;
+    for p in 0..profiles.len() {
+        let (r, area) = profile_shape(&profiles[p]);
+        reach = reach.max(r);
+        let points = profiles[p].positions.len();
+        has_surface = has_surface || points > 1;
+        if !r.is_finite() || !area.is_finite() {
+            c.flat_profiles += 1;
+        } else if profiles[p].cyclic && points > 2 {
+            if area.abs() <= 1e-12 * r * r {
+                c.flat_profiles += 1;
+            } else if area < 0.0 {
+                c.inward_profiles += 1;
+            }
+        }
+    }
+    let jump_cos = cosine(TWIST_JUMP);
+    let mut lowest_cos: f64 = 1.0;
+    for k in 0..mains.len() {
+        let e = &mains[k];
+        let n = e.positions.len();
+        c.rings += n;
+        let total = if e.lengths.is_empty() { 0.0 } else { e.lengths[e.lengths.len() - 1] };
+        let segs = crate::curve_sweep::main_segments(n, e.cyclic);
+        for i in 0..segs {
+            let j = (i + 1) % n;
+            let segment_length = length(sub(e.positions[j], e.positions[i]));
+            if segment_length == 0.0 || segment_length < 1e-6 * total {
+                c.short_segments += 1;
+            }
+            if has_surface && scales[k][i] == 0.0 && scales[k][j] == 0.0 {
+                c.collapsed_segments += 1;
+            }
+        }
+        for i in 0..n {
+            let has_prev = i > 0 || e.cyclic;
+            let has_next = i + 1 < n || e.cyclic;
+            if has_prev && has_next && n > 2 {
+                let a = e.positions[if i == 0 { n - 1 } else { i - 1 }];
+                let b = e.positions[(i + 1) % n];
+                let r = circumradius(a, e.positions[i], b);
+                let need = reach * scales[k][i].abs();
+                if need > 0.0 {
+                    let ratio = r / need;
+                    if ratio < c.tightest {
+                        c.tightest = ratio;
+                    }
+                    if r < need {
+                        c.tight_bends += 1;
+                    }
+                }
+            }
+            if has_next && n > 1 {
+                let j = (i + 1) % n;
+                let tc = twist_cosine(e.normals[i], e.tangents[i], e.normals[j], e.tangents[j]);
+                if tc < lowest_cos {
+                    lowest_cos = tc;
+                }
+                if tc < jump_cos {
+                    c.twist_jumps += 1;
+                }
+            }
+        }
+        if fill_caps && !e.cyclic {
+            for p in 0..profiles.len() {
+                let pn = profiles[p].positions.len();
+                if pn > 1 {
+                    if n < 2 || !(profiles[p].cyclic && pn > 2) {
+                        c.open_ends += 2;
+                    } else {
+                        if scales[k][0] == 0.0 {
+                            c.open_ends += 1;
+                        }
+                        if scales[k][n - 1] == 0.0 {
+                            c.open_ends += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let lc = lowest_cos.max(-1.0).min(1.0);
+    c.largest_twist = angle(root((1.0 - lc * lc).max(0.0)), lc);
+    c.passed = c.tight_bends == 0 && c.twist_jumps == 0 && c.short_segments == 0 && c.collapsed_segments == 0 && c.inward_profiles == 0 && c.flat_profiles == 0 && c.open_ends == 0;
+    c
+}

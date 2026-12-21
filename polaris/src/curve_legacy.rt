@@ -1,0 +1,824 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Legacy curve points, frames, profiles, and tube generation.
+//
+// - points: poly as given; Bezier by the same segments (resolution per
+//   segment, one point for a segment with vector handles on both ends);
+//   points closer than 1e-5 / resolution to the next one are dropped;
+// - direction at a point: the normalized sum of the two neighbouring
+//   unit directions (no special rule for sharp corners); the ends of an
+//   open Bezier follow their handles, of an open poly the end segments;
+// - orientation as a rotation (quaternion) that takes +Z to the direction
+//   with +Y kept up, then for "minimum twist"
+//   carried from point to point by the smallest turn, with a closed
+//   curve's mismatch spread over its points; optional smoothing; tilt
+//   about the direction last;
+// - a profile point (0, y, z) lands at point + factor x the orientation
+//   applied to (y + offset - 1, z, 0), the factor being the radius or the
+//   taper curve's height there.
+//
+use crate::curve::{add, cross, dot, is_zero, length, scale, segments, sub, unit, Spline,
+    HANDLE_VECTOR, KIND_BEZIER, KIND_CATMULL_ROM, KIND_NURBS, KIND_POLY, MAX_POINTS};
+use crate::numeric::{angle, cosine, real, root, sine, TAU};
+
+pub const TWIST_Z_UP: usize = 0;
+pub const TWIST_MINIMUM: usize = 1;
+
+pub const FILL_FULL: usize = 0;
+pub const FILL_HALF: usize = 1;
+pub const FILL_FRONT: usize = 2;
+pub const FILL_BACK: usize = 3;
+
+pub const TAPER_OVERRIDE: usize = 0;
+pub const TAPER_MULTIPLY: usize = 1;
+pub const TAPER_ADD: usize = 2;
+
+pub const STATUS_DONE: usize = 0;
+pub const STATUS_INVALID: usize = 2;
+
+pub const INVALID_NONE: usize = 0;
+pub const INVALID_KIND: usize = 1;     // a spline that is not poly or Bezier, an unknown mode
+pub const INVALID_CURVE: usize = 2;    // a spline refused by curve.rt's checks
+pub const INVALID_SETTINGS: usize = 3; // a negative depth or resolution out of range
+pub const INVALID_TOO_MANY: usize = 4;
+
+pub const MAX_RING_POINTS: usize = 2_000_000;
+const MAX_SPLINES: usize = 4096;
+const MAX_WORK: usize = 16_000_000;
+pub(crate) const MAX_COORDINATE: f64 = 1e100;
+
+struct Budget {
+    points: usize,
+    work: usize,
+}
+
+impl Budget {
+    fn new() -> Self {
+        Self { points: MAX_POINTS, work: MAX_WORK }
+    }
+
+    fn take(&mut self, points: usize, work: usize) -> Result<(), usize> {
+        if points > self.points || work > self.work { return Err(INVALID_TOO_MANY); }
+        self.points -= points;
+        self.work -= work;
+        Ok(())
+    }
+}
+
+pub(crate) fn finite_point(p: [f64; 3]) -> bool {
+    p[0].is_finite() && p[1].is_finite() && p[2].is_finite()
+}
+
+pub(crate) fn coordinate(p: [f64; 3]) -> bool {
+    p[0].abs() <= MAX_COORDINATE && p[1].abs() <= MAX_COORDINATE && p[2].abs() <= MAX_COORDINATE
+}
+
+pub(crate) fn interpolate(a: f64, b: f64, t: f64) -> f64 {
+    if t == 0.0 { return a; }
+    if t == 1.0 { return b; }
+    let d = b - a;
+    if d.is_finite() { a + t * d } else { (1.0 - t) * a + t * b }
+}
+
+fn input_count(s: &Spline) -> Result<usize, usize> {
+    let n = s.positions.len();
+    let res = s.resolution.max(1);
+    if n > MAX_POINTS || res > MAX_POINTS
+        || s.radius.len() > MAX_POINTS || s.tilt.len() > MAX_POINTS || s.custom_normals.len() > MAX_POINTS
+        || s.handles_left.len() > MAX_POINTS || s.handles_right.len() > MAX_POINTS
+        || s.types_left.len() > MAX_POINTS || s.types_right.len() > MAX_POINTS
+        || s.weights.len() > MAX_POINTS || s.knots.len() > MAX_POINTS + 128
+    {
+        return Err(INVALID_TOO_MANY);
+    }
+    if n == 0 || !s.positions.iter().all(|p| coordinate(*p)) { return Err(INVALID_CURVE); }
+    let cyclic = s.cyclic && n > 1;
+    let count = if s.kind == KIND_POLY {
+        n
+    } else if s.kind == KIND_BEZIER {
+        if s.types_left.len() != n || s.types_right.len() != n
+            || s.handles_left.len() != n || s.handles_right.len() != n
+            || !s.handles_left.iter().all(|p| coordinate(*p)) || !s.handles_right.iter().all(|p| coordinate(*p))
+        {
+            return Err(INVALID_CURVE);
+        }
+        let mut count = if cyclic { 0 } else { 1 };
+        for i in 0..segments(n, cyclic) {
+            let j = (i + 1) % n;
+            let steps = if s.types_right[i] == HANDLE_VECTOR && s.types_left[j] == HANDLE_VECTOR { 1 } else { res };
+            count += steps;
+            if count > MAX_POINTS { return Err(INVALID_TOO_MANY); }
+        }
+        count
+    } else if s.kind == KIND_NURBS || s.kind == KIND_CATMULL_ROM {
+        if s.kind == KIND_NURBS && s.order > 64 { return Err(INVALID_CURVE); }
+        let spans = if s.kind == KIND_NURBS { n } else { segments(n, cyclic) };
+        spans.checked_mul(res).and_then(|v| v.checked_add(1)).ok_or(INVALID_TOO_MANY)?
+    } else {
+        return Err(INVALID_KIND);
+    };
+    if count > MAX_POINTS { return Err(INVALID_TOO_MANY); }
+    Ok(count)
+}
+
+fn checked_evaluate(s: &Spline, budget: &mut Budget) -> Result<crate::curve::Evaluated, usize> {
+    let count = input_count(s)?;
+    let cost = if s.kind == KIND_NURBS { s.order.max(1) * s.order.max(1) } else { 1 };
+    let work = count.checked_mul(cost).ok_or(INVALID_TOO_MANY)?;
+    budget.take(count, work + s.custom_normals.len())?;
+    let evaluated = crate::curve::evaluate(s);
+    if evaluated.status != crate::curve::STATUS_DONE || evaluated.positions.is_empty()
+        || !evaluated.positions.iter().all(|p| coordinate(*p))
+    {
+        return Err(INVALID_CURVE);
+    }
+    Ok(evaluated)
+}
+
+// A rotation as a unit quaternion (w, x, y, z).
+pub type Quat = [f64; 4];
+
+pub fn qmul(a: Quat, b: Quat) -> Quat {
+    [
+        a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
+        a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
+        a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1],
+        a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0],
+    ]
+}
+
+pub fn qnormalize(q: Quat) -> Quat {
+    let l = root(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+    if l > 0.0 {
+        [q[0] / l, q[1] / l, q[2] / l, q[3] / l]
+    } else {
+        [1.0, 0.0, 0.0, 0.0]
+    }
+}
+
+// The quaternion's rotation applied to v.
+pub fn qrotate(q: Quat, v: [f64; 3]) -> [f64; 3] {
+    let u = [q[1], q[2], q[3]];
+    let t = scale(cross(u, v), 2.0);
+    add(add(v, scale(t, q[0])), cross(u, t))
+}
+
+fn wrap(a: f64) -> f64 {
+    let mut a = a;
+    while a > TAU * 0.5 {
+        a -= TAU;
+    }
+    while a < -TAU * 0.5 {
+        a += TAU;
+    }
+    a
+}
+
+// Rotation by `a` about `axis` (normalized here; none for a zero axis).
+fn axis_angle(axis: [f64; 3], a: f64) -> Quat {
+    let n = unit(axis);
+    if is_zero(n) {
+        return [1.0, 0.0, 0.0, 0.0];
+    }
+    let h = wrap(a) * 0.5;
+    let s = sine(h);
+    [cosine(h), n[0] * s, n[1] * s, n[2] * s]
+}
+
+fn angle_between_units(a: [f64; 3], b: [f64; 3]) -> f64 {
+    angle(length(cross(a, b)), dot(a, b))
+}
+
+// The rotation taking +Z to `dir` with +Y kept as near up as it can.
+pub fn vec_to_quat(dir: [f64; 3]) -> Quat {
+    let len = length(dir);
+    if len == 0.0 {
+        return [1.0, 0.0, 0.0, 0.0];
+    }
+    let t = dir;
+    let mut nor = [-t[1], t[0], 0.0];
+    if t[0].abs() + t[1].abs() < 1e-4 {
+        nor[0] = 1.0;
+    }
+    let co = (t[2] / len).max(-1.0).min(1.0);
+    let q1 = axis_angle(nor, angle(root((1.0 - co * co).max(0.0)), co));
+    // Where +Z went (the direction), then a turn about it that keeps the
+    // Y axis up.
+    let fp = qrotate(q1, [0.0, 0.0, 1.0]);
+    let a = -0.5 * angle_signed(-fp[0], -fp[1]);
+    let (co2, si) = (cosine(a), sine(a) / len);
+    let q2 = [co2, t[0] * si, t[1] * si, t[2] * si];
+    qmul(q2, q1)
+}
+
+// atan2(y, x) in -pi..pi.
+fn angle_signed(y: f64, x: f64) -> f64 {
+    let a = angle(y.abs(), x.abs());
+    let a = if x < 0.0 { TAU * 0.5 - a } else { a };
+    if y < 0.0 {
+        -a
+    } else {
+        a
+    }
+}
+
+// Spherical interpolation between unit quaternions (the shorter way).
+pub fn slerp(a: Quat, b: Quat, t: f64) -> Quat {
+    let mut c = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+    let mut b = b;
+    if c < 0.0 {
+        c = -c;
+        b = [-b[0], -b[1], -b[2], -b[3]];
+    }
+    let (wa, wb) = if 1.0 - c > 0.0001 {
+        let om = angle(root((1.0 - c * c).max(0.0)), c);
+        let s = sine(om);
+        (sine((1.0 - t) * om) / s, sine(t * om) / s)
+    } else {
+        (1.0 - t, t)
+    };
+    [wa * a[0] + wb * b[0], wa * a[1] + wb * b[1], wa * a[2] + wb * b[2], wa * a[3] + wb * b[3]]
+}
+
+#[derive(Clone)]
+pub struct BevPoint {
+    pub vec: [f64; 3],
+    pub dir: [f64; 3],
+    pub quat: Quat,
+    pub radius: f64,
+    pub tilt: f64,
+}
+
+pub struct BevList {
+    pub points: Vec<BevPoint>,
+    pub cyclic: bool,
+}
+
+fn bp(vec: [f64; 3], radius: f64, tilt: f64) -> BevPoint {
+    BevPoint { vec: vec, dir: [0.0; 3], quat: [1.0, 0.0, 0.0, 0.0], radius: radius, tilt: tilt }
+}
+
+fn handles(s: &Spline) -> (Vec<[f64; 3]>, Vec<[f64; 3]>) {
+    crate::curve::bezier_handles(s)
+}
+
+// The points before orientation.
+fn raw_points(s: &Spline) -> Vec<BevPoint> {
+    let n = s.positions.len();
+    let rad = |i: usize| -> f64 { if s.radius.is_empty() { 1.0 } else { s.radius[i] } };
+    let tlt = |i: usize| -> f64 { if s.tilt.is_empty() { 0.0 } else { s.tilt[i] } };
+    let mut out: Vec<BevPoint> = Vec::new();
+    if s.kind == KIND_POLY {
+        for i in 0..n {
+            out.push(bp(s.positions[i], rad(i), tlt(i)));
+        }
+        if !s.cyclic && n > 1 {
+            out[0].dir = unit(sub(s.positions[1], s.positions[0]));
+            out[n - 1].dir = unit(sub(s.positions[n - 1], s.positions[n - 2]));
+        }
+        return out;
+    }
+    // A closed Bezier starts with the segment from its last point to its first.
+    let (l, r) = handles(s);
+    let res = s.resolution.max(1);
+    let p = &s.positions;
+    let cyclic = s.cyclic && n > 1;
+    let segs = segments(n, cyclic);
+    let first_dir = if cyclic { unit(sub(r[n - 1], p[n - 1])) } else { unit(sub(r[0], p[0])) };
+    for k in 0..segs {
+        let (i, j) = if cyclic { if k == 0 { (n - 1, 0) } else { (k - 1, k) } } else { (k, k + 1) };
+        if s.types_right[i] == HANDLE_VECTOR && s.types_left[j] == HANDLE_VECTOR {
+            out.push(bp(p[i], rad(i), tlt(i)));
+        } else {
+            for m in 0..res {
+                let t = real(m) / real(res);
+                let u = 1.0 - t;
+                let (a, b, c, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+                let mut v = [0.0; 3];
+                for x in 0..3 {
+                    v[x] = a * p[i][x] + b * r[i][x] + c * l[j][x] + d * p[j][x];
+                }
+                out.push(bp(v, interpolate(rad(i), rad(j), t), interpolate(tlt(i), tlt(j), t)));
+            }
+        }
+    }
+    if !out.is_empty() {
+        out[0].dir = first_dir;
+    }
+    if !cyclic {
+        let mut last = bp(p[n - 1], rad(n - 1), tlt(n - 1));
+        last.dir = unit(sub(p[n - 1], l[n - 1]));
+        out.push(last);
+    }
+    out
+}
+
+// Drops a point that lies within `threshold` (every coordinate) of the next.
+fn drop_repeats(mut pts: Vec<BevPoint>, cyclic: bool, threshold: f64) -> Vec<BevPoint> {
+    let n = pts.len();
+    if n == 0 {
+        return pts;
+    }
+    let mut tag = vec![false; n];
+    let near = |a: [f64; 3], b: [f64; 3]| -> bool { (a[0] - b[0]).abs() <= threshold && (a[1] - b[1]).abs() <= threshold && (a[2] - b[2]).abs() <= threshold };
+    if cyclic {
+        // Pairs (last, 0), (0, 1), ..., the earlier one tagged.
+        let mut prev = n - 1;
+        for i in 0..n - 1 {
+            if near(pts[prev].vec, pts[i].vec) {
+                tag[prev] = true;
+            }
+            prev = i;
+        }
+    } else {
+        for i in 0..n - 1 {
+            if near(pts[i].vec, pts[i + 1].vec) {
+                tag[i] = true;
+            }
+        }
+    }
+    let mut kept = 0;
+    for i in 0..n {
+        if !tag[i] {
+            if i != kept { pts[kept] = pts[i].clone(); }
+            kept += 1;
+        }
+    }
+    pts.truncate(kept);
+    pts
+}
+
+fn bisect(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> [f64; 3] {
+    let incoming = unit(sub(b, a));
+    let outgoing = unit(sub(c, b));
+    let sum = add(incoming, outgoing);
+    // A reversal has no bisector. Continue from the outgoing segment.
+    if length(sum) <= 1e-12 { outgoing } else { unit(sum) }
+}
+
+fn calc_bisect(pts: &mut Vec<BevPoint>, cyclic: bool) {
+    let n = pts.len();
+    if cyclic {
+        for i in 0..n {
+            let a = pts[(i + n - 1) % n].vec;
+            let c = pts[(i + 1) % n].vec;
+            pts[i].dir = bisect(a, pts[i].vec, c);
+        }
+    } else {
+        for i in 1..n - 1 {
+            pts[i].dir = bisect(pts[i - 1].vec, pts[i].vec, pts[i + 1].vec);
+        }
+        if is_zero(pts[0].dir) {
+            let d = unit(sub(pts[1].vec, pts[0].vec));
+            pts[0].dir = if is_zero(d) { pts[1].dir } else { d };
+        }
+        if is_zero(pts[n - 1].dir) {
+            let d = unit(sub(pts[n - 1].vec, pts[n - 2].vec));
+            pts[n - 1].dir = if is_zero(d) { pts[n - 2].dir } else { d };
+        }
+    }
+}
+
+fn carry_rotation(frame: Quat, from: [f64; 3], to: [f64; 3]) -> Quat {
+    if is_zero(to) { return frame; }
+    if is_zero(from) { return vec_to_quat(to); }
+    let mut axis = cross(from, to);
+    let a = angle(length(axis), dot(from, to));
+    if a == 0.0 { return frame; }
+    if length(axis) <= 1e-12 && dot(from, to) < 0.0 {
+        // The previous frame's up axis preserves roll during a half turn.
+        axis = qrotate(frame, [0.0, 1.0, 0.0]);
+    }
+    qmul(axis_angle(axis, a), frame)
+}
+
+fn twist_from(cur: &mut BevPoint, prev: &BevPoint) {
+    cur.quat = carry_rotation(prev.quat, prev.dir, cur.dir);
+}
+
+fn minimum_twist(pts: &mut Vec<BevPoint>, cyclic: bool) {
+    let n = pts.len();
+    calc_bisect(pts, cyclic);
+    // Order: the last point, then 0, 1, ..., n - 2; the first visits set
+    // their own orientation (one when cyclic, two when open).
+    let fresh = if cyclic { 1 } else { 2 };
+    let order = |k: usize| -> usize { if k == 0 { n - 1 } else { k - 1 } };
+    for k in 0..n {
+        let i = order(k);
+        if k < fresh {
+            pts[i].quat = vec_to_quat(pts[i].dir);
+        } else {
+            let prev = pts[order(k - 1)].clone();
+            let mut cur = pts[i].clone();
+            twist_from(&mut cur, &prev);
+            pts[i] = cur;
+        }
+    }
+    if cyclic {
+        let last = n - 1;
+        let before = n - 2;
+        let v1 = unit(qrotate(pts[last].quat, [0.0, 1.0, 0.0]));
+        let mut v2 = unit(qrotate(pts[before].quat, [0.0, 1.0, 0.0]));
+        let turn = axis_angle(cross(pts[before].dir, pts[last].dir), angle_between_units(pts[last].dir, pts[before].dir));
+        v2 = qrotate(turn, v2);
+        let mut a = angle_between_units(v1, unit(v2));
+        let ax = unit(cross(v1, v2));
+        if angle_between_units(pts[last].dir, ax) < TAU / 4.0 {
+            a = -a;
+        }
+        for k in 0..n {
+            let i = order(k);
+            let f = a * real(k + 1) / real(n);
+            let q = axis_angle(pts[i].dir, f);
+            pts[i].quat = qmul(q, pts[i].quat);
+        }
+    } else {
+        let p1 = pts[1].clone();
+        let mut c0 = pts[0].clone();
+        twist_from(&mut c0, &p1);
+        pts[0] = c0;
+        let pb = pts[n - 2].clone();
+        let mut cl = pts[n - 1].clone();
+        twist_from(&mut cl, &pb);
+        pts[n - 1] = cl;
+    }
+}
+
+fn smooth(pts: &mut Vec<BevPoint>, cyclic: bool, iterations: usize) {
+    let n = pts.len();
+    for _ in 0..iterations {
+        // Visit the last point first in a loop, or keep the two open ends fixed.
+        let (start, count) = if cyclic { (0usize, n) } else { (2usize, n - 2) };
+        let idx = |k: usize| -> usize { if cyclic { if k == 0 { n - 1 } else { k - 1 } } else { k - 1 } };
+        let mut prev_quat = if cyclic { pts[n - 2].quat } else { pts[0].quat };
+        for k in start..start + count {
+            let i = idx(k);
+            let next = if cyclic { if k == 0 { 0 } else { k % n } } else { k };
+            let q = qnormalize(slerp(prev_quat, pts[next].quat, 0.5));
+            let z = qrotate(q, [0.0, 0.0, 1.0]);
+            prev_quat = pts[i].quat;
+            let q = carry_rotation(q, z, pts[i].dir);
+            pts[i].quat = qnormalize(slerp(pts[i].quat, q, 0.5));
+        }
+    }
+}
+
+// Points, directions and orientations (with tilt). Invalid input gives an empty list.
+pub fn bevel_list(s: &Spline, twist: usize, twist_smooth: f64) -> BevList {
+    match checked_list(s, twist, twist_smooth) {
+        Ok(list) => list,
+        Err(_) => BevList { points: Vec::new(), cyclic: false },
+    }
+}
+
+pub(crate) fn checked_list(s: &Spline, twist: usize, twist_smooth: f64) -> Result<BevList, usize> {
+    build_list(s, twist, twist_smooth, &mut Budget::new())
+}
+
+fn build_list(s: &Spline, twist: usize, twist_smooth: f64, budget: &mut Budget) -> Result<BevList, usize> {
+    if twist > TWIST_MINIMUM || !twist_smooth.is_finite() || twist_smooth < 0.0 {
+        return Err(INVALID_SETTINGS);
+    }
+    if s.kind != KIND_POLY && s.kind != KIND_BEZIER { return Err(INVALID_KIND); }
+    let count = input_count(s)?;
+    let res = s.resolution.max(1);
+    let requested = real(res) * twist_smooth;
+    if count >= 3 && requested >= real((budget.work / count).min(MAX_POINTS) + 1) {
+        return Err(INVALID_TOO_MANY);
+    }
+    let iterations = if count >= 3 { floor_usize(requested) } else { 0 };
+    let work = count.checked_mul(iterations + 1).ok_or(INVALID_TOO_MANY)?;
+    budget.take(count, work.checked_add(s.custom_normals.len()).ok_or(INVALID_TOO_MANY)?)?;
+    let evaluated = crate::curve::evaluate(s);
+    if evaluated.status != crate::curve::STATUS_DONE { return Err(INVALID_CURVE); }
+    drop(evaluated);
+    let raw = raw_points(s);
+    if raw.iter().any(|p| !finite_point(p.vec) || !p.radius.is_finite() || !p.tilt.is_finite()
+        || !finite_point(p.dir)) {
+        return Err(INVALID_CURVE);
+    }
+    let mut pts = drop_repeats(raw, s.cyclic, 0.00001 / real(res));
+    let n = pts.len();
+    let cyclic = s.cyclic && n > 1;
+    if n < 2 {
+        for i in 0..n {
+            pts[i].quat = [1.0, 0.0, 0.0, 0.0];
+        }
+        return Ok(BevList { points: pts, cyclic: cyclic });
+    }
+    if n == 2 {
+        let d = unit(sub(pts[1].vec, pts[0].vec));
+        for i in 0..2 {
+            pts[i].dir = d;
+            pts[i].quat = qnormalize(qmul(axis_angle(d, pts[i].tilt), vec_to_quat(d)));
+        }
+        return Ok(BevList { points: pts, cyclic: cyclic });
+    }
+    if twist == TWIST_MINIMUM {
+        minimum_twist(&mut pts, cyclic);
+    } else {
+        calc_bisect(&mut pts, cyclic);
+        for i in 0..n {
+            pts[i].quat = vec_to_quat(pts[i].dir);
+        }
+    }
+    if iterations > 0 {
+        smooth(&mut pts, cyclic, iterations);
+    }
+    for i in 0..n {
+        let q = axis_angle(pts[i].dir, pts[i].tilt);
+        pts[i].quat = qnormalize(qmul(q, pts[i].quat));
+    }
+    if pts.iter().any(|p| p.quat.iter().any(|x| !x.is_finite())) {
+        return Err(INVALID_CURVE);
+    }
+    Ok(BevList { points: pts, cyclic: cyclic })
+}
+
+fn floor_usize(x: f64) -> usize {
+    if !(x >= 1.0) {
+        return 0;
+    }
+    let x = x.min(1.0e6);
+    let mut n = 0usize;
+    let mut step = 1usize << 20;
+    while step > 0 {
+        if real(n + step) <= x {
+            n += step;
+        }
+        step >>= 1;
+    }
+    n
+}
+
+// ---- profiles ----
+
+pub struct CurveObject {
+    pub splines: Vec<Spline>,
+    pub twist_mode: usize,
+    pub twist_smooth: f64,
+    pub bevel_depth: f64,
+    pub bevel_resolution: usize,
+    pub extrude: f64,
+    pub offset: f64,
+    pub fill_mode: usize,
+    // Taper object: a poly or Bezier curve read as height (y) over its
+    // width (x), and how it combines with the radius.
+    pub taper: Option<Spline>,
+    pub taper_mode: usize,
+    // Bevel object: its points (x, y) become the profile, scaled by its
+    // object scale (x, y).
+    pub bevel_object: Option<Spline>,
+    pub bevel_object_scale: [f64; 2],
+    pub use_radius: bool,
+}
+
+pub fn curve_object(splines: Vec<Spline>) -> CurveObject {
+    CurveObject {
+        splines: splines,
+        twist_mode: TWIST_MINIMUM,
+        twist_smooth: 0.0,
+        bevel_depth: 0.0,
+        bevel_resolution: 4,
+        extrude: 0.0,
+        offset: 1.0,
+        fill_mode: FILL_FULL,
+        taper: None,
+        taper_mode: TAPER_OVERRIDE,
+        bevel_object: None,
+        bevel_object_scale: [1.0, 1.0],
+        use_radius: true,
+    }
+}
+
+pub struct Profile {
+    pub points: Vec<[f64; 3]>, // (0, y, z)
+    pub cyclic: bool,
+}
+
+fn quarter(r: f64, res: usize) -> Vec<[f64; 2]> {
+    let mut q = Vec::with_capacity(res + 1);
+    let d = TAU / 4.0 / real(res + 1);
+    for i in 0..res + 1 {
+        let a = d * real(i);
+        q.push([cosine(a) * r, sine(a) * r]);
+    }
+    q
+}
+
+pub fn profile(c: &CurveObject) -> Option<Profile> {
+    match build_profile(c, &mut Budget::new()) { Ok(value) => value, Err(_) => None }
+}
+
+fn build_profile(c: &CurveObject, budget: &mut Budget) -> Result<Option<Profile>, usize> {
+    if c.fill_mode > FILL_BACK || c.bevel_resolution > 1024
+        || !c.bevel_depth.is_finite() || c.bevel_depth < 0.0 || !c.extrude.is_finite()
+        || !c.bevel_object_scale[0].is_finite() || !c.bevel_object_scale[1].is_finite()
+    {
+        return Err(INVALID_SETTINGS);
+    }
+    if let Some(b) = &c.bevel_object {
+        let e = checked_evaluate(b, budget)?;
+        let mut pts = Vec::with_capacity(e.positions.len());
+        for i in 0..e.positions.len() {
+            let p = e.positions[i];
+            let p = [0.0, -p[0] * c.bevel_object_scale[0], p[1] * c.bevel_object_scale[1]];
+            if !finite_point(p) { return Err(INVALID_SETTINGS); }
+            pts.push(p);
+        }
+        return Ok(Some(Profile { points: pts, cyclic: e.cyclic }));
+    }
+    let (r, ex, res) = (c.bevel_depth, c.extrude, c.bevel_resolution);
+    let use_extrude = ex != 0.0;
+    let use_bevel = r != 0.0;
+    if !use_extrude && !use_bevel {
+        return Ok(None);
+    }
+    if use_extrude && !use_bevel {
+        return Ok(Some(Profile { points: vec![[0.0, 0.0, -ex], [0.0, 0.0, ex]], cyclic: false }));
+    }
+    if !use_extrude && c.fill_mode == FILL_FULL {
+        let nr = 4 + 2 * res;
+        let d = TAU / real(nr);
+        let mut pts = Vec::with_capacity(nr);
+        for i in 0..nr {
+            let a = d * (real(i) - real(nr - 1));
+            pts.push([0.0, cosine(a) * r, sine(a) * r - ex]);
+        }
+        return Ok(Some(Profile { points: pts, cyclic: true }));
+    }
+    let q = quarter(r, res);
+    let mut pts: Vec<[f64; 3]> = Vec::new();
+    let fill = c.fill_mode;
+    if fill == FILL_BACK || fill == FILL_HALF || fill == FILL_FULL {
+        pts.push([0.0, 0.0, -ex - r]);
+        for i in (0..res + 1).rev() {
+            pts.push([0.0, q[i][0], -q[i][1] - ex]);
+        }
+    }
+    if use_extrude && (fill == FILL_FRONT || fill == FILL_BACK) {
+        pts.push([0.0, r, if fill == FILL_FRONT { -ex } else { ex }]);
+    }
+    if fill == FILL_FRONT || fill == FILL_HALF || fill == FILL_FULL {
+        let start = if !use_extrude && (fill == FILL_HALF || fill == FILL_FULL) { 1 } else { 0 };
+        for i in start..res + 1 {
+            pts.push([0.0, q[i][0], q[i][1] + ex]);
+        }
+        pts.push([0.0, 0.0, ex + r]);
+    }
+    if fill == FILL_FULL {
+        for i in (1..res + 1).rev() {
+            pts.push([0.0, -q[i][0], q[i][1] + ex]);
+        }
+        if use_extrude {
+            pts.push([0.0, -r, ex]);
+        }
+        for i in 0..res + 1 {
+            pts.push([0.0, -q[i][0], -q[i][1] - ex]);
+        }
+    }
+    if pts.iter().any(|p| !finite_point(*p)) { return Err(INVALID_SETTINGS); }
+    Ok(Some(Profile { points: pts, cyclic: fill == FILL_FULL }))
+}
+
+// Height of the taper curve at factor f of its width.
+pub fn taper_at(points: &Vec<[f64; 3]>, f: f64) -> f64 {
+    if !f.is_finite() || points.len() > MAX_POINTS || points.iter().any(|p| !finite_point(*p)) {
+        return 1.0;
+    }
+    let mut cursor = 0;
+    taper_sample(points, f, &mut cursor)
+}
+
+fn taper_sample(points: &Vec<[f64; 3]>, f: f64, cursor: &mut usize) -> f64 {
+    let n = points.len();
+    if n == 0 { return 1.0; }
+    let minx = points[0][0];
+    let dx = points[n - 1][0] - minx;
+    if !(dx.is_finite() && dx > 0.0) { return 1.0; }
+    while *cursor + 1 < n && (points[*cursor][0] - minx) / dx < f {
+        *cursor += 1;
+    }
+    let i = *cursor;
+    if i > 0 {
+        let lo = (points[i - 1][0] - minx) / dx;
+        let hi = (points[i][0] - minx) / dx;
+        if hi > lo && f < hi {
+            return interpolate(points[i - 1][1], points[i][1], (f - lo) / (hi - lo));
+        }
+    }
+    points[i][1]
+}
+
+pub struct Tube {
+    pub status: usize,
+    pub invalid: usize,
+    pub positions: Vec<[f64; 3]>,
+    pub face_starts: Vec<usize>,
+    pub corners: Vec<usize>,
+    pub face_spline: Vec<usize>,
+    pub ring_starts: Vec<usize>, // first vertex of each spline's rings
+    pub lists: Vec<BevList>,
+}
+
+fn refuse(why: usize) -> Tube {
+    Tube { status: STATUS_INVALID, invalid: why, positions: Vec::new(), face_starts: vec![0], corners: Vec::new(), face_spline: Vec::new(), ring_starts: Vec::new(), lists: Vec::new() }
+}
+
+// Rings joined by quads, with no end caps.
+pub fn bevel(c: &CurveObject) -> Tube {
+    match build_tube(c) { Ok(tube) => tube, Err(why) => refuse(why) }
+}
+
+fn build_tube(c: &CurveObject) -> Result<Tube, usize> {
+    if c.twist_mode > TWIST_MINIMUM || c.taper_mode > TAPER_ADD
+        || !c.twist_smooth.is_finite() || c.twist_smooth < 0.0 || !c.offset.is_finite()
+    {
+        return Err(INVALID_SETTINGS);
+    }
+    if c.splines.is_empty() { return Err(INVALID_CURVE); }
+    if c.splines.len() > MAX_SPLINES { return Err(INVALID_TOO_MANY); }
+    let mut budget = Budget::new();
+    let prof = build_profile(c, &mut budget)?;
+    let taper_pts = match &c.taper {
+        Some(t) => Some(checked_evaluate(t, &mut budget)?.positions),
+        None => None,
+    };
+    let (width, columns) = match &prof {
+        Some(p) => (p.points.len(), segments(p.points.len(), p.cyclic)),
+        None => (1, 0),
+    };
+    let mut out = refuse(INVALID_NONE);
+    let mut vertices = 0;
+    let mut faces = 0;
+    for s in &c.splines {
+        let list = build_list(s, c.twist_mode, c.twist_smooth, &mut budget)?;
+        let n = list.points.len();
+        let count = n.checked_mul(width).ok_or(INVALID_TOO_MANY)?;
+        if count > MAX_RING_POINTS - vertices { return Err(INVALID_TOO_MANY); }
+        vertices += count;
+        let rings = segments(n, list.cyclic && n > 2);
+        faces += rings * columns;
+        out.lists.push(list);
+    }
+    if let Some(points) = &taper_pts {
+        let work = points.len().checked_mul(out.lists.len()).ok_or(INVALID_TOO_MANY)?;
+        budget.take(0, work)?;
+    }
+    out.positions.try_reserve_exact(vertices).map_err(|_| INVALID_TOO_MANY)?;
+    out.face_starts.try_reserve_exact(faces).map_err(|_| INVALID_TOO_MANY)?;
+    out.corners.try_reserve_exact(4 * faces).map_err(|_| INVALID_TOO_MANY)?;
+    out.face_spline.try_reserve_exact(faces).map_err(|_| INVALID_TOO_MANY)?;
+    out.ring_starts.try_reserve_exact(out.lists.len()).map_err(|_| INVALID_TOO_MANY)?;
+    let offset = c.offset - 1.0;
+    for k in 0..out.lists.len() {
+        let list = &out.lists[k];
+        let n = list.points.len();
+        let base = out.positions.len();
+        out.ring_starts.push(base);
+        if let Some(profile) = &prof {
+            let mut cursor = 0;
+            for i in 0..n {
+                let b = &list.points[i];
+                let radius = match &taper_pts {
+                    None => if c.use_radius { b.radius } else { 1.0 },
+                    Some(points) => {
+                        let f = if n > 1 { real(i) / real(n - 1) } else { 0.0 };
+                        let v = taper_sample(points, f, &mut cursor);
+                        if c.taper_mode == TAPER_MULTIPLY {
+                            v * b.radius
+                        } else if c.taper_mode == TAPER_ADD {
+                            v + b.radius
+                        } else {
+                            v
+                        }
+                    }
+                };
+                if !radius.is_finite() { return Err(INVALID_SETTINGS); }
+                for point in &profile.points {
+                    let v = qrotate(b.quat, [point[1] + offset, point[2], 0.0]);
+                    let v = add(b.vec, scale(v, radius));
+                    if !finite_point(v) { return Err(INVALID_SETTINGS); }
+                    out.positions.push(v);
+                }
+            }
+            let rings = segments(n, list.cyclic && n > 2);
+            for i in 0..rings {
+                let i2 = (i + 1) % n;
+                for j in 0..columns {
+                    let j2 = (j + 1) % width;
+                    out.corners.push(base + i * width + j);
+                    out.corners.push(base + i2 * width + j);
+                    out.corners.push(base + i2 * width + j2);
+                    out.corners.push(base + i * width + j2);
+                    out.face_starts.push(out.corners.len());
+                    out.face_spline.push(k);
+                }
+            }
+        } else {
+            for point in &list.points { out.positions.push(point.vec); }
+        }
+    }
+    out.status = STATUS_DONE;
+    Ok(out)
+}

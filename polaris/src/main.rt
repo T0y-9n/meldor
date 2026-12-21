@@ -29,7 +29,16 @@ mod clip_plane;
 mod collapse_cost;
 mod collapse_guard;
 mod csg;
+mod curve;
 mod curve_budget;
+mod curve_check;
+mod curve_deform;
+mod curve_frame;
+mod curve_io;
+mod curve_legacy;
+mod curve_sample;
+mod curve_shape_io;
+mod curve_sweep;
 mod decimate;
 mod decimate_collapse;
 mod decimate_mesh;
@@ -211,7 +220,8 @@ fn main() -> std::process::ExitCode {
 }
 
 fn evaluate(src: &str) -> std::process::ExitCode {
-    if material_light::light_io::dispatch(src)
+    if curve_io::dispatch(src) || curve_shape_io::dispatch(src)
+        || material_light::light_io::dispatch(src)
         || batch_io::dispatch(src) || bake_io::dispatch(src)
         || generate_io::dispatch(src) || cleanup_io::dispatch(src)
         || material_io::dispatch(src) {

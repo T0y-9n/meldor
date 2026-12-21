@@ -486,3 +486,13 @@ Select a mesh in Object Mode and choose **View → Check Three-Point Lighting** 
 Choose **Add → Light → Add Three-Point Lighting**. If the rig passes the check, Meldor creates a collection containing the key, fill and back lights. Power accounts for the scene’s unit scale. A failed check leaves the lights unchanged.
 
 In the Compositor, choose **Node → Bloom on Image**. Select a loaded scene-linear, floating-point RGBA image and adjust the threshold to isolate the highlights. In the Image Editor, switch between the composite and the glow alone. Save as OpenEXR to preserve values above white.
+
+## Build pipes and fit parts along curves
+
+Create a path and a separate closed curve for its cross section. In Object Mode, select the path and choose Inspect Curve Evaluation from the Object menu. Choose World to measure the length after scaling.
+
+Under Object, open Convert and choose Sweep Curve Profile. Select the profile and turn on End Caps to close both ends of an open path. If the check stops the operation, inspect the profile winding and the radius of each bend. Edit the original curves and run the operation again to make another independent mesh.
+
+For a round tube, choose Create Mesh from Curve Bevel in the same menu. To vary its width along the path, choose Create Mesh with Curve Taper. Use a taper curve with increasing X coordinates and nonnegative Y values.
+
+Select a part and choose Fit Array to Curve Length to create an editable straight array. Its count comes from the path length. Choose Whole Pieces Only to omit a piece that would extend past the end of an open path. To bend a mesh, use Deform Mesh Along Curve. Both operations use the first spline of a 3D path, which must be a poly or Bézier spline. You can find either command by name with F3.

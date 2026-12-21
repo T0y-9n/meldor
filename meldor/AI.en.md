@@ -98,3 +98,24 @@ print("MELDOR_LIGHTS", result["collection"].name,
 ```
 
 `visible` counts samples that hit the mesh. `over_white` counts those above the white threshold. If the calculation finishes but `passed` is false, adjust the lights or the camera and check again. Applying a rig repeats the calculation in case the subject has changed. Each successful call creates a separate set of lights.
+
+## Check the ends of a pipe and the fit of each part
+
+Run the example in Meldor’s Python Console or Text Editor. It sweeps a square section along a path five units long and caps both ends. Use the same unit for the coordinates, spacing and width.
+
+```python
+import meldor as m
+
+path = {"positions": [(0, 0, 0), (0, 0, 2), (0, 0, 5)]}
+profile = {"positions": [(0.2, 0, 0), (0, 0.2, 0), (-0.2, 0, 0), (0, -0.2, 0)],
+           "cyclic": True}
+tube = m.sweep_spline(path, profile, caps=True)
+if not tube["checks"]["passed"]:
+    raise ValueError(tube["checks"])
+print(len(tube["positions"]), len(tube["faces"]))
+print(m.fit_curve(path, step=2.0, extent=1.3)["inside"])
+```
+
+The result has 12 vertices and 10 faces. With a spacing of 2, the third piece would start at 4. Each piece is 1.3 units wide, so only two fit entirely on the path. These checks leave the scene untouched.
+
+If you have a path and a profile in the scene, call `m.sweep_curve_object(path_obj, profile_obj, caps=True)` to build a new mesh. If inspection fails, catch `ValueError` and look at the `splines` entries in its `report` attribute. The `open_ends` count identifies ends that could not be capped. The `collapsed_segments` count identifies segments where both sections have collapsed. Correct the shape before trying again.

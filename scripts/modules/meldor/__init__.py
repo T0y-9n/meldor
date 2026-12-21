@@ -56,6 +56,11 @@ from .material_apply import bake_material_copy
 from .mesh_light import lighting_report, light_irradiance, three_point_lights, rescale_lights
 from .mesh_bloom import bloom_image
 from .light_object import plan_object_lights, apply_object_lights
+from .mesh_curve import evaluate_spline, resample_spline, sample_spline, spline_frames, sweep_spline
+from .mesh_curve_shape import bevel_curve, curve_profile, sample_curve_taper, curve_bevel_list
+from .mesh_curve_shape import curve_path, sample_curve_path, fit_curve, deform_curve
+from .curve_object import evaluate_curve_object, sweep_curve_object, bevel_curve_object
+from .object_curve_path import deform_curve_object, fit_curve_object, taper_curve_object
 __version__ = VERSION
 _MAX_INPUT = 4 * 1024 * 1024
 

@@ -98,3 +98,24 @@ print("MELDOR_LIGHTS", result["collection"].name,
 ```
 
 `visible` は検査した画面のうち対象が写った点の数、`over_white` は白飛びのしきい値を超えた点の数です。計算が完了しても `passed` が偽なら、光量やカメラの向きを調整して再検査します。検査の後で対象が変わることもあるため、追加時にもう一度計算します。追加を繰り返すと別の三灯が作られます。
+
+## 配管の端面と部品のはみ出しを確かめる
+
+MeldorのPythonコンソールかテキストエディターで実行します。この例では、長さ5の経路に四角い断面を通し、両端を閉じます。座標と間隔と部品の幅には同じ単位を使います。
+
+```python
+import meldor as m
+
+path = {"positions": [(0, 0, 0), (0, 0, 2), (0, 0, 5)]}
+profile = {"positions": [(0.2, 0, 0), (0, 0.2, 0), (-0.2, 0, 0), (0, -0.2, 0)],
+           "cyclic": True}
+tube = m.sweep_spline(path, profile, caps=True)
+if not tube["checks"]["passed"]:
+    raise ValueError(tube["checks"])
+print(len(tube["positions"]), len(tube["faces"]))
+print(m.fit_curve(path, step=2.0, extent=1.3)["inside"])
+```
+
+頂点は12個、面は10枚です。間隔2で始点から並べると3個目の開始位置は4です。幅が1.3あるので、最後まで収まるのは2個です。数値だけを調べるこの例はシーンを変更しません。
+
+経路と断面がシーンにある場合は `m.sweep_curve_object(path_obj, profile_obj, caps=True)` で新しいメッシュを作れます。検査に落ちたら `ValueError` の `report` にある `splines` を確認します。`open_ends` は閉じられなかった端、`collapsed_segments` は両側の断面がつぶれた区間の数です。形状を直してから再度実行してください。
