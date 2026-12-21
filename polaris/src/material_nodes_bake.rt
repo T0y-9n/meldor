@@ -1,0 +1,1223 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: the maps of a full material graph (material_nodes.rt) for glTF.
+// The pixels, their sample points, footprints and tangent frames are laid
+// out exactly as material_bake.rt lays them out (Blender's bake layout,
+// see there), and the same checks are made; what differs is what is read
+// at each point and which maps come out. Maps, linear values, rows from
+// v = 0 up:
+//
+// - base colour, with alpha in A (1 - the transparent weight);
+// - metallic and roughness in glTF's channels (G roughness, B metallic);
+// - normal in tangent space (MikkTSpace frames), 0.5 + 0.5 n;
+// - emission (radiance), and the same divided by its largest channel when
+//   over 1 with that factor kept (KHR_materials_emissive_strength);
+// - only when a graph can use them (a Principled input linked, or a
+//   constant away from the input's neutral value):
+//   - clearcoat: R coat weight, G coat roughness, and the coat normal in
+//     tangent space (KHR_materials_clearcoat);
+//   - sheen: RGB tint x weight, A roughness (KHR_materials_sheen);
+//   - specular: A = min(2 x Specular IOR Level, 1), RGB = tint, scaled by
+//     2 x level where that is over 1, as Blender's glTF exporter writes
+//     KHR_materials_specular;
+//   - transmission: R (KHR_materials_transmission).
+//
+// glTF holds IOR (KHR_materials_ior), dispersion and the thin film's IOR as
+// one number per material, so their least and largest values per
+// material are reported, and a material whose IOR varies over its pixels
+// fails the checks (its maps cannot hold it). Inputs glTF has no map for
+// here (coat tint, subsurface, diffuse roughness, anisotropy, thin film)
+// are reported in `not_in_maps` when a pixel uses them; they do not fail
+// the checks.
+//
+// Checks as material_bake.rt, with the new channels in the range check
+// (alpha, coat, sheen, specular, transmission: 0..1) and in the seam
+// comparison. `status` STATUS_DONE says the maps were made; whether they
+// pass is `checks.passed`, a separate answer.
+
+use crate::bake::Mesh;
+use crate::bake_bvh::spend;
+use crate::material::{cross, Node, Point};
+use crate::material_nodes::{bake_view, check_full, evaluate_prepared, prepare, work_of, Prepared, SurfaceFull, INVALID_NONE, INVALID_OUTPUT, INVALID_VALUE, P2_COAT_WEIGHT, P2_SHEEN_WEIGHT, P2_SPECULAR_IOR_LEVEL, P2_SPECULAR_TINT, P2_TRANSMISSION, PRINCIPLED_FULL};
+use crate::material_hash::{floor_f, floor_i, whole_real, NONE_USIZE};
+use crate::numeric::root;
+use crate::uv_pack_islands::{WorkBudget, MAX_CORNERS};
+
+pub const STATUS_DONE: usize = 0;
+pub const STATUS_INVALID: usize = 2;
+pub const INVALID_GRAPH: usize = 10; // + material_nodes.rt's reason: see `graph_reason`
+pub const INVALID_SETTINGS: usize = 1;
+pub const INVALID_MESH: usize = 2;
+pub const INVALID_TOO_BIG: usize = 3;
+pub const UV_OVERLAP_NONE: usize = 0;
+pub const UV_OVERLAP_FOUND: usize = 1;
+pub const UV_OVERLAP_UNKNOWN: usize = 2;
+pub const MAX_PIXELS: usize = 4_194_304;
+const MAX_SIDE: usize = 4096;
+const MAX_MATERIALS: usize = 1024;
+const MAX_NODES: usize = 32_768;
+const MAX_FACE_CORNERS: usize = 96;
+const MAX_EAR_WORK: usize = 64_000_000;
+const MAX_RASTER_WORK: usize = 256_000_000;
+const MAX_UV_OVERLAP_WORK: usize = 2_000_000;
+const MAX_EDGE_PAIRS: usize = 1_000_000;
+// The work of all samples together, in work_of's units (about 10 ns): some
+// 20 s on one thread, a 1024 x 1024 bake of up to about 20 us a sample.
+const MAX_SAMPLE_WORK: usize = 2_000_000_000;
+const MAX_WORK_PER_SAMPLE: usize = 1_000_000;
+const MAX_MAP_VALUE: f64 = 3.4028234663852886e38;
+pub const FINE_STEP: usize = 8;    // the fineness check samples one pixel in 8 x 8
+pub const FINE_ERROR: f64 = 0.05;  // a pixel off its own 2 x 2 mean by this much flickers
+pub const FINE_SHARE: f64 = 0.01;  // the share of sampled pixels that may (passed)
+pub const SEAM_JUMP: f64 = 0.02; // a value step of 2 %, or a normal turned about 11 degrees
+pub const FACTOR_SPREAD: f64 = 1e-6; // an IOR that varies more than this over a material cannot be one glTF number
+
+// Extension maps (bits of `Maps::extensions`).
+pub const EXT_CLEARCOAT: usize = 1;
+pub const EXT_SHEEN: usize = 2;
+pub const EXT_SPECULAR: usize = 4;
+pub const EXT_TRANSMISSION: usize = 8;
+
+// Inputs glTF gets no map for here (bits of `Checks::not_in_maps`).
+pub const NOT_COAT_TINT: usize = 1;
+pub const NOT_SUBSURFACE: usize = 2;
+pub const NOT_DIFFUSE_ROUGHNESS: usize = 4;
+pub const NOT_ANISOTROPY: usize = 8;
+pub const NOT_THIN_FILM: usize = 16;
+pub const NOT_DISPERSION: usize = 32;
+
+pub struct Settings {
+    pub width: usize,
+    pub height: usize,
+    pub uv_set: usize,
+    pub margin: usize,
+    pub edges: usize, // EDGES_NEAREST or EDGES_AS_BLENDER
+}
+
+// Where a pixel on a triangle's edge is sampled. NEAREST: the point of the
+// edge nearest the pixel's sample point (as rasterized). AS_BLENDER: as
+// Cycles' bake moves it (init_from_bake.h): a pixel exactly on a corner is
+// first nudged 1e-4 of the coordinates' size towards the triangle's centre,
+// and a pixel not strictly inside is moved by a fixed sequence of sub-pixel
+// offsets (hashes of (0.5, 0.5), the same for every pixel) until one lands
+// inside, up to ten tries. That only keeps Cycles' rays off the edge; the
+// nearest point is the truer value, so it is the default, and AS_BLENDER is
+// there to compare with Blender's bakes pixel for pixel.
+pub const EDGES_NEAREST: usize = 0;
+pub const EDGES_AS_BLENDER: usize = 1;
+
+pub fn settings(width: usize, height: usize) -> Settings {
+    Settings { width: width, height: height, uv_set: 0, margin: 16, edges: EDGES_NEAREST }
+}
+
+// Cycles' retry offsets for an edge pixel: (0.5, 0.5), then each the hash of
+// the one before (hash_float2_to_float2), in single precision, less 0.5.
+fn blender_jitter() -> Vec<[f64; 2]> {
+    let mut out: Vec<[f64; 2]> = Vec::new();
+    let mut r = [0.5, 0.5];
+    let one = crate::material_hash::f32_bits(1.0);
+    for _ in 0..10 {
+        out.push([r[0] - 0.5, r[1] - 0.5]);
+        let (bx, by) = (crate::material_hash::f32_bits(r[0]), crate::material_hash::f32_bits(r[1]));
+        r = [
+            crate::material_hash::unit_of_single(crate::material_hash::hash2(bx, by)),
+            crate::material_hash::unit_of_single(crate::material_hash::hash3(bx, by, one)),
+        ];
+    }
+    out
+}
+
+// Cycles' bake_offset_towards_center: weights of a point moved from a corner
+// towards the centre by 1e-4 of the coordinates' size (at least 1).
+fn towards_center(p0: [f64; 3], p1: [f64; 3], p2: [f64; 3], bw: [f64; 3]) -> [f64; 3] {
+    let mut p = [0.0; 3];
+    let mut to = [0.0; 3];
+    let mut size: f64 = 1.0;
+    for c in 0..3 {
+        p[c] = bw[0] * p0[c] + bw[1] * p1[c] + bw[2] * p2[c];
+        to[c] = (p0[c] + p1[c] + p2[c]) / 3.0 - p[c];
+        size = size.max(p[c].abs());
+    }
+    let len = root(dot(to, to));
+    if len > 0.0 {
+        let step = len.min(size * 1e-4) / len;
+        for c in 0..3 {
+            p[c] += to[c] * step;
+        }
+    }
+    let v1 = sub(p1, p0);
+    let v2 = sub(p2, p0);
+    let vp = sub(p, p0);
+    let (d11, d12, d22, dp1, dp2) = (dot(v1, v1), dot(v1, v2), dot(v2, v2), dot(vp, v1), dot(vp, v2));
+    let denom = d11 * d22 - d12 * d12;
+    if denom == 0.0 {
+        return [0.0, 0.0, 1.0];
+    }
+    let lo = 1e-5;
+    let hi = 1.0 - 1e-5;
+    let ov = ((d22 * dp1 - d12 * dp2) / denom).max(lo).min(hi);
+    let ow = ((d11 * dp2 - d12 * dp1) / denom).max(lo).min(hi);
+    let ou = (1.0 - ov - ow).max(lo).min(hi);
+    [ou, ov, 1.0 - ou - ov]
+}
+
+pub struct Checks {
+    pub covered: usize,
+    pub out_of_range: usize,
+    pub implausible_base: usize,
+    pub turned_normals: usize,
+    pub fine_sampled: usize,  // pixels the fineness check sampled
+    pub too_fine: usize,      // of those, pixels off their own 2 x 2 mean by over FINE_ERROR
+    pub largest_step: f64,    // the largest such difference
+    pub sharp_edges: usize,   // sampled pixels off their mean because one sharp edge crosses them
+    pub seam_edges: usize,    // edges where two faces meet with different UVs
+    pub seam_jumps: usize,    // of those, edges where the material differs across
+    pub largest_seam_jump: f64,
+    pub seam_worst_face: usize, // a face beside the largest jump (NONE_USIZE if none)
+    pub uv_overlap: usize, // UV_OVERLAP_*
+    pub material_pixels: Vec<usize>, // one count per input graph, excluding margin
+    pub missing_materials: usize, // graphs assigned to faces with no final pixels
+    // Per material, the least and largest value over its pixels of the
+    // numbers glTF holds once per material: IOR, dispersion (20 / Abbe x
+    // scale, glTF's convention) and the thin film's IOR.
+    pub ior_range: Vec<[f64; 2]>,
+    pub dispersion_range: Vec<[f64; 2]>,
+    pub thin_film_ior_range: Vec<[f64; 2]>,
+    pub varying_ior: usize, // materials whose IOR varies over their pixels
+    pub not_in_maps: usize, // NOT_* bits of inputs used but not in the maps
+    // The maps were made and passed the applicable pixel, seam, UV and
+    // material coverage checks. Sharp edges do not count as excess fineness.
+    pub passed: bool,
+}
+
+pub struct Maps {
+    pub status: usize,
+    pub invalid: usize,
+    pub bad: usize,          // the node (INVALID_GRAPH) or face (INVALID_MESH) at fault
+    pub bad_material: usize, // the material whose graph is at fault (INVALID_GRAPH)
+    pub graph_reason: usize,
+    pub width: usize,
+    pub height: usize,
+    pub base_color: Vec<[f64; 4]>,
+    pub metal_rough: Vec<[f64; 4]>,
+    pub normal: Vec<[f64; 4]>,
+    pub emission: Vec<[f64; 4]>,
+    pub emission_map: Vec<[f64; 4]>, // emission / emission_scale
+    pub emission_scale: f64,
+    pub mask: Vec<u8>,
+    pub extensions: usize, // EXT_* bits: which of the maps below were made
+    pub clearcoat: Vec<[f64; 4]>,
+    pub clearcoat_normal: Vec<[f64; 4]>,
+    pub sheen: Vec<[f64; 4]>,
+    pub specular: Vec<[f64; 4]>,
+    pub transmission: Vec<[f64; 4]>,
+    pub checks: Checks,
+}
+
+fn no_checks() -> Checks {
+    Checks { covered: 0, out_of_range: 0, implausible_base: 0, turned_normals: 0, fine_sampled: 0, too_fine: 0, sharp_edges: 0, largest_step: 0.0, seam_edges: 0, seam_jumps: 0, largest_seam_jump: 0.0, seam_worst_face: NONE_USIZE, uv_overlap: UV_OVERLAP_UNKNOWN, material_pixels: vec![], missing_materials: 0, ior_range: vec![], dispersion_range: vec![], thin_film_ior_range: vec![], varying_ior: 0, not_in_maps: 0, passed: false }
+}
+
+fn refuse(why: usize, bad: usize, reason: usize) -> Maps {
+    Maps { status: STATUS_INVALID, invalid: why, bad: bad, bad_material: NONE_USIZE, graph_reason: reason, width: 0, height: 0, base_color: vec![], metal_rough: vec![], normal: vec![], emission: vec![], emission_map: vec![], emission_scale: 1.0, mask: vec![], extensions: 0, clearcoat: vec![], clearcoat_normal: vec![], sheen: vec![], specular: vec![], transmission: vec![], checks: no_checks() }
+}
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn norm(v: [f64; 3]) -> [f64; 3] {
+    let l = root(dot(v, v));
+    if l > 0.0 { [v[0] / l, v[1] / l, v[2] / l] } else { [0.0; 3] }
+}
+
+fn mix3(a: [f64; 3], b: [f64; 3], c: [f64; 3], w: [f64; 3]) -> [f64; 3] {
+    [w[0] * a[0] + w[1] * b[0] + w[2] * c[0], w[0] * a[1] + w[1] * b[1] + w[2] * c[1], w[0] * a[2] + w[1] * b[2] + w[2] * c[2]]
+}
+
+fn area2(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+fn real(n: usize) -> f64 {
+    whole_real(n as u64)
+}
+
+fn face_normal(m: &Mesh, f: usize) -> [f64; 3] {
+    let (s, e) = (m.face_starts[f], m.face_starts[f + 1]);
+    let mut n = [0.0; 3];
+    for k in s..e {
+        let a = m.positions[m.corners[k]];
+        let b = m.positions[m.corners[if k + 1 == e { s } else { k + 1 }]];
+        n[0] += (a[1] - b[1]) * (a[2] + b[2]);
+        n[1] += (a[2] - b[2]) * (a[0] + b[0]);
+        n[2] += (a[0] - b[0]) * (a[1] + b[1]);
+    }
+    norm(n)
+}
+
+// Triangles of a face as corner indices, as bake.rt (quads 0-2).
+fn triangles_of(m: &Mesh, f: usize, n: [f64; 3]) -> Vec<[usize; 3]> {
+    let s = m.face_starts[f];
+    let e = m.face_starts[f + 1];
+    if e - s == 3 {
+        return vec![[s, s + 1, s + 2]];
+    }
+    if e - s == 4 {
+        return vec![[s, s + 1, s + 2], [s, s + 2, s + 3]];
+    }
+    let mut ax = 0;
+    for k in 1..3 {
+        if n[k].abs() > n[ax].abs() {
+            ax = k;
+        }
+    }
+    let (i, j) = if ax == 0 { (1, 2) } else if ax == 1 { (2, 0) } else { (0, 1) };
+    let flip = n[ax] < 0.0;
+    let pt = |k: usize| -> [f64; 2] {
+        let p = m.positions[m.corners[k]];
+        if flip { [p[j], p[i]] } else { [p[i], p[j]] }
+    };
+    let mut ring: Vec<usize> = (s..e).collect();
+    let mut out = Vec::new();
+    while ring.len() > 3 {
+        let r = ring.len();
+        let mut cut = NONE_USIZE;
+        for a in 0..r {
+            let p0 = pt(ring[(a + r - 1) % r]);
+            let p1 = pt(ring[a]);
+            let p2 = pt(ring[(a + 1) % r]);
+            if area2(p0, p1, p2) <= 0.0 {
+                continue;
+            }
+            let mut empty = true;
+            for b in 0..r {
+                if b == a || b == (a + r - 1) % r || b == (a + 1) % r {
+                    continue;
+                }
+                let q = pt(ring[b]);
+                if area2(p0, p1, q) >= 0.0 && area2(p1, p2, q) >= 0.0 && area2(p2, p0, q) >= 0.0 {
+                    empty = false;
+                    break;
+                }
+            }
+            if empty {
+                cut = a;
+                break;
+            }
+        }
+        if cut == NONE_USIZE {
+            return Vec::new();
+        }
+        let r = ring.len();
+        out.push([ring[(cut + r - 1) % r], ring[cut], ring[(cut + 1) % r]]);
+        ring.remove(cut);
+    }
+    out.push([ring[0], ring[1], ring[2]]);
+    out
+}
+
+fn whole_of(x: f64) -> usize {
+    floor_i(x) as usize
+}
+
+// Pixels the segment a-b crosses, each with its centre's nearest point
+// parameter (as bake.rt).
+fn edge_pixels<F: FnMut(usize, usize, f64)>(a: [f64; 2], b: [f64; 2], w: usize, h: usize, mut put: F) {
+    if a[0].max(b[0]) < -0.5 || a[0].min(b[0]) >= real(w) - 0.5 {
+        return;
+    }
+    let miny = a[1].min(b[1]);
+    let maxy = a[1].max(b[1]);
+    let y0 = floor_f(miny + 0.5).max(0.0);
+    let y1 = floor_f(maxy + 0.5).min(real(h) - 1.0);
+    if y0 > y1 {
+        return;
+    }
+    let dir = [b[0] - a[0], b[1] - a[1]];
+    let ll = dir[0] * dir[0] + dir[1] * dir[1];
+    let (xlo, xhi) = if a[1] < b[1] { (a[0], b[0]) } else { (b[0], a[0]) };
+    let height = maxy - miny;
+    for yi in whole_of(y0)..whole_of(y1) + 1 {
+        let y = real(yi);
+        let ta = if height > 0.0 { ((y - 0.5).max(miny).min(maxy) - miny) / height } else { 0.0 };
+        let tb = if height > 0.0 { (maxy - (y + 0.5).max(miny).min(maxy)) / height } else { 0.0 };
+        let xa = xlo + (xhi - xlo) * ta;
+        let xb = xlo + (xhi - xlo) * (1.0 - tb);
+        let x0 = floor_f(xa.min(xb) + 0.5).max(0.0);
+        let x1 = floor_f(xa.max(xb) + 0.5).min(real(w) - 1.0);
+        if x0 > x1 {
+            continue;
+        }
+        for xi in whole_of(x0)..whole_of(x1) + 1 {
+            let x = real(xi);
+            let mut t = if ll > 0.0 { ((x - a[0]) * dir[0] + (y - a[1]) * dir[1]) / ll } else { 0.0 };
+            t = t.max(0.0).min(1.0);
+            put(xi, yi, t);
+        }
+    }
+}
+
+fn raster_box(a: [f64; 2], b: [f64; 2], c: [f64; 2], w: f64, h: f64) -> Option<(usize, usize, usize, usize)> {
+    let x0 = floor_f(a[0].min(b[0]).min(c[0])).max(0.0);
+    let x1 = (floor_f(a[0].max(b[0]).max(c[0])) + 1.0).min(w - 1.0);
+    let y0 = floor_f(a[1].min(b[1]).min(c[1])).max(0.0);
+    let y1 = (floor_f(a[1].max(b[1]).max(c[1])) + 1.0).min(h - 1.0);
+    if x0 > x1 || y0 > y1 {
+        return None;
+    }
+    Some((whole_of(x0), whole_of(x1), whole_of(y0), whole_of(y1)))
+}
+
+fn check_mesh(m: &Mesh, set: usize) -> Result<(), (usize, usize)> {
+    let nf = m.face_starts.len().saturating_sub(1);
+    let nc = m.corners.len();
+    let nv = m.positions.len();
+    let bad_mesh = (INVALID_MESH, NONE_USIZE);
+    if nc > crate::bake_tangent::MAX_CORNERS || nv > crate::bake::MAX_VERTICES
+        || nf > crate::bake_tangent::MAX_CORNERS / 3 {
+        return Err((INVALID_TOO_BIG, NONE_USIZE));
+    }
+    if nf == 0 || nf > nc / 3 || m.face_starts[0] != 0 || m.face_starts[nf] != nc
+        || set >= m.uvs.len() || m.uvs[set].len() != nc {
+        return Err(bad_mesh);
+    }
+
+    let mut ear_work = MAX_EAR_WORK;
+    for f in 0..nf {
+        let a = m.face_starts[f];
+        let b = m.face_starts[f + 1];
+        let size = b.checked_sub(a).unwrap_or(0);
+        if size < 3 || b > nc {
+            return Err((INVALID_MESH, f));
+        }
+        if size > MAX_FACE_CORNERS || (size > 4 && spend(&mut ear_work, size * size * size).is_none()) {
+            return Err((INVALID_TOO_BIG, f));
+        }
+    }
+    let uv = &m.uvs[set];
+    let mut keys = Vec::with_capacity(nf);
+    for f in 0..nf {
+        let (a, b) = (m.face_starts[f], m.face_starts[f + 1]);
+        for k in a..b {
+            if m.corners[k] >= nv || uv[k].iter().any(|v| !(v.abs() <= crate::bake::MAX_COORD)) {
+                return Err((INVALID_MESH, f));
+            }
+        }
+        let mut key = m.corners[a..b].to_vec();
+        key.sort_unstable();
+        if key.windows(2).any(|w| w[0] == w[1]) {
+            return Err((INVALID_MESH, f));
+        }
+        keys.push((key, f));
+    }
+    keys.sort_unstable();
+    for i in 1..keys.len() {
+        if keys[i - 1].0 == keys[i].0 {
+            return Err((INVALID_MESH, keys[i].1));
+        }
+    }
+    // corner_normals also validates positions, normals, flags, and all UV layers.
+    Ok(())
+}
+
+// Four numbers in increasing order (a sorting network).
+fn order4(v: [f64; 4]) -> [f64; 4] {
+    let mut o = v;
+    for (a, b) in [(0, 1), (2, 3), (0, 2), (1, 3), (1, 2)] {
+        if o[a] > o[b] {
+            let t = o[a];
+            o[a] = o[b];
+            o[b] = t;
+        }
+    }
+    o
+}
+
+fn luminance(c: [f64; 3]) -> f64 {
+    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+}
+
+fn check_uv_overlap(tris: &Vec<[usize; 3]>, uv: &Vec<[f64; 2]>) -> usize {
+    let mut work = WorkBudget::new();
+    let allowed = crate::bake::OVERLAP_WORK.min(MAX_UV_OVERLAP_WORK);
+    if tris.len() > MAX_CORNERS || tris.len() > allowed / 8
+        || !work.take(crate::bake::OVERLAP_WORK - allowed) {
+        return UV_OVERLAP_UNKNOWN;
+    }
+    let mut uv_tris = Vec::new();
+    if uv_tris.try_reserve_exact(tris.len()).is_err() {
+        return UV_OVERLAP_UNKNOWN;
+    }
+    for &[a, b, c] in tris {
+        uv_tris.push([uv[a], uv[b], uv[c]]);
+    }
+    match crate::uv_pack_check::has_overlap(&uv_tris, &mut work) {
+        Some(false) => UV_OVERLAP_NONE,
+        Some(true) => UV_OVERLAP_FOUND,
+        None => UV_OVERLAP_UNKNOWN,
+    }
+}
+
+// Which extension maps a set of graphs can need: a Principled BSDF input
+// linked, or a constant away from its neutral value (coat or sheen weight
+// above 0, specular level not 0.5 or tint not white, transmission above
+// 0). The old Principled node (material.rt) has only transmission.
+pub fn extensions_used(graphs: &[Vec<Node>]) -> usize {
+    let mut e = 0;
+    for g in graphs {
+        for n in g {
+            let linked = |k: usize| n.inputs[k].node != NONE_USIZE;
+            let value = |k: usize| n.inputs[k].value[0];
+            if n.kind == crate::material::PRINCIPLED {
+                let k = crate::material::P_TRANSMISSION;
+                if linked(k) || value(k) != 0.0 {
+                    e |= EXT_TRANSMISSION;
+                }
+            } else if n.kind == PRINCIPLED_FULL {
+                if linked(P2_COAT_WEIGHT) || value(P2_COAT_WEIGHT) != 0.0 {
+                    e |= EXT_CLEARCOAT;
+                }
+                if linked(P2_SHEEN_WEIGHT) || value(P2_SHEEN_WEIGHT) != 0.0 {
+                    e |= EXT_SHEEN;
+                }
+                let tint = n.inputs[P2_SPECULAR_TINT].value;
+                if linked(P2_SPECULAR_IOR_LEVEL) || value(P2_SPECULAR_IOR_LEVEL) != 0.5 || linked(P2_SPECULAR_TINT)
+                    || tint[0] != 1.0 || tint[1] != 1.0 || tint[2] != 1.0 {
+                    e |= EXT_SPECULAR;
+                }
+                if linked(P2_TRANSMISSION) || value(P2_TRANSMISSION) != 0.0 {
+                    e |= EXT_TRANSMISSION;
+                }
+            }
+        }
+    }
+    e
+}
+
+// One material over the whole mesh.
+pub fn bake_nodes(m: &Mesh, graph: &Vec<Node>, s: &Settings) -> Maps {
+    bake_nodes_impl(m, std::slice::from_ref(graph), &[], s)
+}
+
+// Several materials: face f uses graphs[face_material[f]] (an empty
+// face_material: every face the first). The maps hold every material;
+// a seam between faces of different materials is not compared.
+pub fn bake_nodes_multi(m: &Mesh, graphs: &Vec<Vec<Node>>, face_material: &Vec<usize>, s: &Settings) -> Maps {
+    bake_nodes_impl(m, graphs, face_material, s)
+}
+
+fn bake_nodes_impl(m: &Mesh, graphs: &[Vec<Node>], face_material: &[usize], s: &Settings) -> Maps {
+    if s.width == 0 || s.height == 0 || s.width > MAX_SIDE || s.height > MAX_SIDE
+        || s.margin > 1024 || s.edges > EDGES_AS_BLENDER {
+        return refuse(INVALID_SETTINGS, NONE_USIZE, 0);
+    }
+    let (w, h) = (s.width, s.height);
+    let n = w * h;
+    if n > MAX_PIXELS || graphs.len() > MAX_MATERIALS {
+        return refuse(INVALID_TOO_BIG, NONE_USIZE, 0);
+    }
+    if graphs.is_empty() {
+        return refuse(INVALID_GRAPH, NONE_USIZE, INVALID_OUTPUT);
+    }
+    let mut nodes = MAX_NODES;
+    let mut work_per_sample = Vec::with_capacity(graphs.len());
+    for k in 0..graphs.len() {
+        let graph = &graphs[k];
+        if spend(&mut nodes, graph.len()).is_none() {
+            return refuse(INVALID_TOO_BIG, NONE_USIZE, 0);
+        }
+        let (why, at) = check_full(graph);
+        if why != INVALID_NONE {
+            let mut r = refuse(INVALID_GRAPH, at, why);
+            r.bad_material = k;
+            return r;
+        }
+        let (work, bumps) = work_of(graph);
+        let work = work.saturating_mul(1 + 2 * bumps);
+        if work > MAX_WORK_PER_SAMPLE {
+            let mut r = refuse(INVALID_TOO_BIG, NONE_USIZE, 0);
+            r.bad_material = k;
+            return r;
+        }
+        work_per_sample.push(work);
+    }
+    if let Err((why, bad)) = check_mesh(m, s.uv_set) {
+        return refuse(why, bad, 0);
+    }
+    let nf0 = m.face_starts.len() - 1;
+    if !face_material.is_empty() && face_material.len() != nf0 {
+        return refuse(INVALID_MESH, NONE_USIZE, 0);
+    }
+    for f in 0..face_material.len() {
+        if face_material[f] >= graphs.len() {
+            return refuse(INVALID_MESH, f, 0);
+        }
+    }
+    let material_of = |f: usize| -> usize { if face_material.is_empty() { 0 } else { face_material[f] } };
+    let nf = nf0;
+    let uv = &m.uvs[s.uv_set];
+    let (wf, hf) = (real(w), real(h));
+    let corner_px = |k: usize| -> [f64; 2] { [uv[k][0] * wf - 0.501, uv[k][1] * hf - 0.502] };
+    let mut raster_work = MAX_RASTER_WORK;
+    // Normals as bake.rt (smooth corner normals, face normals on flat faces).
+    let cnormal = crate::bake::corner_normals(m);
+    if cnormal.len() != m.corners.len() {
+        return refuse(INVALID_MESH, NONE_USIZE, 0);
+    }
+    let mut tris: Vec<[usize; 3]> = Vec::new();
+    let mut tri_face: Vec<usize> = Vec::new();
+    let mut big: Vec<Vec<[usize; 3]>> = vec![Vec::new(); nf];
+    let mut material_used = vec![false; graphs.len()];
+    for f in 0..nf {
+        material_used[material_of(f)] = true;
+        let fnm = face_normal(m, f);
+        let t = triangles_of(m, f, fnm);
+        if t.is_empty() || fnm == [0.0; 3] {
+            return refuse(INVALID_MESH, f, 0);
+        }
+        let mut uv_sign = 0.0;
+        for &[a, b, c] in &t {
+            let p = m.positions[m.corners[a]];
+            let q = m.positions[m.corners[b]];
+            let r = m.positions[m.corners[c]];
+            let normal = cross(sub(q, p), sub(r, p));
+            let (a, b, c) = (corner_px(a), corner_px(b), corner_px(c));
+            let area = area2(a, b, c);
+            if dot(normal, normal) < f64::MIN_POSITIVE || area == 0.0
+                || !(1.0 / area).is_finite() || area * uv_sign < 0.0 {
+                return refuse(INVALID_MESH, f, 0);
+            }
+            uv_sign = if area > 0.0 { 1.0 } else { -1.0 };
+            if let Some((x0, x1, y0, y1)) = raster_box(a, b, c, wf, hf) {
+                // One fill and three edge scans, bounded by the clipped box.
+                if spend(&mut raster_work, 4 * (x1 - x0 + 1) * (y1 - y0 + 1)).is_none() {
+                    return refuse(INVALID_TOO_BIG, f, 0);
+                }
+            }
+        }
+        if m.face_starts[f + 1] - m.face_starts[f] > 4 {
+            big[f] = t.clone();
+        }
+        for i in 0..t.len() {
+            tris.push(t[i]);
+            tri_face.push(f);
+        }
+    }
+    let uv_overlap = check_uv_overlap(&tris, uv);
+    let tangent = crate::bake_tangent::tangents(&m.positions, &m.face_starts, &m.corners, &cnormal, uv, &big);
+    if tangent.len() != m.corners.len() {
+        return refuse(INVALID_MESH, NONE_USIZE, 0);
+    }
+    // Generated coordinates: Blender's texture space (bounds, flat axes 1).
+    let mut lo = [f64::MAX; 3];
+    let mut hi = [f64::MIN; 3];
+    for v in 0..m.positions.len() {
+        for c in 0..3 {
+            lo[c] = lo[c].min(m.positions[v][c]);
+            hi[c] = hi[c].max(m.positions[v][c]);
+        }
+    }
+    let mut mid = [0.0; 3];
+    let mut half = [0.0; 3];
+    for c in 0..3 {
+        mid[c] = 0.5 * (lo[c] + hi[c]);
+        half[c] = 0.5 * (hi[c] - lo[c]);
+        if half[c] == 0.0 {
+            half[c] = 1.0;
+        } else if half[c] < 0.00001 {
+            half[c] = 0.00001;
+        }
+    }
+    let mut pix_tri = vec![NONE_USIZE; n];
+    let mut pix_w = vec![[0.0; 3]; n];
+    for i in 0..tris.len() {
+        let t = tris[i];
+        if raster_box(corner_px(t[0]), corner_px(t[1]), corner_px(t[2]), wf, hf).is_none() {
+            continue;
+        }
+        for e in 0..3 {
+            let a = corner_px(t[e]);
+            let b = corner_px(t[(e + 1) % 3]);
+            edge_pixels(a, b, w, h, |x, y, tt| {
+                let j = y * w + x;
+                let mut bw = [0.0; 3];
+                bw[e] = 1.0 - tt;
+                bw[(e + 1) % 3] = tt;
+                pix_tri[j] = i;
+                pix_w[j] = bw;
+            });
+        }
+    }
+    for i in 0..tris.len() {
+        let (a, b, c) = (corner_px(tris[i][0]), corner_px(tris[i][1]), corner_px(tris[i][2]));
+        let d = area2(a, b, c);
+        let (x0, x1, y0, y1) = match raster_box(a, b, c, wf, hf) {
+            Some(bx) => bx,
+            None => continue,
+        };
+        for y in y0..y1 + 1 {
+            for x in x0..x1 + 1 {
+                let p = [real(x), real(y)];
+                let wa = area2(p, b, c) / d;
+                let wb = area2(a, p, c) / d;
+                let wc = 1.0 - wa - wb;
+                if wa >= 0.0 && wb >= 0.0 && wc >= 0.0 {
+                    let j = y * w + x;
+                    pix_tri[j] = i;
+                    pix_w[j] = [wa, wb, wc];
+                }
+            }
+        }
+    }
+    // Per triangle: geometric normal, footprint, coordinate gradients.
+    let nt = tris.len();
+    let mut tri_ng = vec![[0.0; 3]; nt];
+    let mut tri_fp = vec![0.0; nt];
+    let mut tri_duv = vec![[[0.0; 3]; 2]; nt];
+    for i in 0..nt {
+        let t = tris[i];
+        let (p0, p1, p2) = (m.positions[m.corners[t[0]]], m.positions[m.corners[t[1]]], m.positions[m.corners[t[2]]]);
+        let e1 = sub(p1, p0);
+        let e2 = sub(p2, p0);
+        let c = cross(e1, e2);
+        let ng = norm(c);
+        tri_ng[i] = ng;
+        let dd = dot(c, ng);
+        let (a, b, cc) = (corner_px(t[0]), corner_px(t[1]), corner_px(t[2]));
+        // Pixel steps to (s, t) along e1, e2.
+        let m00 = b[0] - a[0];
+        let m01 = cc[0] - a[0];
+        let m10 = b[1] - a[1];
+        let m11 = cc[1] - a[1];
+        let det = m00 * m11 - m01 * m10;
+        if !(1.0 / det).is_finite() || dd == 0.0 {
+            return refuse(INVALID_MESH, tri_face[i], 0);
+        }
+        {
+            let (i00, i01, i10, i11) = (m11 / det, -m01 / det, -m10 / det, m00 / det);
+            let dpx = [e1[0] * i00 + e2[0] * i10, e1[1] * i00 + e2[1] * i10, e1[2] * i00 + e2[2] * i10];
+            let dpy = [e1[0] * i01 + e2[0] * i11, e1[1] * i01 + e2[1] * i11, e1[2] * i01 + e2[2] * i11];
+            let (dx2, dy2) = (dot(dpx, dpx), dot(dpy, dpy));
+            if !dx2.is_finite() || !dy2.is_finite() {
+                return refuse(INVALID_MESH, tri_face[i], 0);
+            }
+            tri_fp[i] = 0.5 * (root(dx2) + root(dy2));
+            let (u0, u1, u2) = (uv[t[0]], uv[t[1]], uv[t[2]]);
+            let e2n = cross(e2, ng);
+            let ne1 = cross(ng, e1);
+            for k in 0..2 {
+                let d1 = u1[k] - u0[k];
+                let d2 = u2[k] - u0[k];
+                tri_duv[i][k] = [(d1 * e2n[0] + d2 * ne1[0]) / dd, (d1 * e2n[1] + d2 * ne1[1]) / dd, (d1 * e2n[2] + d2 * ne1[2]) / dd];
+                if tri_duv[i][k].iter().any(|v| !v.is_finite()) {
+                    return refuse(INVALID_MESH, tri_face[i], 0);
+                }
+            }
+        }
+    }
+    // Weight changes per pixel step, as Blender's bake_differentials.
+    let mut tri_dw = vec![[0.0; 4]; nt];
+    {
+        for i in 0..nt {
+            let t = tris[i];
+            let (u1, u2, u3) = (uv[t[0]], uv[t[1]], uv[t[2]]);
+            let v1 = [u1[0] * wf, u1[1] * hf];
+            let v2 = [u2[0] * wf, u2[1] * hf];
+            let v3 = [u3[0] * wf, u3[1] * hf];
+            let a = (v2[0] - v1[0]) * (v3[1] - v1[1]) - (v3[0] - v1[0]) * (v2[1] - v1[1]);
+            if a.abs() > 1.1920929e-7 {
+                let ia = 1.0 / a;
+                // du/dx, du/dy, dv/dx, dv/dy
+                tri_dw[i] = [(v2[1] - v3[1]) * ia, (v3[0] - v2[0]) * ia, (v3[1] - v1[1]) * ia, (v1[0] - v3[0]) * ia];
+            }
+        }
+    }
+    // Charge only the winning face of each covered pixel. Include fine
+    // samples and seams before allocating maps or evaluating a shader.
+    let jitter = if s.edges == EDGES_AS_BLENDER { blender_jitter() } else { Vec::new() };
+    let sample_weights = |i: usize, j: usize| -> [f64; 3] {
+        let t = tris[i];
+        let mut bw = pix_w[j];
+        if s.edges == EDGES_AS_BLENDER {
+            let (p0, p1, p2) = (m.positions[m.corners[t[0]]], m.positions[m.corners[t[1]]], m.positions[m.corners[t[2]]]);
+            if (bw[0] == 0.0 || bw[0] == 1.0) && (bw[1] == 0.0 || bw[1] == 1.0) {
+                bw = towards_center(p0, p1, p2, bw);
+            }
+            let d = tri_dw[i];
+            for k in 0..jitter.len() {
+                let ju = bw[0] + jitter[k][0] * d[0] + jitter[k][1] * d[1];
+                let jv = bw[1] + jitter[k][0] * d[2] + jitter[k][1] * d[3];
+                if ju > 0.0 && jv > 0.0 && ju + jv < 1.0 {
+                    bw = [ju, jv, 1.0 - ju - jv];
+                    break;
+                }
+            }
+        }
+        bw
+    };
+    let check_detail = |j: usize| -> bool {
+        (j % w) % FINE_STEP == FINE_STEP / 2 && (j / w) % FINE_STEP == FINE_STEP / 2
+    };
+    let offsets = [(-0.25, -0.25), (0.25, -0.25), (-0.25, 0.25), (0.25, 0.25)];
+    let fine_weights = |bw: [f64; 3], d: [f64; 4], ox: f64, oy: f64| -> Option<[f64; 3]> {
+        let u = bw[0] + ox * d[0] + oy * d[1];
+        let v = bw[1] + ox * d[2] + oy * d[3];
+        if u < 0.0 || v < 0.0 || u + v > 1.0 {
+            return None;
+        }
+        Some([u, v, 1.0 - u - v])
+    };
+    let mut remaining = MAX_SAMPLE_WORK;
+    for j in 0..n {
+        let i = pix_tri[j];
+        if i == NONE_USIZE {
+            continue;
+        }
+        let f = tri_face[i];
+        let mut visits = 1usize;
+        if check_detail(j) {
+            let bw = sample_weights(i, j);
+            for (ox, oy) in offsets {
+                if fine_weights(bw, tri_dw[i], ox, oy).is_none() {
+                    break;
+                }
+                visits += 1;
+            }
+        }
+        if spend(&mut remaining, visits * work_per_sample[material_of(f)]).is_none() {
+            return refuse(INVALID_TOO_BIG, f, 0);
+        }
+    }
+    let mut seams = Vec::new();
+    // Sort by both endpoints so unrelated edges at high-valence vertices
+    // do not enter the pairwise test.
+    let mut edges = Vec::with_capacity(m.corners.len());
+    for f in 0..nf {
+        let (s, e) = (m.face_starts[f], m.face_starts[f + 1]);
+        for a in s..e {
+            let b = if a + 1 == e { s } else { a + 1 };
+            let (va, vb) = (m.corners[a], m.corners[b]);
+            edges.push((va.min(vb), va.max(vb), f, a, b));
+        }
+    }
+    edges.sort_unstable();
+    let same_uv = |a: usize, b: usize| -> bool { (uv[a][0] - uv[b][0]).abs() <= 1e-9 && (uv[a][1] - uv[b][1]).abs() <= 1e-9 };
+    let mut edge_pairs = MAX_EDGE_PAIRS;
+    let mut start = 0;
+    while start < edges.len() {
+        let (lo, hi, _, _, _) = edges[start];
+        let mut end = start + 1;
+        while end < edges.len() && edges[end].0 == lo && edges[end].1 == hi {
+            end += 1;
+        }
+        for x in start..end {
+            let (_, _, fa, a0, a1) = edges[x];
+            if spend(&mut edge_pairs, end - x - 1).is_none() {
+                return refuse(INVALID_TOO_BIG, fa, 0);
+            }
+            for y in x + 1..end {
+                let (_, _, fb, b0, b1) = edges[y];
+                // The same edge, either way round.
+                let (c0, c1) = if m.corners[b0] == m.corners[a0] && m.corners[b1] == m.corners[a1] {
+                    (b0, b1)
+                } else if m.corners[b0] == m.corners[a1] && m.corners[b1] == m.corners[a0] {
+                    (b1, b0)
+                } else {
+                    continue;
+                };
+                if fa == fb || (same_uv(a0, c0) && same_uv(a1, c1)) || material_of(fa) != material_of(fb) {
+                    continue;
+                }
+                // Three pairs of samples, both faces use the same material.
+                if spend(&mut remaining, 6 * work_per_sample[material_of(fa)]).is_none() {
+                    return refuse(INVALID_TOO_BIG, fa, 0);
+                }
+                seams.push([fa, fb, a0, a1, c0, c1]);
+            }
+        }
+        start = end;
+    }
+    drop(edges);
+    // Retain the running limit in case the sampling pattern changes.
+    let mut sample_work = MAX_SAMPLE_WORK;
+    let mut prepared: Vec<Prepared> = Vec::with_capacity(graphs.len());
+    for k in 0..graphs.len() {
+        prepared.push(prepare(&graphs[k]));
+    }
+    let mut sample = |f: usize, p: &Point| -> Result<SurfaceFull, Maps> {
+        let k = material_of(f);
+        if spend(&mut sample_work, work_per_sample[k]).is_none() {
+            return Err(refuse(INVALID_TOO_BIG, f, 0));
+        }
+        if let Some(sf) = evaluate_prepared(&graphs[k], &prepared[k], p, &bake_view(p)) {
+            let big = |v: f64| v.abs() <= MAX_MAP_VALUE;
+            let big3 = |v: [f64; 3], s: f64| big(v[0] * s) && big(v[1] * s) && big(v[2] * s);
+            if big3(sf.base_color, 1.0) && big3(sf.emission, 1.0)
+                && big(sf.metallic) && big(sf.roughness) && big(sf.coat_weight) && big(sf.coat_roughness)
+                && big(sf.sheen_roughness) && big3(sf.sheen_tint, sf.sheen_weight)
+                && big3(sf.specular_tint, 2.0 * sf.specular_ior_level.abs().max(1.0))
+                && big(sf.transmission) {
+                return Ok(sf);
+            }
+        }
+        let mut r = refuse(INVALID_GRAPH, NONE_USIZE, INVALID_VALUE);
+        r.bad_material = k;
+        Err(r)
+    };
+    let extensions = extensions_used(graphs);
+    let mut dgen = [[0.0; 3]; 3];
+    for c in 0..3 {
+        dgen[c][c] = 0.5 / half[c];
+    }
+    let mut maps = Maps {
+        status: STATUS_DONE,
+        invalid: 0,
+        bad: NONE_USIZE,
+        bad_material: NONE_USIZE,
+        graph_reason: 0,
+        width: w,
+        height: h,
+        base_color: vec![[0.0, 0.0, 0.0, 1.0]; n],
+        metal_rough: vec![[0.0, 0.0, 0.0, 1.0]; n],
+        normal: vec![[0.5, 0.5, 1.0, 1.0]; n],
+        emission: vec![[0.0, 0.0, 0.0, 1.0]; n],
+        emission_map: vec![],
+        emission_scale: 1.0,
+        mask: vec![crate::bake_margin::EMPTY; n],
+        extensions: extensions,
+        clearcoat: if extensions & EXT_CLEARCOAT != 0 { vec![[0.0, 0.0, 0.0, 1.0]; n] } else { vec![] },
+        clearcoat_normal: if extensions & EXT_CLEARCOAT != 0 { vec![[0.5, 0.5, 1.0, 1.0]; n] } else { vec![] },
+        sheen: if extensions & EXT_SHEEN != 0 { vec![[0.0, 0.0, 0.0, 0.0]; n] } else { vec![] },
+        specular: if extensions & EXT_SPECULAR != 0 { vec![[1.0, 1.0, 1.0, 1.0]; n] } else { vec![] },
+        transmission: if extensions & EXT_TRANSMISSION != 0 { vec![[0.0, 0.0, 0.0, 1.0]; n] } else { vec![] },
+        checks: no_checks(),
+    };
+    maps.checks.uv_overlap = uv_overlap;
+    maps.checks.material_pixels = vec![0; graphs.len()];
+    maps.checks.ior_range = vec![[f64::INFINITY, f64::NEG_INFINITY]; graphs.len()];
+    maps.checks.dispersion_range = vec![[f64::INFINITY, f64::NEG_INFINITY]; graphs.len()];
+    maps.checks.thin_film_ior_range = vec![[f64::INFINITY, f64::NEG_INFINITY]; graphs.len()];
+    // The surface point at weights bw of triangle i.
+    let point_of = |i: usize, bw: [f64; 3]| -> Point {
+        let t = tris[i];
+        let flat = !m.flat.is_empty() && m.flat[tri_face[i]];
+        let pos = mix3(m.positions[m.corners[t[0]]], m.positions[m.corners[t[1]]], m.positions[m.corners[t[2]]], bw);
+        let ns = norm(mix3(cnormal[t[0]], cnormal[t[1]], cnormal[t[2]], bw));
+        let ns = if flat || ns == [0.0; 3] { tri_ng[i] } else { ns };
+        let uvp = [bw[0] * uv[t[0]][0] + bw[1] * uv[t[1]][0] + bw[2] * uv[t[2]][0], bw[0] * uv[t[0]][1] + bw[1] * uv[t[1]][1] + bw[2] * uv[t[2]][1], 0.0];
+        let mut gen = [0.0; 3];
+        for c in 0..3 {
+            gen[c] = (pos[c] - mid[c]) / half[c] * 0.5 + 0.5;
+        }
+        Point { position: pos, normal: ns, geo_normal: tri_ng[i], generated: gen, uv: uvp, footprint: tri_fp[i], d_generated: dgen, d_uv: tri_duv[i] }
+    };
+    // What the fineness check compares: base colour luminance + roughness +
+    // the normal's turn from the surface.
+    let sense = |sf: &SurfaceFull, ns: [f64; 3]| -> f64 { luminance(sf.base_color) + sf.roughness + sf.alpha + (1.0 - dot(sf.normal, ns)) };
+    for j in 0..n {
+        let i = pix_tri[j];
+        if i == NONE_USIZE {
+            continue;
+        }
+        let t = tris[i];
+        let bw = sample_weights(i, j);
+        let point = point_of(i, bw);
+        let ns = point.normal;
+        let sf = match sample(tri_face[i], &point) { Ok(sf) => sf, Err(r) => return r };
+        maps.checks.material_pixels[material_of(tri_face[i])] += 1;
+        maps.checks.covered += 1;
+        maps.mask[j] = crate::bake_margin::BAKED;
+        maps.base_color[j] = [sf.base_color[0], sf.base_color[1], sf.base_color[2], sf.alpha];
+        maps.metal_rough[j] = [0.0, sf.roughness, sf.metallic, 1.0];
+        maps.emission[j] = [sf.emission[0], sf.emission[1], sf.emission[2], 1.0];
+        let unit_range = |v: f64| v >= 0.0 && v <= 1.0;
+        let mut bad_range = !unit_range(sf.metallic) || !unit_range(sf.roughness) || !unit_range(sf.alpha)
+            || maps.emission[j][..3].iter().any(|v| *v < 0.0) || sf.normal == [0.0; 3];
+        let km = material_of(tri_face[i]);
+        {
+            let widen = |r: &mut [f64; 2], v: f64| {
+                r[0] = r[0].min(v);
+                r[1] = r[1].max(v);
+            };
+            widen(&mut maps.checks.ior_range[km], sf.ior);
+            let disp = if sf.dispersion_abbe > 0.0 { 20.0 / sf.dispersion_abbe * sf.dispersion_scale } else { 0.0 };
+            widen(&mut maps.checks.dispersion_range[km], disp);
+            widen(&mut maps.checks.thin_film_ior_range[km], sf.thin_film_ior);
+            let white = |c: [f64; 3]| c[0] == 1.0 && c[1] == 1.0 && c[2] == 1.0;
+            if sf.coat_weight > 0.0 && !white(sf.coat_tint) {
+                maps.checks.not_in_maps |= NOT_COAT_TINT;
+            }
+            if sf.subsurface_weight != 0.0 {
+                maps.checks.not_in_maps |= NOT_SUBSURFACE;
+            }
+            if sf.diffuse_roughness != 0.0 {
+                maps.checks.not_in_maps |= NOT_DIFFUSE_ROUGHNESS;
+            }
+            if sf.anisotropic != 0.0 {
+                maps.checks.not_in_maps |= NOT_ANISOTROPY;
+            }
+            if sf.thin_film_thickness != 0.0 {
+                maps.checks.not_in_maps |= NOT_THIN_FILM;
+            }
+            if sf.dispersion_scale != 0.0 {
+                maps.checks.not_in_maps |= NOT_DISPERSION;
+            }
+        }
+        if extensions & EXT_CLEARCOAT != 0 {
+            maps.clearcoat[j] = [sf.coat_weight, sf.coat_roughness, 0.0, 1.0];
+            bad_range = bad_range || !unit_range(sf.coat_weight) || !unit_range(sf.coat_roughness);
+        }
+        if extensions & EXT_SHEEN != 0 {
+            let t = sf.sheen_tint;
+            let w = sf.sheen_weight;
+            maps.sheen[j] = [t[0] * w, t[1] * w, t[2] * w, sf.sheen_roughness];
+            bad_range = bad_range || !unit_range(sf.sheen_roughness) || !unit_range(w)
+                || !unit_range(t[0] * w) || !unit_range(t[1] * w) || !unit_range(t[2] * w);
+        }
+        if extensions & EXT_SPECULAR != 0 {
+            let f = 2.0 * sf.specular_ior_level;
+            let k = if f > 1.0 { f } else { 1.0 };
+            let t = sf.specular_tint;
+            maps.specular[j] = [t[0] * k, t[1] * k, t[2] * k, f.min(1.0)];
+            let sp = maps.specular[j];
+            bad_range = bad_range || f < 0.0 || !unit_range(sp[0]) || !unit_range(sp[1]) || !unit_range(sp[2]);
+        }
+        if extensions & EXT_TRANSMISSION != 0 {
+            maps.transmission[j] = [sf.transmission, 0.0, 0.0, 1.0];
+            bad_range = bad_range || !unit_range(sf.transmission);
+        }
+        for c in 0..3 {
+            if sf.base_color[c] < 0.0 || sf.base_color[c] > 1.0 {
+                bad_range = true;
+            }
+        }
+        let bright = sf.base_color[0].max(sf.base_color[1]).max(sf.base_color[2]);
+        let dark = sf.base_color[0].min(sf.base_color[1]).min(sf.base_color[2]);
+        // A glowing surface may be black underneath (lava, a lamp's lens).
+        let glowing = sf.emission[0].max(sf.emission[1]).max(sf.emission[2]) > 0.0;
+        if (sf.metallic < 0.5 && (dark < 0.02 && bright < 0.02 && !glowing || bright > 0.9)) || (sf.metallic >= 0.5 && bright < 0.5) {
+            maps.checks.implausible_base += 1;
+        }
+        if dot(sf.normal, tri_ng[i]) < 0.0 {
+            maps.checks.turned_normals += 1;
+        }
+        // Fineness, on every FINE_STEP-th pixel each way: the pixel's value
+        // against the mean of four samples a quarter pixel off its centre.
+        // A texture the pixels can hold agrees (the difference is second
+        // order); one finer than the pixels does not, and flickers.
+        if check_detail(j) {
+            let d = tri_dw[i];
+            let mut sum = 0.0;
+            let mut got = [0.0; 4];
+            let mut k = 0;
+            let mut inside = true;
+            for (ox, oy) in offsets {
+                let shifted = match fine_weights(bw, d, ox, oy) {
+                    Some(weights) => weights,
+                    None => {
+                        inside = false;
+                        break;
+                    }
+                };
+                let q = point_of(i, shifted);
+                let other = match sample(tri_face[i], &q) { Ok(sf) => sf, Err(r) => return r };
+                got[k] = sense(&other, q.normal);
+                sum += got[k];
+                k += 1;
+            }
+            if inside {
+                maps.checks.fine_sampled += 1;
+                let err = (0.25 * sum - sense(&sf, ns)).abs();
+                if err > maps.checks.largest_step {
+                    maps.checks.largest_step = err;
+                }
+                if err > FINE_ERROR {
+                    // One sharp edge across the pixel splits the four samples
+                    // into two groups with one large gap between them; that
+                    // is an edge the image resolves (it only softens), not
+                    // detail finer than the pixels.
+                    let o = order4(got);
+                    let gap = (o[1] - o[0]).max(o[2] - o[1]).max(o[3] - o[2]);
+                    if gap > 0.8 * (o[3] - o[0]) {
+                        maps.checks.sharp_edges += 1;
+                    } else {
+                        maps.checks.too_fine += 1;
+                    }
+                }
+            }
+        }
+        // Tangent space, solved as bake.rt.
+        {
+            // Blender takes the frame at the rasterized point even where
+            // Cycles shaded a moved one (AS_BLENDER); elsewhere both agree.
+            let bw = pix_w[j];
+            let tg = [tangent[t[0]], tangent[t[1]], tangent[t[2]]];
+            let tv = mix3([tg[0][0], tg[0][1], tg[0][2]], [tg[1][0], tg[1][1], tg[1][2]], [tg[2][0], tg[2][1], tg[2][2]], bw);
+            let flat = !m.flat.is_empty() && m.flat[tri_face[i]];
+            let nl = if flat { tri_ng[i] } else { mix3(cnormal[t[0]], cnormal[t[1]], cnormal[t[2]], bw) };
+            let sign = if bw[0] * tg[0][3] + bw[1] * tg[1][3] + bw[2] * tg[2][3] < 0.0 { -1.0 } else { 1.0 };
+            let bt = cross(nl, tv);
+            let bv = [bt[0] * sign, bt[1] * sign, bt[2] * sign];
+            let det = dot(tv, cross(bv, nl));
+            let solve = |nsf: [f64; 3]| -> Option<[f64; 3]> {
+                if det != 0.0 && det.is_finite() {
+                    let q = [dot(nsf, cross(bv, nl)), dot(tv, cross(nsf, nl)), dot(tv, cross(bv, nsf))];
+                    let size = q[0].abs().max(q[1].abs()).max(q[2].abs());
+                    if size > 0.0 && size.is_finite() {
+                        let sg = if det < 0.0 { -1.0 } else { 1.0 };
+                        Some(norm([sg * (q[0] / size), sg * (q[1] / size), sg * (q[2] / size)]))
+                    } else {
+                        Some([0.0, 0.0, 1.0])
+                    }
+                } else {
+                    None
+                }
+            };
+            let x = match solve(sf.normal) {
+                Some(x) => x,
+                None => {
+                    bad_range = true;
+                    [0.0, 0.0, 1.0]
+                }
+            };
+            maps.normal[j] = [0.5 * x[0] + 0.5, 0.5 * x[1] + 0.5, 0.5 * x[2] + 0.5, 1.0];
+            if extensions & EXT_CLEARCOAT != 0 {
+                let x = solve(sf.coat_normal).unwrap_or([0.0, 0.0, 1.0]);
+                maps.clearcoat_normal[j] = [0.5 * x[0] + 0.5, 0.5 * x[1] + 0.5, 0.5 * x[2] + 0.5, 1.0];
+                if dot(sf.coat_normal, tri_ng[i]) < 0.0 {
+                    maps.checks.turned_normals += 1;
+                }
+            }
+        }
+        if bad_range {
+            maps.checks.out_of_range += 1;
+        }
+    }
+    // Seams: where two faces share an edge but not its UVs, evaluate the
+    // material on both sides at three points of the edge (same position,
+    // each side's UV, normal and footprint) and compare: base colour,
+    // metallic, roughness and emission (relative to 1 or the largest), and
+    // the normal's turn (1 - cos). A jump over SEAM_JUMP is counted.
+    let mut tri_of_face = vec![NONE_USIZE; nf];
+    for i in 0..nt {
+        if tri_of_face[tri_face[i]] == NONE_USIZE {
+            tri_of_face[tri_face[i]] = i;
+        }
+    }
+    let side = |f: usize, ka: usize, kb: usize, t: f64| -> Option<Point> {
+        // The triangle of face f holding both corners, and the weights.
+        let mut i = tri_of_face[f];
+        while i < nt && tri_face[i] == f {
+            let tt = tris[i];
+            let mut wa = NONE_USIZE;
+            let mut wb = NONE_USIZE;
+            for e in 0..3 {
+                if tt[e] == ka {
+                    wa = e;
+                }
+                if tt[e] == kb {
+                    wb = e;
+                }
+            }
+            if wa != NONE_USIZE && wb != NONE_USIZE {
+                let mut bw = [0.0; 3];
+                bw[wa] = 1.0 - t;
+                bw[wb] = t;
+                return Some(point_of(i, bw));
+            }
+            i += 1;
+        }
+        None
+    };
+    maps.checks.seam_edges = seams.len();
+    for [fa, fb, a0, a1, c0, c1] in seams {
+        let mut jump: f64 = 0.0;
+        for q in 0..3 {
+            let t = 0.25 * whole_real((q + 1) as u64);
+            let (pa, pb) = match (side(fa, a0, a1, t), side(fb, c0, c1, t)) {
+                (Some(pa), Some(pb)) => (pa, pb),
+                (None, _) => return refuse(INVALID_MESH, fa, 0),
+                (_, None) => return refuse(INVALID_MESH, fb, 0),
+            };
+            let sa = match sample(fa, &pa) { Ok(sf) => sf, Err(r) => return r };
+            let sb = match sample(fb, &pb) { Ok(sf) => sf, Err(r) => return r };
+            for c in 0..3 {
+                jump = jump.max((sa.base_color[c] - sb.base_color[c]).abs());
+                let (ea, eb) = (sa.emission[c], sb.emission[c]);
+                jump = jump.max((ea - eb).abs() / ea.abs().max(eb.abs()).max(1.0));
+                jump = jump.max((sa.sheen_tint[c] * sa.sheen_weight - sb.sheen_tint[c] * sb.sheen_weight).abs());
+                jump = jump.max((sa.specular_tint[c] - sb.specular_tint[c]).abs());
+            }
+            jump = jump.max((sa.metallic - sb.metallic).abs()).max((sa.roughness - sb.roughness).abs());
+            jump = jump.max((sa.alpha - sb.alpha).abs()).max((sa.transmission - sb.transmission).abs());
+            jump = jump.max((sa.coat_weight - sb.coat_weight).abs()).max((sa.coat_roughness - sb.coat_roughness).abs());
+            jump = jump.max((sa.sheen_roughness - sb.sheen_roughness).abs()).max((sa.specular_ior_level - sb.specular_ior_level).abs());
+            jump = jump.max(1.0 - dot(sa.normal, sb.normal)).max(1.0 - dot(sa.coat_normal, sb.coat_normal));
+        }
+        if jump > SEAM_JUMP {
+            maps.checks.seam_jumps += 1;
+        }
+        if jump > maps.checks.largest_seam_jump {
+            maps.checks.largest_seam_jump = jump;
+            maps.checks.seam_worst_face = fa;
+        }
+    }
+    // Emission scaled into 0..1 for the texture.
+    let mut top: f64 = 0.0;
+    for j in 0..n {
+        if pix_tri[j] != NONE_USIZE {
+            top = top.max(maps.emission[j][0]).max(maps.emission[j][1]).max(maps.emission[j][2]);
+        }
+    }
+    maps.emission_scale = if top > 1.0 { top } else { 1.0 };
+    let mut em = maps.emission.clone();
+    for j in 0..n {
+        for c in 0..3 {
+            em[j][c] /= maps.emission_scale;
+        }
+    }
+    maps.emission_map = em;
+    for g in 0..graphs.len() {
+        if material_used[g] && maps.checks.material_pixels[g] == 0 {
+            maps.checks.missing_materials += 1;
+        }
+    }
+    let c = &maps.checks;
+    // Fineness is sampled, and a texture near the pixels' limit leaves a
+    // few stray samples: up to FINE_SHARE of them still passes.
+    let fine_ok = whole_real(c.too_fine as u64) <= FINE_SHARE * whole_real(c.fine_sampled as u64);
+    let mut varying = 0;
+    for g in 0..graphs.len() {
+        let r = c.ior_range[g];
+        if r[0] <= r[1] && r[1] - r[0] > FACTOR_SPREAD {
+            varying += 1;
+        }
+    }
+    let passed = varying == 0 && c.covered > 0 && c.out_of_range == 0 && c.implausible_base == 0
+        && c.turned_normals == 0 && fine_ok && c.seam_jumps == 0
+        && c.uv_overlap == UV_OVERLAP_NONE && c.missing_materials == 0;
+    maps.checks.passed = passed;
+    maps.checks.varying_ior = varying;
+    if s.margin > 0 {
+        let mut mask = maps.mask.clone();
+        for map in [&mut maps.base_color, &mut maps.metal_rough, &mut maps.normal,
+                    &mut maps.emission, &mut maps.emission_map, &mut maps.clearcoat,
+                    &mut maps.clearcoat_normal, &mut maps.sheen, &mut maps.specular,
+                    &mut maps.transmission] {
+            if map.is_empty() {
+                continue;
+            }
+            mask.copy_from_slice(&maps.mask);
+            if crate::bake_margin::extend_checked(map, &mut mask, w, h, s.margin, false).is_none() {
+                return refuse(INVALID_TOO_BIG, NONE_USIZE, 0);
+            }
+        }
+        maps.mask = mask;
+    }
+    maps
+}

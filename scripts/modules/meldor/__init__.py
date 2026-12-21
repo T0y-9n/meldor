@@ -64,6 +64,7 @@ from .object_curve_path import deform_curve_object, fit_curve_object, taper_curv
 from .recipe import command_preview, create_recipe, replace_recipe, recipe_text, append_command
 from .editing import select_mesh, mark_mesh
 from .edit_object import select_object, mark_object
+from .shader_samples import sample_material
 __version__ = VERSION
 _MAX_INPUT = 4 * 1024 * 1024
 

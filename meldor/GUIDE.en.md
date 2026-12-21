@@ -420,11 +420,15 @@ In Blender 5.3.1, switching scenes during an export under temporary scene and vi
 
 When seam completion stalls, Meldor can retry once from the original seams, cutting sharp edges first. Both attempts share the same work limit. Try `hard_angle=35` on mechanical parts and inspect the island count, padding and coverage. An angle of 180 degrees disables the retry.
 
-## Bake materials into four maps
+## Bake material maps
 
 Select a mesh in Object Mode and choose **Object > Bake > Bake Material**. Leave UV Map blank to use the active layer. Set each side to 1–1,024 pixels and the margin to 0–64 pixels. Keep UVs in the 0–1 tile. Image textures without linked coordinates use the render UV map.
 
 A successful bake packs four maps into the file. The metallic-roughness map uses green for roughness and blue for metallic. Normals use tangent space with positive Y. When any emission component exceeds 1, a separate multiplier preserves its intensity.
+
+For a coated surface, Meldor adds a map for coat weight and roughness and a separate coat normal map. It adds sheen, specular and transmission maps as needed, for a total of up to nine. The base color map carries alpha. The sheen and specular maps use their alpha channels for sheen roughness and specular strength.
+
+Choose from five Noise types and five Voronoi features in one to four dimensions, or use Gabor in two or three dimensions. You can also mix emission and transparent shaders. Compare the copy with the original under different lighting and viewing angles.
 
 **Connect Maps on a Copy** creates an independent mesh at the same location. The copy starts hidden in the viewport and in renders so the two surfaces do not overlap on screen. Show the copy in the Outliner and hide the original to compare them. To export the baked mesh as GLB, show and select the copy and limit the export to selected objects.
 
@@ -440,7 +444,9 @@ print(list(zip(result["material_slots"], result["checks"]["material_pixels"])))
 
 `bake_material_object` returns the images and result without assigning a new material. Both object operations discard incomplete images on failure. Read the exception message and its `report` when available. For arrays, call `bake_materials(mesh, graphs, face_material)`. A `status` of `done` means the computation finished. Check `accepted` before using the maps. The `checks` dictionary reports UV overlap, final pixel counts per material, missing material indices, turned normals and seam jumps. Pixel counts exclude padding. A sample of pixels is checked for detail too fine to reproduce.
 
-Use a single Principled BSDF. Supported settings cover texture coordinates, Mapping, Noise, Voronoi, Brick, Color Ramp, Map Range, Mix, Separate Color in HSV mode, Math and Bump. The next section covers Image Texture and Normal Map inputs. Displacement and volume shaders are outside this set. Image baking uses the evaluated geometry. Creating a copy requires a static mesh without modifiers or shape keys. If the shader uses transmission or a custom index of refraction, the four maps cannot reproduce it and the copy operation stops.
+Baking uses evaluated geometry. To create a copy, choose a static mesh without modifiers or shape keys. Each material can keep its own index of refraction. If that value varies across a single material, the check fails. When a setting such as thin film cannot be preserved, Meldor explains why it stopped before making the copy. Displacement and volume shaders are outside this workflow.
+
+For source image textures, use the four-map transfer described below. Source images and the additional optical maps cannot be baked together in one pass.
 
 The mesh can have up to 65,536 vertices and 65,536 face corners, with up to 32 corners per face. Use up to 128 materials and 128 nodes per material, with 2,048 nodes in total. Split the mesh into smaller parts if the workload reaches the limit or the UV check cannot finish.
 

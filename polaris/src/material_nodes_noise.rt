@@ -1,0 +1,307 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: the whole Noise Texture node, computed as Blender's Cycles
+// computes it.
+//
+// - Dimensions 1 (W), 2 (Vector x, y), 3 (Vector) and 4 (Vector and W).
+//   1D and 2D use improved Perlin noise in one and two dimensions
+//   (gradients 1..8 with a sign in 1D, (x, 2y)-style gradients in 2D,
+//   lookup3 hashes of the lattice corners, Cycles' factors 0.2500 and
+//   0.6616); 3D and 4D use material_noise's noise.
+// - Types fBM, Multifractal, Ridged Multifractal, Hybrid Multifractal
+//   and Hetero Terrain, with Detail (0..15, the fraction of the last
+//   octave blended in where Cycles does), Roughness (not below 0),
+//   Lacunarity, Offset and Gain. Normalize applies to fBM only, as in
+//   Blender.
+// - Distortion moves the point by one noise lookup per dimension at
+//   Cycles' random offsets; the colour is the value and two more
+//   lookups at further offsets.
+//
+// The offsets are computed as Cycles computes them in single precision
+// (100 + hash x 100, each step rounded), because a distorted sample
+// depends on the offset's last bits.
+
+use crate::material_hash::{f32_round, floor_f, floor_i, fmod, hash2, whole_real};
+use crate::material_noise::{snoise3, snoise4};
+use crate::material_nodes_tex::{hash_f1, hash_f2};
+use crate::material_nodes_tex::hash1;
+
+pub const NOISE_FBM: usize = 0;
+pub const NOISE_MULTIFRACTAL: usize = 1;
+pub const NOISE_RIDGED: usize = 2;
+pub const NOISE_HYBRID: usize = 3;
+pub const NOISE_HETERO: usize = 4;
+pub const NOISE_LAST: usize = 4;
+
+fn fade(t: f64) -> f64 {
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+fn lerp(a: f64, b: f64, t: f64) -> f64 {
+    a + t * (b - a)
+}
+
+fn negate_if(v: f64, c: u32) -> f64 {
+    if c != 0 { -v } else { v }
+}
+
+fn grad1(hash: u32, x: f64) -> f64 {
+    let h = hash & 15;
+    let g = whole_real((1 + (h & 7)) as u64);
+    negate_if(g, h & 8) * x
+}
+
+fn grad2(hash: u32, x: f64, y: f64) -> f64 {
+    let h = hash & 7;
+    let u = if h < 4 { x } else { y };
+    let v = 2.0 * (if h < 4 { y } else { x });
+    negate_if(u, h & 1) + negate_if(v, h & 2)
+}
+
+// Improved Perlin noise in one dimension, about -4..4 before scaling.
+pub fn perlin1(x: f64) -> f64 {
+    let xi = floor_i(x);
+    let fx = x - floor_f(x);
+    let u = fade(fx);
+    let a = grad1(hash1(xi as u32), fx);
+    let b = grad1(hash1((xi + 1) as u32), fx - 1.0);
+    lerp(a, b, u)
+}
+
+// Improved Perlin noise in two dimensions.
+pub fn perlin2(x: f64, y: f64) -> f64 {
+    let xi = floor_i(x);
+    let yi = floor_i(y);
+    let fx = x - floor_f(x);
+    let fy = y - floor_f(y);
+    let u = fade(fx);
+    let v = fade(fy);
+    let v0 = grad2(hash2(xi as u32, yi as u32), fx, fy);
+    let v1 = grad2(hash2((xi + 1) as u32, yi as u32), fx - 1.0, fy);
+    let v2 = grad2(hash2(xi as u32, (yi + 1) as u32), fx, fy - 1.0);
+    let v3 = grad2(hash2((xi + 1) as u32, (yi + 1) as u32), fx - 1.0, fy - 1.0);
+    let x1 = 1.0 - u;
+    (1.0 - v) * (v0 * x1 + v1 * u) + v * (v2 * x1 + v3 * u)
+}
+
+// Cycles repeats the noise every 100,000 and moves far points by a half.
+fn wrap(x: f64) -> f64 {
+    if x.abs() < 100000.0 {
+        return x;
+    }
+    let corr = if x.abs() >= 1000000.0 { 0.5 } else { 0.0 };
+    fmod(x, 100000.0) + corr
+}
+
+// Signed noise, about -1..1, in n = 1..4 dimensions (p[..n]).
+pub fn snoise(p: [f64; 4], n: usize) -> f64 {
+    match n {
+        1 => 0.2500 * perlin1(wrap(p[0])),
+        2 => 0.6616 * perlin2(wrap(p[0]), wrap(p[1])),
+        3 => snoise3([p[0], p[1], p[2]]),
+        _ => snoise4(p),
+    }
+}
+
+fn scaled(p: [f64; 4], s: f64) -> [f64; 4] {
+    [p[0] * s, p[1] * s, p[2] * s, p[3] * s]
+}
+
+pub struct Fractal {
+    pub kind: usize,
+    pub detail: f64,    // clamped to 0..15
+    pub roughness: f64, // not below 0
+    pub lacunarity: f64,
+    pub offset: f64,
+    pub gain: f64,
+    pub normalize: bool,
+}
+
+// The fractal sum of `f.kind` at p (n dimensions).
+pub fn fractal(p0: [f64; 4], n: usize, f: &Fractal) -> f64 {
+    let octaves = floor_i(f.detail);
+    let rmd = f.detail - floor_f(f.detail);
+    let mut p = p0;
+    match f.kind {
+        NOISE_MULTIFRACTAL => {
+            let mut value = 1.0;
+            let mut pwr = 1.0;
+            let mut i = 0;
+            while i <= octaves {
+                value *= pwr * snoise(p, n) + 1.0;
+                pwr *= f.roughness;
+                p = scaled(p, f.lacunarity);
+                i += 1;
+            }
+            if rmd != 0.0 {
+                value *= rmd * pwr * snoise(p, n) + 1.0;
+            }
+            value
+        }
+        NOISE_HETERO => {
+            let mut pwr = f.roughness;
+            let mut value = f.offset + snoise(p, n);
+            p = scaled(p, f.lacunarity);
+            let mut i = 1;
+            while i <= octaves {
+                let increment = (snoise(p, n) + f.offset) * pwr * value;
+                value += increment;
+                pwr *= f.roughness;
+                p = scaled(p, f.lacunarity);
+                i += 1;
+            }
+            if rmd != 0.0 {
+                let increment = (snoise(p, n) + f.offset) * pwr * value;
+                value += rmd * increment;
+            }
+            value
+        }
+        NOISE_HYBRID => {
+            let mut pwr = 1.0;
+            let mut value = 0.0;
+            let mut weight = 1.0;
+            let mut i = 0;
+            while weight > 0.001 && i <= octaves {
+                if weight > 1.0 {
+                    weight = 1.0;
+                }
+                let signal = (snoise(p, n) + f.offset) * pwr;
+                pwr *= f.roughness;
+                value += weight * signal;
+                weight *= f.gain * signal;
+                p = scaled(p, f.lacunarity);
+                i += 1;
+            }
+            if rmd != 0.0 && weight > 0.001 {
+                if weight > 1.0 {
+                    weight = 1.0;
+                }
+                let signal = (snoise(p, n) + f.offset) * pwr;
+                value += rmd * weight * signal;
+            }
+            value
+        }
+        NOISE_RIDGED => {
+            let mut pwr = f.roughness;
+            let mut signal = f.offset - snoise(p, n).abs();
+            signal *= signal;
+            let mut value = signal;
+            let mut i = 1;
+            while i <= octaves {
+                p = scaled(p, f.lacunarity);
+                let mut weight = signal * f.gain;
+                weight = if weight < 0.0 { 0.0 } else if weight > 1.0 { 1.0 } else { weight };
+                signal = f.offset - snoise(p, n).abs();
+                signal *= signal;
+                signal *= weight;
+                value += signal * pwr;
+                pwr *= f.roughness;
+                i += 1;
+            }
+            value
+        }
+        _ => {
+            // fBM: octaves at fscale x p.
+            let mut fscale = 1.0;
+            let mut amp = 1.0;
+            let mut maxamp = 0.0;
+            let mut sum = 0.0;
+            let mut i = 0;
+            while i <= octaves {
+                let t = snoise(scaled(p0, fscale), n);
+                sum += t * amp;
+                maxamp += amp;
+                amp *= f.roughness;
+                fscale *= f.lacunarity;
+                i += 1;
+            }
+            if rmd != 0.0 {
+                let t = snoise(scaled(p0, fscale), n);
+                let sum2 = sum + t * amp;
+                return if f.normalize {
+                    lerp(0.5 * sum / maxamp + 0.5, 0.5 * sum2 / (maxamp + amp) + 0.5, rmd)
+                } else {
+                    lerp(sum, sum2, rmd)
+                };
+            }
+            if f.normalize { 0.5 * sum / maxamp + 0.5 } else { sum }
+        }
+    }
+}
+
+// Cycles' random offset of seed `seed`, axis k: 100 + hash x 100 in single
+// precision (1D: the hash of the seed alone).
+fn offset(seed: usize, k: usize, n: usize) -> f64 {
+    let s = whole_real(seed as u64);
+    let h = if n == 1 { hash_f1(s) } else { hash_f2(s, whole_real(k as u64)) };
+    f32_round(100.0 + f32_round(h * 100.0))
+}
+
+fn shifted(p: [f64; 4], seed: usize, n: usize) -> [f64; 4] {
+    let mut q = p;
+    for k in 0..n {
+        q[k] += offset(seed, k, n);
+    }
+    q
+}
+
+pub struct NoiseFull {
+    pub dims: usize, // 1..4
+    pub kind: usize,
+    pub normalize: bool,
+    pub scale: f64,
+    pub w: f64,
+    pub detail: f64,
+    pub roughness: f64,
+    pub lacunarity: f64,
+    pub offset: f64,
+    pub gain: f64,
+    pub distortion: f64,
+}
+
+pub fn noise_full_settings() -> NoiseFull {
+    NoiseFull { dims: 3, kind: NOISE_FBM, normalize: true, scale: 5.0, w: 0.0, detail: 2.0, roughness: 0.5, lacunarity: 2.0, offset: 0.0, gain: 1.0, distortion: 0.0 }
+}
+
+// The Noise Texture: (Fac, Color); the colour's two extra lookups only
+// when `color` (else (Fac, 0, 0)). NaN where the inputs are not finite.
+pub fn noise_full(co: [f64; 3], s: &NoiseFull, color: bool) -> (f64, [f64; 3]) {
+    let bad = (f64::NAN, [f64::NAN; 3]);
+    if !s.detail.is_finite() || !s.roughness.is_finite() || !s.lacunarity.is_finite() || !s.scale.is_finite() || !s.w.is_finite() || !s.offset.is_finite() || !s.gain.is_finite() || !s.distortion.is_finite() {
+        return bad;
+    }
+    let n = if s.dims >= 1 && s.dims <= 4 { s.dims } else { 3 };
+    let f = Fractal {
+        kind: s.kind,
+        detail: if s.detail < 0.0 { 0.0 } else if s.detail > 15.0 { 15.0 } else { s.detail },
+        roughness: if s.roughness < 0.0 { 0.0 } else { s.roughness },
+        lacunarity: s.lacunarity,
+        offset: s.offset,
+        gain: s.gain,
+        normalize: s.normalize,
+    };
+    let w = s.w * s.scale;
+    let mut p = match n {
+        1 => [w, 0.0, 0.0, 0.0],
+        2 => [co[0] * s.scale, co[1] * s.scale, 0.0, 0.0],
+        3 => [co[0] * s.scale, co[1] * s.scale, co[2] * s.scale, 0.0],
+        _ => [co[0] * s.scale, co[1] * s.scale, co[2] * s.scale, w],
+    };
+    if s.distortion != 0.0 {
+        let mut d = [0.0; 4];
+        for k in 0..n {
+            d[k] = snoise(shifted(p, k, n), n) * s.distortion;
+        }
+        for k in 0..n {
+            p[k] += d[k];
+        }
+    }
+    let value = fractal(p, n, &f);
+    if !color {
+        return (value, [value, 0.0, 0.0]);
+    }
+    let first = if n == 1 { 1 } else { n };
+    let g = fractal(shifted(p, first, n), n, &f);
+    let b = fractal(shifted(p, first + 1, n), n, &f);
+    (value, [value, g, b])
+}

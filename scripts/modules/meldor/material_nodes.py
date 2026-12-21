@@ -31,6 +31,87 @@ _PORTS = {
                                                "Emission Strength"), ("BSDF",)),
 }
 
+_SHADER_PORTS = {
+    **_PORTS,
+    "ShaderNodeTexNoise": ("noise_full", ("Vector", "W", "Scale", "Detail", "Roughness", "Lacunarity",
+                                         "Offset", "Gain", "Distortion"), ("Fac", "Color")),
+    "ShaderNodeTexVoronoi": ("voronoi_full", ("Vector", "W", "Scale", "Detail", "Roughness", "Lacunarity",
+                                              "Smoothness", "Exponent", "Randomness"),
+                             ("Distance", "Color", "Position", "W", "Radius")),
+    "ShaderNodeTexGabor": ("gabor", ("Vector", "Scale", "Frequency", "Anisotropy", "Orientation 2D",
+                                     "Orientation 3D"), ("Value", "Phase", "Intensity")),
+    "ShaderNodeMapRange": ("map_range_full", ("Value", "From Min", "From Max", "To Min", "To Max", "Steps"), ("Result",)),
+    "ShaderNodeMix": ("mix_full", ("Factor", "A", "B"), ("Result",)),
+    "ShaderNodeSeparateColor": ("separate_color", ("Color",), ("Red", "Green", "Blue")),
+    "ShaderNodeMath": ("math_full", ("Value", "Value_001", "Value_002"), ("Value",)),
+    "ShaderNodeVectorMath": ("vector_math", ("Vector", "Vector_001", "Vector_002", "Scale"), ("Vector", "Value")),
+    "ShaderNodeCombineXYZ": ("combine_xyz", ("X", "Y", "Z"), ("Vector",)),
+    "ShaderNodeSeparateXYZ": ("separate_xyz", ("Vector",), ("X", "Y", "Z")),
+    "ShaderNodeCombineColor": ("combine_color", ("Red", "Green", "Blue"), ("Color",)),
+    "ShaderNodeInvert": ("invert", ("Fac", "Color"), ("Color",)),
+    "ShaderNodeHueSaturation": ("hue_saturation", ("Hue", "Saturation", "Value", "Fac", "Color"), ("Color",)),
+    "ShaderNodeBrightContrast": ("bright_contrast", ("Color", "Bright", "Contrast"), ("Color",)),
+    "ShaderNodeGamma": ("gamma", ("Color", "Gamma"), ("Color",)),
+    "ShaderNodeClamp": ("clamp", ("Value", "Min", "Max"), ("Result",)),
+    "ShaderNodeRGBToBW": ("rgb_to_bw", ("Color",), ("Val",)),
+    "ShaderNodeFresnel": ("fresnel", ("IOR", "Normal"), ("Fac",)),
+    "ShaderNodeLayerWeight": ("layer_weight", ("Blend", "Normal"), ("Fresnel", "Facing")),
+    "ShaderNodeVectorRotate": ("vector_rotate", ("Vector", "Center", "Axis", "Angle", "Rotation"), ("Vector",)),
+    "ShaderNodeBlackbody": ("blackbody", ("Temperature",), ("Color",)),
+    "ShaderNodeBsdfPrincipled": ("principled_full", (
+        "Base Color", "Metallic", "Roughness", "IOR", "Alpha", "Normal",
+        "Diffuse Roughness", "Subsurface Weight", "Subsurface Radius", "Subsurface Scale",
+        "Subsurface IOR", "Subsurface Anisotropy", "Specular IOR Level", "Specular Tint",
+        "Anisotropic", "Anisotropic Rotation", "Tangent", "Transmission Weight",
+        "Transmission Dispersion Scale", "Transmission Dispersion Abbe Number", "Coat Weight",
+        "Coat Roughness", "Coat IOR", "Coat Tint", "Coat Normal", "Sheen Weight",
+        "Sheen Roughness", "Sheen Tint", "Emission Color", "Emission Strength",
+        "Thin Film Thickness", "Thin Film IOR"), ("BSDF",)),
+    "ShaderNodeEmission": ("emission", ("Color", "Strength"), ("Emission",)),
+    "ShaderNodeBsdfTransparent": ("transparent", ("Color",), ("BSDF",)),
+    "ShaderNodeMixShader": ("mix_shader", ("Fac", "Shader", "Shader_001"), ("Shader",)),
+    "ShaderNodeAddShader": ("add_shader", ("Shader", "Shader_001"), ("Shader",)),
+    "ShaderNodeTexWave": ("wave", ("Vector", "Scale", "Distortion", "Detail", "Detail Scale", "Detail Roughness", "Phase Offset"), ("Color", "Fac")),
+    "ShaderNodeTexGradient": ("gradient", ("Vector",), ("Color", "Fac")),
+    "ShaderNodeTexChecker": ("checker", ("Vector", "Color1", "Color2", "Scale"), ("Color", "Fac")),
+    "ShaderNodeTexMagic": ("magic", ("Vector", "Scale", "Distortion"), ("Color", "Fac")),
+    "ShaderNodeTexWhiteNoise": ("white_noise", ("Vector", "W"), ("Value", "Color")),
+}
+_MATH_OPERATIONS = (
+    "ADD", "SUBTRACT", "MULTIPLY", "DIVIDE", "MULTIPLY_ADD", "POWER", "LOGARITHM", "SQRT",
+    "INVERSE_SQRT", "ABSOLUTE", "EXPONENT", "MINIMUM", "MAXIMUM", "LESS_THAN", "GREATER_THAN",
+    "SIGN", "COMPARE", "SMOOTH_MIN", "SMOOTH_MAX", "ROUND", "FLOOR", "CEIL", "TRUNC", "FRACT",
+    "MODULO", "FLOORED_MODULO", "WRAP", "SNAP", "PINGPONG", "SINE", "COSINE", "TANGENT",
+    "ARCSINE", "ARCCOSINE", "ARCTANGENT", "ARCTAN2", "SINH", "COSH", "TANH", "RADIANS", "DEGREES",
+)
+_VECTOR_OPERATIONS = (
+    "ADD", "SUBTRACT", "MULTIPLY", "DIVIDE", "MULTIPLY_ADD", "CROSS_PRODUCT", "PROJECT", "REFLECT",
+    "REFRACT", "FACEFORWARD", "DOT_PRODUCT", "DISTANCE", "LENGTH", "SCALE", "NORMALIZE", "ABSOLUTE",
+    "POWER", "SIGN", "MINIMUM", "MAXIMUM", "ROUND", "FLOOR", "CEIL", "FRACTION", "MODULO", "WRAP",
+    "SNAP", "SINE", "COSINE", "TANGENT",
+)
+_BLEND_MODES = (
+    "MIX", "DARKEN", "MULTIPLY", "BURN", "LIGHTEN", "SCREEN", "DODGE", "ADD", "OVERLAY", "SOFT_LIGHT",
+    "LINEAR_LIGHT", "DIFFERENCE", "EXCLUSION", "SUBTRACT", "DIVIDE", "HUE", "SATURATION", "COLOR", "VALUE",
+)
+_TEXTURES = {"noise", "voronoi", "noise_full", "voronoi_full", "gabor",
+             "brick", "wave", "gradient", "checker", "magic"}
+
+
+def _port(node, extended):
+    if not extended:
+        return _PORTS.get(node.bl_idname)
+    if node.bl_idname == "ShaderNodeMix":
+        choice = _choice(node, "data_type", ("FLOAT", "VECTOR", "RGBA"))
+        suffix = ("Float", "Vector", "Color")[choice]
+        factor = "Vector" if choice == 1 and node.factor_mode == "NON_UNIFORM" else "Float"
+        return "mix_full", (f"Factor_{factor}", f"A_{suffix}", f"B_{suffix}"), (f"Result_{suffix}",)
+    if node.bl_idname == "ShaderNodeMapRange" and node.data_type == "FLOAT_VECTOR":
+        return ("map_range_full", ("Vector", "From_Min_FLOAT3", "From_Max_FLOAT3",
+                                   "To_Min_FLOAT3", "To_Max_FLOAT3", "Steps_FLOAT3"), ("Vector",))
+    return _SHADER_PORTS.get(node.bl_idname)
+
+
 _PRINCIPLED_DEFAULTS = {
     "Alpha": 1.0,
     "Thin Wall": False,
@@ -136,7 +217,7 @@ def _texture_settings(node):
 
 def _settings(node, kind, spec):
     params = ()
-    if kind in ("noise", "voronoi", "brick"):
+    if kind in _TEXTURES:
         _texture_settings(node)
     if kind == "mapping":
         _choice(node, "vector_type", ("POINT",))
@@ -144,11 +225,23 @@ def _settings(node, kind, spec):
         _choice(node, "noise_type", ("FBM",))
         dimensions = 3 + _choice(node, "noise_dimensions", ("3D", "4D"))
         params = (dimensions, int(node.normalize))
+    elif kind == "noise_full":
+        dimensions = 1 + _choice(node, "noise_dimensions", ("1D", "2D", "3D", "4D"))
+        noise_type = _choice(node, "noise_type", ("FBM", "MULTIFRACTAL", "RIDGED_MULTIFRACTAL",
+                                                "HYBRID_MULTIFRACTAL", "HETERO_TERRAIN"))
+        params = (dimensions, noise_type, int(node.normalize))
     elif kind == "voronoi":
         dimensions = 3 + _choice(node, "voronoi_dimensions", ("3D", "4D"))
         feature = _choice(node, "feature", ("F1", "DISTANCE_TO_EDGE"))
         metric = _choice(node, "distance", ("EUCLIDEAN", "MANHATTAN", "CHEBYCHEV"))
         params = (dimensions, feature, metric, int(node.normalize))
+    elif kind == "voronoi_full":
+        dimensions = 1 + _choice(node, "voronoi_dimensions", ("1D", "2D", "3D", "4D"))
+        feature = _choice(node, "feature", ("F1", "F2", "SMOOTH_F1", "DISTANCE_TO_EDGE", "N_SPHERE_RADIUS"))
+        metric = _choice(node, "distance", ("EUCLIDEAN", "MANHATTAN", "CHEBYCHEV", "MINKOWSKI"))
+        params = (dimensions, feature, metric, int(node.normalize))
+    elif kind == "gabor":
+        params = (_choice(node, "gabor_type", ("2D", "3D")),)
     elif kind == "brick":
         params = (node.offset, node.offset_frequency, node.squash, node.squash_frequency)
     elif kind == "ramp":
@@ -179,7 +272,38 @@ def _settings(node, kind, spec):
         params = (_choice(node, "operation", _MATH), int(node.use_clamp))
     elif kind == "bump":
         params = (int(node.invert),)
-    elif kind == "principled":
+    elif kind == "wave":
+        params = (_choice(node, "wave_type", ("BANDS", "RINGS")),
+                  _choice(node, "bands_direction", ("X", "Y", "Z", "DIAGONAL")),
+                  _choice(node, "rings_direction", ("X", "Y", "Z", "SPHERICAL")),
+                  _choice(node, "wave_profile", ("SIN", "SAW", "TRI")))
+    elif kind == "gradient":
+        params = (_choice(node, "gradient_type", ("LINEAR", "QUADRATIC", "EASING", "DIAGONAL",
+                                                 "SPHERICAL", "QUADRATIC_SPHERE", "RADIAL")),)
+    elif kind == "magic":
+        params = (node.turbulence_depth,)
+    elif kind == "white_noise":
+        params = (1 + _choice(node, "noise_dimensions", ("1D", "2D", "3D", "4D")),)
+    elif kind == "math_full":
+        params = (_choice(node, "operation", _MATH_OPERATIONS), int(node.use_clamp))
+    elif kind == "vector_math":
+        params = (_choice(node, "operation", _VECTOR_OPERATIONS),)
+    elif kind in ("combine_color", "separate_color"):
+        params = (_choice(node, "mode", ("RGB", "HSV", "HSL")),)
+    elif kind == "mix_full":
+        mode = _choice(node, "data_type", ("FLOAT", "VECTOR", "RGBA"))
+        params = (mode, _choice(node, "blend_type", _BLEND_MODES), int(node.clamp_factor),
+                  int(mode == 2 and node.clamp_result), int(mode == 1 and node.factor_mode == "NON_UNIFORM"))
+    elif kind == "clamp":
+        params = (_choice(node, "clamp_type", ("MINMAX", "RANGE")),)
+    elif kind == "map_range_full":
+        params = (_choice(node, "data_type", ("FLOAT", "FLOAT_VECTOR")),
+                  _choice(node, "interpolation_type", ("LINEAR", "STEPPED", "SMOOTHSTEP", "SMOOTHERSTEP")),
+                  int(node.clamp))
+    elif kind == "vector_rotate":
+        params = (_choice(node, "rotation_type", ("AXIS_ANGLE", "X_AXIS", "Y_AXIS", "Z_AXIS", "EULER_XYZ")),
+                  int(node.invert))
+    elif kind in ("principled", "principled_full"):
         _choice(node, "distribution", ("MULTI_GGX",))
         _choice(node, "subsurface_method", ("RANDOM_WALK",))
     if params:
@@ -187,7 +311,8 @@ def _settings(node, kind, spec):
 
 
 class _Graph:
-    def __init__(self, tree, uv_map, render_uv, textures=None):
+    def __init__(self, tree, uv_map, render_uv, textures=None, extended=False):
+        self.extended = extended
         self.render_uv = render_uv
         self.uv_map = uv_map
         self.textures = textures
@@ -231,7 +356,7 @@ class _Graph:
                 _fail("link", "Reroute has no connected source", "再ルートの入力が未接続です", node=node)
 
     def output_index(self, node, output):
-        port = _PORTS.get(node.bl_idname)
+        port = _port(node, self.extended)
         if port is None:
             _fail("node", "Unsupported node", "未対応のノードです", node=node, setting=node.bl_idname)
         if output.identifier not in port[2] or output.is_unavailable:
@@ -251,7 +376,7 @@ class _Graph:
 
     def describe(self, node):
         node_type = node.bl_idname
-        kind, names, _ = _PORTS[node_type]
+        kind, names, _ = _port(node, self.extended)
         spec = {"kind": kind, "inputs": {}}
         _settings(node, kind, spec)
         if node_type == "ShaderNodeTexCoord" and node.object is not None:
@@ -275,7 +400,7 @@ class _Graph:
                         self.coat[name] = _default(node, sock)
                     continue
                 if linked or (not sock.is_unavailable and
-                              (kind != "principled" or name not in _PRINCIPLED_DEFAULTS
+                              (kind not in ("principled", "principled_full") or name not in _PRINCIPLED_DEFAULTS
                                or not _is_default(node, sock, _PRINCIPLED_DEFAULTS[name]))):
                     _fail("socket", "Unsupported or modified input", "未対応か既定値から変更された入力です",
                           node=node, socket=name)
@@ -290,15 +415,15 @@ class _Graph:
                         self.image_inputs[key] = binding
                         continue
                 deps[number] = upstream
-            elif not sock.is_unavailable:
+            elif not sock.is_unavailable and sock.type != "SHADER":
                 value = _default(node, sock)
                 # The kernel supplies Generated for an unlinked texture vector,
                 # and the surface normal for an unlinked Normal.
-                if name == "Vector" and kind in ("noise", "voronoi", "brick"):
+                if name == "Vector" and kind in _TEXTURES:
                     if value != _ZERO_VECTOR:
                         _fail("socket", "Unsupported unlinked texture vector value",
                               "未接続のテクスチャ座標に未対応の値が指定されています", node=node, socket=name)
-                elif name == "Normal" and kind in ("principled", "bump"):
+                elif name in ("Normal", "Coat Normal", "Tangent"):
                     if value != _ZERO_VECTOR:
                         _fail("socket", "Unsupported unlinked normal value",
                               "未接続の法線に未対応の値が指定されています", node=node, socket=name)
@@ -334,7 +459,7 @@ class _Graph:
                 stack.append((node, (spec, deps)))
                 for upstream, output in reversed(tuple(deps.values())):
                     self.output_index(upstream, output)
-                    if upstream.bl_idname == "ShaderNodeBsdfPrincipled":
+                    if not self.extended and upstream.bl_idname == "ShaderNodeBsdfPrincipled":
                         _fail("surface", "Principled BSDF must appear only at Surface",
                               "プリンシプルBSDFはサーフェスの終端にだけ使用できます", node=upstream)
                     stack.append((upstream, None))
@@ -349,9 +474,11 @@ class _Graph:
         return self.nodes
 
 
-def graph_for_material(material, *, uv_map, render_uv=None, textures=None):
+def graph_for_material(material, *, uv_map, render_uv=None, textures=None, extended=False):
     """Translate one material without mutating its nodes or the scene.
 
+    With extended=True, read the full procedural surface for sample_material
+    or bake_materials(..., extended=True). Use the default for image bindings.
     Set render_uv to the name of the active render UV map to resolve implicit
     coordinates. With both names omitted or None, only implicit UVs are allowed.
     IOR and Transmission Weight are preserved in the graph. The four
@@ -364,6 +491,8 @@ def graph_for_material(material, *, uv_map, render_uv=None, textures=None):
     TextureSet を渡した場合、対応する画像入力をグラフから外して登録します。
     発光画像を使う場合も、発光の強さはグラフに残ります。
     """
+    if type(extended) is not bool or (extended and textures is not None):
+        raise ValueError("Choose an extended shader or a source texture set")
     for name in (uv_map, render_uv):
         if name is not None and (not isinstance(name, str) or not name.strip()
                                   or "\0" in name or len(name.encode("utf-8")) > 63):
@@ -388,7 +517,7 @@ def graph_for_material(material, *, uv_map, render_uv=None, textures=None):
     if output.mute:
         _fail("setting", "Muted material output is unsupported", "材質出力のミュートには対応していません",
               node=output)
-    graph = _Graph(tree, uv_map, render_uv, textures)
+    graph = _Graph(tree, uv_map, render_uv, textures, extended)
     surface = None
     for sock in output.inputs:
         if sock.identifier == "Surface":
@@ -396,7 +525,12 @@ def graph_for_material(material, *, uv_map, render_uv=None, textures=None):
         elif sock.as_pointer() in graph.links:
             _fail("socket", "Unsupported material output input", "未対応の材質出力入力です",
                   node=output, socket=sock.identifier)
-    if surface is None or surface[0].bl_idname != "ShaderNodeBsdfPrincipled" or surface[1].identifier != "BSDF":
+    if extended:
+        if surface is None or surface[1].type != "SHADER":
+            _fail("surface", "Connect a shader to Surface", "サーフェスにシェーダーを接続してください",
+                  node=output, socket="Surface")
+        graph.output_index(*surface)
+    elif surface is None or surface[0].bl_idname != "ShaderNodeBsdfPrincipled" or surface[1].identifier != "BSDF":
         _fail("surface", "Surface must use a single Principled BSDF",
               "サーフェスにはプリンシプルBSDFを一つ接続してください", node=output, socket="Surface")
     nodes = graph.build(surface[0])

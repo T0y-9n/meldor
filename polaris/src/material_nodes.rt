@@ -1,0 +1,1344 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: the full material graph. It takes every node of material.rt
+// (kinds 0..11, unchanged in meaning) and adds the remaining texture,
+// converter and shader nodes, so a material is built the way it is in
+// Blender: textures and converters feed shader nodes (Principled BSDF,
+// Emission, Transparent BSDF), which Mix Shader and Add Shader combine;
+// the last node's shader is the material.
+//
+// New nodes (inputs in Blender's socket order; outputs numbered):
+// - WAVE: Vector, Scale, Distortion, Detail, Detail Scale, Detail
+//   Roughness, Phase Offset (params: type, bands direction, rings
+//   direction, profile) -> 0 Color, 1 Fac.
+// - GRADIENT: Vector (param: type) -> 0 Color, 1 Fac.
+// - CHECKER: Vector, Color1, Color2, Scale -> 0 Color, 1 Fac.
+// - MAGIC: Vector, Scale, Distortion (param: depth 0..10) -> 0 Color, 1 Fac.
+// - WHITE_NOISE: Vector, W (param: dimensions 1..4) -> 0 Value, 1 Color.
+// - MATH_FULL: A, B, C (params: operation, clamp) -> 0 Value.
+// - VECTOR_MATH: A, B, C, Scale (param: operation) -> 0 Vector, 1 Value.
+// - COMBINE_XYZ: X, Y, Z -> 0 Vector. SEPARATE_XYZ: Vector -> 0 X, 1 Y, 2 Z.
+// - COMBINE_COLOR: R, G, B (param: RGB / HSV / HSL) -> 0 Color.
+//   SEPARATE_COLOR: Color (param: mode) -> 0, 1, 2.
+// - MIX_FULL: Factor, A, B (params: data type float / vector / colour,
+//   blend, clamp factor, clamp result, factor mode uniform / non-uniform)
+//   -> 0 Result (a value, vector or colour by data type).
+// - INVERT: Fac, Color. HUE_SATURATION: Hue, Saturation, Value, Fac, Color.
+//   BRIGHT_CONTRAST: Color, Bright, Contrast. GAMMA: Color, Gamma.
+//   BLACKBODY: Temperature. All -> 0 Color.
+// - CLAMP: Value, Min, Max (param: min-max / range) -> 0 Result.
+// - RGB_TO_BW: Color -> 0 Val.
+// - MAP_RANGE_FULL: Value, From Min, From Max, To Min, To Max, Steps
+//   (params: data type float / vector, interpolation, clamp) -> 0 Result.
+// - FRESNEL: IOR, Normal -> 0 Fac. LAYER_WEIGHT: Blend, Normal -> 0 Fresnel,
+//   1 Facing. Both see the surface from the evaluation's incoming
+//   direction (default: along the shading normal, as Cycles' bake does).
+// - VECTOR_ROTATE: Vector, Center, Axis, Angle, Rotation (params: type,
+//   invert) -> 0 Vector.
+// - PRINCIPLED_FULL: the Principled BSDF's inputs (P2_*), Blender 5.3's
+//   order without the hidden Weight and the Thin Wall switch.
+// - EMISSION: Color, Strength. TRANSPARENT: Color. MIX_SHADER: Fac,
+//   Shader, Shader. ADD_SHADER: Shader, Shader. All -> 0 Shader.
+// - NOISE_FULL: Vector, W, Scale, Detail, Roughness, Lacunarity, Offset,
+//   Gain, Distortion (params: dimensions 1..4, type, normalize) -> 0 Fac,
+//   1 Color. All five noise types (material_nodes_noise.rt).
+// - VORONOI_FULL: Vector, W, Scale, Detail, Roughness, Lacunarity,
+//   Smoothness, Exponent, Randomness (params: dimensions 1..4, feature,
+//   metric, normalize) -> 0 Distance, 1 Color, 2 Position, 3 W, 4 Radius
+//   (material_nodes_voronoi.rt).
+// - GABOR: Vector, Scale, Frequency, Anisotropy, Orientation (2D angle),
+//   Orientation (3D direction) (param: 2D / 3D) -> 0 Value, 1 Phase,
+//   2 Intensity (material_nodes_gabor.rt).
+//
+// Shaders combine as Cycles combines closures: Mix Shader weighs its two
+// inputs by 1 - Fac and Fac (Fac clamped to 0..1), Add Shader sums them,
+// and a Principled BSDF with Alpha a is a BSDF of weight a over a
+// Transparent BSDF of weight 1 - a. The material is then read the way
+// glTF holds it: alpha = 1 - the transparent weight (its colour's
+// average), the base colour = the BSDFs' weighted colour sum per unit of
+// alpha (so a Mix Shader between two Principled BSDFs blends their
+// colours, and an Add Shader sums them, as rendered), emission per unit of
+// alpha, and every other Principled input the average over the BSDFs
+// weighted by their weights.
+//
+// check_full refuses a graph whose links point forwards or out of range,
+// whose shader outputs feed a non-shader input or the other way round,
+// whose node kinds or parameters are unknown, or whose last node is not a
+// shader.
+
+use crate::material::{Input, Node, Point, NONE};
+use crate::material_hash::{floor_i, whole_real};
+use crate::material_nodes_ops as ops;
+use crate::material_nodes_tex as tex;
+use crate::material_noise::{noise_settings, noise_texture_parts};
+use crate::material_tex::{brick, brick_settings, mapping, voronoi, voronoi_settings, FEATURE_EDGE, FEATURE_F1, METRIC_CHEBYCHEV, METRIC_EUCLIDEAN, METRIC_MANHATTAN};
+use crate::numeric::root;
+use crate::material_nodes_gabor as gab;
+use crate::material_nodes_noise as nfull;
+use crate::material_nodes_voronoi as vfull;
+
+// material.rt's kinds, the same numbers.
+pub const TEXCOORD: usize = crate::material::TEXCOORD;
+pub const MAPPING: usize = crate::material::MAPPING;
+pub const NOISE: usize = crate::material::NOISE;
+pub const VORONOI: usize = crate::material::VORONOI;
+pub const BRICK: usize = crate::material::BRICK;
+pub const RAMP: usize = crate::material::RAMP;
+pub const MAP_RANGE: usize = crate::material::MAP_RANGE;
+pub const MIX: usize = crate::material::MIX;
+pub const SEPARATE_HSV: usize = crate::material::SEPARATE_HSV;
+pub const MATH: usize = crate::material::MATH;
+pub const BUMP: usize = crate::material::BUMP;
+pub const PRINCIPLED: usize = crate::material::PRINCIPLED;
+pub const WAVE: usize = 12;
+pub const GRADIENT: usize = 13;
+pub const CHECKER: usize = 14;
+pub const MAGIC: usize = 15;
+pub const WHITE_NOISE: usize = 16;
+pub const MATH_FULL: usize = 17;
+pub const VECTOR_MATH: usize = 18;
+pub const COMBINE_XYZ: usize = 19;
+pub const SEPARATE_XYZ: usize = 20;
+pub const COMBINE_COLOR: usize = 21;
+pub const SEPARATE_COLOR: usize = 22;
+pub const MIX_FULL: usize = 23;
+pub const INVERT: usize = 24;
+pub const HUE_SATURATION: usize = 25;
+pub const BRIGHT_CONTRAST: usize = 26;
+pub const GAMMA: usize = 27;
+pub const CLAMP: usize = 28;
+pub const RGB_TO_BW: usize = 29;
+pub const MAP_RANGE_FULL: usize = 30;
+pub const FRESNEL: usize = 31;
+pub const LAYER_WEIGHT: usize = 32;
+pub const VECTOR_ROTATE: usize = 33;
+pub const BLACKBODY: usize = 34;
+pub const PRINCIPLED_FULL: usize = 35;
+pub const EMISSION: usize = 36;
+pub const TRANSPARENT: usize = 37;
+pub const MIX_SHADER: usize = 38;
+pub const ADD_SHADER: usize = 39;
+pub const NOISE_FULL: usize = 40;
+pub const VORONOI_FULL: usize = 41;
+pub const GABOR: usize = 42;
+pub const LAST_KIND: usize = 42;
+
+// PRINCIPLED_FULL inputs.
+pub const P2_BASE_COLOR: usize = 0;
+pub const P2_METALLIC: usize = 1;
+pub const P2_ROUGHNESS: usize = 2;
+pub const P2_IOR: usize = 3;
+pub const P2_ALPHA: usize = 4;
+pub const P2_NORMAL: usize = 5;
+pub const P2_DIFFUSE_ROUGHNESS: usize = 6;
+pub const P2_SUBSURFACE_WEIGHT: usize = 7;
+pub const P2_SUBSURFACE_RADIUS: usize = 8;
+pub const P2_SUBSURFACE_SCALE: usize = 9;
+pub const P2_SUBSURFACE_IOR: usize = 10;
+pub const P2_SUBSURFACE_ANISOTROPY: usize = 11;
+pub const P2_SPECULAR_IOR_LEVEL: usize = 12;
+pub const P2_SPECULAR_TINT: usize = 13;
+pub const P2_ANISOTROPIC: usize = 14;
+pub const P2_ANISOTROPIC_ROTATION: usize = 15;
+pub const P2_TANGENT: usize = 16;
+pub const P2_TRANSMISSION: usize = 17;
+pub const P2_DISPERSION_SCALE: usize = 18;
+pub const P2_DISPERSION_ABBE: usize = 19;
+pub const P2_COAT_WEIGHT: usize = 20;
+pub const P2_COAT_ROUGHNESS: usize = 21;
+pub const P2_COAT_IOR: usize = 22;
+pub const P2_COAT_TINT: usize = 23;
+pub const P2_COAT_NORMAL: usize = 24;
+pub const P2_SHEEN_WEIGHT: usize = 25;
+pub const P2_SHEEN_ROUGHNESS: usize = 26;
+pub const P2_SHEEN_TINT: usize = 27;
+pub const P2_EMISSION_COLOR: usize = 28;
+pub const P2_EMISSION_STRENGTH: usize = 29;
+pub const P2_THIN_FILM_THICKNESS: usize = 30;
+pub const P2_THIN_FILM_IOR: usize = 31;
+pub const P2_INPUTS: usize = 32;
+
+// Data types of MIX_FULL and MAP_RANGE_FULL.
+pub const DATA_FLOAT: usize = 0;
+pub const DATA_VECTOR: usize = 1;
+pub const DATA_RGBA: usize = 2;
+
+pub const INVALID_NONE: usize = 0;
+pub const INVALID_LINK: usize = 1;   // a link to a later node, a missing output, or across shader / non-shader
+pub const INVALID_NODE: usize = 2;   // unknown kind, wrong number of inputs or params
+pub const INVALID_OUTPUT: usize = 3; // the last node is not a shader, or the graph is empty or too large
+pub const INVALID_VALUE: usize = 4;  // a constant or parameter not finite or out of range
+
+pub const MAX_NODES: usize = 10000;
+
+// What an output carries.
+pub const T_VALUE: usize = 0;
+pub const T_COLOR: usize = 1;
+pub const T_VECTOR: usize = 2;
+pub const T_SHADER: usize = 3;
+
+const SLOTS: usize = 5;
+
+pub fn constant(v: f64) -> Input {
+    crate::material::constant(v)
+}
+
+pub fn color(r: f64, g: f64, b: f64) -> Input {
+    crate::material::color(r, g, b)
+}
+
+pub fn vector(x: f64, y: f64, z: f64) -> Input {
+    crate::material::vector(x, y, z)
+}
+
+pub fn link(node: usize, out: usize) -> Input {
+    crate::material::link(node, out)
+}
+
+fn unlinked_normal() -> Input {
+    Input { node: NONE, out: 0, value: [0.0; 4] }
+}
+
+// (inputs, outputs, params) of each kind.
+pub fn shape(kind: usize) -> (usize, usize, usize) {
+    if kind <= PRINCIPLED {
+        return crate::material::shape(kind);
+    }
+    match kind {
+        WAVE => (7, 2, 4),
+        GRADIENT => (1, 2, 1),
+        CHECKER => (4, 2, 0),
+        MAGIC => (3, 2, 1),
+        WHITE_NOISE => (2, 2, 1),
+        MATH_FULL => (3, 1, 2),
+        VECTOR_MATH => (4, 2, 1),
+        COMBINE_XYZ => (3, 1, 0),
+        SEPARATE_XYZ => (1, 3, 0),
+        COMBINE_COLOR => (3, 1, 1),
+        SEPARATE_COLOR => (1, 3, 1),
+        MIX_FULL => (3, 1, 5),
+        INVERT => (2, 1, 0),
+        HUE_SATURATION => (5, 1, 0),
+        BRIGHT_CONTRAST => (3, 1, 0),
+        GAMMA => (2, 1, 0),
+        CLAMP => (3, 1, 1),
+        RGB_TO_BW => (1, 1, 0),
+        MAP_RANGE_FULL => (6, 1, 3),
+        FRESNEL => (2, 1, 0),
+        LAYER_WEIGHT => (2, 2, 0),
+        VECTOR_ROTATE => (5, 1, 2),
+        BLACKBODY => (1, 1, 0),
+        PRINCIPLED_FULL => (P2_INPUTS, 1, 0),
+        EMISSION => (2, 1, 0),
+        TRANSPARENT => (1, 1, 0),
+        MIX_SHADER => (3, 1, 0),
+        ADD_SHADER => (2, 1, 0),
+        NOISE_FULL => (9, 2, 3),
+        VORONOI_FULL => (9, 5, 4),
+        GABOR => (6, 3, 1),
+        _ => (NONE, NONE, NONE),
+    }
+}
+
+// The type of output `out` of node n.
+pub fn output_type(n: &Node, out: usize) -> usize {
+    match n.kind {
+        TEXCOORD | MAPPING | BUMP | VECTOR_ROTATE | COMBINE_XYZ => T_VECTOR,
+        NOISE | NOISE_FULL => if out == 1 { T_COLOR } else { T_VALUE },
+        VORONOI | VORONOI_FULL => if out == 1 { T_COLOR } else if out == 2 { T_VECTOR } else { T_VALUE },
+        BRICK | RAMP | WAVE | GRADIENT | CHECKER | MAGIC => if out == 0 { T_COLOR } else { T_VALUE },
+        WHITE_NOISE => if out == 1 { T_COLOR } else { T_VALUE },
+        MIX | COMBINE_COLOR | INVERT | HUE_SATURATION | BRIGHT_CONTRAST | GAMMA | BLACKBODY => T_COLOR,
+        VECTOR_MATH => if out == 0 { T_VECTOR } else { T_VALUE },
+        MIX_FULL => {
+            let d = if n.params.is_empty() { DATA_RGBA } else { ops::index_of(n.params[0]) };
+            if d == DATA_FLOAT { T_VALUE } else if d == DATA_VECTOR { T_VECTOR } else { T_COLOR }
+        }
+        MAP_RANGE_FULL => {
+            if !n.params.is_empty() && n.params[0] == 1.0 { T_VECTOR } else { T_VALUE }
+        }
+        PRINCIPLED | PRINCIPLED_FULL | EMISSION | TRANSPARENT | MIX_SHADER | ADD_SHADER => T_SHADER,
+        _ => T_VALUE,
+    }
+}
+
+// Whether input k of a node of this kind takes a shader.
+pub fn is_shader_input(kind: usize, k: usize) -> bool {
+    (kind == MIX_SHADER && (k == 1 || k == 2)) || (kind == ADD_SHADER && k < 2)
+}
+
+fn empty_input() -> Input {
+    Input { node: NONE, out: 0, value: [0.0; 4] }
+}
+
+// Blender's defaults for each kind, links to nothing.
+pub fn node(kind: usize) -> Node {
+    if kind <= PRINCIPLED {
+        return crate::material::node(kind);
+    }
+    let v0 = vector(0.0, 0.0, 0.0);
+    let (inputs, params): (Vec<Input>, Vec<f64>) = match kind {
+        WAVE => (vec![v0.clone(), constant(5.0), constant(0.0), constant(2.0), constant(1.0), constant(0.5), constant(0.0)], vec![0.0, 0.0, 0.0, 0.0]),
+        GRADIENT => (vec![v0.clone()], vec![0.0]),
+        CHECKER => (vec![v0.clone(), color(0.8, 0.8, 0.8), color(0.2, 0.2, 0.2), constant(5.0)], vec![]),
+        MAGIC => (vec![v0.clone(), constant(5.0), constant(1.0)], vec![2.0]),
+        WHITE_NOISE => (vec![v0.clone(), constant(0.0)], vec![3.0]),
+        MATH_FULL => (vec![constant(0.5), constant(0.5), constant(0.5)], vec![0.0, 0.0]),
+        VECTOR_MATH => (vec![v0.clone(), v0.clone(), v0.clone(), constant(1.0)], vec![0.0]),
+        COMBINE_XYZ => (vec![constant(0.0), constant(0.0), constant(0.0)], vec![]),
+        SEPARATE_XYZ => (vec![v0.clone()], vec![]),
+        COMBINE_COLOR => (vec![constant(0.0), constant(0.0), constant(0.0)], vec![0.0]),
+        SEPARATE_COLOR => (vec![color(0.8, 0.8, 0.8)], vec![0.0]),
+        MIX_FULL => (vec![constant(0.5), color(0.5, 0.5, 0.5), color(0.5, 0.5, 0.5)], vec![2.0, 0.0, 1.0, 0.0, 0.0]),
+        INVERT => (vec![constant(1.0), color(0.0, 0.0, 0.0)], vec![]),
+        HUE_SATURATION => (vec![constant(0.5), constant(1.0), constant(1.0), constant(1.0), color(0.8, 0.8, 0.8)], vec![]),
+        BRIGHT_CONTRAST => (vec![color(1.0, 1.0, 1.0), constant(0.0), constant(0.0)], vec![]),
+        GAMMA => (vec![color(1.0, 1.0, 1.0), constant(1.0)], vec![]),
+        CLAMP => (vec![constant(1.0), constant(0.0), constant(1.0)], vec![0.0]),
+        RGB_TO_BW => (vec![color(0.5, 0.5, 0.5)], vec![]),
+        MAP_RANGE_FULL => (vec![constant(1.0), constant(0.0), constant(1.0), constant(0.0), constant(1.0), constant(4.0)], vec![0.0, 0.0, 1.0]),
+        FRESNEL => (vec![constant(1.5), unlinked_normal()], vec![]),
+        LAYER_WEIGHT => (vec![constant(0.5), unlinked_normal()], vec![]),
+        VECTOR_ROTATE => (vec![v0.clone(), v0.clone(), vector(0.0, 0.0, 1.0), constant(0.0), v0.clone()], vec![0.0, 0.0]),
+        BLACKBODY => (vec![constant(6500.0)], vec![]),
+        PRINCIPLED_FULL => (
+            vec![
+                color(0.8, 0.8, 0.8), constant(0.0), constant(0.5), constant(1.5), constant(1.0), unlinked_normal(),
+                constant(0.0), constant(0.0), vector(1.0, 0.2, 0.1), constant(0.005), constant(1.4), constant(0.0),
+                constant(0.5), color(1.0, 1.0, 1.0), constant(0.0), constant(0.0), unlinked_normal(),
+                constant(0.0), constant(0.0), constant(20.0),
+                constant(0.0), constant(0.03), constant(1.5), color(1.0, 1.0, 1.0), unlinked_normal(),
+                constant(0.0), constant(0.5), color(1.0, 1.0, 1.0),
+                color(1.0, 1.0, 1.0), constant(0.0), constant(0.0), constant(1.33),
+            ],
+            vec![],
+        ),
+        EMISSION => (vec![color(1.0, 1.0, 1.0), constant(1.0)], vec![]),
+        TRANSPARENT => (vec![color(1.0, 1.0, 1.0)], vec![]),
+        MIX_SHADER => (vec![constant(0.5), empty_input(), empty_input()], vec![]),
+        ADD_SHADER => (vec![empty_input(), empty_input()], vec![]),
+        NOISE_FULL => (
+            vec![v0.clone(), constant(0.0), constant(5.0), constant(2.0), constant(0.5), constant(2.0), constant(0.0), constant(1.0), constant(0.0)],
+            vec![3.0, 0.0, 1.0],
+        ),
+        VORONOI_FULL => (
+            vec![v0.clone(), constant(0.0), constant(5.0), constant(0.0), constant(0.5), constant(2.0), constant(1.0), constant(0.5), constant(1.0)],
+            vec![3.0, 0.0, 0.0, 0.0],
+        ),
+        GABOR => {
+            let g = gab::gabor_settings();
+            let o = g.orientation_3d;
+            (vec![v0.clone(), constant(5.0), constant(2.0), constant(1.0), constant(g.orientation_2d), vector(o[0], o[1], o[2])], vec![0.0])
+        }
+        _ => (vec![], vec![]),
+    };
+    Node { kind: kind, inputs: inputs, params: params, stops: vec![] }
+}
+
+// The host can flush subnormal doubles to zero: look at the encoding.
+fn valid_scalar(value: f64, limit: f64) -> bool {
+    let magnitude = value.to_bits() & 0x7fff_ffff_ffff_ffff;
+    (magnitude == 0 || magnitude >= 0x0010_0000_0000_0000) && value.is_finite() && value.abs() <= limit
+}
+
+fn finite4(v: [f64; 4]) -> bool {
+    valid_scalar(v[0], 1e9) && valid_scalar(v[1], 1e9) && valid_scalar(v[2], 1e9) && valid_scalar(v[3], 1e9)
+}
+
+fn flag(v: f64) -> bool {
+    v == 0.0 || v == 1.0
+}
+
+fn whole_in(v: f64, lo: usize, hi: usize) -> bool {
+    ops::choice(v, hi) && v >= whole_real(lo as u64)
+}
+
+fn params_valid(n: &Node) -> bool {
+    let p = &n.params;
+    match n.kind {
+        NOISE => (p[0] == 3.0 || p[0] == 4.0) && flag(p[1]),
+        VORONOI => (p[0] == 3.0 || p[0] == 4.0) && flag(p[1]) && ops::choice(p[2], 2) && flag(p[3]),
+        MAP_RANGE | BUMP => flag(p[0]),
+        MIX => ops::choice(p[0], crate::material_tex::BLEND_LINEAR_LIGHT) && flag(p[1]) && flag(p[2]),
+        MATH => ops::choice(p[0], crate::material_tex::MATH_ABSOLUTE) && flag(p[1]),
+        BRICK => ops::choice(p[1], 1_000_000) && ops::choice(p[3], 1_000_000),
+        WAVE => flag(p[0]) && ops::choice(p[1], 3) && ops::choice(p[2], 3) && ops::choice(p[3], 2),
+        GRADIENT => ops::choice(p[0], tex::GRADIENT_RADIAL),
+        MAGIC => ops::choice(p[0], 10),
+        WHITE_NOISE => whole_in(p[0], 1, 4),
+        MATH_FULL => ops::choice(p[0], ops::MATH_LAST) && flag(p[1]),
+        VECTOR_MATH => ops::choice(p[0], ops::VMATH_LAST),
+        COMBINE_COLOR | SEPARATE_COLOR => ops::choice(p[0], 2),
+        MIX_FULL => ops::choice(p[0], 2) && ops::choice(p[1], ops::BLEND_LAST) && flag(p[2]) && flag(p[3]) && flag(p[4]),
+        CLAMP => flag(p[0]),
+        MAP_RANGE_FULL => flag(p[0]) && ops::choice(p[1], 3) && flag(p[2]),
+        VECTOR_ROTATE => ops::choice(p[0], 4) && flag(p[1]),
+        NOISE_FULL => whole_in(p[0], 1, 4) && ops::choice(p[1], nfull::NOISE_LAST) && flag(p[2]),
+        VORONOI_FULL => whole_in(p[0], 1, 4) && ops::choice(p[1], vfull::FEATURE_LAST) && ops::choice(p[2], vfull::METRIC_LAST) && flag(p[3]),
+        GABOR => flag(p[0]),
+        _ => true,
+    }
+}
+
+// (why, node) for the first problem, (INVALID_NONE, NONE) if none.
+pub fn check_full(g: &Vec<Node>) -> (usize, usize) {
+    if g.is_empty() || g.len() > MAX_NODES {
+        return (INVALID_OUTPUT, NONE);
+    }
+    for i in 0..g.len() {
+        let n = &g[i];
+        let (ni, _no, np) = shape(n.kind);
+        if ni == NONE || n.inputs.len() != ni || n.params.len() != np || (n.kind != RAMP && !n.stops.is_empty()) {
+            return (INVALID_NODE, i);
+        }
+        for k in 0..n.inputs.len() {
+            let inp = &n.inputs[k];
+            let wants_shader = is_shader_input(n.kind, k);
+            if inp.node != NONE {
+                if inp.node >= i || inp.out >= shape(g[inp.node].kind).1 {
+                    return (INVALID_LINK, i);
+                }
+                if (output_type(&g[inp.node], inp.out) == T_SHADER) != wants_shader {
+                    return (INVALID_LINK, i);
+                }
+            } else if !finite4(inp.value) {
+                return (INVALID_VALUE, i);
+            }
+        }
+        for k in 0..n.params.len() {
+            if !valid_scalar(n.params[k], 1e6) {
+                return (INVALID_VALUE, i);
+            }
+        }
+        if !params_valid(n) {
+            return (INVALID_VALUE, i);
+        }
+        if n.kind == RAMP {
+            if n.stops.is_empty() || n.stops.len() > 32 {
+                return (INVALID_NODE, i);
+            }
+            for s in 0..n.stops.len() {
+                if !valid_scalar(n.stops[s].0, 1.0) || n.stops[s].0 < 0.0 || !finite4(n.stops[s].1) || (s > 0 && n.stops[s].0 < n.stops[s - 1].0) {
+                    return (INVALID_VALUE, i);
+                }
+            }
+        }
+        if n.kind == BRICK && (n.inputs[8].node == NONE && n.inputs[8].value[0] <= 0.0 || n.inputs[9].node == NONE && n.inputs[9].value[0] <= 0.0) {
+            return (INVALID_VALUE, i);
+        }
+    }
+    if output_type(&g[g.len() - 1], 0) != T_SHADER {
+        return (INVALID_OUTPUT, g.len() - 1);
+    }
+    (INVALID_NONE, NONE)
+}
+
+// Work per evaluation of a checked graph, in units of about one simple
+// node (some 10 ns on the measuring machine), and the number of bump nodes
+// (each evaluates its height chain twice more). The textures count what
+// they visit, measured per kind (work/material_nodes/README.md): noise
+// lookups (per octave, three fractal sums for the colour, one per
+// dimension of distortion), Voronoi cells times octaves, Gabor impulses.
+// A Detail input counts its value when unlinked, the largest (15) when
+// linked.
+pub fn work_of(g: &Vec<Node>) -> (usize, usize) {
+    let mut work = 0usize;
+    let mut bumps = 0usize;
+    for n in g {
+        work += match n.kind {
+            VORONOI => {
+                let dims = if n.params[0] == 4.0 { 4 } else { 3 };
+                let feature = if n.params[1] == 1.0 { vfull::FEATURE_EDGE } else { vfull::FEATURE_F1 };
+                vfull::voronoi_work(dims, feature, vfull::METRIC_EUCLIDEAN, detail_bound(&n.inputs[3]))
+            }
+            NOISE => noise_work(if n.params[0] == 4.0 { 4 } else { 3 }, detail_bound(&n.inputs[3])),
+            WAVE => 8 * (detail_bound(&n.inputs[3]) + 2),
+            MAGIC => 4 + 2 * ops::index_of(n.params[0]),
+            NOISE_FULL => noise_work(ops::index_of(n.params[0]), detail_bound(&n.inputs[3])),
+            VORONOI_FULL => vfull::voronoi_work(ops::index_of(n.params[0]), ops::index_of(n.params[1]), ops::index_of(n.params[2]), detail_bound(&n.inputs[3])),
+            GABOR => if n.params[0] == 1.0 { 1100 } else { 500 },
+            _ => 1,
+        };
+        if n.kind == BUMP {
+            bumps += 1;
+        }
+    }
+    (work, bumps)
+}
+
+// A noise texture: every octave of three fractal sums and the distortion
+// lookups, 6 units a lookup in 1D and 2D, 8 in 3D, 24 in 4D.
+fn noise_work(dims: usize, detail: usize) -> usize {
+    let per = if dims == 4 { 24 } else if dims == 3 { 8 } else { 6 };
+    per * (3 * (detail + 2) + dims)
+}
+
+// The whole octaves a Detail input can ask for (0..15).
+fn detail_bound(inp: &Input) -> usize {
+    if inp.node != NONE {
+        return 15;
+    }
+    let d = inp.value[0];
+    if !(d > 0.0) {
+        return 0;
+    }
+    if d >= 15.0 {
+        return 15;
+    }
+    let f = floor_i(d);
+    let c = if whole_real(f as u64) < d { f + 1 } else { f };
+    c as usize
+}
+
+// ---------------------------------------------------------------------------
+// Shaders
+
+// A sum of closures: weighted sums of each Principled input over the BSDFs
+// (`bsdf` is their total weight), the transparent weight per channel and
+// the emitted radiance.
+#[derive(Clone)]
+pub struct Closure {
+    pub bsdf: f64,
+    pub base_color: [f64; 3],
+    pub metallic: f64,
+    pub roughness: f64,
+    pub ior: f64,
+    pub normal: [f64; 3],
+    pub diffuse_roughness: f64,
+    pub subsurface_weight: f64,
+    pub subsurface_radius: [f64; 3],
+    pub subsurface_scale: f64,
+    pub subsurface_ior: f64,
+    pub subsurface_anisotropy: f64,
+    pub specular_ior_level: f64,
+    pub specular_tint: [f64; 3],
+    pub anisotropic: f64,
+    pub anisotropic_rotation: f64,
+    pub transmission: f64,
+    pub dispersion_scale: f64,
+    pub dispersion_abbe: f64,
+    pub coat_weight: f64,
+    pub coat_roughness: f64,
+    pub coat_ior: f64,
+    pub coat_tint: [f64; 3],
+    pub coat_normal: [f64; 3],
+    pub sheen_weight: f64,
+    pub sheen_roughness: f64,
+    pub sheen_tint: [f64; 3],
+    pub thin_film_thickness: f64,
+    pub thin_film_ior: f64,
+    pub transparent: [f64; 3],
+    pub emission: [f64; 3],
+}
+
+pub fn no_closure() -> Closure {
+    Closure {
+        bsdf: 0.0, base_color: [0.0; 3], metallic: 0.0, roughness: 0.0, ior: 0.0, normal: [0.0; 3],
+        diffuse_roughness: 0.0, subsurface_weight: 0.0, subsurface_radius: [0.0; 3], subsurface_scale: 0.0,
+        subsurface_ior: 0.0, subsurface_anisotropy: 0.0, specular_ior_level: 0.0, specular_tint: [0.0; 3],
+        anisotropic: 0.0, anisotropic_rotation: 0.0, transmission: 0.0, dispersion_scale: 0.0,
+        dispersion_abbe: 0.0, coat_weight: 0.0, coat_roughness: 0.0, coat_ior: 0.0, coat_tint: [0.0; 3],
+        coat_normal: [0.0; 3], sheen_weight: 0.0, sheen_roughness: 0.0, sheen_tint: [0.0; 3],
+        thin_film_thickness: 0.0, thin_film_ior: 0.0, transparent: [0.0; 3], emission: [0.0; 3],
+    }
+}
+
+fn s3(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+fn a3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+// a x s + b x t, field by field.
+fn combine(a: &Closure, s: f64, b: &Closure, t: f64) -> Closure {
+    let f = |x: f64, y: f64| x * s + y * t;
+    let v = |x: [f64; 3], y: [f64; 3]| a3(s3(x, s), s3(y, t));
+    Closure {
+        bsdf: f(a.bsdf, b.bsdf),
+        base_color: v(a.base_color, b.base_color),
+        metallic: f(a.metallic, b.metallic),
+        roughness: f(a.roughness, b.roughness),
+        ior: f(a.ior, b.ior),
+        normal: v(a.normal, b.normal),
+        diffuse_roughness: f(a.diffuse_roughness, b.diffuse_roughness),
+        subsurface_weight: f(a.subsurface_weight, b.subsurface_weight),
+        subsurface_radius: v(a.subsurface_radius, b.subsurface_radius),
+        subsurface_scale: f(a.subsurface_scale, b.subsurface_scale),
+        subsurface_ior: f(a.subsurface_ior, b.subsurface_ior),
+        subsurface_anisotropy: f(a.subsurface_anisotropy, b.subsurface_anisotropy),
+        specular_ior_level: f(a.specular_ior_level, b.specular_ior_level),
+        specular_tint: v(a.specular_tint, b.specular_tint),
+        anisotropic: f(a.anisotropic, b.anisotropic),
+        anisotropic_rotation: f(a.anisotropic_rotation, b.anisotropic_rotation),
+        transmission: f(a.transmission, b.transmission),
+        dispersion_scale: f(a.dispersion_scale, b.dispersion_scale),
+        dispersion_abbe: f(a.dispersion_abbe, b.dispersion_abbe),
+        coat_weight: f(a.coat_weight, b.coat_weight),
+        coat_roughness: f(a.coat_roughness, b.coat_roughness),
+        coat_ior: f(a.coat_ior, b.coat_ior),
+        coat_tint: v(a.coat_tint, b.coat_tint),
+        coat_normal: v(a.coat_normal, b.coat_normal),
+        sheen_weight: f(a.sheen_weight, b.sheen_weight),
+        sheen_roughness: f(a.sheen_roughness, b.sheen_roughness),
+        sheen_tint: v(a.sheen_tint, b.sheen_tint),
+        thin_film_thickness: f(a.thin_film_thickness, b.thin_film_thickness),
+        thin_film_ior: f(a.thin_film_ior, b.thin_film_ior),
+        transparent: v(a.transparent, b.transparent),
+        emission: v(a.emission, b.emission),
+    }
+}
+
+// What a material is at a point, as glTF holds it.
+#[derive(Clone)]
+pub struct SurfaceFull {
+    pub base_color: [f64; 3],
+    pub alpha: f64,
+    pub metallic: f64,
+    pub roughness: f64,
+    pub ior: f64,
+    pub normal: [f64; 3],
+    pub emission: [f64; 3], // radiance: colour x strength
+    pub diffuse_roughness: f64,
+    pub subsurface_weight: f64,
+    pub subsurface_radius: [f64; 3],
+    pub subsurface_scale: f64,
+    pub subsurface_ior: f64,
+    pub subsurface_anisotropy: f64,
+    pub specular_ior_level: f64,
+    pub specular_tint: [f64; 3],
+    pub anisotropic: f64,
+    pub anisotropic_rotation: f64,
+    pub transmission: f64,
+    pub dispersion_scale: f64,
+    pub dispersion_abbe: f64,
+    pub coat_weight: f64,
+    pub coat_roughness: f64,
+    pub coat_ior: f64,
+    pub coat_tint: [f64; 3],
+    pub coat_normal: [f64; 3],
+    pub sheen_weight: f64,
+    pub sheen_roughness: f64,
+    pub sheen_tint: [f64; 3],
+    pub thin_film_thickness: f64,
+    pub thin_film_ior: f64,
+}
+
+// v at unit length (the same steps as material.rt's normalize), or
+// `fallback` where v is zero or not finite.
+fn unit(v: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
+    if !(v[0].is_finite() && v[1].is_finite() && v[2].is_finite()) {
+        return fallback;
+    }
+    let size = v[0].abs().max(v[1].abs()).max(v[2].abs());
+    if size == 0.0 {
+        return fallback;
+    }
+    let v = if size > 1e100 || size < 1e-100 { [v[0] / size, v[1] / size, v[2] / size] } else { v };
+    let l = root(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    [v[0] / l, v[1] / l, v[2] / l]
+}
+
+// Principled defaults that the maps read where no BSDF sets them.
+const D_ROUGHNESS: f64 = 0.5;
+const D_IOR: f64 = 1.5;
+const D_SUBSURFACE_RADIUS: [f64; 3] = [1.0, 0.2, 0.1];
+const D_SUBSURFACE_SCALE: f64 = 0.005;
+const D_SUBSURFACE_IOR: f64 = 1.4;
+const D_SPECULAR_IOR_LEVEL: f64 = 0.5;
+const D_DISPERSION_ABBE: f64 = 20.0;
+const D_COAT_ROUGHNESS: f64 = 0.03;
+const D_COAT_IOR: f64 = 1.5;
+const D_SHEEN_ROUGHNESS: f64 = 0.5;
+const D_THIN_FILM_IOR: f64 = 1.33;
+
+fn flatten(c: &Closure, shading_normal: [f64; 3]) -> SurfaceFull {
+    let transparency = ((c.transparent[0] + c.transparent[1] + c.transparent[2]) / 3.0).max(0.0).min(1.0);
+    let alpha = 1.0 - transparency;
+    let per_alpha = if alpha > 0.0 { 1.0 / alpha } else { 0.0 };
+    let w = c.bsdf;
+    if !(w > 0.0) {
+        // No BSDF (an Emission or Transparent shader alone): Principled's
+        // defaults, black, with the emission.
+        return SurfaceFull {
+            base_color: [0.0; 3], alpha: alpha, metallic: 0.0, roughness: D_ROUGHNESS, ior: D_IOR,
+            normal: shading_normal, emission: s3(c.emission, per_alpha),
+            diffuse_roughness: 0.0, subsurface_weight: 0.0, subsurface_radius: D_SUBSURFACE_RADIUS,
+            subsurface_scale: D_SUBSURFACE_SCALE, subsurface_ior: D_SUBSURFACE_IOR, subsurface_anisotropy: 0.0,
+            specular_ior_level: D_SPECULAR_IOR_LEVEL, specular_tint: [1.0; 3], anisotropic: 0.0,
+            anisotropic_rotation: 0.0, transmission: 0.0, dispersion_scale: 0.0, dispersion_abbe: D_DISPERSION_ABBE,
+            coat_weight: 0.0, coat_roughness: D_COAT_ROUGHNESS, coat_ior: D_COAT_IOR, coat_tint: [1.0; 3],
+            coat_normal: shading_normal, sheen_weight: 0.0, sheen_roughness: D_SHEEN_ROUGHNESS, sheen_tint: [1.0; 3],
+            thin_film_thickness: 0.0, thin_film_ior: D_THIN_FILM_IOR,
+        };
+    }
+    let a = 1.0 / w;
+    SurfaceFull {
+        base_color: s3(c.base_color, per_alpha),
+        alpha: alpha,
+        metallic: c.metallic * a,
+        roughness: c.roughness * a,
+        ior: c.ior * a,
+        normal: unit(c.normal, shading_normal),
+        emission: s3(c.emission, per_alpha),
+        diffuse_roughness: c.diffuse_roughness * a,
+        subsurface_weight: c.subsurface_weight * a,
+        subsurface_radius: s3(c.subsurface_radius, a),
+        subsurface_scale: c.subsurface_scale * a,
+        subsurface_ior: c.subsurface_ior * a,
+        subsurface_anisotropy: c.subsurface_anisotropy * a,
+        specular_ior_level: c.specular_ior_level * a,
+        specular_tint: s3(c.specular_tint, a),
+        anisotropic: c.anisotropic * a,
+        anisotropic_rotation: c.anisotropic_rotation * a,
+        transmission: c.transmission * a,
+        dispersion_scale: c.dispersion_scale * a,
+        dispersion_abbe: c.dispersion_abbe * a,
+        coat_weight: c.coat_weight * a,
+        coat_roughness: c.coat_roughness * a,
+        coat_ior: c.coat_ior * a,
+        coat_tint: s3(c.coat_tint, a),
+        coat_normal: unit(c.coat_normal, shading_normal),
+        sheen_weight: c.sheen_weight * a,
+        sheen_roughness: c.sheen_roughness * a,
+        sheen_tint: s3(c.sheen_tint, a),
+        thin_film_thickness: c.thin_film_thickness * a,
+        thin_film_ior: c.thin_film_ior * a,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Evaluation
+
+// Where a graph is seen from: the direction towards the viewer (unit) and
+// whether the surface is seen from behind.
+#[derive(Clone)]
+pub struct View {
+    pub incoming: [f64; 3],
+    pub backfacing: bool,
+}
+
+// Cycles' bake: the surface is seen along its shading normal, from the front.
+pub fn bake_view(p: &Point) -> View {
+    View { incoming: p.normal, backfacing: false }
+}
+
+type Vals = Vec<[[f64; 4]; SLOTS]>;
+
+fn get(vals: &Vals, inp: &Input) -> [f64; 4] {
+    if inp.node == NONE { inp.value } else { vals[inp.node][inp.out] }
+}
+
+fn v3(v: [f64; 4]) -> [f64; 3] {
+    [v[0], v[1], v[2]]
+}
+
+// Blender's implicit conversions: a colour read as a value is its
+// luminance, a vector its average; a value read as a colour or vector is
+// (v, v, v).
+fn as_value(g: &Vec<Node>, vals: &Vals, inp: &Input) -> f64 {
+    let v = get(vals, inp);
+    if inp.node == NONE {
+        return v[0];
+    }
+    match output_type(&g[inp.node], inp.out) {
+        T_VECTOR => (v[0] + v[1] + v[2]) / 3.0,
+        T_COLOR => ops::luminance([v[0], v[1], v[2]]),
+        _ => v[0],
+    }
+}
+
+fn as_color(g: &Vec<Node>, vals: &Vals, inp: &Input) -> [f64; 3] {
+    let v = get(vals, inp);
+    if inp.node != NONE && output_type(&g[inp.node], inp.out) == T_VALUE {
+        [v[0], v[0], v[0]]
+    } else {
+        v3(v)
+    }
+}
+
+fn normal_input(g: &Vec<Node>, vals: &Vals, inp: &Input, fallback: [f64; 3]) -> [f64; 3] {
+    if inp.node == NONE { fallback } else { unit(as_color(g, vals, inp), fallback) }
+}
+
+fn out1(x: f64) -> [f64; 4] {
+    [x, x, x, 1.0]
+}
+
+fn out3(c: [f64; 3], w: f64) -> [f64; 4] {
+    [c[0], c[1], c[2], w]
+}
+
+// Which outputs of each node a result needs (bit k: output k), from the
+// roots back. In an offset evaluation (bump), only the Height is a root
+// and a bump passes through its Normal input.
+fn wanted(g: &Vec<Node>, height: Option<&Input>) -> Vec<u8> {
+    let n = g.len();
+    let mut want = vec![0u8; n];
+    let mark = |want: &mut Vec<u8>, inp: &Input| {
+        if inp.node != NONE {
+            want[inp.node] |= 1u8 << inp.out;
+        }
+    };
+    match height {
+        Some(h) => mark(&mut want, h),
+        None => want[n - 1] |= 1,
+    }
+    let mut i = n;
+    while i > 0 {
+        i -= 1;
+        if want[i] == 0 {
+            continue;
+        }
+        if height.is_some() && g[i].kind == BUMP {
+            mark(&mut want, &g[i].inputs[4]);
+        } else {
+            for k in 0..g[i].inputs.len() {
+                mark(&mut want, &g[i].inputs[k]);
+            }
+        }
+    }
+    want
+}
+
+fn moved(p: &Point, d: [f64; 3]) -> Point {
+    let mut q = p.clone();
+    q.position = [p.position[0] + d[0], p.position[1] + d[1], p.position[2] + d[2]];
+    for k in 0..3 {
+        q.generated[k] += ops::dot3(p.d_generated[k], d);
+    }
+    for k in 0..2 {
+        q.uv[k] += ops::dot3(p.d_uv[k], d);
+    }
+    q
+}
+
+fn principled_closure(g: &Vec<Node>, vals: &Vals, n: &Node, p: &Point) -> Closure {
+    let i = &n.inputs;
+    let val = |k: usize| as_value(g, vals, &i[k]);
+    let col = |k: usize| as_color(g, vals, &i[k]);
+    let mut c = no_closure();
+    if n.kind == PRINCIPLED {
+        use crate::material::{P_BASE_COLOR, P_EMISSION_COLOR, P_EMISSION_STRENGTH, P_IOR, P_METALLIC, P_NORMAL, P_ROUGHNESS, P_TRANSMISSION};
+        c.base_color = col(P_BASE_COLOR);
+        c.metallic = val(P_METALLIC);
+        c.roughness = val(P_ROUGHNESS);
+        c.ior = val(P_IOR);
+        c.normal = normal_input(g, vals, &i[P_NORMAL], p.normal);
+        c.transmission = val(P_TRANSMISSION);
+        c.emission = s3(col(P_EMISSION_COLOR), val(P_EMISSION_STRENGTH));
+        c.subsurface_radius = D_SUBSURFACE_RADIUS;
+        c.subsurface_scale = D_SUBSURFACE_SCALE;
+        c.subsurface_ior = D_SUBSURFACE_IOR;
+        c.specular_ior_level = D_SPECULAR_IOR_LEVEL;
+        c.specular_tint = [1.0; 3];
+        c.dispersion_abbe = D_DISPERSION_ABBE;
+        c.coat_roughness = D_COAT_ROUGHNESS;
+        c.coat_ior = D_COAT_IOR;
+        c.coat_tint = [1.0; 3];
+        c.coat_normal = p.normal;
+        c.sheen_roughness = D_SHEEN_ROUGHNESS;
+        c.sheen_tint = [1.0; 3];
+        c.thin_film_ior = D_THIN_FILM_IOR;
+        c.bsdf = 1.0;
+        return c;
+    }
+    c.base_color = col(P2_BASE_COLOR);
+    c.metallic = val(P2_METALLIC);
+    c.roughness = val(P2_ROUGHNESS);
+    c.ior = val(P2_IOR);
+    c.normal = normal_input(g, vals, &i[P2_NORMAL], p.normal);
+    c.diffuse_roughness = val(P2_DIFFUSE_ROUGHNESS);
+    c.subsurface_weight = val(P2_SUBSURFACE_WEIGHT);
+    c.subsurface_radius = col(P2_SUBSURFACE_RADIUS);
+    c.subsurface_scale = val(P2_SUBSURFACE_SCALE);
+    c.subsurface_ior = val(P2_SUBSURFACE_IOR);
+    c.subsurface_anisotropy = val(P2_SUBSURFACE_ANISOTROPY);
+    c.specular_ior_level = val(P2_SPECULAR_IOR_LEVEL);
+    c.specular_tint = col(P2_SPECULAR_TINT);
+    c.anisotropic = val(P2_ANISOTROPIC);
+    c.anisotropic_rotation = val(P2_ANISOTROPIC_ROTATION);
+    c.transmission = val(P2_TRANSMISSION);
+    c.dispersion_scale = val(P2_DISPERSION_SCALE);
+    c.dispersion_abbe = val(P2_DISPERSION_ABBE);
+    c.coat_weight = val(P2_COAT_WEIGHT);
+    c.coat_roughness = val(P2_COAT_ROUGHNESS);
+    c.coat_ior = val(P2_COAT_IOR);
+    c.coat_tint = col(P2_COAT_TINT);
+    // Cycles' coat normal falls back to the shading normal, not the base layer's.
+    c.coat_normal = normal_input(g, vals, &i[P2_COAT_NORMAL], p.normal);
+    c.sheen_weight = val(P2_SHEEN_WEIGHT);
+    c.sheen_roughness = val(P2_SHEEN_ROUGHNESS);
+    c.sheen_tint = col(P2_SHEEN_TINT);
+    c.emission = s3(col(P2_EMISSION_COLOR), val(P2_EMISSION_STRENGTH));
+    c.thin_film_thickness = val(P2_THIN_FILM_THICKNESS);
+    c.thin_film_ior = val(P2_THIN_FILM_IOR);
+    // Alpha a: the BSDF at weight a over a white Transparent BSDF at 1 - a.
+    let alpha = val(P2_ALPHA).max(0.0).min(1.0);
+    let mut weighted = combine(&c, alpha, &no_closure(), 0.0);
+    weighted.bsdf = alpha;
+    weighted.transparent = [1.0 - alpha; 3];
+    weighted.emission = s3(c.emission, alpha);
+    weighted
+}
+
+// Evaluate the wanted nodes at p (the rest give zeros); `bumps` false
+// inside a bump's offset evaluation (bump nodes then pass their normal
+// through). Shader nodes fill `shaders`.
+fn eval_all(g: &Vec<Node>, p: &Point, view: &View, bumps: bool, want: &Vec<u8>, shaders: &mut Vec<Option<Closure>>) -> Option<Vals> {
+    let mut vals: Vals = Vec::with_capacity(g.len());
+    let mut offset_cache: Vec<((u64, usize, usize), [f64; 2])> = Vec::new();
+    for i in 0..g.len() {
+        let n = &g[i];
+        let mut out = [[0.0; 4]; SLOTS];
+        if want[i] == 0 {
+            vals.push(out);
+            shaders.push(None);
+            continue;
+        }
+        let inp = &n.inputs;
+        let prm = &n.params;
+        let val = |vals: &Vals, k: usize| as_value(g, vals, &inp[k]);
+        let col = |vals: &Vals, k: usize| as_color(g, vals, &inp[k]);
+        // A texture's Vector input defaults to Generated coordinates.
+        let tex_co = |vals: &Vals| if inp[0].node == NONE { p.generated } else { as_color(g, vals, &inp[0]) };
+        let mut shader: Option<Closure> = None;
+        match n.kind {
+            TEXCOORD => {
+                out[0] = out3(p.generated, 0.0);
+                out[1] = out3(p.normal, 0.0);
+                out[2] = out3(p.uv, 0.0);
+                out[3] = out3(p.position, 0.0);
+            }
+            MAPPING => {
+                out[0] = out3(mapping(col(&vals, 0), col(&vals, 1), col(&vals, 2), col(&vals, 3)), 0.0);
+            }
+            NOISE => {
+                let mut s = noise_settings();
+                s.dims = if prm[0] == 4.0 { 4 } else { 3 };
+                s.normalize = prm[1] != 0.0;
+                s.w = val(&vals, 1);
+                s.scale = val(&vals, 2);
+                s.detail = val(&vals, 3);
+                s.roughness = val(&vals, 4);
+                s.lacunarity = val(&vals, 5);
+                s.distortion = val(&vals, 6);
+                let (f, c) = noise_texture_parts(tex_co(&vals), &s, want[i] & 2 != 0);
+                out[0] = out1(f);
+                out[1] = out3(c, 1.0);
+            }
+            VORONOI => {
+                let mut s = voronoi_settings();
+                s.dims = if prm[0] == 4.0 { 4 } else { 3 };
+                s.feature = if prm[1] == 1.0 { FEATURE_EDGE } else { FEATURE_F1 };
+                s.metric = if prm[2] == 2.0 { METRIC_CHEBYCHEV } else if prm[2] == 1.0 { METRIC_MANHATTAN } else { METRIC_EUCLIDEAN };
+                s.normalize = prm[3] != 0.0;
+                s.w = val(&vals, 1);
+                s.scale = val(&vals, 2);
+                s.detail = val(&vals, 3);
+                s.roughness = val(&vals, 4);
+                s.lacunarity = val(&vals, 5);
+                s.randomness = val(&vals, 6);
+                let r = voronoi(tex_co(&vals), &s);
+                out[0] = out1(r.distance);
+                out[1] = out3(r.color, 1.0);
+                out[2] = out3(r.position, 0.0);
+                out[3] = out1(r.w);
+            }
+            BRICK => {
+                let mut s = brick_settings();
+                s.offset = prm[0];
+                s.offset_frequency = floor_i(prm[1] + 0.5);
+                s.squash = prm[2];
+                s.squash_frequency = floor_i(prm[3] + 0.5);
+                s.scale = val(&vals, 4);
+                s.mortar_size = val(&vals, 5);
+                s.mortar_smooth = val(&vals, 6);
+                s.bias = val(&vals, 7);
+                s.brick_width = val(&vals, 8);
+                s.row_height = val(&vals, 9);
+                let (tint, f) = brick(tex_co(&vals), &s);
+                let mut c1 = col(&vals, 1);
+                let c2 = col(&vals, 2);
+                let m = col(&vals, 3);
+                if f != 1.0 {
+                    for k in 0..3 {
+                        c1[k] = (1.0 - tint) * c1[k] + tint * c2[k];
+                    }
+                }
+                out[0] = out3([c1[0] * (1.0 - f) + m[0] * f, c1[1] * (1.0 - f) + m[1] * f, c1[2] * (1.0 - f) + m[2] * f], 1.0);
+                out[1] = out1(f);
+            }
+            RAMP => {
+                let c = crate::material_tex::ramp_sampled(&n.stops, val(&vals, 0));
+                out[0] = c;
+                out[1] = out1(c[3]);
+            }
+            MAP_RANGE => {
+                let r = crate::material_tex::map_range(val(&vals, 0), val(&vals, 1), val(&vals, 2), val(&vals, 3), val(&vals, 4), prm[0] != 0.0);
+                out[0] = out1(r);
+            }
+            MIX => {
+                let r = crate::material_tex::mix_color(ops::index_of(prm[0]), val(&vals, 0), col(&vals, 1), col(&vals, 2), prm[1] != 0.0, prm[2] != 0.0);
+                out[0] = out3(r, 1.0);
+            }
+            SEPARATE_HSV => {
+                let h = crate::material_tex::rgb_to_hsv(col(&vals, 0));
+                for k in 0..3 {
+                    out[k] = out1(h[k]);
+                }
+            }
+            MATH => {
+                out[0] = out1(crate::material_tex::math(ops::index_of(prm[0]), val(&vals, 0), val(&vals, 1), prm[1] != 0.0));
+            }
+            BUMP => {
+                let normal_in = normal_input(g, &vals, &inp[4], p.normal);
+                if !bumps {
+                    out[0] = out3(normal_in, 0.0);
+                } else {
+                    let strength = val(&vals, 0).max(0.0).min(1.0);
+                    let mut scale = val(&vals, 1);
+                    let width = val(&vals, 2).max(0.001).min(10.0);
+                    if prm[0] != 0.0 {
+                        scale = -scale;
+                    }
+                    let (a, b) = crate::material::orthonormals(p.geo_normal);
+                    let dx = s3(a, p.footprint);
+                    let dy = s3(b, p.footprint);
+                    let height = &inp[3];
+                    let h_c = as_value(g, &vals, height);
+                    let key = (width.to_bits(), height.node, height.out);
+                    let mut cached: Option<[f64; 2]> = None;
+                    for e in 0..offset_cache.len() {
+                        if offset_cache[e].0 == key {
+                            cached = Some(offset_cache[e].1);
+                        }
+                    }
+                    let [h_x, h_y] = if height.node == NONE {
+                        [h_c; 2]
+                    } else if let Some(hs) = cached {
+                        hs
+                    } else {
+                        let offset_want = wanted(g, Some(height));
+                        let px = moved(p, s3(dx, width));
+                        let py = moved(p, s3(dy, width));
+                        let mut sx = Vec::new();
+                        let mut sy = Vec::new();
+                        let vx = match eval_all(g, &px, view, false, &offset_want, &mut sx) {
+                            Some(v) => v,
+                            None => return None,
+                        };
+                        let vy = match eval_all(g, &py, view, false, &offset_want, &mut sy) {
+                            Some(v) => v,
+                            None => return None,
+                        };
+                        let hs = [as_value(g, &vx, height), as_value(g, &vy, height)];
+                        offset_cache.push((key, hs));
+                        hs
+                    };
+                    let rx = ops::cross3(dy, normal_in);
+                    let ry = ops::cross3(normal_in, dx);
+                    let det = ops::dot3(dx, rx);
+                    let grad = a3(s3(rx, h_x - h_c), s3(ry, h_y - h_c));
+                    let sign = if det > 0.0 { 1.0 } else if det < 0.0 { -1.0 } else { 0.0 };
+                    let raw = a3(s3(normal_in, width * det.abs()), s3(grad, -scale * sign));
+                    let nn = unit(raw, [0.0; 3]);
+                    let r = if nn == [0.0; 3] { normal_in } else { unit(a3(s3(nn, strength), s3(normal_in, 1.0 - strength)), normal_in) };
+                    out[0] = out3(r, 0.0);
+                }
+            }
+            WAVE => {
+                let mut s = tex::wave_settings();
+                s.kind = ops::index_of(prm[0]);
+                s.bands_direction = ops::index_of(prm[1]);
+                s.rings_direction = ops::index_of(prm[2]);
+                s.profile = ops::index_of(prm[3]);
+                s.scale = val(&vals, 1);
+                s.distortion = val(&vals, 2);
+                s.detail = val(&vals, 3);
+                s.detail_scale = val(&vals, 4);
+                s.detail_roughness = val(&vals, 5);
+                s.phase = val(&vals, 6);
+                let f = tex::wave(tex_co(&vals), &s);
+                out[0] = out3([f, f, f], 1.0);
+                out[1] = out1(f);
+            }
+            GRADIENT => {
+                let f = tex::gradient(tex_co(&vals), ops::index_of(prm[0]));
+                out[0] = out3([f, f, f], 1.0);
+                out[1] = out1(f);
+            }
+            CHECKER => {
+                let f = tex::checker(tex_co(&vals), val(&vals, 3));
+                out[0] = out3(if f == 1.0 { col(&vals, 1) } else { col(&vals, 2) }, 1.0);
+                out[1] = out1(f);
+            }
+            MAGIC => {
+                let (c, f) = tex::magic(tex_co(&vals), val(&vals, 1), ops::index_of(prm[0]), val(&vals, 2));
+                out[0] = out3(c, 1.0);
+                out[1] = out1(f);
+            }
+            WHITE_NOISE => {
+                let (v, c) = tex::white_noise(col(&vals, 0), val(&vals, 1), ops::index_of(prm[0]));
+                out[0] = out1(v);
+                out[1] = out3(c, 1.0);
+            }
+            NOISE_FULL => {
+                let mut s = nfull::noise_full_settings();
+                s.dims = ops::index_of(prm[0]);
+                s.kind = ops::index_of(prm[1]);
+                s.normalize = prm[2] != 0.0;
+                s.w = val(&vals, 1);
+                s.scale = val(&vals, 2);
+                s.detail = val(&vals, 3);
+                s.roughness = val(&vals, 4);
+                s.lacunarity = val(&vals, 5);
+                s.offset = val(&vals, 6);
+                s.gain = val(&vals, 7);
+                s.distortion = val(&vals, 8);
+                let (f, c) = nfull::noise_full(tex_co(&vals), &s, want[i] & 2 != 0);
+                out[0] = out1(f);
+                out[1] = out3(c, 1.0);
+            }
+            VORONOI_FULL => {
+                let mut s = vfull::voronoi_full_settings();
+                s.dims = ops::index_of(prm[0]);
+                s.feature = ops::index_of(prm[1]);
+                s.metric = ops::index_of(prm[2]);
+                s.normalize = prm[3] != 0.0;
+                s.w = val(&vals, 1);
+                s.scale = val(&vals, 2);
+                s.detail = val(&vals, 3);
+                s.roughness = val(&vals, 4);
+                s.lacunarity = val(&vals, 5);
+                s.smoothness = val(&vals, 6);
+                s.exponent = val(&vals, 7);
+                s.randomness = val(&vals, 8);
+                let r = vfull::voronoi_full(tex_co(&vals), &s);
+                out[0] = out1(r.distance);
+                out[1] = out3(r.color, 1.0);
+                out[2] = out3(r.position, 0.0);
+                out[3] = out1(r.w);
+                out[4] = out1(r.radius);
+            }
+            GABOR => {
+                let mut s = gab::gabor_settings();
+                s.kind = if prm[0] == 1.0 { gab::GABOR_3D } else { gab::GABOR_2D };
+                s.scale = val(&vals, 1);
+                s.frequency = val(&vals, 2);
+                s.anisotropy = val(&vals, 3);
+                s.orientation_2d = val(&vals, 4);
+                s.orientation_3d = col(&vals, 5);
+                let (v, ph, it) = gab::gabor(tex_co(&vals), &s);
+                out[0] = out1(v);
+                out[1] = out1(ph);
+                out[2] = out1(it);
+            }
+            MATH_FULL => {
+                let mut r = ops::math(ops::index_of(prm[0]), val(&vals, 0), val(&vals, 1), val(&vals, 2));
+                if prm[1] != 0.0 {
+                    r = r.max(0.0).min(1.0);
+                }
+                out[0] = out1(r);
+            }
+            VECTOR_MATH => {
+                let (v, s) = ops::vector_math(ops::index_of(prm[0]), col(&vals, 0), col(&vals, 1), col(&vals, 2), val(&vals, 3));
+                out[0] = out3(v, 0.0);
+                out[1] = out1(s);
+            }
+            COMBINE_XYZ => {
+                out[0] = out3([val(&vals, 0), val(&vals, 1), val(&vals, 2)], 0.0);
+            }
+            SEPARATE_XYZ => {
+                let v = col(&vals, 0);
+                for k in 0..3 {
+                    out[k] = out1(v[k]);
+                }
+            }
+            COMBINE_COLOR => {
+                out[0] = out3(ops::combine_color(ops::index_of(prm[0]), [val(&vals, 0), val(&vals, 1), val(&vals, 2)]), 1.0);
+            }
+            SEPARATE_COLOR => {
+                let c = ops::separate_color(ops::index_of(prm[0]), col(&vals, 0));
+                for k in 0..3 {
+                    out[k] = out1(c[k]);
+                }
+            }
+            MIX_FULL => {
+                let data = ops::index_of(prm[0]);
+                let clamp_factor = prm[2] != 0.0;
+                if data == DATA_FLOAT {
+                    let mut t = val(&vals, 0);
+                    if clamp_factor {
+                        t = t.max(0.0).min(1.0);
+                    }
+                    out[0] = out1(ops::mix_float(t, val(&vals, 1), val(&vals, 2)));
+                } else if data == DATA_VECTOR {
+                    let mut t = if prm[4] != 0.0 { col(&vals, 0) } else { [val(&vals, 0); 3] };
+                    if clamp_factor {
+                        for k in 0..3 {
+                            t[k] = t[k].max(0.0).min(1.0);
+                        }
+                    }
+                    out[0] = out3(ops::mix_vector(t, col(&vals, 1), col(&vals, 2)), 0.0);
+                } else {
+                    let mut t = val(&vals, 0);
+                    if clamp_factor {
+                        t = t.max(0.0).min(1.0);
+                    }
+                    let mut r = ops::blend(ops::index_of(prm[1]), t, col(&vals, 1), col(&vals, 2));
+                    if prm[3] != 0.0 {
+                        for k in 0..3 {
+                            r[k] = r[k].max(0.0).min(1.0);
+                        }
+                    }
+                    out[0] = out3(r, 1.0);
+                }
+            }
+            INVERT => out[0] = out3(ops::invert(val(&vals, 0), col(&vals, 1)), 1.0),
+            HUE_SATURATION => out[0] = out3(ops::hue_saturation(val(&vals, 0), val(&vals, 1), val(&vals, 2), val(&vals, 3), col(&vals, 4)), 1.0),
+            BRIGHT_CONTRAST => out[0] = out3(ops::bright_contrast(col(&vals, 0), val(&vals, 1), val(&vals, 2)), 1.0),
+            GAMMA => out[0] = out3(ops::gamma(col(&vals, 0), val(&vals, 1)), 1.0),
+            BLACKBODY => {
+                let c = ops::blackbody(val(&vals, 0));
+                out[0] = out3([c[0].max(0.0), c[1].max(0.0), c[2].max(0.0)], 1.0);
+            }
+            CLAMP => out[0] = out1(ops::clamp(ops::index_of(prm[0]), val(&vals, 0), val(&vals, 1), val(&vals, 2))),
+            RGB_TO_BW => out[0] = out1(ops::luminance(col(&vals, 0))),
+            MAP_RANGE_FULL => {
+                let kind = ops::index_of(prm[1]);
+                let clamp = prm[2] != 0.0;
+                if prm[0] == 1.0 {
+                    let r = ops::map_range_vector(kind, col(&vals, 0), col(&vals, 1), col(&vals, 2), col(&vals, 3), col(&vals, 4), col(&vals, 5), clamp);
+                    out[0] = out3(r, 0.0);
+                } else {
+                    out[0] = out1(ops::map_range(kind, val(&vals, 0), val(&vals, 1), val(&vals, 2), val(&vals, 3), val(&vals, 4), val(&vals, 5), clamp));
+                }
+            }
+            FRESNEL => {
+                let nrm = normal_input(g, &vals, &inp[1], p.normal);
+                out[0] = out1(ops::fresnel(val(&vals, 0), ops::dot3(view.incoming, nrm), view.backfacing));
+            }
+            LAYER_WEIGHT => {
+                let nrm = normal_input(g, &vals, &inp[1], p.normal);
+                let (fr, facing) = ops::layer_weight(val(&vals, 0), ops::dot3(view.incoming, nrm), view.backfacing);
+                out[0] = out1(fr);
+                out[1] = out1(facing);
+            }
+            VECTOR_ROTATE => {
+                let r = ops::vector_rotate(ops::index_of(prm[0]), prm[1] != 0.0, col(&vals, 0), col(&vals, 1), col(&vals, 2), val(&vals, 3), col(&vals, 4));
+                out[0] = out3(r, 0.0);
+            }
+            PRINCIPLED | PRINCIPLED_FULL => {
+                shader = Some(principled_closure(g, &vals, n, p));
+            }
+            EMISSION => {
+                let mut c = no_closure();
+                c.emission = s3(col(&vals, 0), val(&vals, 1));
+                shader = Some(c);
+            }
+            TRANSPARENT => {
+                let mut c = no_closure();
+                c.transparent = col(&vals, 0);
+                shader = Some(c);
+            }
+            MIX_SHADER => {
+                let f = val(&vals, 0).max(0.0).min(1.0);
+                let a = linked_shader(shaders, &inp[1]);
+                let b = linked_shader(shaders, &inp[2]);
+                shader = Some(combine(&a, 1.0 - f, &b, f));
+            }
+            ADD_SHADER => {
+                let a = linked_shader(shaders, &inp[0]);
+                let b = linked_shader(shaders, &inp[1]);
+                shader = Some(combine(&a, 1.0, &b, 1.0));
+            }
+            _ => {}
+        }
+        if output_type(n, 0) != T_SHADER {
+            for k in 0..SLOTS {
+                if want[i] & (1u8 << k) != 0 && !(out[k][0].is_finite() && out[k][1].is_finite() && out[k][2].is_finite() && out[k][3].is_finite()) {
+                    return None;
+                }
+            }
+        }
+        vals.push(out);
+        shaders.push(shader);
+    }
+    Some(vals)
+}
+
+fn linked_shader(shaders: &Vec<Option<Closure>>, inp: &Input) -> Closure {
+    if inp.node == NONE {
+        return no_closure();
+    }
+    match &shaders[inp.node] {
+        Some(c) => c.clone(),
+        None => no_closure(),
+    }
+}
+
+fn finite_surface(s: &SurfaceFull) -> bool {
+    let f3 = |v: [f64; 3]| v[0].is_finite() && v[1].is_finite() && v[2].is_finite();
+    f3(s.base_color) && s.alpha.is_finite() && s.metallic.is_finite() && s.roughness.is_finite() && s.ior.is_finite()
+        && f3(s.normal) && f3(s.emission) && s.diffuse_roughness.is_finite() && s.subsurface_weight.is_finite()
+        && f3(s.subsurface_radius) && s.subsurface_scale.is_finite() && s.subsurface_ior.is_finite()
+        && s.subsurface_anisotropy.is_finite() && s.specular_ior_level.is_finite() && f3(s.specular_tint)
+        && s.anisotropic.is_finite() && s.anisotropic_rotation.is_finite() && s.transmission.is_finite()
+        && s.dispersion_scale.is_finite() && s.dispersion_abbe.is_finite() && s.coat_weight.is_finite()
+        && s.coat_roughness.is_finite() && s.coat_ior.is_finite() && f3(s.coat_tint) && f3(s.coat_normal)
+        && s.sheen_weight.is_finite() && s.sheen_roughness.is_finite() && f3(s.sheen_tint)
+        && s.thin_film_thickness.is_finite() && s.thin_film_ior.is_finite()
+}
+
+// What evaluating a checked graph needs that does not depend on the
+// point: the outputs the material uses. Make it once per graph for many
+// evaluations (evaluate_prepared).
+pub struct Prepared {
+    want: Vec<u8>,
+}
+
+pub fn prepare(g: &Vec<Node>) -> Prepared {
+    Prepared { want: wanted(g, None) }
+}
+
+// Evaluate a checked graph at p seen from `view`; None when a value is
+// not finite.
+pub fn evaluate_full(g: &Vec<Node>, p: &Point, view: &View) -> Option<SurfaceFull> {
+    evaluate_prepared(g, &prepare(g), p, view)
+}
+
+pub fn evaluate_prepared(g: &Vec<Node>, prep: &Prepared, p: &Point, view: &View) -> Option<SurfaceFull> {
+    if prep.want.len() != g.len() {
+        return None;
+    }
+    let mut shaders = Vec::with_capacity(g.len());
+    if eval_all(g, p, view, true, &prep.want, &mut shaders).is_none() {
+        return None;
+    }
+    let c = linked_shader(&shaders, &link(g.len() - 1, 0));
+    let s = flatten(&c, p.normal);
+    if finite_surface(&s) { Some(s) } else { None }
+}
+
+// The same, seen as the bake sees it.
+pub fn evaluate(g: &Vec<Node>, p: &Point) -> Option<SurfaceFull> {
+    evaluate_full(g, p, &bake_view(p))
+}
+
+// The value of one non-shader output at p (for checks and comparisons).
+pub fn probe(g: &Vec<Node>, p: &Point, node: usize, out: usize) -> [f64; 4] {
+    if node >= g.len() || out >= shape(g[node].kind).1 || output_type(&g[node], out) == T_SHADER {
+        return [f64::NAN; 4];
+    }
+    let mut shaders = Vec::with_capacity(g.len());
+    let mut want = vec![0u8; g.len()];
+    for k in 0..g.len() {
+        want[k] = 31;
+    }
+    match eval_all(g, p, &bake_view(p), true, &want, &mut shaders) {
+        Some(vals) => vals[node][out],
+        None => [f64::NAN; 4],
+    }
+}

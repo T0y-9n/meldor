@@ -26,8 +26,8 @@ _FIELDS = {
     "create_copy": ("Connect Maps on a Copy", "複製に画像を接続",
                     "Create a hidden static copy with its own material. The original stays visible",
                     "専用の材質で静止メッシュを複製し、非表示にします。原物はそのまま表示します。"),
-    "width": ("Width (px)", "幅（画素）", "Width of each of the four maps", "4画像それぞれの幅です。"),
-    "height": ("Height (px)", "高さ（画素）", "Height of each of the four maps", "4画像それぞれの高さです。"),
+    "width": ("Width (px)", "幅（画素）", "Width of each map", "各画像の幅です。"),
+    "height": ("Height (px)", "高さ（画素）", "Height of each map", "各画像の高さです。"),
     "margin": ("Margin (px)", "余白（画素）", "Extend baked values into the UV padding",
                "UV島の外側へ画像の値を広げる幅です。"),
     "uv_map": ("UV Map", "UVマップ", "Leave blank to use the active UV map",
@@ -42,6 +42,22 @@ _MAPS = (
     ("normal", "Normal", "法線"),
     ("emission_map", "Emission", "発光"),
 )
+_OPTIONAL_MAPS = (
+    (1, "clearcoat", "Coat", "コート"),
+    (1, "clearcoat_normal", "Coat Normal", "コートの法線"),
+    (2, "sheen", "Sheen", "光沢"),
+    (4, "specular", "Specular", "鏡面反射"),
+    (8, "transmission", "Transmission", "透過"),
+)
+
+
+def _maps(result):
+    flags = result.get("extensions", 0)
+    if type(flags) is not int or not 0 <= flags <= 15:
+        raise _InputError(text("The material map list is invalid.", "材質の画像一覧が不正です。"))
+    return _MAPS + tuple((key, en, ja) for bit, key, en, ja in _OPTIONAL_MAPS if flags & bit)
+
+
 _COUNTS = (
     ("out_of_range", "Out-of-range colors or values {n:,} px", "範囲外の色または値 {n:,}画素"),
     ("implausible_base", "Implausible base color {n:,} px", "基本色が物理的な目安の範囲外 {n:,}画素"),
@@ -73,6 +89,9 @@ def _review(result):
         indices = result.get("missing_slots", checks.get("missing_indices", []))
         issues.append(text("No pixels for material slots ", "焼き付けが0画素の材質スロット ")
                       + ", ".join(map(str, indices)))
+    if checks.get("varying_ior"):
+        issues.append(text("The IOR varies within one material. Split it into separate materials.",
+                           "同じ材質の中で屈折率が変わります。屈折率ごとに材質を分けてください。"))
     for key, en, ja in _COUNTS:
         count = checks.get(key, 0)
         if count:
@@ -98,7 +117,7 @@ def _review(result):
 
 def _show_result(operator, context, images, result):
     accepted, verdict, issues = _review(result)
-    title = text("Created 4 packed maps", "パック済み画像を4枚作成")
+    title = text("Packed {n} maps", "画像を{n}枚パックしました").format(n=len(images))
     size = f"{result['width']} × {result['height']}"
     status = [title, size, verdict]
     covered = (result.get("checks") or {}).get("covered")
@@ -109,7 +128,10 @@ def _show_result(operator, context, images, result):
     if result.get("optical_slots"):
         issues.append(text("Transmission and custom IOR are not stored in the maps.",
                            "画像に透過と独自の屈折率は含まれません。"))
-    names = [f"{text(en, ja)} · {images[key].name}" for key, en, ja in _MAPS]
+    if result.get("unmapped"):
+        issues.append(text("Kept only on the original · ", "元の材質にだけ残る設定 · ")
+                      + ", ".join(result["unmapped"]))
+    names = [f"{text(en, ja)} · {images[key].name}" for key, en, ja in _maps(result)]
     gain = result.get("emission_scale")
     scale = []
     if type(gain) in (int, float) and isfinite(gain):
@@ -142,8 +164,8 @@ class OBJECT_OT_meldor_bake_material(bpy.types.Operator):
     bl_idname = "object.meldor_bake_material"
     caption = ("Meldor Bake Material", "Meldor 材質を焼き付ける")
     bl_label = caption[0]
-    hint = ("Bake the selected mesh's materials into four packed images.",
-            "選択中のメッシュの材質を4枚のパック画像に焼き付けます。")
+    hint = ("Bake the surface and any supported optical layers into packed images.",
+            "選択中の材質を焼き付け、透過やコートなどに必要な画像を自動で加えます。")
     bl_options = {'REGISTER', 'UNDO'}
 
     create_copy: _field("create_copy", BoolProperty, default=False, options={'SKIP_SAVE'})
@@ -221,11 +243,12 @@ class OBJECT_OT_meldor_bake_material(bpy.types.Operator):
             if result.get("status") != "done" or (result.get("width"), result.get("height")) != size:
                 raise _InputError(text("The material bake did not finish at the requested size.",
                                        "指定の寸法で材質の焼き付けを完了できませんでした。"))
-            maps = tuple(images.get(key) for key, _en, _ja in _MAPS)
+            maps = tuple(images.get(key) for key, _en, _ja in _maps(result))
             if (any(not isinstance(image, bpy.types.Image) or not image.packed_file or tuple(image.size) != size
-                    for image in maps) or len({image.as_pointer() for image in maps}) != 4):
-                raise _InputError(text("The bake did not return four separate packed images of the requested size.",
-                                       "指定の寸法の独立したパック画像が4枚返りませんでした。"))
+                    for image in maps) or len({image.as_pointer() for image in maps}) != len(maps)
+                    or len(maps) != len(images)):
+                raise _InputError(text("The packed material maps are incomplete or have the wrong dimensions.",
+                                       "材質の画像が不足しているか、指定した寸法と異なります。"))
         except (ValueError, RuntimeError, ReferenceError, TypeError, KeyError, AttributeError, ArithmeticError, OSError) as exc:
             self.report({'ERROR'}, _error(exc))
             return {'CANCELLED'}

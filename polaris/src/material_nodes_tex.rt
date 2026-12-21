@@ -1,0 +1,308 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: the Wave, Gradient, Checker, Magic and White Noise textures, the
+// same computation as Blender's Cycles:
+//
+// - Wave: bands along X, Y, Z or the diagonal, or rings around X, Y, Z or
+//   the centre, 20 units per turn, Phase Offset added, then distorted by
+//   fractal noise (Distortion x (2 fBm - 1), Detail octaves at Detail Scale
+//   with Detail Roughness, lacunarity 2); sine, saw or triangle profile.
+//   The point is nudged by (p + 1e-6) x 0.999999 first, as Cycles does to
+//   keep unit coordinates off a band edge.
+// - Gradient: linear, quadratic, easing, diagonal, spherical, quadratic
+//   sphere and radial, clamped to 0..1.
+// - Checker: alternate cells of size 1 / Scale, with the same nudge.
+// - Magic: Depth rounds of sines and cosines of the point, each turn
+//   reduced into one period first as Cycles does.
+// - White Noise: lookup3 hashes of the single-precision bit patterns of
+//   the 1D, 2D, 3D or 4D point (as Cycles' hash_float*_to_float).
+
+use crate::material_hash::{f32_round, floor_f, fmod, hash2, hash3, hash4, unit_of_single};
+use crate::material_nodes_ops::{atan2, cos_any, sin_any, sqrt_safe, PI};
+
+// ---------------------------------------------------------------------------
+// Wave
+
+pub const WAVE_BANDS: usize = 0;
+pub const WAVE_RINGS: usize = 1;
+pub const DIRECTION_X: usize = 0;
+pub const DIRECTION_Y: usize = 1;
+pub const DIRECTION_Z: usize = 2;
+pub const DIRECTION_DIAGONAL: usize = 3; // bands; rings: spherical
+pub const PROFILE_SIN: usize = 0;
+pub const PROFILE_SAW: usize = 1;
+pub const PROFILE_TRI: usize = 2;
+
+pub struct WaveSettings {
+    pub kind: usize,
+    pub bands_direction: usize,
+    pub rings_direction: usize,
+    pub profile: usize,
+    pub scale: f64,
+    pub distortion: f64,
+    pub detail: f64,
+    pub detail_scale: f64,
+    pub detail_roughness: f64,
+    pub phase: f64,
+}
+
+pub fn wave_settings() -> WaveSettings {
+    WaveSettings {
+        kind: WAVE_BANDS,
+        bands_direction: DIRECTION_X,
+        rings_direction: DIRECTION_X,
+        profile: PROFILE_SIN,
+        scale: 5.0,
+        distortion: 0.0,
+        detail: 2.0,
+        detail_scale: 1.0,
+        detail_roughness: 0.5,
+        phase: 0.0,
+    }
+}
+
+pub fn wave(co: [f64; 3], s: &WaveSettings) -> f64 {
+    let mut p = [co[0] * s.scale, co[1] * s.scale, co[2] * s.scale];
+    for k in 0..3 {
+        p[k] = (p[k] + 0.000001) * 0.999999;
+    }
+    let mut n = if s.kind == WAVE_BANDS {
+        match s.bands_direction {
+            DIRECTION_X => p[0] * 20.0,
+            DIRECTION_Y => p[1] * 20.0,
+            DIRECTION_Z => p[2] * 20.0,
+            _ => (p[0] + p[1] + p[2]) * 10.0,
+        }
+    } else {
+        let r = match s.rings_direction {
+            DIRECTION_X => [0.0, p[1], p[2]],
+            DIRECTION_Y => [p[0], 0.0, p[2]],
+            DIRECTION_Z => [p[0], p[1], 0.0],
+            _ => p,
+        };
+        sqrt_safe(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]) * 20.0
+    };
+    n += s.phase;
+    if s.distortion != 0.0 {
+        let d = s.detail_scale;
+        let f = crate::material_noise::fbm([p[0] * d, p[1] * d, p[2] * d, 0.0], 3, s.detail, s.detail_roughness, 2.0, true);
+        n += s.distortion * (f * 2.0 - 1.0);
+    }
+    if s.profile == PROFILE_SIN {
+        0.5 + 0.5 * sin_any(n - 0.5 * PI)
+    } else if s.profile == PROFILE_SAW {
+        let t = n / (2.0 * PI);
+        t - floor_f(t)
+    } else {
+        let t = n / (2.0 * PI);
+        (t - floor_f(t + 0.5)).abs() * 2.0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Gradient
+
+pub const GRADIENT_LINEAR: usize = 0;
+pub const GRADIENT_QUADRATIC: usize = 1;
+pub const GRADIENT_EASING: usize = 2;
+pub const GRADIENT_DIAGONAL: usize = 3;
+pub const GRADIENT_SPHERICAL: usize = 4;
+pub const GRADIENT_QUADRATIC_SPHERE: usize = 5;
+pub const GRADIENT_RADIAL: usize = 6;
+
+pub fn gradient(p: [f64; 3], kind: usize) -> f64 {
+    let (x, y, z) = (p[0], p[1], p[2]);
+    let f = match kind {
+        GRADIENT_LINEAR => x,
+        GRADIENT_QUADRATIC => {
+            let r = x.max(0.0);
+            r * r
+        }
+        GRADIENT_EASING => {
+            let r = x.max(0.0).min(1.0);
+            let t = r * r;
+            3.0 * t - 2.0 * t * r
+        }
+        GRADIENT_DIAGONAL => (x + y) * 0.5,
+        GRADIENT_RADIAL => {
+            let a = if x == 0.0 && y == 0.0 { 0.0 } else { atan2(y, x) };
+            a / (2.0 * PI) + 0.5
+        }
+        _ => {
+            let r = (0.999999 - sqrt_safe(x * x + y * y + z * z)).max(0.0);
+            if kind == GRADIENT_QUADRATIC_SPHERE { r * r } else { r }
+        }
+    };
+    if f.is_nan() { f } else { f.max(0.0).min(1.0) }
+}
+
+// ---------------------------------------------------------------------------
+// Checker: 1 in the cells of the first colour, 0 in the others.
+
+pub fn checker(co: [f64; 3], scale: f64) -> f64 {
+    let mut parity = [0u8; 3];
+    for k in 0..3 {
+        // Single precision as Cycles, so a cell edge falls where it does there.
+        let p = f32_round(f32_round(f32_round(co[k] * scale) + 0.000001) * 0.999999);
+        let c = floor_f(p);
+        let half = fmod(c.abs(), 2.0);
+        parity[k] = if half == 0.0 { 0 } else { 1 };
+    }
+    let same = parity[0] == parity[1];
+    if (same && parity[2] == 1) || (!same && parity[2] == 0) { 1.0 } else { 0.0 }
+}
+
+// ---------------------------------------------------------------------------
+// Magic: (colour, Fac = the colour's average).
+
+pub fn magic(co: [f64; 3], scale: f64, depth: usize, distortion: f64) -> ([f64; 3], f64) {
+    // Cycles reduces by its single-precision 2 pi.
+    let two_pi = f32_round(2.0 * PI);
+    let reduce = |v: f64| -> f64 {
+        let t = v * scale;
+        if t.abs() < two_pi { t } else { fmod(t, two_pi) }
+    };
+    let (px, py, pz) = (reduce(co[0]), reduce(co[1]), reduce(co[2]));
+    let d = distortion;
+    let mut x = sin_any((px + py + pz) * 5.0);
+    let mut y = cos_any((-px + py - pz) * 5.0);
+    let mut z = -cos_any((-px - py + pz) * 5.0);
+    if depth > 0 {
+        x *= d;
+        y *= d;
+        z *= d;
+        y = -cos_any(x - y + z);
+        y *= d;
+        if depth > 1 {
+            x = cos_any(x - y - z);
+            x *= d;
+            if depth > 2 {
+                z = sin_any(-x - y - z);
+                z *= d;
+                if depth > 3 {
+                    x = -cos_any(-x + y - z);
+                    x *= d;
+                    if depth > 4 {
+                        y = -sin_any(-x + y + z);
+                        y *= d;
+                        if depth > 5 {
+                            y = -cos_any(-x + y + z);
+                            y *= d;
+                            if depth > 6 {
+                                x = cos_any(x + y + z);
+                                x *= d;
+                                if depth > 7 {
+                                    z = sin_any(x + y - z);
+                                    z *= d;
+                                    if depth > 8 {
+                                        x = -cos_any(-x - y + z);
+                                        x *= d;
+                                        if depth > 9 {
+                                            y = -sin_any(x - y + z);
+                                            y *= d;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if d != 0.0 {
+        let d2 = d * 2.0;
+        x /= d2;
+        y /= d2;
+        z /= d2;
+    }
+    let c = [0.5 - x, 0.5 - y, 0.5 - z];
+    (c, (c[0] + c[1] + c[2]) / 3.0)
+}
+
+// ---------------------------------------------------------------------------
+// White Noise
+
+// The IEEE single bit pattern of x rounded to single precision, with the
+// sign of zero kept (Cycles' __float_as_uint).
+pub fn single_bits(x: f64) -> u32 {
+    let r = f32_round(x);
+    if r == 0.0 {
+        return if r.to_bits() >> 63 == 1 { 0x8000_0000 } else { 0 };
+    }
+    let b = r.to_bits();
+    let sign = ((b >> 63) as u32) << 31;
+    let e = ((b >> 52) & 0x7ff) as i64 - 1023 + 127;
+    if e <= 0 {
+        // Below single precision's normal range: Cycles flushes such keys
+        // to zero; so does this.
+        return sign;
+    }
+    if e >= 255 {
+        return sign | 0x7f80_0000;
+    }
+    let mant = ((b >> 29) & 0x7f_ffff) as u32;
+    sign | ((e as u32) << 23) | mant
+}
+
+fn rot(x: u32, k: u32) -> u32 {
+    (x << k) | (x >> (32 - k))
+}
+
+// lookup3 on one word (Cycles' hash_uint).
+pub fn hash1(k: u32) -> u32 {
+    let s = 0xdeadbeefu32.wrapping_add((1u32 << 2) + 13);
+    let mut a = s.wrapping_add(k);
+    let mut b = s;
+    let mut c = s;
+    c ^= b;
+    c = c.wrapping_sub(rot(b, 14));
+    a ^= c;
+    a = a.wrapping_sub(rot(c, 11));
+    b ^= a;
+    b = b.wrapping_sub(rot(a, 25));
+    c ^= b;
+    c = c.wrapping_sub(rot(b, 16));
+    a ^= c;
+    a = a.wrapping_sub(rot(c, 4));
+    b ^= a;
+    b = b.wrapping_sub(rot(a, 14));
+    c ^= b;
+    c = c.wrapping_sub(rot(b, 24));
+    c
+}
+
+pub fn hash_f1(a: f64) -> f64 {
+    unit_of_single(hash1(single_bits(a)))
+}
+
+pub fn hash_f2(a: f64, b: f64) -> f64 {
+    unit_of_single(hash2(single_bits(a), single_bits(b)))
+}
+
+pub fn hash_f3(a: f64, b: f64, c: f64) -> f64 {
+    unit_of_single(hash3(single_bits(a), single_bits(b), single_bits(c)))
+}
+
+pub fn hash_f4(a: f64, b: f64, c: f64, d: f64) -> f64 {
+    unit_of_single(hash4(single_bits(a), single_bits(b), single_bits(c), single_bits(d)))
+}
+
+// (Value, Colour) of the White Noise texture in `dims` dimensions.
+pub fn white_noise(v: [f64; 3], w: f64, dims: usize) -> (f64, [f64; 3]) {
+    match dims {
+        1 => (hash_f1(w), [hash_f1(w), hash_f2(w, 1.0), hash_f2(w, 2.0)]),
+        2 => {
+            let (x, y) = (v[0], v[1]);
+            (hash_f2(x, y), [hash_f2(x, y), hash_f3(x, y, 1.0), hash_f3(x, y, 2.0)])
+        }
+        4 => {
+            let (x, y, z) = (v[0], v[1], v[2]);
+            (hash_f4(x, y, z, w), [hash_f4(x, y, z, w), hash_f4(z, x, w, y), hash_f4(w, z, y, x)])
+        }
+        _ => {
+            let (x, y, z) = (v[0], v[1], v[2]);
+            (hash_f3(x, y, z), [hash_f3(x, y, z), hash_f4(x, y, z, 1.0), hash_f4(x, y, z, 2.0)])
+        }
+    }
+}

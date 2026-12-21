@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Bake the evaluated surface of an object into four packed float images."""
+"""Bake the evaluated surface of an object into packed linear maps."""
 
 from array import array
 from itertools import islice
@@ -20,6 +20,26 @@ _MAPS = {
     "normal": ("Normal", "法線", "Non-Color"),
     "emission_map": ("Emission", "発光", "Linear Rec.709"),
 }
+_EXTRA_MAPS = {
+    "clearcoat": ("Coat Weight and Roughness", "コートの強さと粗さ", "Non-Color"),
+    "clearcoat_normal": ("Coat Normal", "コートの法線", "Non-Color"),
+    "sheen": ("Sheen", "光沢", "Linear Rec.709"),
+    "specular": ("Specular", "鏡面反射", "Linear Rec.709"),
+    "transmission": ("Transmission", "透過", "Non-Color"),
+}
+_UNMAPPED = (
+    (1, "Coat Tint", "コートの色"),
+    (2, "Subsurface", "サブサーフェス"),
+    (4, "Diffuse Roughness", "拡散反射の粗さ"),
+    (8, "Anisotropy", "異方性"),
+    (16, "Thin Film", "薄膜"),
+    (32, "Dispersion", "分散"),
+)
+
+
+def _maps(result):
+    return {**_MAPS, **{key: _EXTRA_MAPS[key] for bit, key in mesh_material._EXTENSION_MAPS
+                        if result.get("extensions", 0) & bit}}
 
 
 def _text(en, ja):
@@ -131,7 +151,7 @@ def _mesh_data(mesh, slots, uv_map):
     return data, layer.name, render_uv, materials, [slot_indices[slot] for slot in face_slots]
 
 
-def _read(obj, context, uv_map):
+def _read(obj, context, uv_map, extended):
     if (not isinstance(obj, bpy.types.Object) or obj.type != 'MESH' or obj.mode != 'OBJECT'
             or context.mode != 'OBJECT' or context.view_layer is None
             or context.view_layer.objects.get(obj.name) != obj):
@@ -148,7 +168,22 @@ def _read(obj, context, uv_map):
         uv_check = _check_uv(data)
         names = [layer] + [uv.name for uv in mesh.uv_layers if uv.name != layer]
         textures = material_textures.TextureSet(names, render_uv)
-        graphs = _graphs(materials, layer, render_uv, textures)
+        if extended is not True:
+            try:
+                graphs = _graphs(materials, layer, render_uv, textures)
+            except ValueError as exc:
+                if extended is False or getattr(exc.__cause__, "code", "") not in {
+                        "node", "socket", "surface", "setting", "image"}:
+                    raise
+                extended = True
+            else:
+                # The image path keeps its UV bindings. A procedural material
+                # with optical inputs needs a map or one IOR per material.
+                extended = extended is None and not textures.images and any(
+                    _uses_optics(graph) for graph in graphs)
+        if extended:
+            textures = material_textures.TextureSet(names, render_uv)
+            graphs = _graphs(materials, layer, render_uv, None)
         # Read only referenced layers while the evaluated mesh is alive.
         for name in textures.layers[1:]:
             source = mesh.uv_layers[name].uv
@@ -159,7 +194,7 @@ def _read(obj, context, uv_map):
                              f"元のUVマップ {name} に不正な座標があります。", "uv", uv_map=name)
             data["uvs"].append(coords)
         slots = [slot for slot, _ in materials]
-        return data, layer, slots, assignment, uv_check, graphs, textures
+        return data, layer, slots, assignment, uv_check, graphs, textures, extended
     finally:
         evaluated.to_mesh_clear()
 
@@ -198,6 +233,11 @@ def _check_uv(mesh):
     return report
 
 
+def _uses_optics(graph):
+    inputs = graph[-1]["inputs"]
+    return inputs.get(3, 1.5) != 1.5 or inputs.get(5, 0.0) != 0.0
+
+
 def _graphs(materials, uv_map, render_uv, textures):
     if len(materials) > mesh_material._MAX_GRAPHS:
         raise _error("Use at most 128 materials per mesh.", "1メッシュの材質は128個までです。", "material")
@@ -206,7 +246,7 @@ def _graphs(materials, uv_map, render_uv, textures):
     for slot, material in materials:
         try:
             graph = material_nodes.graph_for_material(material, uv_map=uv_map, render_uv=render_uv,
-                                                      textures=textures)
+                                                      textures=textures, extended=textures is None)
         except (ValueError, RuntimeError) as cause:
             raise _error(f"Could not read material slot {slot}. {_reason(cause)}",
                          f"材質スロット {slot} を読み取れませんでした。{_reason(cause)}",
@@ -235,7 +275,7 @@ def _validate_result(result, width, height, diagnostics):
                 or not isfinite(scale) or scale < 1 or len(mask) != n
                 or any(value not in (0, 1, 2) for value in mask) or 1 not in mask):
             raise ValueError("dimensions, emission scale, or mask")
-        for key in _MAPS:
+        for key in _maps(result):
             pixels = result[key]
             if len(pixels) != n * 4 or any(not 0 <= value <= 1 for value in pixels):
                 raise ValueError(key)
@@ -245,9 +285,9 @@ def _validate_result(result, width, height, diagnostics):
                      "bake", **diagnostics) from cause
 
 
-def _fill_image(image, pixels, colorspace):
+def _fill_image(image, pixels, colorspace, *, packed_channels=False):
     image.colorspace_settings.name = colorspace
-    image.alpha_mode = 'CHANNEL_PACKED' if colorspace == 'Non-Color' else 'STRAIGHT'
+    image.alpha_mode = 'CHANNEL_PACKED' if packed_channels or colorspace == 'Non-Color' else 'STRAIGHT'
     image.file_format = 'OPEN_EXR'
     buffer = pixels if isinstance(pixels, array) and pixels.typecode == 'f' else array('f', pixels)
     image.pixels.foreach_set(buffer)
@@ -261,11 +301,16 @@ def _pack_images(name, width, height, result, diagnostics):
     images = {}
     complete = False
     try:
-        for key, (en, ja, colorspace) in _MAPS.items():
+        for key, (en, ja, colorspace) in _maps(result).items():
             image = bpy.data.images.new(f"{name} · {_text(en, ja)}", width=width, height=height,
                                         alpha=True, float_buffer=True, is_data=colorspace == 'Non-Color')
             images[key] = image
-            _fill_image(image, result[key], colorspace)
+            # Straight RGB must not be premultiplied a second time when a
+            # packed EXR with alpha is opened in a new session.
+            if key in {"sheen", "specular"} or (key == "base_color" and result.get("has_alpha")):
+                _fill_image(image, result[key], colorspace, packed_channels=True)
+            else:
+                _fill_image(image, result[key], colorspace)
         for key, image in images.items():
             image.use_fake_user = True
         complete = True
@@ -281,29 +326,35 @@ def _pack_images(name, width, height, result, diagnostics):
 
 
 def bake_material_object(obj, *, uv_map=None, width=512, height=512, margin=8,
-                         edges='nearest', context=None):
+                         edges='nearest', context=None, extended=None):
     """Return (images, result) for the evaluated local mesh, without assigning images.
 
     Use the active UV map when uv_map is None. The bake uses the evaluated
     mesh surface in local coordinates. Images may have up to 1,048,576 pixels
-    each, with sides up to 1,024. All four float images are packed after the UV
-    and material checks pass. ValueError.report describes the failed stage.
+    each, with sides up to 1,024. By default the surface selects the required
+    maps. Set extended=True for the full procedural shader or False for the
+    four-map path with source image bindings. All images are packed after
+    the UV and material checks pass. ValueError.report describes the failed stage.
     The result retains emission_scale for later use.
     """
+    if extended is not None and type(extended) is not bool:
+        raise _error("Use True, False or None for extended.", "extended は True、False、None から指定してください。", "input")
     _settings(uv_map, width, height, margin, edges)
     if context is None:
         context = bpy.context
     try:
-        mesh, layer, slots, face_material, uv_check, graphs, textures = _read(obj, context, uv_map)
+        mesh, layer, slots, face_material, uv_check, graphs, textures, extended = _read(
+            obj, context, uv_map, extended)
     except (RuntimeError, ReferenceError) as cause:
         raise _error(f"Could not read the evaluated mesh. {cause}",
                      f"評価後のメッシュを読み取れませんでした。{_reason(cause)}",
                      "mesh", detail=str(cause)) from cause
-    omitted = [slot for slot, graph in zip(slots, graphs)
-               if graph[-1]["inputs"].get(3, 1.5) != 1.5 or graph[-1]["inputs"].get(5, 0.0) != 0.0]
+    omitted = [] if extended else [slot for slot, graph in zip(slots, graphs) if _uses_optics(graph)]
     diagnostics = {"uv_map": layer, "uv_check": uv_check,
                    "texture_layers": textures.layers, "source_images": len(textures.images)}
     inputs = {"images": textures.images, "bindings": textures.bindings} if textures.images else {}
+    if extended:
+        inputs["extended"] = True
     try:
         result = mesh_material.bake_materials(mesh, graphs, face_material, width=width, height=height,
                                               uv_set=0, margin=margin, edges=edges, **inputs)
@@ -322,5 +373,22 @@ def bake_material_object(obj, *, uv_map=None, width=512, height=512, margin=8,
               "material_slots": slots, "face_material": face_material, "coats": textures.coats,
               "texture_layers": textures.layers,
               "source_images": len(textures.images)}
+    if extended:
+        checks = result["checks"]
+        result["unmapped"] = [_text(en, ja) for bit, en, ja in _UNMAPPED if checks["not_in_maps"] & bit]
+        result["coats"] = []
+        for graph, bounds in zip(graphs, checks["ior_range"], strict=True):
+            properties = {"IOR": (bounds[0] + bounds[1]) * 0.5}
+            # Coat IOR is a scalar on a Blender material, not an image channel.
+            layers = [node["inputs"] for node in graph if node["kind"] == "principled_full"
+                      and node["inputs"].get(20, 0) != 0]
+            iors = [layer.get(22, 1.5) for layer in layers]
+            if iors:
+                if all(type(v) in (int, float) and v == iors[0] for v in iors):
+                    properties["Coat IOR"] = iors[0]
+                else:
+                    result["unmapped"].append(_text("Coat IOR", "コートの屈折率"))
+            result["coats"].append(properties)
+        result["has_alpha"] = any(a != 1.0 for a in result["base_color"][3::4])
     images = _pack_images(obj.name, width, height, result, diagnostics)
     return images, result

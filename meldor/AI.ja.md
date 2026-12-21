@@ -212,3 +212,39 @@ assert len(result["mesh"]["positions"]) == 6
 `select_mesh` の `selection` には `vertices`、`edges`、`faces` が入ります。`mark_mesh` で指定する `kind` はシームが0、シャープが1、クリースが2です。クリースの `value` は0から1の範囲です。UV島の境界から印を作る場合は `operation="seams_from_islands"` と `mark_seams`、`mark_sharp` を使います。既存の `seams` と `sharp` は辺の組、`creases` は両端と重みの3値で渡します。
 
 シーンでは `select_object` が編集モードの選択を置き換えます。`mark_object` はコピーと報告、`edit_object` はコピー、分離先または `None`、報告の順で返します。座標と距離はメッシュのローカル座標系で指定し、角度にはラジアンを使います。切断後は `warnings` に22が含まれていないか確認します。22は切断面を埋められなかったことを表します。
+
+## 焼き付ける前に材質を試す
+
+半透明の塗装を作り、ノイズで粗さを変える例です。中央の一点で透明度を調べてから、平面全体を64画素四方の画像にします。シーンには何も追加しません。
+
+```python
+import meldor as m
+
+uv = [(0, 0), (1, 0), (1, 1), (0, 1)]
+mesh = {"positions": [(u, v, 0) for u, v in uv],
+        "faces": [(0, 1, 2, 3)], "uvs": [uv]}
+graph = [
+    {"kind": "texcoord"},
+    {"kind": "noise_full", "params": (3, 2, 1),
+     "inputs": {0: {"link": (0, 0)}, 2: 0.8, 3: 1.0}},
+    {"kind": "principled_full",
+     "inputs": {0: (0.31, 0.21, 0.11, 1.0), 2: {"link": (1, 0)},
+                3: 1.4, 4: 0.75, 17: 0.38, 20: 0.5}},
+]
+sample, = m.sample_material(graph, [{"generated": (0.5, 0.5, 0.5)}])
+assert abs(sample["alpha"] - 0.75) < 1e-6
+
+maps = m.bake_materials(mesh, [graph], [0], width=64, height=64,
+                        margin=0, extended=True)
+checks = maps["checks"]
+if not maps["accepted"] or checks["not_in_maps"]:
+    raise ValueError(checks)
+assert {"clearcoat", "clearcoat_normal", "transmission"} <= maps.keys()
+print(sample["roughness"], checks["covered"], checks["ior_range"])
+```
+
+`noise_full` のパラメーターは次元、種類、正規化の順です。この例では3次元のリッジノイズを正規化して使います。`link` の二つの番号は、先に置いたノードとその出力を表します。番号は0から始まります。`principled_full` では2が粗さ、3が屈折率、4がアルファ、17が透過、20がコートの強さです。
+
+`sample_material` は一度に1〜4,096点を扱います。点ごとに位置、UV、生成座標、法線などを指定できます。必要な座標は明示してください。たとえば生成座標を省略すると原点になります。選択中の材質を使う場合は `m.graph_for_material(material, uv_map="UVMap", render_uv="UVMap", extended=True)` に実際のUV名を渡します。
+
+`bake_materials` が返す色は線形で、画素は下の行から並びます。`extensions` のビットは1がコートとその法線、2が光沢、4が鏡面反射、8が透過です。`checks["ior_range"]` が示すのは材質ごとの屈折率の最小値と最大値です。`accepted` が偽なら画像を使わず、`not_in_maps` が0以外なら元のシェーダーを残します。計算量の上限に達すると、例外の `diagnostic["reason"]` に `work_limit` が入ります。

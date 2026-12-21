@@ -1,0 +1,531 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Sample a shader graph or bake its linear maps into one checked response.
+
+use crate::bake_io::{self, Geometry, Input, InputResult, MAX_MARGIN, MAX_REQUEST, MAX_RESPONSE};
+use crate::bake_margin::{BAKED, EMPTY, MARGIN};
+use crate::material::{self, Input as SocketInput, Node, Point};
+use crate::material_nodes::{self, SurfaceFull};
+use crate::material_nodes_bake::{self, Maps, Settings};
+
+const MAX_SIDE: usize = 1024;
+const MAX_PIXELS: usize = bake_io::MAX_PIXELS; // preserve the existing 1,024 x 1,024 pixel ceiling
+const MAX_GRAPHS: usize = 128;
+const MAX_TOTAL_NODES: usize = 2048;
+const MAX_SAMPLES: usize = 4096;
+const PIXEL_MAPS_MAX: usize = 9;
+const MAX_MATERIAL_NODES_RESPONSE: usize = 208 * 1024 * 1024;
+const MAX_WORK_PER_SAMPLE: usize = 1_000_000;
+const MAX_SAMPLE_WORK: usize = 500_000_000;
+
+fn read_node(input: &mut Input, graph: &Vec<Node>) -> InputResult<Node> {
+    let kind = input.count(material_nodes::LAST_KIND)?;
+    let (ni, _, np) = material_nodes::shape(kind);
+    if ni > 64 || np > 64 {
+        return Err("node_shape");
+    }
+    let entries = input.count(ni)?;
+    let params = input.count(np)?;
+    let stops = input.count(if kind == material::RAMP { 32 } else { 0 })?;
+    let mut node = material_nodes::node(kind);
+    let mut seen = vec![false; ni];
+    for _ in 0..entries {
+        let socket = input.count(ni.saturating_sub(1))?;
+        if seen[socket] {
+            return Err("duplicate_socket");
+        }
+        seen[socket] = true;
+        let tag = input.word()?;
+        if material_nodes::is_shader_input(kind, socket) && tag != "l" {
+            return Err("shader_link");
+        }
+        node.inputs[socket] = match tag {
+            "s" => material::constant(input.scalar()?),
+            "v" => material::vector(input.scalar()?, input.scalar()?, input.scalar()?),
+            "c" => SocketInput {
+                node: material::NONE,
+                out: 0,
+                value: [
+                    input.scalar()?,
+                    input.scalar()?,
+                    input.scalar()?,
+                    input.scalar()?,
+                ],
+            },
+            "l" => {
+                let source = input.count(MAX_TOTAL_NODES.saturating_sub(1))?;
+                if source >= graph.len() {
+                    return Err("forward_link");
+                }
+                let output = input.count(
+                    material_nodes::shape(graph[source].kind)
+                        .1
+                        .saturating_sub(1),
+                )?;
+                material::link(source, output)
+            }
+            _ => return Err("socket_value"),
+        };
+    }
+    for i in 0..params {
+        node.params[i] = input.scalar()?;
+    }
+    if stops > 0 {
+        node.stops.clear();
+        let mut previous = 0.0;
+        for _ in 0..stops {
+            let at = input.scalar()?;
+            if at < previous || at > 1.0 {
+                return Err("ramp_order");
+            }
+            previous = at;
+            node.stops.push((
+                at,
+                [
+                    input.scalar()?,
+                    input.scalar()?,
+                    input.scalar()?,
+                    input.scalar()?,
+                ],
+            ));
+        }
+    }
+    Ok(node)
+}
+
+fn read_graph(input: &mut Input, total: &mut usize) -> Result<Vec<Node>, &'static str> {
+    let count = input.count(128)?;
+    if count == 0 || count > MAX_TOTAL_NODES.saturating_sub(*total) {
+        return Err("node_count");
+    }
+    *total += count;
+    let mut graph = Vec::with_capacity(count);
+    for _ in 0..count {
+        graph.push(read_node(input, &graph)?);
+    }
+    let (reason, bad) = material_nodes::check_full(&graph);
+    if reason != material_nodes::INVALID_NONE {
+        return Err(if bad == usize::MAX {
+            "invalid_graph"
+        } else {
+            "invalid_node"
+        });
+    }
+    Ok(graph)
+}
+
+fn read_three(input: &mut Input) -> InputResult<[f64; 3]> {
+    Ok([input.scalar()?, input.scalar()?, input.scalar()?])
+}
+
+fn read_point(input: &mut Input) -> InputResult<(Point, material_nodes::View)> {
+    let position = read_three(input)?;
+    let normal = read_three(input)?;
+    let geo_normal = read_three(input)?;
+    let generated = read_three(input)?;
+    let uv = read_three(input)?;
+    let footprint = input.scalar()?;
+    if footprint < 0.0 {
+        return Err("footprint");
+    }
+    let mut d_generated = [[0.0; 3]; 3];
+    for row in 0..3 {
+        d_generated[row] = read_three(input)?;
+    }
+    let mut d_uv = [[0.0; 3]; 2];
+    for row in 0..2 {
+        d_uv[row] = read_three(input)?;
+    }
+    let incoming = read_three(input)?;
+    let backfacing = input.count(1)? == 1;
+    Ok((
+        Point {
+            position,
+            normal,
+            geo_normal,
+            generated,
+            uv,
+            footprint,
+            d_generated,
+            d_uv,
+        },
+        material_nodes::View {
+            incoming,
+            backfacing,
+        },
+    ))
+}
+
+fn push_surface(out: &mut String, s: &SurfaceFull) -> bool {
+    let values = [
+        s.base_color[0],
+        s.base_color[1],
+        s.base_color[2],
+        s.alpha,
+        s.metallic,
+        s.roughness,
+        s.ior,
+        s.normal[0],
+        s.normal[1],
+        s.normal[2],
+        s.emission[0],
+        s.emission[1],
+        s.emission[2],
+        s.diffuse_roughness,
+        s.subsurface_weight,
+        s.subsurface_radius[0],
+        s.subsurface_radius[1],
+        s.subsurface_radius[2],
+        s.subsurface_scale,
+        s.subsurface_ior,
+        s.subsurface_anisotropy,
+        s.specular_ior_level,
+        s.specular_tint[0],
+        s.specular_tint[1],
+        s.specular_tint[2],
+        s.anisotropic,
+        s.anisotropic_rotation,
+        s.transmission,
+        s.dispersion_scale,
+        s.dispersion_abbe,
+        s.coat_weight,
+        s.coat_roughness,
+        s.coat_ior,
+        s.coat_tint[0],
+        s.coat_tint[1],
+        s.coat_tint[2],
+        s.coat_normal[0],
+        s.coat_normal[1],
+        s.coat_normal[2],
+        s.sheen_weight,
+        s.sheen_roughness,
+        s.sheen_tint[0],
+        s.sheen_tint[1],
+        s.sheen_tint[2],
+        s.thin_film_thickness,
+        s.thin_film_ior,
+    ];
+    if values.iter().any(|value| !value.is_finite()) {
+        return false;
+    }
+    for value in values {
+        out.push(' ');
+        bake_io::push_real(out, value);
+    }
+    true
+}
+
+fn run_eval(input: &mut Input) -> Result<String, &'static str> {
+    let mut total = 0;
+    let graph = read_graph(input, &mut total)?;
+    let count = input.count(MAX_SAMPLES)?;
+    let (work, bumps) = material_nodes::work_of(&graph);
+    let cost = work.saturating_mul(1 + 2 * bumps);
+    if count == 0 || cost > MAX_WORK_PER_SAMPLE || cost.saturating_mul(count) > MAX_SAMPLE_WORK {
+        return Err("work_limit");
+    }
+    let prepared = material_nodes::prepare(&graph);
+    let mut out = format!("ok eval {}", count);
+    for i in 0..count {
+        let (point, view) = read_point(input)?;
+        let surface = material_nodes::evaluate_prepared(&graph, &prepared, &point, &view)
+            .ok_or("evaluation")?;
+        out.push_str(&format!("\nsample {}", i));
+        if !push_surface(&mut out, &surface) {
+            return Err("evaluation_value");
+        }
+        if out.len() > MAX_RESPONSE {
+            return Err("response_size");
+        }
+    }
+    input.end()?;
+    Ok(out)
+}
+
+fn validate_maps<'a>(
+    maps: &'a Maps,
+    s: &Settings,
+    faces: usize,
+    graphs: usize,
+) -> Result<Vec<(&'static str, &'a Vec<[f64; 4]>)>, &'static str> {
+    let count = s.width * s.height;
+    let c = &maps.checks;
+    if maps.width != s.width
+        || maps.height != s.height
+        || maps.mask.len() != count
+        || c.material_pixels.len() != graphs
+        || c.ior_range.len() != graphs
+        || c.dispersion_range.len() != graphs
+        || c.thin_film_ior_range.len() != graphs
+        || c.material_pixels.iter().sum::<usize>() != c.covered
+        || c.missing_materials > graphs
+        || c.uv_overlap > 2
+        || !maps.emission_scale.is_finite()
+        || maps.emission_scale < 1.0
+        || !c.largest_step.is_finite()
+        || c.largest_step < 0.0
+        || !c.largest_seam_jump.is_finite()
+        || c.largest_seam_jump < 0.0
+        || (c.seam_worst_face != usize::MAX && c.seam_worst_face >= faces)
+    {
+        return Err("image_metadata");
+    }
+    if maps.extensions & !15 != 0 {
+        return Err("image_metadata");
+    }
+    let mut images: Vec<(&'static str, &'a Vec<[f64; 4]>)> = vec![
+        ("base_color", &maps.base_color),
+        ("metal_rough", &maps.metal_rough),
+        ("normal", &maps.normal),
+        ("emission_map", &maps.emission_map),
+    ];
+    if maps.extensions & material_nodes_bake::EXT_CLEARCOAT != 0 {
+        images.push(("clearcoat", &maps.clearcoat));
+        images.push(("clearcoat_normal", &maps.clearcoat_normal));
+    } else if !maps.clearcoat.is_empty() || !maps.clearcoat_normal.is_empty() {
+        return Err("image_metadata");
+    }
+    if maps.extensions & material_nodes_bake::EXT_SHEEN != 0 {
+        images.push(("sheen", &maps.sheen));
+    } else if !maps.sheen.is_empty() {
+        return Err("image_metadata");
+    }
+    if maps.extensions & material_nodes_bake::EXT_SPECULAR != 0 {
+        images.push(("specular", &maps.specular));
+    } else if !maps.specular.is_empty() {
+        return Err("image_metadata");
+    }
+    if maps.extensions & material_nodes_bake::EXT_TRANSMISSION != 0 {
+        images.push(("transmission", &maps.transmission));
+    } else if !maps.transmission.is_empty() {
+        return Err("image_metadata");
+    }
+    if images.len() > PIXEL_MAPS_MAX {
+        return Err("image_metadata");
+    }
+    for (_, image) in &images {
+        if image.len() != count
+            || image
+                .iter()
+                .any(|rgba| rgba.iter().any(|v| !bake_io::valid_real32(*v)))
+        {
+            return Err("image_pixel");
+        }
+    }
+    let mut covered = 0;
+    for &value in &maps.mask {
+        if (value != EMPTY && value != BAKED && value != MARGIN)
+            || (value == MARGIN && s.margin == 0)
+        {
+            return Err("image_mask");
+        }
+        covered += (value == BAKED) as usize;
+    }
+    if covered != c.covered {
+        return Err("image_mask");
+    }
+    for material in 0..graphs {
+        if c.material_pixels[material] > 0 {
+            for range in [
+                c.ior_range[material],
+                c.dispersion_range[material],
+                c.thin_film_ior_range[material],
+            ] {
+                if !range[0].is_finite() || !range[1].is_finite() || range[0] > range[1] {
+                    return Err("image_metadata");
+                }
+            }
+        }
+    }
+    Ok(images)
+}
+
+fn range_words(range: [f64; 2], has_samples: bool) -> String {
+    if !has_samples {
+        return String::from("none none");
+    }
+    let mut out = String::new();
+    bake_io::push_real(&mut out, range[0]);
+    out.push(' ');
+    bake_io::push_real(&mut out, range[1]);
+    out
+}
+
+fn emit_maps(maps: &Maps, s: &Settings, faces: usize, graphs: usize) -> Result<(), &'static str> {
+    // Complete validation and response-size accounting before writing any response bytes.
+    let images = validate_maps(maps, s, faces, graphs)?;
+    let count = s.width * s.height;
+    let mut response_bytes = 512 + graphs * 192;
+    for start in (0..count).step_by(512) {
+        let stop = (start + 512).min(count);
+        let raw = (stop - start) * (images.len() * 16 + 1);
+        response_bytes += 4 * ((raw + 2) / 3) + 32;
+    }
+    if response_bytes > MAX_MATERIAL_NODES_RESPONSE {
+        return Err("response_size");
+    }
+
+    let c = &maps.checks;
+    let mut scale = String::new();
+    let mut step = String::new();
+    let mut seam = String::new();
+    bake_io::push_real(&mut scale, maps.emission_scale);
+    bake_io::push_real(&mut step, c.largest_step);
+    bake_io::push_real(&mut seam, c.largest_seam_jump);
+    println!(
+        "ok bake {} {} {} {} {}",
+        s.width, s.height, maps.extensions, scale, c.passed as usize
+    );
+    let mut details = format!(
+        "checks {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+        c.covered,
+        c.out_of_range,
+        c.implausible_base,
+        c.turned_normals,
+        c.fine_sampled,
+        c.too_fine,
+        c.sharp_edges,
+        step,
+        c.seam_edges,
+        c.seam_jumps,
+        seam,
+        bake_io::index(c.seam_worst_face),
+        c.uv_overlap,
+        c.missing_materials,
+        c.varying_ior,
+        c.not_in_maps,
+        graphs
+    );
+    for value in &c.material_pixels {
+        details.push_str(&format!(" {}", value));
+    }
+    for material in 0..graphs {
+        details.push(' ');
+        details.push_str(&range_words(
+            c.ior_range[material],
+            c.material_pixels[material] > 0,
+        ));
+        details.push(' ');
+        details.push_str(&range_words(
+            c.dispersion_range[material],
+            c.material_pixels[material] > 0,
+        ));
+        details.push(' ');
+        details.push_str(&range_words(
+            c.thin_film_ior_range[material],
+            c.material_pixels[material] > 0,
+        ));
+    }
+    println!("{}", details);
+
+    let mut data = Vec::with_capacity(512 * (images.len() * 16 + 1));
+    let mut start = 0;
+    while start < count {
+        let stop = (start + 512).min(count);
+        data.clear();
+        for (_, image) in &images {
+            for rgba in &image[start..stop] {
+                for &value in rgba {
+                    let bits = crate::material_io::pixel_bits(value);
+                    for byte in 0..4 {
+                        data.push((bits >> (8 * byte)) as u8);
+                    }
+                }
+            }
+        }
+        for &value in &maps.mask[start..stop] {
+            data.push(value);
+        }
+        let encoded = crate::material_io::encode(&data);
+        println!("pixels {} {}", start, encoded);
+        start = stop;
+    }
+    Ok(())
+}
+fn run_bake(input: &mut Input) -> Result<(), &'static str> {
+    let width = input.count(MAX_SIDE)?;
+    let height = input.count(MAX_SIDE)?;
+    if width == 0 || height == 0 || width * height > MAX_PIXELS {
+        return Err("image_size");
+    }
+    let settings = Settings {
+        width,
+        height,
+        uv_set: input.count(3)?,
+        margin: input.count(MAX_MARGIN)?,
+        edges: input.count(1)?,
+    };
+    let geometry: Geometry = bake_io::read_mesh(input)?;
+    let faces = geometry.mesh.face_starts.len().saturating_sub(1);
+    let graph_count = input.count(MAX_GRAPHS)?;
+    if graph_count == 0 {
+        return Err("graph_count");
+    }
+    let mut total = 0;
+    let mut graphs = Vec::with_capacity(graph_count);
+    for _ in 0..graph_count {
+        graphs.push(read_graph(input, &mut total)?);
+    }
+    let face_count = input.count(faces)?;
+    if (face_count != 0 && face_count != faces) || (face_count == 0 && graph_count != 1) {
+        return Err("face_material_count");
+    }
+    let mut face_material = Vec::with_capacity(face_count);
+    for _ in 0..face_count {
+        face_material.push(input.count(graph_count.saturating_sub(1))?);
+    }
+    input.end()?;
+    let maps =
+        material_nodes_bake::bake_nodes_multi(&geometry.mesh, &graphs, &face_material, &settings);
+    if maps.status != material_nodes_bake::STATUS_DONE {
+        if maps.invalid == material_nodes_bake::INVALID_TOO_BIG {
+            return Err("work_limit");
+        }
+        return Err("bake_rejected");
+    }
+    emit_maps(&maps, &settings, faces, graph_count)
+}
+
+// Call before the ordinary command tokenizer, alongside material_io::dispatch.
+pub fn dispatch(source: &str) -> bool {
+    if !source
+        .lines()
+        .any(|line| line.split_ascii_whitespace().next() == Some("materialnodes"))
+    {
+        return false;
+    }
+    let preflight = if source.len() > MAX_REQUEST {
+        Err("request_size")
+    } else if source.lines().count() != 1 || !source.is_ascii() || source.as_bytes().contains(&0) {
+        Err("request_layout")
+    } else {
+        Ok(())
+    };
+    if let Err(reason) = preflight {
+        println!("rejected materialnodes {}", reason);
+        return true;
+    }
+    let mut input = Input {
+        words: source.split_ascii_whitespace(),
+        remaining: source.len(),
+    };
+    if input.word() != Ok("materialnodes") || input.word() != Ok("1") {
+        println!("rejected materialnodes operation");
+        return true;
+    }
+    let result = match input.word() {
+        Ok("eval") => match run_eval(&mut input) {
+            Ok(response) => {
+                println!("{}", response);
+                Ok(())
+            }
+            Err(reason) => Err(reason),
+        },
+        Ok("bake") => run_bake(&mut input),
+        _ => Err("mode"),
+    };
+    if let Err(reason) = result {
+        println!("rejected materialnodes {}", reason);
+    }
+    true
+}

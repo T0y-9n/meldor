@@ -35,6 +35,43 @@ _KINDS = {
     "bump": (10, 5, 1, 1),
     "principled": (11, 8, 0, 0),
 }
+_SHADER_KINDS = {
+    **_KINDS,
+    "wave": (12, 7, 2, 4),
+    "gradient": (13, 1, 2, 1),
+    "checker": (14, 4, 2, 0),
+    "magic": (15, 3, 2, 1),
+    "white_noise": (16, 2, 2, 1),
+    "math_full": (17, 3, 1, 2),
+    "vector_math": (18, 4, 2, 1),
+    "combine_xyz": (19, 3, 1, 0),
+    "separate_xyz": (20, 1, 3, 0),
+    "combine_color": (21, 3, 1, 1),
+    "separate_color": (22, 1, 3, 1),
+    "mix_full": (23, 3, 1, 5),
+    "invert": (24, 2, 1, 0),
+    "hue_saturation": (25, 5, 1, 0),
+    "bright_contrast": (26, 3, 1, 0),
+    "gamma": (27, 2, 1, 0),
+    "clamp": (28, 3, 1, 1),
+    "rgb_to_bw": (29, 1, 1, 0),
+    "map_range_full": (30, 6, 1, 3),
+    "fresnel": (31, 2, 1, 0),
+    "layer_weight": (32, 2, 2, 0),
+    "vector_rotate": (33, 5, 1, 2),
+    "blackbody": (34, 1, 1, 0),
+    "principled_full": (35, 32, 1, 0),
+    "emission": (36, 2, 1, 0),
+    "transparent": (37, 1, 1, 0),
+    "mix_shader": (38, 3, 1, 0),
+    "add_shader": (39, 2, 1, 0),
+    "noise_full": (40, 9, 2, 3),
+    "voronoi_full": (41, 9, 5, 4),
+    "gabor": (42, 6, 3, 1),
+}
+_SHADER_OUTPUTS = {"principled", "principled_full", "emission", "transparent", "mix_shader", "add_shader"}
+_EXTENSION_MAPS = ((1, "clearcoat"), (1, "clearcoat_normal"), (2, "sheen"),
+                   (4, "specular"), (8, "transmission"))
 _EDGE_MODES = {"nearest": 0, "blender": 1}
 _COUNTS = ("covered", "out_of_range", "implausible_base", "turned_normals",
            "fine_sampled", "too_fine", "sharp_edges")
@@ -69,7 +106,8 @@ def _vector(value, label, size):
     return tuple(baking._real(x, label) for x in baking._seq(value, label, size, size))
 
 
-def _write_graph(write, graph, graph_index):
+def _write_graph(write, graph, graph_index, *, extended=False):
+    kinds = _SHADER_KINDS if extended else _KINDS
     fields = baking._write_fields
     fields(write, (len(graph),))
     prior = []
@@ -79,8 +117,11 @@ def _write_graph(write, graph, graph_index):
             if type(node) is not dict or node.keys() - {"kind", "inputs", "params", "stops"}:
                 raise ValueError(f"{label} must contain supported node keys")
             kind = node.get("kind")
-            k, ni, no, np = _KINDS[kind] if type(kind) is str and kind in _KINDS else (None, 0, 0, 0)
-            if k is None or (kind == "principled") != (at == len(graph) - 1):
+            k, ni, no, np = kinds[kind] if type(kind) is str and kind in kinds else (None, 0, 0, 0)
+            if extended:
+                if k is None or (at == len(graph) - 1 and kind not in _SHADER_OUTPUTS):
+                    raise ValueError(f"{label} needs a supported node and a final shader")
+            elif k is None or (kind == "principled") != (at == len(graph) - 1):
                 raise ValueError(f"{label} needs a supported kind with one final principled node")
             inputs = node.get("inputs", {})
             if type(inputs) is not dict or len(inputs) > ni:
@@ -90,12 +131,17 @@ def _write_graph(write, graph, graph_index):
             fields(write, (k, len(inputs), len(params), len(stops)))
             for socket, value in inputs.items():
                 socket = baking._int(socket, f"{label}.socket", 0, ni - 1)
+                shader_input = (kind == "add_shader" or kind == "mix_shader" and socket in (1, 2))
+                if shader_input and type(value) is not dict:
+                    raise ValueError(f"{label} shader inputs need a shader link")
                 if type(value) is dict:
                     if value.keys() != {"link"}:
                         raise ValueError(f"{label} needs a link pair")
                     source, out = baking._seq(value["link"], f"{label}.link", 2, 2)
                     source = baking._int(source, f"{label}.link source", 0, at - 1)
                     out = baking._int(out, f"{label}.link output", 0, prior[source] - 1)
+                    if extended and (graph[source]["kind"] in _SHADER_OUTPUTS) != shader_input:
+                        raise ValueError(f"{label} cannot connect shader and value sockets")
                     fields(write, (socket, "l", source, out))
                 elif type(value) in (list, tuple):
                     row = baking._seq(value, f"{label}.input vector", 3, 4)
@@ -116,7 +162,7 @@ def _write_graph(write, graph, graph_index):
                          stage="graph", graph=graph_index, node=at, reason=str(exc)) from exc
 
 
-def _request(mesh, graphs, face_material, width, height, uv_set, margin, edges):
+def _request(mesh, graphs, face_material, width, height, uv_set, margin, edges, *, extended=False):
     width = baking._int(width, "width", 1, _MAX_SIDE)
     height = baking._int(height, "height", 1, _MAX_SIDE)
     margin = baking._int(margin, "margin", 0, 64)
@@ -133,16 +179,18 @@ def _request(mesh, graphs, face_material, width, height, uv_set, margin, edges):
         raise ValueError(f"graphs must contain at most {_MAX_TOTAL_NODES} nodes in total")
     faces = len(geo.faces)
     assignment = baking._seq(face_material, "face_material", faces, faces)
-    # Ten RGBA inputs and 32 stops are upper bounds for every node record.
+    # Bound the larger of a full shader and a ramp with 32 stops.
     if geo.wire_size + 6 * faces + 3700 * total + 1024 > baking._MAX_REQUEST:
         raise ValueError("material bake request exceeds the byte limit")
     with StringIO() as out:
-        out.write("bakematerial 1")
+        out.write("materialnodes 1 bake" if extended else "bakematerial 1")
         baking._write_fields(out.write, (width, height, uv_set, margin, mode))
         geo.write(out.write)
         baking._write_fields(out.write, (len(graphs),))
         for g, graph in enumerate(graphs):
-            _write_graph(out.write, graph, g)
+            _write_graph(out.write, graph, g, extended=extended)
+        if extended:
+            baking._write_fields(out.write, (faces,))
         baking._write_fields(out.write, (baking._int(g, "face_material index", 0, len(graphs) - 1)
                                         for g in assignment))
         command = out.getvalue()
@@ -213,8 +261,8 @@ def _rejection(parts, graphs, faces):
                  **diag)
 
 
-def _image_block(line, start, count, images, mask):
-    size = count * _PIXEL_BYTES
+def _image_block(line, start, count, images, mask, *, extended=False):
+    size = count * (16 * len(images) + 1)
     _require(len(line) <= 4 * ((size + 2) // 3) + 24, "image record length")
     row = line.split(" ")
     _require(len(row) == 3 and row[0] == "pixels" and row[1] == str(start), "image record order")
@@ -232,19 +280,61 @@ def _image_block(line, start, count, images, mask):
         block.frombytes(view[i * stride:(i + 1) * stride])
         if byteorder != "little":
             block.byteswap()
-        _require(all(map(isfinite, block)) and all(alpha == 1.0 for alpha in block[3::4]),
+        _require(all(map(isfinite, block)) and (extended or all(alpha == 1.0 for alpha in block[3::4])),
                  "image channels")
         image.extend(block)
-    flags = data[4 * stride:]
+    flags = data[len(images) * stride:]
     _require(not (set(flags) - {0, 1, 2}), "mask values")
     mask.extend(flags)
 
 
-def _response(response, width, height, margin, graphs, assignment):
+def _shader_rejection(parts):
+    _require(len(parts) == 3 and parts[:2] == ["rejected", "materialnodes"]
+             and parts[2].isascii() and parts[2].replace("_", "").isalnum()
+             and len(parts[2]) <= 48, "shader rejection")
+    reason = parts[2]
+    if reason == "work_limit":
+        raise _error("This material exceeds the work limit. Reduce the texture detail, image size or sample count.",
+                     "材質の計算量が上限を超えます。模様の細かさ、画像の大きさ、評価する点の数を減らしてください。",
+                     stage="shader", reason=reason)
+    raise _error(f"The shader could not be evaluated ({reason}).",
+                 f"シェーダーを評価できませんでした（{reason}）。",
+                 stage="shader", reason=reason)
+
+
+def _optics(fields, graphs, pixel_count, checks):
+    _require(fields[17] == str(len(graphs)), "material count")
+    counts = [_integer(word, 0, pixel_count, "material coverage")
+              for word in fields[18:18 + len(graphs)]]
+    keys = ("ior_range", "dispersion_range", "thin_film_ior_range")
+    for key in keys:
+        checks[key] = []
+    varying = 0
+    at = 18 + len(graphs)
+    for pixels in counts:
+        for key in keys:
+            pair = fields[at:at+2]
+            at += 2
+            if pixels:
+                lo = _real(pair[0], -float("inf"), key)
+                hi = _real(pair[1], lo, key)
+                checks[key].append((lo, hi))
+                if key == "ior_range" and hi - lo > 1e-6:
+                    varying += 1
+            else:
+                _require(pair == ["none", "none"], key)
+                checks[key].append(None)
+    _require(varying == checks["varying_ior"], "varying IOR count")
+    return counts
+
+
+def _response(response, width, height, margin, graphs, assignment, *, extended=False):
     faces = len(assignment)
     n = width * height
-    upper = 4 * ((n * _PIXEL_BYTES + 2) // 3) + 24 * ((n + _BATCH - 1) // _BATCH) + 2048
-    _require(type(response) is str and 0 < len(response) <= min(upper, baking._MAX_RESPONSE)
+    maximum = (208 * 1024 * 1024) if extended else baking._MAX_RESPONSE
+    stride = 145 if extended else _PIXEL_BYTES
+    upper = 4 * ((n * stride + 2) // 3) + 28 * ((n + _BATCH - 1) // _BATCH) + 2048 + len(graphs) * 160
+    _require(type(response) is str and 0 < len(response) <= min(upper, maximum)
              and response.isascii(), "response size or encoding")
     position = 0
 
@@ -261,13 +351,21 @@ def _response(response, width, height, margin, graphs, assignment):
     parts = line(512).split(" ")
     if parts[0] == "rejected":
         _require(position == len(response), "trailing rejection data")
+        if extended:
+            _shader_rejection(parts)
         _rejection(parts, graphs, faces)
-    _require(len(parts) == 6 and parts[:4] == ["material", "done", str(width), str(height)],
-             "header or image dimensions")
-    emission_scale = _real(parts[4], 1.0, "emission scale")
-    passed = bool(_integer(parts[5], 0, 1, "passed flag"))
-    fields = line(1800).split(" ")
-    _require(len(fields) == 15 + len(graphs) and fields[0] == "checks", "checks")
+    flags = 0
+    if extended:
+        _require(len(parts) == 7 and parts[:4] == ["ok", "bake", str(width), str(height)],
+                 "shader header or dimensions")
+        flags = _integer(parts[4], 0, 15, "extension flags")
+    else:
+        _require(len(parts) == 6 and parts[:4] == ["material", "done", str(width), str(height)],
+                 "header or image dimensions")
+    emission_scale = _real(parts[-2], 1.0, "emission scale")
+    passed = bool(_integer(parts[-1], 0, 1, "passed flag"))
+    fields = line(1800 + 120 * len(graphs) if extended else 1800).split(" ")
+    _require(len(fields) == (18 + 7 * len(graphs) if extended else 15 + len(graphs)) and fields[0] == "checks", "checks")
     checks = {key: _integer(value, 0, n, key) for key, value in zip(_COUNTS, fields[1:8])}
     checks["largest_step"] = _real(fields[8], 0.0, "largest step")
     checks["seam_edges"] = _integer(fields[9], 0, 2_000_000, "seam edges")
@@ -277,7 +375,12 @@ def _response(response, width, height, margin, graphs, assignment):
     checks["seam_worst_face"] = None if worst < 0 else worst
     checks["uv_overlap"] = ("none", "found", "unknown")[_integer(fields[13], 0, 2, "UV overlap")]
     missing = _integer(fields[14], 0, len(graphs), "missing materials")
-    counts = [_integer(v, 0, n, "material coverage") for v in fields[15:]]
+    if extended:
+        checks["varying_ior"] = _integer(fields[15], 0, len(graphs), "varying IOR")
+        checks["not_in_maps"] = _integer(fields[16], 0, 63, "unmapped channels")
+        counts = _optics(fields, graphs, n, checks)
+    else:
+        counts = [_integer(v, 0, n, "material coverage") for v in fields[15:]]
     used = set(assignment)
     lost = [i for i in sorted(used) if not counts[i]]
     _require(sum(counts) == checks["covered"] and len(lost) == missing
@@ -290,27 +393,41 @@ def _response(response, width, height, margin, graphs, assignment):
     expected = (checks["covered"] > 0 and checks["uv_overlap"] == "none" and not lost
                 and not any(checks[k] for k in
                             ("out_of_range", "implausible_base", "turned_normals", "seam_jumps"))
-                and checks["too_fine"] <= 0.01 * checks["fine_sampled"])
+                and checks["too_fine"] <= 0.01 * checks["fine_sampled"]
+                and checks.get("varying_ior", 0) == 0)
     _require(passed == expected, "check result")
-    images = [array("f") for _ in _MAPS]
+    names = _MAPS + tuple(name for bit, name in _EXTENSION_MAPS if flags & bit)
+    images = [array("f") for _ in names]
+    stride = 16 * len(names) + 1
     mask = bytearray()
     for start in range(0, n, _BATCH):
         count = min(_BATCH, n - start)
-        limit = 4 * ((count * _PIXEL_BYTES + 2) // 3) + 24
-        _image_block(line(limit), start, count, images, mask)
+        limit = 4 * ((count * stride + 2) // 3) + 24
+        _image_block(line(limit), start, count, images, mask, extended=extended)
     _require(position == len(response) and mask.count(1) == checks["covered"]
              and (margin > 0 or 2 not in mask), "mask totals or trailing data")
-    return dict(zip(_MAPS, images), status="done", checks=checks,
-                accepted=passed,
-                width=width, height=height, emission_scale=emission_scale, mask=mask)
+    result = dict(zip(names, images), status="done", checks=checks,
+                  accepted=passed, width=width, height=height, emission_scale=emission_scale, mask=mask)
+    if extended:
+        result["extensions"] = flags
+        if passed:
+            _require(all(min(image) >= 0.0 and max(image) <= 1.0 for image in images),
+                     "linear map range")
+    return result
 
 
 def bake_materials(mesh, graphs, face_material, *, width=512, height=512, uv_set=0,
-                   margin=8, edges="nearest", images=None, bindings=None):
-    """Bake graphs indexed per face into four linear RGBA float arrays.
+                   margin=8, edges="nearest", images=None, bindings=None, extended=False):
+    """Bake graphs indexed per face into linear RGBA float arrays.
+
+    Set extended=True to evaluate a shader graph, including optical maps and
+    alpha. The extensions mask identifies additional packed images. Check
+    checks["not_in_maps"] before replacing a source shader. Source image
+    bindings use the four-map path.
 
     Mesh coordinates are local. UVs and optional normals are per corner in
-    face order. Each graph ends in principled. Missing sockets and parameters
+    face order. End each graph with a shader (principled for the four-map
+    path). Missing sockets and parameters
     use the kernel defaults. Three-component inputs are vectors, four-component
     inputs are colors. A link is a pair of previous node and output indices.
 
@@ -326,7 +443,12 @@ def bake_materials(mesh, graphs, face_material, *, width=512, height=512, uv_set
     Rejections raise ValueError with a diagnostic dictionary.
     """
     try:
-        command = _request(mesh, graphs, face_material, width, height, uv_set, margin, edges)
+        if type(extended) is not bool:
+            raise ValueError("extended must be a bool")
+        if extended and (images is not None or bindings is not None):
+            raise ValueError("The shader path does not accept source image bindings")
+        command = _request(mesh, graphs, face_material, width, height, uv_set, margin, edges,
+                           extended=extended)
         payload = None
         if images is not None or bindings is not None:
             payload = packet(command, images, bindings, graphs, len(mesh["uvs"]))
@@ -341,4 +463,4 @@ def bake_materials(mesh, graphs, face_material, *, width=512, height=512, uv_set
         reason = str(exc)
         raise _error("Material bake transport failed.", "材質の焼き付け通信に失敗しました。",
                      stage="transport", reason=reason) from exc
-    return _response(response, width, height, margin, graphs, face_material)
+    return _response(response, width, height, margin, graphs, face_material, extended=extended)

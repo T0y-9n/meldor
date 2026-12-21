@@ -2,11 +2,15 @@
 //! Run the same Rattle program from Blender and from the stand-alone tool.
 //! Each call owns its output. Never redirect Blender's process-wide stdout.
 #![allow(dead_code)]
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 
 const MAX_OUTPUT: usize = 128 * 1024 * 1024;
+// Nine linear RGBA maps and a mask need up to 194 MiB in base64 at 1024².
+// Only a material bake may use the larger reply. Each thread owns its limit.
+const MAX_MATERIAL_OUTPUT: usize = 208 * 1024 * 1024;
 thread_local! {
+    static OUTPUT_LIMIT: Cell<usize> = const { Cell::new(MAX_OUTPUT) };
     static RESPONSE: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
@@ -14,7 +18,7 @@ struct Sink<'a>(&'a mut String);
 
 impl std::fmt::Write for Sink<'_> {
     fn write_str(&mut self, chunk: &str) -> std::fmt::Result {
-        if chunk.len() > MAX_OUTPUT - self.0.len() {
+        if chunk.len() > OUTPUT_LIMIT.get().saturating_sub(self.0.len()) {
             return Err(std::fmt::Error);
         }
         self.0.push_str(chunk);
@@ -57,7 +61,12 @@ pub unsafe extern "C" fn polaris_evaluate(
     let Ok(text) = std::str::from_utf8(std::slice::from_raw_parts(data, len)) else {
         return std::ptr::null_mut();
     };
-    run_reply(reply, || { evaluate(text); })
+    run_reply(reply, || {
+        if text.split_ascii_whitespace().take(3).eq(["materialnodes", "1", "bake"]) {
+            OUTPUT_LIMIT.set(MAX_MATERIAL_OUTPUT);
+        }
+        evaluate(text);
+    })
 }
 
 /// The header never contains the model itself. Both borrowed slices belong
@@ -113,6 +122,7 @@ pub unsafe extern "C" fn polaris_evaluate_binary(
 
 unsafe fn run_reply<F: FnOnce() + std::panic::UnwindSafe>(reply: *mut Reply, job: F) -> *mut String {
     let result = std::panic::catch_unwind(job);
+    OUTPUT_LIMIT.set(MAX_OUTPUT);
     let output = RESPONSE.with(|slot| slot.take());
     let (result, rejected) = match result {
         Ok(_) if output.ends_with("end\n") => (Box::new(output), 0),

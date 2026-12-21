@@ -1,0 +1,278 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: the Gabor Texture node in 2D and 3D, computed as Blender's
+// Cycles computes it (sparse Gabor convolution, after Lagae et al. and
+// Tricard et al.):
+//
+// - Every lattice cell holds 8 impulses. Each impulse's place in the
+//   cell, sign and random turn come from lookup3 hashes of the cell's
+//   corner and the impulse's number; the 3x3 (2D) or 3x3x3 (3D) nearby
+//   cells are summed.
+// - Each kernel is a Gaussian exp(-pi d^2) windowed by a Hann window
+//   0.5 + 0.5 cos(pi d^2) (zero beyond distance 1), turning as a phasor at
+//   Frequency (at least 0.001) along the kernel's orientation:
+//   Orientation (an angle in 2D, a direction in 3D) turned by a random
+//   amount scaled by 1 - Anisotropy.
+// - Value = the phasor's imaginary part / (6 sigma), moved to 0..1;
+//   Phase = its angle moved to 0..1; Intensity = its length / (6 sigma),
+//   sigma being Cycles' standard deviation of the sum.
+//
+// Two places where Blender returns NaN are given a value here: a zero
+// Orientation (3D) gives a kernel with no turn, and an orientation along
+// the Z axis keeps its random turn about Z with azimuth 0.
+
+use crate::material_hash::{floor_f, hash3, hash4, unit_of_single, whole_real};
+use crate::material_nodes_ops::{acos_safe, atan2};
+use crate::material_nodes_tex::single_bits;
+use crate::numeric::{root, TAU};
+
+pub const GABOR_2D: usize = 0;
+pub const GABOR_3D: usize = 1;
+
+const IMPULSES: usize = 8;
+const PI: f64 = TAU / 2.0;
+
+pub struct Gabor {
+    pub kind: usize,
+    pub scale: f64,
+    pub frequency: f64,
+    pub anisotropy: f64,
+    pub orientation_2d: f64,
+    pub orientation_3d: [f64; 3],
+}
+
+pub fn gabor_settings() -> Gabor {
+    let h = root(2.0);
+    Gabor { kind: GABOR_2D, scale: 5.0, frequency: 2.0, anisotropy: 1.0, orientation_2d: PI / 4.0, orientation_3d: [h, h, 0.0] }
+}
+
+// Sine and cosine together, with one reduction: to [-pi, pi], then to a
+// quarter turn [-pi/4, pi/4] and its quadrant, then Taylor series of
+// degree 17 and 16 by Horner's rule (below 1e-16 there). A turn count past
+// 10^15 has no fraction left: (0, 1), as material_nodes_ops does.
+pub fn sin_cos(x: f64) -> (f64, f64) {
+    if !x.is_finite() {
+        return (f64::NAN, f64::NAN);
+    }
+    let r = if x.abs() <= PI { x } else {
+        let turns = x / TAU;
+        if turns.abs() > 1.0e15 {
+            return (0.0, 1.0);
+        }
+        x - TAU * floor_f(turns + 0.5)
+    };
+    let quarter = TAU / 4.0;
+    let q = floor_f(r / quarter + 0.5);
+    let y = r - q * quarter;
+    let y2 = y * y;
+    let sy = y * (1.0 + y2 * (-0.16666666666666666 + y2 * (0.008333333333333333 + y2 * (-0.0001984126984126984 + y2 * (2.7557319223985893e-06 + y2 * (-2.505210838544172e-08 + y2 * (1.6059043836821613e-10 + y2 * (-7.647163731819816e-13 + y2 * 2.8114572543455206e-15))))))));
+    let cy = 1.0 + y2 * (-0.5 + y2 * (0.041666666666666664 + y2 * (-0.001388888888888889 + y2 * (2.48015873015873e-05 + y2 * (-2.755731922398589e-07 + y2 * (2.08767569878681e-09 + y2 * (-1.1470745597729725e-11 + y2 * 4.779477332387385e-14)))))));
+    if q == 0.0 {
+        (sy, cy)
+    } else if q == 1.0 {
+        (cy, -sy)
+    } else if q == -1.0 {
+        (-cy, sy)
+    } else {
+        (-sy, -cy)
+    }
+}
+
+// e^x for -4 <= x <= 0 (the Gaussian here): x = k ln 2 + f with |f| up to
+// ln 2 / 2, a Taylor series of degree 14 for e^f, halved k times.
+fn exp_small(x: f64) -> f64 {
+    let ln2 = 0.6931471805599453;
+    let k = floor_f(x / ln2 + 0.5);
+    let f = x - k * ln2;
+    let mut e = 1.0 + f * (1.0 + f * (0.5 + f * (0.16666666666666666 + f * (0.041666666666666664 + f * (0.008333333333333333 + f * (0.001388888888888889 + f * (0.0001984126984126984 + f * (2.48015873015873e-05 + f * (2.7557319223985893e-06 + f * (2.755731922398589e-07 + f * (2.505210838544172e-08 + f * (2.08767569878681e-09 + f * 1.6059043836821613e-10))))))))))));
+    let mut j = k;
+    while j < 0.0 {
+        e *= 0.5;
+        j += 1.0;
+    }
+    while j > 0.0 {
+        e *= 2.0;
+        j -= 1.0;
+    }
+    e
+}
+
+// The windowed Gaussian at squared distance d2 (0 <= d2 < 1).
+fn envelope(d2: f64) -> f64 {
+    let hann = 0.5 + 0.5 * sin_cos(PI * d2).1;
+    exp_small(-PI * d2) * hann
+}
+
+fn add_kernel(sum: &mut [f64; 2], weight: f64, env: f64, angle: f64) {
+    let (sa, ca) = sin_cos(angle);
+    sum[0] += weight * env * ca;
+    sum[1] += weight * env * sa;
+}
+
+// Cycles' hash_float3_to_float / hash_float4_to_float on keys already
+// turned into their single-precision bits (a cell's corner and the
+// impulse seeds are turned once, not per hash).
+fn h3(a: u32, b: u32, c: u32) -> f64 {
+    unit_of_single(hash3(a, b, c))
+}
+
+fn h4(a: u32, b: u32, c: u32, d: u32) -> f64 {
+    unit_of_single(hash4(a, b, c, d))
+}
+
+// The bits of the seeds 3k, 3k + 1, 3k + 2 of the impulses.
+fn seed_bits() -> [[u32; 3]; IMPULSES] {
+    let mut b = [[0u32; 3]; IMPULSES];
+    for k in 0..IMPULSES {
+        for j in 0..3 {
+            b[k][j] = single_bits(whole_real((k * 3 + j) as u64));
+        }
+    }
+    b
+}
+
+// The squared distance from p to the unit box [0, 1]^n: every kernel centre
+// of a cell lies in its box, so a cell at least 1 away adds nothing.
+fn box_distance_sq(p: &[f64]) -> f64 {
+    let mut r = 0.0;
+    for k in 0..p.len() {
+        let d = if p[k] < 0.0 { -p[k] } else if p[k] > 1.0 { p[k] - 1.0 } else { 0.0 };
+        r += d * d;
+    }
+    r
+}
+
+// Each impulse's centre is looked at first and its orientation only when
+// the kernel reaches the point: the same sum as Cycles, which computes the
+// orientation first, with less work.
+fn noise_2d(co: [f64; 2], frequency: f64, isotropy: f64, base: f64) -> [f64; 2] {
+    let cell = [floor_f(co[0]), floor_f(co[1])];
+    let local = [co[0] - cell[0], co[1] - cell[1]];
+    let mut sum = [0.0; 2];
+    let sb = seed_bits();
+    for j in 0..3 {
+        for i in 0..3 {
+            let off = [whole_real(i as u64) - 1.0, whole_real(j as u64) - 1.0];
+            let c = [cell[0] + off[0], cell[1] + off[1]];
+            let pos = [local[0] - off[0], local[1] - off[1]];
+            if box_distance_sq(&pos) >= 1.0 {
+                continue;
+            }
+            let cb = [single_bits(c[0]), single_bits(c[1])];
+            for k in 0..IMPULSES {
+                // The centre one axis at a time: once the distance so far
+                // reaches 1 the kernel adds nothing and the rest is not hashed.
+                let dx = pos[0] - h3(cb[0], cb[1], sb[k][1]);
+                if dx * dx >= 1.0 {
+                    continue;
+                }
+                let dy = pos[1] - h3(sb[k][1], cb[0], cb[1]);
+                let d = [dx, dy];
+                let d2 = dx * dx + dy * dy;
+                if d2 >= 1.0 {
+                    continue;
+                }
+                let turn = (h3(cb[0], cb[1], sb[k][0]) - 0.5) * PI;
+                let orientation = base + turn * isotropy;
+                let weight = if h3(cb[0], cb[1], sb[k][2]) < 0.5 { -1.0 } else { 1.0 };
+                let (so, co) = sin_cos(orientation);
+                let fv = [frequency * co, frequency * so];
+                let angle = TAU * (d[0] * fv[0] + d[1] * fv[1]);
+                add_kernel(&mut sum, weight, envelope(d2), angle);
+            }
+        }
+    }
+    sum
+}
+
+// The base orientation's (inclination, azimuth), worked out once.
+fn spherical(o: [f64; 3]) -> [f64; 2] {
+    let lxy = root(o[0] * o[0] + o[1] * o[1]);
+    let sign = if o[1] < 0.0 { -1.0 } else { 1.0 };
+    [acos_safe(o[2]), if lxy > 0.0 { sign * acos_safe(o[0] / lxy) } else { 0.0 }]
+}
+
+fn orientation_3d(o: [f64; 3], angles: [f64; 2], isotropy: f64, seed: [u32; 4]) -> [f64; 3] {
+    if isotropy == 0.0 {
+        return o;
+    }
+    let mut inclination = angles[0];
+    let mut azimuth = angles[1];
+    let r = [h4(seed[0], seed[1], seed[2], seed[3]) * PI, h4(seed[2], seed[0], seed[3], seed[1]) * PI];
+    inclination += r[0] * isotropy;
+    azimuth += r[1] * isotropy;
+    let (si, ci) = sin_cos(inclination);
+    let (sa, ca) = sin_cos(azimuth);
+    [si * ca, si * sa, ci]
+}
+
+fn noise_3d(co: [f64; 3], frequency: f64, isotropy: f64, base: [f64; 3]) -> [f64; 2] {
+    let cell = [floor_f(co[0]), floor_f(co[1]), floor_f(co[2])];
+    let local = [co[0] - cell[0], co[1] - cell[1], co[2] - cell[2]];
+    let mut sum = [0.0; 2];
+    let angles = spherical(base);
+    let sb = seed_bits();
+    for kk in 0..3 {
+        for j in 0..3 {
+            for i in 0..3 {
+                let off = [whole_real(i as u64) - 1.0, whole_real(j as u64) - 1.0, whole_real(kk as u64) - 1.0];
+                let c = [cell[0] + off[0], cell[1] + off[1], cell[2] + off[2]];
+                let pos = [local[0] - off[0], local[1] - off[1], local[2] - off[2]];
+                if box_distance_sq(&pos) >= 1.0 {
+                    continue;
+                }
+                let cb = [single_bits(c[0]), single_bits(c[1]), single_bits(c[2])];
+                for k in 0..IMPULSES {
+                    let s1 = sb[k][1];
+                    let dx = pos[0] - h4(cb[0], cb[1], cb[2], s1);
+                    if dx * dx >= 1.0 {
+                        continue;
+                    }
+                    let dy = pos[1] - h4(cb[2], cb[0], s1, cb[1]);
+                    let dxy = dx * dx + dy * dy;
+                    if dxy >= 1.0 {
+                        continue;
+                    }
+                    let dz = pos[2] - h4(s1, cb[2], cb[1], cb[0]);
+                    let d = [dx, dy, dz];
+                    let d2 = dxy + dz * dz;
+                    if d2 >= 1.0 {
+                        continue;
+                    }
+                    let o = orientation_3d(base, angles, isotropy, [cb[0], cb[1], cb[2], sb[k][0]]);
+                    let weight = if h4(cb[0], cb[1], cb[2], sb[k][2]) < 0.5 { -1.0 } else { 1.0 };
+                    let angle = TAU * frequency * (d[0] * o[0] + d[1] * o[1] + d[2] * o[2]);
+                    add_kernel(&mut sum, weight, envelope(d2), angle);
+                }
+            }
+        }
+    }
+    sum
+}
+
+// (Value, Phase, Intensity) at co. NaN where the inputs are not finite.
+pub fn gabor(co: [f64; 3], s: &Gabor) -> (f64, f64, f64) {
+    let ok = s.scale.is_finite() && s.frequency.is_finite() && s.anisotropy.is_finite() && s.orientation_2d.is_finite()
+        && s.orientation_3d[0].is_finite() && s.orientation_3d[1].is_finite() && s.orientation_3d[2].is_finite();
+    if !ok {
+        return (f64::NAN, f64::NAN, f64::NAN);
+    }
+    let p = [co[0] * s.scale, co[1] * s.scale, co[2] * s.scale];
+    let a = if s.anisotropy < 0.0 { 0.0 } else if s.anisotropy > 1.0 { 1.0 } else { s.anisotropy };
+    let isotropy = 1.0 - a;
+    let frequency = if s.frequency > 0.001 { s.frequency } else { 0.001 };
+    let (phasor, sigma) = if s.kind == GABOR_3D {
+        let o = s.orientation_3d;
+        let l = root(o[0] * o[0] + o[1] * o[1] + o[2] * o[2]);
+        let dir = if l > 0.0 { [o[0] / l, o[1] / l, o[2] / l] } else { [0.0; 3] };
+        // 8 impulses x second moment 1/2 x integral of the squared kernel 1 / (4 sqrt 2).
+        (noise_3d(p, frequency, isotropy, dir), root(8.0 * 0.5 / (4.0 * root(2.0))))
+    } else {
+        (noise_2d([p[0], p[1]], frequency, isotropy, s.orientation_2d), root(8.0 * 0.5 * 0.25))
+    };
+    let norm = 6.0 * sigma;
+    let value = (phasor[1] / norm) * 0.5 + 0.5;
+    let phase = (atan2(phasor[1], phasor[0]) + PI) / TAU;
+    let intensity = root(phasor[0] * phasor[0] + phasor[1] * phasor[1]) / norm;
+    (value, phase, intensity)
+}

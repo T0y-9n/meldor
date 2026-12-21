@@ -417,6 +417,19 @@ class ExportImage:
                 if data[0:12] == b'\xABKTX 20\xBB\r\n\x1A\n':
                     return data
 
+        # Channel-packed RGB is independent of alpha. Saving a float image
+        # directly can unpremultiply these colours by an unrelated data channel.
+        if (not self.is_data and self.file_format in {'PNG', 'JPEG', 'WEBP'} and
+                image.is_float and image.alpha_mode == 'CHANNEL_PACKED' and
+                image.colorspace_settings.name == 'Linear Rec.709' and image.channels == 4):
+            pixels = np.empty(len(image.pixels), dtype=np.float32)
+            image.pixels.foreach_get(pixels)
+            # Convert before quantizing so the dark end of the sRGB curve survives.
+            rgb = pixels.reshape((-1, 4))[:, :3]
+            np.clip(rgb, 0.0, 1.0, out=rgb)
+            rgb[:] = np.where(rgb <= 0.0031308, 12.92 * rgb, 1.055 * np.power(rgb, 1.0 / 2.4) - 0.055)
+            return self.__encode_from_numpy_array(pixels, tuple(image.size), export_settings)
+
         # Copy to a temp image and save.
         with TmpImageGuard() as guard:
             make_temp_image_copy(guard, src_image=image)

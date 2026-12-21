@@ -1,0 +1,1010 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: the arithmetic behind the remaining shader nodes (material_nodes.rt),
+// written to give the numbers Blender's Cycles gives for the same nodes:
+//
+// - elementary functions for any finite argument (sine, cosine and tangent
+//   after reducing the angle into one turn; arcsine, arccosine and
+//   arctangent from numeric::angle; e^x, ln and powers with Cycles' "safe"
+//   rules: a division by zero gives 0, a power of a negative base with a
+//   fractional exponent gives 0, a logarithm of a non-positive number
+//   gives 0);
+// - the Math node's 41 operations and the Vector Math node's 28, in
+//   Blender's order;
+// - the Mix node's 19 colour blend modes, and the float and vector mixes;
+// - colour models (HSV, HSL), Hue/Saturation/Value, Bright/Contrast, Gamma,
+//   Invert, RGB to BW, Clamp, Map Range (linear, stepped, smoothstep,
+//   smootherstep; float and vector), Vector Rotate, the dielectric Fresnel
+//   term and Layer Weight, and Blackbody.
+//
+// Every function takes and returns f64; Cycles works in single precision,
+// so results agree to about 1e-6 of their size rather than bit for bit.
+
+use crate::material_hash::{floor_f, fmod};
+use crate::numeric::{angle, root, sine, TAU};
+
+pub const PI: f64 = 3.141592653589793;
+
+// ---------------------------------------------------------------------------
+// Elementary functions
+
+// Sine of any finite angle: reduced into [-pi, pi] first.
+pub fn sin_any(x: f64) -> f64 {
+    if !x.is_finite() {
+        return f64::NAN;
+    }
+    if x.abs() < 50.0 {
+        return sine(x);
+    }
+    let r = x - TAU * floor_f(x / TAU + 0.5);
+    if !r.is_finite() || r.abs() > 4.0 {
+        // A turn count past 2^51 has no fraction left: as single precision.
+        return 0.0;
+    }
+    sine(r)
+}
+
+pub fn cos_any(x: f64) -> f64 {
+    if !x.is_finite() {
+        return f64::NAN;
+    }
+    if x.abs() < 50.0 {
+        return sine(x + TAU * 0.25);
+    }
+    let r = x - TAU * floor_f(x / TAU + 0.5);
+    if !r.is_finite() || r.abs() > 4.0 {
+        return 1.0;
+    }
+    sine(r + TAU * 0.25)
+}
+
+pub fn tan_any(x: f64) -> f64 {
+    let c = cos_any(x);
+    if c == 0.0 {
+        return f64::INFINITY;
+    }
+    sin_any(x) / c
+}
+
+pub fn atan(x: f64) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
+    if x == f64::INFINITY {
+        return 0.25 * TAU;
+    }
+    if x == f64::NEG_INFINITY {
+        return -0.25 * TAU;
+    }
+    angle(x, 1.0)
+}
+
+pub fn atan2(y: f64, x: f64) -> f64 {
+    angle(y, x)
+}
+
+// Arcsine and arccosine of a clamped argument (Cycles' safe_asinf / acosf).
+pub fn asin_safe(x: f64) -> f64 {
+    let x = x.max(-1.0).min(1.0);
+    angle(x, root(((1.0 - x) * (1.0 + x)).max(0.0)))
+}
+
+pub fn acos_safe(x: f64) -> f64 {
+    let x = x.max(-1.0).min(1.0);
+    angle(root(((1.0 - x) * (1.0 + x)).max(0.0)), x)
+}
+
+// e^x: overflows to infinity past 709 and underflows to 0 below -745, as
+// IEEE does.
+pub fn exp(x: f64) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
+    if x > 709.0 {
+        return f64::INFINITY;
+    }
+    if x < -700.0 {
+        return 0.0;
+    }
+    crate::bevel_shape::exp(x)
+}
+
+// Natural logarithm of x > 0 (NaN below, -infinity at 0).
+pub fn ln(x: f64) -> f64 {
+    if x.is_nan() || x < 0.0 {
+        return f64::NAN;
+    }
+    if x == 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    if x == f64::INFINITY {
+        return f64::INFINITY;
+    }
+    crate::bevel_shape::ln(x)
+}
+
+fn is_whole(x: f64) -> bool {
+    x.is_finite() && floor_f(x) == x
+}
+
+// Cycles' safe_powf: x^0 = 1 (also 0^0), 0^y = 0, a negative base with a
+// fractional exponent 0, a negative base with a whole one signed.
+pub fn pow_safe(x: f64, y: f64) -> f64 {
+    if y == 0.0 {
+        return 1.0;
+    }
+    if x == 0.0 {
+        return 0.0;
+    }
+    if x < 0.0 {
+        if !is_whole(y) {
+            return 0.0;
+        }
+        let m = exp(y * ln(-x));
+        let odd = fmod(y, 2.0) != 0.0;
+        return if odd { -m } else { m };
+    }
+    exp(y * ln(x))
+}
+
+// A plain power for x >= 0 (powf as Cycles calls it on clamped inputs).
+pub fn pow_pos(x: f64, y: f64) -> f64 {
+    if x <= 0.0 {
+        return if y == 0.0 { 1.0 } else { 0.0 };
+    }
+    exp(y * ln(x))
+}
+
+pub fn sqrt_safe(x: f64) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if x == f64::INFINITY {
+        return x;
+    }
+    root(x)
+}
+
+pub fn divide_safe(a: f64, b: f64) -> f64 {
+    if b != 0.0 { a / b } else { 0.0 }
+}
+
+fn sign_compatible(x: f64) -> f64 {
+    if x == 0.0 {
+        0.0
+    } else if x < 0.0 {
+        -1.0
+    } else {
+        1.0
+    }
+}
+
+fn ceil_f(x: f64) -> f64 {
+    -floor_f(-x)
+}
+
+fn fract(x: f64) -> f64 {
+    x - floor_f(x)
+}
+
+fn smooth_min(a: f64, b: f64, k: f64) -> f64 {
+    if k != 0.0 {
+        let h = (k - (a - b).abs()).max(0.0) / k;
+        a.min(b) - h * h * h * k * (1.0 / 6.0)
+    } else {
+        a.min(b)
+    }
+}
+
+// fmod with Cycles' guard (a zero divisor gives 0).
+fn modulo_safe(a: f64, b: f64) -> f64 {
+    if b == 0.0 {
+        return 0.0;
+    }
+    if !a.is_finite() || !b.is_finite() {
+        return f64::NAN;
+    }
+    fmod(a, b)
+}
+
+fn floored_modulo_safe(a: f64, b: f64) -> f64 {
+    if b != 0.0 { a - floor_f(a / b) * b } else { 0.0 }
+}
+
+fn wrap1(v: f64, max: f64, min: f64) -> f64 {
+    let range = max - min;
+    if range != 0.0 { v - range * floor_f((v - min) / range) } else { min }
+}
+
+fn pingpong(a: f64, b: f64) -> f64 {
+    if b != 0.0 { (fract((a - b) / (b * 2.0)) * b * 2.0 - b).abs() } else { 0.0 }
+}
+
+// ---------------------------------------------------------------------------
+// Math node (Blender's operation order).
+
+pub const MATH_ADD: usize = 0;
+pub const MATH_SUBTRACT: usize = 1;
+pub const MATH_MULTIPLY: usize = 2;
+pub const MATH_DIVIDE: usize = 3;
+pub const MATH_MULTIPLY_ADD: usize = 4;
+pub const MATH_POWER: usize = 5;
+pub const MATH_LOGARITHM: usize = 6;
+pub const MATH_SQRT: usize = 7;
+pub const MATH_INVERSE_SQRT: usize = 8;
+pub const MATH_ABSOLUTE: usize = 9;
+pub const MATH_EXPONENT: usize = 10;
+pub const MATH_MINIMUM: usize = 11;
+pub const MATH_MAXIMUM: usize = 12;
+pub const MATH_LESS_THAN: usize = 13;
+pub const MATH_GREATER_THAN: usize = 14;
+pub const MATH_SIGN: usize = 15;
+pub const MATH_COMPARE: usize = 16;
+pub const MATH_SMOOTH_MIN: usize = 17;
+pub const MATH_SMOOTH_MAX: usize = 18;
+pub const MATH_ROUND: usize = 19;
+pub const MATH_FLOOR: usize = 20;
+pub const MATH_CEIL: usize = 21;
+pub const MATH_TRUNC: usize = 22;
+pub const MATH_FRACT: usize = 23;
+pub const MATH_MODULO: usize = 24;
+pub const MATH_FLOORED_MODULO: usize = 25;
+pub const MATH_WRAP: usize = 26;
+pub const MATH_SNAP: usize = 27;
+pub const MATH_PINGPONG: usize = 28;
+pub const MATH_SINE: usize = 29;
+pub const MATH_COSINE: usize = 30;
+pub const MATH_TANGENT: usize = 31;
+pub const MATH_ARCSINE: usize = 32;
+pub const MATH_ARCCOSINE: usize = 33;
+pub const MATH_ARCTANGENT: usize = 34;
+pub const MATH_ARCTAN2: usize = 35;
+pub const MATH_SINH: usize = 36;
+pub const MATH_COSH: usize = 37;
+pub const MATH_TANH: usize = 38;
+pub const MATH_RADIANS: usize = 39;
+pub const MATH_DEGREES: usize = 40;
+pub const MATH_LAST: usize = 40;
+
+const FLT_EPSILON: f64 = 1.1920928955078125e-7;
+
+pub fn math(op: usize, a: f64, b: f64, c: f64) -> f64 {
+    match op {
+        MATH_ADD => a + b,
+        MATH_SUBTRACT => a - b,
+        MATH_MULTIPLY => a * b,
+        MATH_DIVIDE => divide_safe(a, b),
+        MATH_MULTIPLY_ADD => a * b + c,
+        MATH_POWER => pow_safe(a, b),
+        MATH_LOGARITHM => {
+            if a <= 0.0 || b <= 0.0 { 0.0 } else { divide_safe(ln(a), ln(b)) }
+        }
+        MATH_SQRT => sqrt_safe(a),
+        MATH_INVERSE_SQRT => {
+            if a > 0.0 { 1.0 / sqrt_safe(a) } else { 0.0 }
+        }
+        MATH_ABSOLUTE => a.abs(),
+        MATH_EXPONENT => exp(a),
+        MATH_MINIMUM => a.min(b),
+        MATH_MAXIMUM => a.max(b),
+        MATH_LESS_THAN => {
+            if a < b { 1.0 } else { 0.0 }
+        }
+        MATH_GREATER_THAN => {
+            if a > b { 1.0 } else { 0.0 }
+        }
+        MATH_SIGN => sign_compatible(a),
+        MATH_COMPARE => {
+            if a == b || (a - b).abs() <= c.max(FLT_EPSILON) { 1.0 } else { 0.0 }
+        }
+        MATH_SMOOTH_MIN => smooth_min(a, b, c),
+        MATH_SMOOTH_MAX => -smooth_min(-a, -b, c),
+        MATH_ROUND => floor_f(a + 0.5),
+        MATH_FLOOR => floor_f(a),
+        MATH_CEIL => ceil_f(a),
+        MATH_TRUNC => {
+            if a >= 0.0 { floor_f(a) } else { ceil_f(a) }
+        }
+        MATH_FRACT => fract(a),
+        MATH_MODULO => modulo_safe(a, b),
+        MATH_FLOORED_MODULO => floored_modulo_safe(a, b),
+        MATH_WRAP => wrap1(a, b, c),
+        MATH_SNAP => floor_f(divide_safe(a, b)) * b,
+        MATH_PINGPONG => pingpong(a, b),
+        MATH_SINE => sin_any(a),
+        MATH_COSINE => cos_any(a),
+        MATH_TANGENT => tan_any(a),
+        MATH_ARCSINE => asin_safe(a),
+        MATH_ARCCOSINE => acos_safe(a),
+        MATH_ARCTANGENT => atan(a),
+        MATH_ARCTAN2 => {
+            if a == 0.0 && b == 0.0 { 0.0 } else { atan2(a, b) }
+        }
+        MATH_SINH => {
+            let e = exp(a);
+            let f = exp(-a);
+            0.5 * (e - f)
+        }
+        MATH_COSH => 0.5 * (exp(a) + exp(-a)),
+        MATH_TANH => {
+            if a > 20.0 {
+                1.0
+            } else if a < -20.0 {
+                -1.0
+            } else {
+                let e = exp(2.0 * a);
+                (e - 1.0) / (e + 1.0)
+            }
+        }
+        MATH_RADIANS => a * (PI / 180.0),
+        MATH_DEGREES => a * (180.0 / PI),
+        _ => 0.0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Vector Math node (Blender's operation order). Returns (vector, value).
+
+pub const VMATH_ADD: usize = 0;
+pub const VMATH_SUBTRACT: usize = 1;
+pub const VMATH_MULTIPLY: usize = 2;
+pub const VMATH_DIVIDE: usize = 3;
+pub const VMATH_MULTIPLY_ADD: usize = 4;
+pub const VMATH_CROSS_PRODUCT: usize = 5;
+pub const VMATH_PROJECT: usize = 6;
+pub const VMATH_REFLECT: usize = 7;
+pub const VMATH_REFRACT: usize = 8;
+pub const VMATH_FACEFORWARD: usize = 9;
+pub const VMATH_DOT_PRODUCT: usize = 10;
+pub const VMATH_DISTANCE: usize = 11;
+pub const VMATH_LENGTH: usize = 12;
+pub const VMATH_SCALE: usize = 13;
+pub const VMATH_NORMALIZE: usize = 14;
+pub const VMATH_ABSOLUTE: usize = 15;
+pub const VMATH_POWER: usize = 16;
+pub const VMATH_SIGN: usize = 17;
+pub const VMATH_MINIMUM: usize = 18;
+pub const VMATH_MAXIMUM: usize = 19;
+pub const VMATH_ROUND: usize = 20;
+pub const VMATH_FLOOR: usize = 21;
+pub const VMATH_CEIL: usize = 22;
+pub const VMATH_FRACTION: usize = 23;
+pub const VMATH_MODULO: usize = 24;
+pub const VMATH_WRAP: usize = 25;
+pub const VMATH_SNAP: usize = 26;
+pub const VMATH_SINE: usize = 27;
+pub const VMATH_COSINE: usize = 28;
+pub const VMATH_TANGENT: usize = 29;
+pub const VMATH_LAST: usize = 29;
+
+pub fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+pub fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+pub fn length3(a: [f64; 3]) -> f64 {
+    sqrt_safe(dot3(a, a))
+}
+
+// Zero for a zero vector, as Cycles' safe_normalize.
+pub fn normalize_safe(a: [f64; 3]) -> [f64; 3] {
+    let l = length3(a);
+    if l != 0.0 && l.is_finite() { [a[0] / l, a[1] / l, a[2] / l] } else if l == 0.0 { [0.0; 3] } else { [f64::NAN; 3] }
+}
+
+fn each(a: [f64; 3], f: impl Fn(f64) -> f64) -> [f64; 3] {
+    [f(a[0]), f(a[1]), f(a[2])]
+}
+
+fn each2(a: [f64; 3], b: [f64; 3], f: impl Fn(f64, f64) -> f64) -> [f64; 3] {
+    [f(a[0], b[0]), f(a[1], b[1]), f(a[2], b[2])]
+}
+
+pub fn vector_math(op: usize, a: [f64; 3], b: [f64; 3], c: [f64; 3], scale: f64) -> ([f64; 3], f64) {
+    let z = [0.0; 3];
+    match op {
+        VMATH_ADD => (each2(a, b, |x, y| x + y), 0.0),
+        VMATH_SUBTRACT => (each2(a, b, |x, y| x - y), 0.0),
+        VMATH_MULTIPLY => (each2(a, b, |x, y| x * y), 0.0),
+        VMATH_DIVIDE => (each2(a, b, divide_safe), 0.0),
+        VMATH_MULTIPLY_ADD => ([a[0] * b[0] + c[0], a[1] * b[1] + c[1], a[2] * b[2] + c[2]], 0.0),
+        VMATH_CROSS_PRODUCT => (cross3(a, b), 0.0),
+        VMATH_PROJECT => {
+            let l2 = dot3(b, b);
+            if l2 != 0.0 {
+                let s = dot3(a, b) / l2;
+                ([s * b[0], s * b[1], s * b[2]], 0.0)
+            } else {
+                (z, 0.0)
+            }
+        }
+        VMATH_REFLECT => {
+            let n = normalize_safe(b);
+            let d = 2.0 * dot3(n, a);
+            ([a[0] - d * n[0], a[1] - d * n[1], a[2] - d * n[2]], 0.0)
+        }
+        VMATH_REFRACT => {
+            let n = normalize_safe(b);
+            let ni = dot3(n, a);
+            let k = 1.0 - scale * scale * (1.0 - ni * ni);
+            if k < 0.0 {
+                (z, 0.0)
+            } else {
+                let s = scale * ni + sqrt_safe(k);
+                ([scale * a[0] - s * n[0], scale * a[1] - s * n[1], scale * a[2] - s * n[2]], 0.0)
+            }
+        }
+        VMATH_FACEFORWARD => {
+            if dot3(c, b) < 0.0 { (a, 0.0) } else { ([-a[0], -a[1], -a[2]], 0.0) }
+        }
+        VMATH_DOT_PRODUCT => (z, dot3(a, b)),
+        VMATH_DISTANCE => (z, length3([a[0] - b[0], a[1] - b[1], a[2] - b[2]])),
+        VMATH_LENGTH => (z, length3(a)),
+        VMATH_SCALE => ([a[0] * scale, a[1] * scale, a[2] * scale], 0.0),
+        VMATH_NORMALIZE => (normalize_safe(a), 0.0),
+        VMATH_ABSOLUTE => (each(a, |x| x.abs()), 0.0),
+        VMATH_POWER => (each2(a, b, pow_safe), 0.0),
+        VMATH_SIGN => (each(a, sign_compatible), 0.0),
+        VMATH_MINIMUM => (each2(a, b, |x, y| x.min(y)), 0.0),
+        VMATH_MAXIMUM => (each2(a, b, |x, y| x.max(y)), 0.0),
+        VMATH_ROUND => (each(a, |x| floor_f(x + 0.5)), 0.0),
+        VMATH_FLOOR => (each(a, floor_f), 0.0),
+        VMATH_CEIL => (each(a, ceil_f), 0.0),
+        VMATH_FRACTION => (each(a, fract), 0.0),
+        VMATH_MODULO => (each2(a, b, modulo_safe), 0.0),
+        VMATH_WRAP => {
+            // safe_floored_fmod(value - min, max - min) + min, per component.
+            let mut r = [0.0; 3];
+            for k in 0..3 {
+                let range = b[k] - c[k];
+                let v = a[k] - c[k];
+                r[k] = if range != 0.0 { v - floor_f(v / range) * range } else { 0.0 } + c[k];
+            }
+            (r, 0.0)
+        }
+        VMATH_SNAP => {
+            let mut r = [0.0; 3];
+            for k in 0..3 {
+                r[k] = floor_f(divide_safe(a[k], b[k])) * b[k];
+            }
+            (r, 0.0)
+        }
+        VMATH_SINE => (each(a, sin_any), 0.0),
+        VMATH_COSINE => (each(a, cos_any), 0.0),
+        VMATH_TANGENT => (each(a, tan_any), 0.0),
+        _ => (z, 0.0),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Colour models.
+
+pub fn rgb_to_hsv(c: [f64; 3]) -> [f64; 3] {
+    let cmax = c[0].max(c[1].max(c[2]));
+    let cmin = c[0].min(c[1].min(c[2]));
+    let delta = cmax - cmin;
+    let v = cmax;
+    let s = if cmax != 0.0 { delta / cmax } else { 0.0 };
+    let mut h = 0.0;
+    if s != 0.0 {
+        let d = [(cmax - c[0]) / delta, (cmax - c[1]) / delta, (cmax - c[2]) / delta];
+        h = if c[0] == cmax {
+            d[2] - d[1]
+        } else if c[1] == cmax {
+            2.0 + d[0] - d[2]
+        } else {
+            4.0 + d[1] - d[0]
+        };
+        h /= 6.0;
+        if h < 0.0 {
+            h += 1.0;
+        }
+    }
+    [h, s, v]
+}
+
+pub fn hsv_to_rgb(hsv: [f64; 3]) -> [f64; 3] {
+    let (mut h, s, v) = (hsv[0], hsv[1], hsv[2]);
+    if s == 0.0 {
+        return [v, v, v];
+    }
+    if h == 1.0 {
+        h = 0.0;
+    }
+    h *= 6.0;
+    let i = floor_f(h);
+    let f = h - i;
+    let p = v * (1.0 - s);
+    let q = v * (1.0 - s * f);
+    let t = v * (1.0 - s * (1.0 - f));
+    if i == 0.0 {
+        [v, t, p]
+    } else if i == 1.0 {
+        [q, v, p]
+    } else if i == 2.0 {
+        [p, v, t]
+    } else if i == 3.0 {
+        [p, q, v]
+    } else if i == 4.0 {
+        [t, p, v]
+    } else {
+        [v, p, q]
+    }
+}
+
+pub fn rgb_to_hsl(c: [f64; 3]) -> [f64; 3] {
+    let cmax = c[0].max(c[1].max(c[2]));
+    let cmin = c[0].min(c[1].min(c[2]));
+    let l = (0.5 * (cmax + cmin)).min(1.0);
+    if cmax == cmin {
+        return [0.0, 0.0, l];
+    }
+    let delta = cmax - cmin;
+    let s = if l > 0.5 { delta / (2.0 - cmax - cmin) } else { delta / (cmax + cmin) };
+    let h = if cmax == c[0] {
+        (c[1] - c[2]) / delta + if c[1] < c[2] { 6.0 } else { 0.0 }
+    } else if cmax == c[1] {
+        (c[2] - c[0]) / delta + 2.0
+    } else {
+        (c[0] - c[1]) / delta + 4.0
+    };
+    [h / 6.0, s, l]
+}
+
+pub fn hsl_to_rgb(hsl: [f64; 3]) -> [f64; 3] {
+    let (h, s, l) = (hsl[0], hsl[1], hsl[2]);
+    let nr = ((h * 6.0 - 3.0).abs() - 1.0).max(0.0).min(1.0);
+    let ng = (2.0 - (h * 6.0 - 2.0).abs()).max(0.0).min(1.0);
+    let nb = (2.0 - (h * 6.0 - 4.0).abs()).max(0.0).min(1.0);
+    let chroma = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    [(nr - 0.5) * chroma + l, (ng - 0.5) * chroma + l, (nb - 0.5) * chroma + l]
+}
+
+pub const COLOR_RGB: usize = 0;
+pub const COLOR_HSV: usize = 1;
+pub const COLOR_HSL: usize = 2;
+
+pub fn combine_color(mode: usize, c: [f64; 3]) -> [f64; 3] {
+    match mode {
+        COLOR_HSV => hsv_to_rgb(c),
+        COLOR_HSL => hsl_to_rgb(c),
+        _ => c,
+    }
+}
+
+pub fn separate_color(mode: usize, c: [f64; 3]) -> [f64; 3] {
+    match mode {
+        COLOR_HSV => rgb_to_hsv(c),
+        COLOR_HSL => rgb_to_hsl(c),
+        _ => c,
+    }
+}
+
+// Scene-linear Rec. 709 luminance: the Y row of the Rec. 709 (D65) to
+// CIE XYZ matrix, the weights Blender's colour management hands Cycles
+// (material.rt rounds them to four digits).
+pub const LUMA: [f64; 3] = [0.21263900587151036, 0.7151686787677559, 0.07219231536073371];
+
+pub fn luminance(c: [f64; 3]) -> f64 {
+    LUMA[0] * c[0] + LUMA[1] * c[1] + LUMA[2] * c[2]
+}
+
+pub fn hue_saturation(hue: f64, sat: f64, val: f64, fac: f64, c: [f64; 3]) -> [f64; 3] {
+    let mut h = rgb_to_hsv(c);
+    h[0] = fract(h[0] + hue + 0.5);
+    h[1] = (h[1] * sat).max(0.0).min(1.0);
+    h[2] *= val;
+    let r = hsv_to_rgb(h);
+    let mut out = [0.0; 3];
+    for k in 0..3 {
+        out[k] = (fac * r[k] + (1.0 - fac) * c[k]).max(0.0);
+    }
+    out
+}
+
+pub fn bright_contrast(c: [f64; 3], bright: f64, contrast: f64) -> [f64; 3] {
+    let a = 1.0 + contrast;
+    let b = bright - contrast * 0.5;
+    [(a * c[0] + b).max(0.0), (a * c[1] + b).max(0.0), (a * c[2] + b).max(0.0)]
+}
+
+pub fn gamma(c: [f64; 3], g: f64) -> [f64; 3] {
+    if g == 0.0 {
+        return [1.0, 1.0, 1.0];
+    }
+    each(c, |x| if x > 0.0 { pow_pos(x, g) } else { x })
+}
+
+pub fn invert(fac: f64, c: [f64; 3]) -> [f64; 3] {
+    each(c, |x| fac * (1.0 - x) + (1.0 - fac) * x)
+}
+
+pub const CLAMP_MINMAX: usize = 0;
+pub const CLAMP_RANGE: usize = 1;
+
+pub fn clamp(kind: usize, v: f64, min: f64, max: f64) -> f64 {
+    if kind == CLAMP_RANGE && min > max {
+        v.max(max).min(min)
+    } else {
+        v.max(min).min(max)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mix node: colour blends in Blender's order.
+
+pub const BLEND_MIX: usize = 0;
+pub const BLEND_DARKEN: usize = 1;
+pub const BLEND_MULTIPLY: usize = 2;
+pub const BLEND_BURN: usize = 3;
+pub const BLEND_LIGHTEN: usize = 4;
+pub const BLEND_SCREEN: usize = 5;
+pub const BLEND_DODGE: usize = 6;
+pub const BLEND_ADD: usize = 7;
+pub const BLEND_OVERLAY: usize = 8;
+pub const BLEND_SOFT_LIGHT: usize = 9;
+pub const BLEND_LINEAR_LIGHT: usize = 10;
+pub const BLEND_DIFFERENCE: usize = 11;
+pub const BLEND_EXCLUSION: usize = 12;
+pub const BLEND_SUBTRACT: usize = 13;
+pub const BLEND_DIVIDE: usize = 14;
+pub const BLEND_HUE: usize = 15;
+pub const BLEND_SATURATION: usize = 16;
+pub const BLEND_COLOR: usize = 17;
+pub const BLEND_VALUE: usize = 18;
+pub const BLEND_LAST: usize = 18;
+
+fn lerp3(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
+    [(1.0 - t) * a[0] + t * b[0], (1.0 - t) * a[1] + t * b[1], (1.0 - t) * a[2] + t * b[2]]
+}
+
+fn interp3(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
+    [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]), a[2] + t * (b[2] - a[2])]
+}
+
+pub fn blend(mode: usize, t: f64, a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    let tm = 1.0 - t;
+    match mode {
+        BLEND_MIX => lerp3(a, b, t),
+        BLEND_ADD => [a[0] + t * b[0], a[1] + t * b[1], a[2] + t * b[2]],
+        BLEND_MULTIPLY => each2(a, b, |x, y| x * (tm + t * y)),
+        BLEND_SCREEN => each2(a, b, |x, y| 1.0 - (tm + t * (1.0 - y)) * (1.0 - x)),
+        BLEND_OVERLAY => each2(a, b, |x, y| {
+            if x < 0.5 { x * (tm + 2.0 * t * y) } else { 1.0 - (tm + 2.0 * t * (1.0 - y)) * (1.0 - x) }
+        }),
+        BLEND_SUBTRACT => [a[0] - t * b[0], a[1] - t * b[1], a[2] - t * b[2]],
+        BLEND_DIVIDE => each2(a, b, |x, y| if y != 0.0 { tm * x + t * x / y } else { x }),
+        BLEND_DIFFERENCE => interp3(a, each2(a, b, |x, y| (x - y).abs()), t),
+        BLEND_EXCLUSION => {
+            let r = interp3(a, each2(a, b, |x, y| x + y - 2.0 * x * y), t);
+            each(r, |x| x.max(0.0))
+        }
+        BLEND_DARKEN => interp3(a, each2(a, b, |x, y| x.min(y)), t),
+        BLEND_LIGHTEN => interp3(a, each2(a, b, |x, y| x.max(y)), t),
+        BLEND_DODGE => each2(a, b, |x, y| {
+            if x == 0.0 {
+                x
+            } else {
+                let d = 1.0 - t * y;
+                if d <= 0.0 {
+                    1.0
+                } else {
+                    (x / d).min(1.0)
+                }
+            }
+        }),
+        BLEND_BURN => each2(a, b, |x, y| {
+            let d = tm + t * y;
+            if d <= 0.0 {
+                0.0
+            } else {
+                (1.0 - (1.0 - x) / d).max(0.0).min(1.0)
+            }
+        }),
+        BLEND_HUE => {
+            let h2 = rgb_to_hsv(b);
+            if h2[1] != 0.0 {
+                let mut h = rgb_to_hsv(a);
+                h[0] = h2[0];
+                interp3(a, hsv_to_rgb(h), t)
+            } else {
+                a
+            }
+        }
+        BLEND_SATURATION => {
+            let mut h = rgb_to_hsv(a);
+            if h[1] != 0.0 {
+                let h2 = rgb_to_hsv(b);
+                h[1] = tm * h[1] + t * h2[1];
+                hsv_to_rgb(h)
+            } else {
+                a
+            }
+        }
+        BLEND_VALUE => {
+            let mut h = rgb_to_hsv(a);
+            let h2 = rgb_to_hsv(b);
+            h[2] = tm * h[2] + t * h2[2];
+            hsv_to_rgb(h)
+        }
+        BLEND_COLOR => {
+            let h2 = rgb_to_hsv(b);
+            if h2[1] != 0.0 {
+                let mut h = rgb_to_hsv(a);
+                h[0] = h2[0];
+                h[1] = h2[1];
+                interp3(a, hsv_to_rgb(h), t)
+            } else {
+                a
+            }
+        }
+        BLEND_SOFT_LIGHT => each2(a, b, |x, y| {
+            let scr = 1.0 - (1.0 - y) * (1.0 - x);
+            tm * x + t * ((1.0 - x) * y * x + x * scr)
+        }),
+        BLEND_LINEAR_LIGHT => [a[0] + t * (2.0 * b[0] - 1.0), a[1] + t * (2.0 * b[1] - 1.0), a[2] + t * (2.0 * b[2] - 1.0)],
+        _ => [0.0; 3],
+    }
+}
+
+pub fn mix_float(t: f64, a: f64, b: f64) -> f64 {
+    (1.0 - t) * a + t * b
+}
+
+pub fn mix_vector(t: [f64; 3], a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [mix_float(t[0], a[0], b[0]), mix_float(t[1], a[1], b[1]), mix_float(t[2], a[2], b[2])]
+}
+
+// ---------------------------------------------------------------------------
+// Map Range.
+
+pub const RANGE_LINEAR: usize = 0;
+pub const RANGE_STEPPED: usize = 1;
+pub const RANGE_SMOOTHSTEP: usize = 2;
+pub const RANGE_SMOOTHERSTEP: usize = 3;
+
+fn smoothstep(e0: f64, e1: f64, x: f64) -> f64 {
+    if x < e0 {
+        0.0
+    } else if x >= e1 {
+        1.0
+    } else {
+        let t = (x - e0) / (e1 - e0);
+        (3.0 - 2.0 * t) * (t * t)
+    }
+}
+
+fn smootherstep(e0: f64, e1: f64, x: f64) -> f64 {
+    let x = divide_safe(x - e0, e1 - e0).max(0.0).min(1.0);
+    x * x * x * (x * (x * 6.0 - 15.0) + 10.0)
+}
+
+// The float Map Range; `clamp` limits the result to the To range (the
+// clamp Blender inserts after a linear or stepped map).
+pub fn map_range(kind: usize, v: f64, from_min: f64, from_max: f64, to_min: f64, to_max: f64, steps: f64, clamp_result: bool) -> f64 {
+    if from_max == from_min {
+        return 0.0;
+    }
+    let f = match kind {
+        RANGE_STEPPED => {
+            let f = (v - from_min) / (from_max - from_min);
+            if steps > 0.0 { floor_f(f * (steps + 1.0)) / steps } else { 0.0 }
+        }
+        RANGE_SMOOTHSTEP => {
+            if from_min > from_max { 1.0 - smoothstep(from_max, from_min, v) } else { smoothstep(from_min, from_max, v) }
+        }
+        RANGE_SMOOTHERSTEP => {
+            if from_min > from_max { 1.0 - smootherstep(from_max, from_min, v) } else { smootherstep(from_min, from_max, v) }
+        }
+        _ => (v - from_min) / (from_max - from_min),
+    };
+    let r = to_min + f * (to_max - to_min);
+    if clamp_result && (kind == RANGE_LINEAR || kind == RANGE_STEPPED) {
+        clamp(CLAMP_RANGE, r, to_min, to_max)
+    } else {
+        r
+    }
+}
+
+// The vector Map Range, per component (the smooth kinds clamp their
+// factor and never the result, as Cycles).
+pub fn map_range_vector(kind: usize, v: [f64; 3], from_min: [f64; 3], from_max: [f64; 3], to_min: [f64; 3], to_max: [f64; 3], steps: [f64; 3], clamp_result: bool) -> [f64; 3] {
+    let mut r = [0.0; 3];
+    for k in 0..3 {
+        let mut f = divide_safe(v[k] - from_min[k], from_max[k] - from_min[k]);
+        f = match kind {
+            RANGE_STEPPED => {
+                if steps[k] > 0.0 { floor_f(f * (steps[k] + 1.0)) / steps[k] } else { 0.0 }
+            }
+            RANGE_SMOOTHSTEP => {
+                let c = f.max(0.0).min(1.0);
+                (3.0 - 2.0 * c) * (c * c)
+            }
+            RANGE_SMOOTHERSTEP => {
+                let c = f.max(0.0).min(1.0);
+                c * c * c * (c * (c * 6.0 - 15.0) + 10.0)
+            }
+            _ => f,
+        };
+        r[k] = to_min[k] + f * (to_max[k] - to_min[k]);
+        if clamp_result && (kind == RANGE_LINEAR || kind == RANGE_STEPPED) {
+            r[k] = clamp(CLAMP_RANGE, r[k], to_min[k], to_max[k]);
+        }
+    }
+    r
+}
+
+// ---------------------------------------------------------------------------
+// Vector Rotate.
+
+pub const ROTATE_AXIS_ANGLE: usize = 0;
+pub const ROTATE_X: usize = 1;
+pub const ROTATE_Y: usize = 2;
+pub const ROTATE_Z: usize = 3;
+pub const ROTATE_EULER_XYZ: usize = 4;
+
+pub fn rotate_around_axis(p: [f64; 3], axis: [f64; 3], a: f64) -> [f64; 3] {
+    let c = cos_any(a);
+    let s = sin_any(a);
+    let t = 1.0 - c;
+    [
+        (c + t * axis[0] * axis[0]) * p[0] + (t * axis[0] * axis[1] - axis[2] * s) * p[1] + (t * axis[0] * axis[2] + axis[1] * s) * p[2],
+        (t * axis[0] * axis[1] + axis[2] * s) * p[0] + (c + t * axis[1] * axis[1]) * p[1] + (t * axis[1] * axis[2] - axis[0] * s) * p[2],
+        (t * axis[0] * axis[2] - axis[1] * s) * p[0] + (t * axis[1] * axis[2] + axis[0] * s) * p[1] + (c + t * axis[2] * axis[2]) * p[2],
+    ]
+}
+
+// The rotation matrix of XYZ Euler angles (rows), as Blender's eul_to_mat3.
+pub fn euler_matrix(e: [f64; 3]) -> [[f64; 3]; 3] {
+    let (cx, cy, cz) = (cos_any(e[0]), cos_any(e[1]), cos_any(e[2]));
+    let (sx, sy, sz) = (sin_any(e[0]), sin_any(e[1]), sin_any(e[2]));
+    [
+        [cy * cz, sy * sx * cz - cx * sz, sy * cx * cz + sx * sz],
+        [cy * sz, sy * sx * sz + cx * cz, sy * cx * sz - sx * cz],
+        [-sy, cy * sx, cy * cx],
+    ]
+}
+
+pub fn vector_rotate(kind: usize, invert: bool, v: [f64; 3], center: [f64; 3], axis: [f64; 3], a: f64, rotation: [f64; 3]) -> [f64; 3] {
+    let d = [v[0] - center[0], v[1] - center[1], v[2] - center[2]];
+    if kind == ROTATE_EULER_XYZ {
+        let m = euler_matrix(rotation);
+        let r = if invert {
+            [m[0][0] * d[0] + m[1][0] * d[1] + m[2][0] * d[2], m[0][1] * d[0] + m[1][1] * d[1] + m[2][1] * d[2], m[0][2] * d[0] + m[1][2] * d[1] + m[2][2] * d[2]]
+        } else {
+            [dot3(m[0], d), dot3(m[1], d), dot3(m[2], d)]
+        };
+        return [r[0] + center[0], r[1] + center[1], r[2] + center[2]];
+    }
+    let (ax, l) = match kind {
+        ROTATE_X => ([1.0, 0.0, 0.0], 1.0),
+        ROTATE_Y => ([0.0, 1.0, 0.0], 1.0),
+        ROTATE_Z => ([0.0, 0.0, 1.0], 1.0),
+        _ => (axis, length3(axis)),
+    };
+    if l == 0.0 {
+        return v;
+    }
+    let a = if invert { -a } else { a };
+    let r = rotate_around_axis(d, [ax[0] / l, ax[1] / l, ax[2] / l], a);
+    [r[0] + center[0], r[1] + center[1], r[2] + center[2]]
+}
+
+// ---------------------------------------------------------------------------
+// Fresnel and Layer Weight. `cosi` is the cosine between the direction
+// towards the viewer and the normal; `backfacing` when seen from behind.
+
+pub fn fresnel_dielectric_cos(cosi: f64, eta: f64) -> f64 {
+    let c = cosi.abs();
+    let g = eta * eta - 1.0 + c * c;
+    if g > 0.0 {
+        let g = root(g);
+        let a = (g - c) / (g + c);
+        let b = (c * (g + c) - 1.0) / (c * (g - c) + 1.0);
+        0.5 * a * a * (1.0 + b * b)
+    } else {
+        1.0
+    }
+}
+
+pub fn fresnel(ior: f64, cosi: f64, backfacing: bool) -> f64 {
+    let eta = ior.max(1e-5);
+    let eta = if backfacing { 1.0 / eta } else { eta };
+    fresnel_dielectric_cos(cosi, eta)
+}
+
+// (Fresnel, Facing).
+pub fn layer_weight(blend: f64, cosi: f64, backfacing: bool) -> (f64, f64) {
+    let eta = (1.0 - blend).max(1e-5);
+    let eta = if backfacing { eta } else { 1.0 / eta };
+    let fr = fresnel_dielectric_cos(cosi, eta);
+    let mut f = cosi.abs();
+    if blend != 0.5 {
+        let b = blend.max(0.0).min(1.0 - 1e-5);
+        let b = if b < 0.5 { 2.0 * b } else { 0.5 / (1.0 - b) };
+        f = pow_pos(f, b);
+    }
+    (fr, 1.0 - f)
+}
+
+// ---------------------------------------------------------------------------
+// Blackbody: Cycles' fit of a black body's colour in linear Rec. 709 for
+// 800..12000 K (a / t + b t + c for red and green, a cubic for blue), and
+// the fixed colours below and above.
+
+const BB_R: [[f64; 3]; 7] = [
+    [1.61919106e+03, -2.05010916e-03, 5.02995757e+00],
+    [2.48845471e+03, -1.11330907e-03, 3.22621544e+00],
+    [3.34143193e+03, -4.86551192e-04, 1.76486769e+00],
+    [4.09461742e+03, -1.27446582e-04, 7.25731635e-01],
+    [4.67028036e+03, 2.91258199e-05, 1.26703442e-01],
+    [4.59509185e+03, 2.87495649e-05, 1.50345020e-01],
+    [3.78717450e+03, 9.35907826e-06, 3.99075871e-01],
+];
+const BB_G: [[f64; 3]; 7] = [
+    [-4.88999748e+02, 6.04330754e-04, -7.55807526e-02],
+    [-7.55994277e+02, 3.16730098e-04, 4.78306139e-01],
+    [-1.02363977e+03, 1.20223470e-04, 9.36662319e-01],
+    [-1.26571316e+03, 4.87340896e-06, 1.27054498e+00],
+    [-1.42529332e+03, -4.01150431e-05, 1.43972784e+00],
+    [-1.17554822e+03, -2.16378048e-05, 1.30408023e+00],
+    [-5.00799571e+02, -4.59832026e-06, 1.09098763e+00],
+];
+const BB_B: [[f64; 4]; 7] = [
+    [5.96945309e-11, -4.85742887e-08, -9.70622247e-05, -4.07936148e-03],
+    [2.40430366e-11, 5.55021075e-08, -1.98503712e-04, 2.89312858e-02],
+    [-1.40949732e-11, 1.89878968e-07, -3.56632824e-04, 9.10767778e-02],
+    [-3.61460868e-11, 2.84822009e-07, -4.93211319e-04, 1.56723440e-01],
+    [-1.97075738e-11, 1.75359352e-07, -2.50542825e-04, -2.22783266e-02],
+    [-1.61997957e-13, -1.64216008e-08, 3.86216271e-04, -7.38077418e-01],
+    [6.72650283e-13, -2.73078809e-08, 4.24098264e-04, -7.52335691e-01],
+];
+
+pub fn blackbody(t: f64) -> [f64; 3] {
+    if t >= 12000.0 {
+        return [0.8262954810464208, 0.9945080501520986, 1.566307710274283];
+    }
+    if !(t >= 800.0) {
+        return [5.413294490189271, -0.20319390035873933, -0.0822535242887164];
+    }
+    let i = if t >= 6365.0 {
+        6
+    } else if t >= 3315.0 {
+        5
+    } else if t >= 1902.0 {
+        4
+    } else if t >= 1449.0 {
+        3
+    } else if t >= 1167.0 {
+        2
+    } else if t >= 965.0 {
+        1
+    } else {
+        0
+    };
+    let (r, g, b) = (BB_R[i], BB_G[i], BB_B[i]);
+    let ti = 1.0 / t;
+    [r[0] * ti + r[1] * t + r[2], g[0] * ti + g[1] * t + g[2], ((b[0] * t + b[1]) * t + b[2]) * t + b[3]]
+}
+
+// Whether n is one of 0, 1, .., last.
+pub fn choice(v: f64, last: usize) -> bool {
+    v >= 0.0 && v <= crate::material_hash::whole_real(last as u64) && floor_f(v) == v
+}
+
+// A parameter that passed `choice`, as an index.
+pub fn index_of(v: f64) -> usize {
+    let mut i = 0usize;
+    let mut x = v;
+    while x >= 1.0 && i < 1_000_000 {
+        x -= 1.0;
+        i += 1;
+    }
+    i
+}

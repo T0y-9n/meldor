@@ -91,6 +91,14 @@ mod material_hash;
 mod material_images;
 mod material_io;
 mod material_light;
+mod material_nodes;
+mod material_nodes_bake;
+mod material_nodes_ops;
+mod material_nodes_tex;
+mod material_nodes_gabor;
+mod material_nodes_noise;
+mod material_nodes_voronoi;
+mod material_nodes_io;
 mod material_noise;
 mod material_tex;
 mod material_texture;
@@ -240,7 +248,7 @@ fn evaluate(src: &str) -> std::process::ExitCode {
         || material_light::light_io::dispatch(src)
         || batch_io::dispatch(src) || bake_io::dispatch(src)
         || generate_io::dispatch(src) || cleanup_io::dispatch(src)
-        || material_io::dispatch(src) {
+        || material_nodes_io::dispatch(src) || material_io::dispatch(src) {
         println!("end");
         return std::process::ExitCode::SUCCESS;
     }

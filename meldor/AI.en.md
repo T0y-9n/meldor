@@ -212,3 +212,39 @@ assert len(result["mesh"]["positions"]) == 6
 The `selection` returned by `select_mesh` contains `vertices`, `edges` and `faces`. In `mark_mesh`, set `kind` to 0 for a seam, 1 for a sharp edge or 2 for a crease. Crease values range from 0 to 1. Use `operation="seams_from_islands"` with `mark_seams` and `mark_sharp` for UV island boundaries. Pass existing `seams` and `sharp` as endpoint pairs and `creases` as triples of two endpoints and a weight.
 
 In the scene, `select_object` replaces the current Edit Mode selection. `mark_object` returns the copy and a report. `edit_object` returns the copy, a separated object or `None`, and a report. Use mesh-local coordinates and distances, and give angles in radians. After Bisect, check `warnings` for code 22, which indicates a cut left open.
+
+## Sample a material before baking
+
+Use noise to vary the roughness of a translucent coating. This example checks the alpha at the center and bakes a 64 by 64 image of a plane. It leaves the scene untouched.
+
+```python
+import meldor as m
+
+uv = [(0, 0), (1, 0), (1, 1), (0, 1)]
+mesh = {"positions": [(u, v, 0) for u, v in uv],
+        "faces": [(0, 1, 2, 3)], "uvs": [uv]}
+graph = [
+    {"kind": "texcoord"},
+    {"kind": "noise_full", "params": (3, 2, 1),
+     "inputs": {0: {"link": (0, 0)}, 2: 0.8, 3: 1.0}},
+    {"kind": "principled_full",
+     "inputs": {0: (0.31, 0.21, 0.11, 1.0), 2: {"link": (1, 0)},
+                3: 1.4, 4: 0.75, 17: 0.38, 20: 0.5}},
+]
+sample, = m.sample_material(graph, [{"generated": (0.5, 0.5, 0.5)}])
+assert abs(sample["alpha"] - 0.75) < 1e-6
+
+maps = m.bake_materials(mesh, [graph], [0], width=64, height=64,
+                        margin=0, extended=True)
+checks = maps["checks"]
+if not maps["accepted"] or checks["not_in_maps"]:
+    raise ValueError(checks)
+assert {"clearcoat", "clearcoat_normal", "transmission"} <= maps.keys()
+print(sample["roughness"], checks["covered"], checks["ior_range"])
+```
+
+The parameters of `noise_full` select the dimension, noise type and normalization. Here they request normalized 3D ridged noise. A `link` gives the index of an earlier node and its output. Both start at zero. On `principled_full`, sockets 2, 3, 4, 17 and 20 control roughness, index of refraction, alpha, transmission and coat weight.
+
+`sample_material` accepts 1 to 4,096 points. Supply the position, UV, generated coordinates and normals your shader uses. Omitted generated coordinates default to the origin. To read an existing procedural material, call `m.graph_for_material(material, uv_map="UVMap", render_uv="UVMap", extended=True)` with the actual UV layer names.
+
+`bake_materials` returns linear colors, bottom row first. The bits in `extensions` are 1 for coat and coat normal, 2 for sheen, 4 for specular and 8 for transmission. The pairs in `checks["ior_range"]` give the minimum and maximum index of refraction for each material. Discard the maps if `accepted` is false. Keep the original shader if `not_in_maps` is nonzero. If the work limit is exceeded, the exception reports `work_limit` in `diagnostic["reason"]`.

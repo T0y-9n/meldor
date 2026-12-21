@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+
+<html lang="ja">
+<head><meta charset="utf-8"/><meta content="width=device-width,initial-scale=1" name="viewport"/><meta content="#092522" name="theme-color"/><meta content="Meldorはゲーム向け3Dモデルを設計し、部品の収まりを確かめるツールです。" name="description"/><title>Meldor — 形をつくる。寸法を合わせる。</title><link href="style.css" rel="stylesheet"/><link href="site.css" rel="stylesheet"/><link href="meldor-mark.svg" rel="icon" type="image/svg+xml"/><link href="https://t0y-9n.github.io/meldor/" hreflang="ja" rel="alternate"/><link href="https://t0y-9n.github.io/meldor/en/" hreflang="en" rel="alternate"/></head>
+
+<body>
+
+<header><a class="brand" href="#top"><img alt="" class="brand-icon" src="meldor-mark.svg"/><span>MELDOR<small>ゲーム向け3D設計ツール</small></span></a>
+<nav><a href="#works">できること</a><a href="#roadmap">ロードマップ</a><a href="#join">ソースとガイド</a><a class="lang" href="en/" lang="en">English</a></nav>
+</header>
+
+<main id="top">
+<section class="hero"><div><h1>形をつくる。<br/><em>寸法を合わせる。</em></h1><p>Meldorは、ゲーム向けの3Dモデルを作るためのBlender派生ソフトです。寸法を変えながら、部品の収まりを確かめられます。</p><a class="button" href="https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.22.0">Meldor 0.22.0 を見る</a><small class="release"><b>公開済み</b> Windows x64向けソース版</small></div><div class="art"><img alt="部品を組み立てて寸法を検査する設計図" src="assembly.svg"/></div></section>
+
+<section class="intro"><div><h2>設計から書き出しまで</h2><p>配管を延ばしたら、継ぎ目や支えの位置を確認します。材質を焼き付けたモデルを元の部品と見比べて、GLBに書き出せます。</p></div>
+<aside>Blender 5.3.1 を基に開発<br/>形状計算に Rattle を使用</aside>
+</section>
+
+<section class="works" id="works"><h2>Meldorでできること</h2><div class="cards">
+
+<article class="wide"><div class="diagram"><img alt="曲線に沿った配管と、経路長に収めた直線配列の図" src="route.svg"/></div><div><p class="feature-label">カーブと部品</p><h3>曲線に沿って配管を作る。</h3><p>経路と断面を選ぶと、編集できるカーブを残して配管を作ります。急な曲がりや端の開き具合を検査できます。部品を直線に並べるときは、経路の長さから個数を決められます。</p><a href="https://github.com/T0y-9n/meldor/blob/meldor-v0.22.0/meldor/GUIDE.ja.md#カーブに沿って配管や部品を作る">カーブの使い方</a></div></article>
+
+<article><div class="bars"><i>350<small>近景</small></i><i>332<small>中景</small></i><i>178<small>遠景</small></i><span>380三角形 · 貨物容器の例</span></div><div><p class="feature-label">モデルを軽くする</p><h3>画面上の見え方から、減面候補を比べる。</h3><p>貨物容器の例では、近景350・中景332・遠景178三角形が画面上の基準を満たしました。取付穴の位置は個別に確認します。</p><a href="https://github.com/T0y-9n/meldor/blob/meldor-v0.22.0/meldor/GUIDE.ja.md#減面率を手で探す手間を減らす">条件と結果を見る</a></div></article>
+
+<article><div class="light"><span></span><small>影とハイライトの事前確認</small></div><div><p class="feature-label">光を確認する</p><h3>ライトを置く前に、影と白飛びを見る。</h3><p>三灯を当てた見え方を先に検査。ブルームは元画像を残し、合成画像とにじみだけの画像を作れます。</p><a href="https://github.com/T0y-9n/meldor/blob/meldor-v0.22.0/meldor/GUIDE.ja.md#三灯照明とブルームを追加">光の使い方</a></div></article>
+
+<article><div class="light bevel-art"><span></span><small>面取り前と後を比較</small></div><div><p class="feature-label">角や辺を整える</p><h3>面取りの幅と分割数を指定する。</h3><p>元のメッシュを残して加工結果を作り、隣に並べて確かめられます。</p><a href="https://github.com/T0y-9n/meldor/blob/meldor-v0.22.0/meldor/GUIDE.ja.md#辺と頂点の面取り">面取りの使い方</a></div></article>
+
+<article><div class="compression"><small>宇宙ステーションの例</small><b>6,196,907</b><span>bytes</span><div class="meter"><i></i></div><b class="compact">718,585</b><span>bytes · .meld</span></div><div><p class="feature-label">小さく保存する</p><h3>編集できる設計を、可逆圧縮で残す。</h3><p>新規プロジェクトは高圧縮の .meld 形式で保存。Blenderで続けるときは、.blend のコピーを作れます。</p><a href="https://github.com/T0y-9n/meldor/blob/meldor-v0.22.0/meldor/GUIDE.ja.md#プロジェクトを小さく保存する">保存方法と注意点</a></div></article>
+
+<article><div class="script-flow"><small>同じ造形台本を二通りで使う</small><div class="script-line"><b>01</b><code>move plate 0 0 0.1</code></div><div class="script-line"><b>02</b><code>check plate</code></div><div class="script-outputs"><span>画面で一手ずつ</span><b>GLB</b><b>OBJ</b></div></div><div><p class="feature-label">造形を台本にする</p><h3>一手ずつ確かめて、同じ指示を画面なしでも実行。</h3><p>画面で途中の形を見ながら再生できます。画面なしでは同じ造形命令からGLBやOBJを書き出せます。</p><a href="https://github.com/T0y-9n/meldor/blob/meldor-v0.22.0/meldor/AI.ja.md#造形台本を検査してから反映する">造形台本の手順</a></div></article>
+
+<article><div class="boolean-demo"><div class="sphere"></div><div class="cylinder"></div><small>同じ軸にそろえる</small></div><div><p class="feature-label">同軸の形を加工</p><h3>球と円柱を同じ軸に置いて、切り抜きや結合をする。</h3><p>切り抜き、結合、重なり部分だけを残す操作に対応しています。</p><a href="https://github.com/T0y-9n/meldor/blob/meldor-v0.22.0/meldor/GUIDE.ja.md#球の中心に穴を開ける">球と円柱の例</a></div></article>
+
+<article><div class="round-opening"><span></span><small>配管の口を真円に</small></div><div><p class="feature-label">配管の形を整える</p><h3>配管の輪を円形に整える。</h3><p>開口部の辺を選び、半径を指定して円形に整えます。等間隔に並べる設定も選べます。</p><a href="https://github.com/T0y-9n/meldor/blob/meldor-v0.22.0/meldor/GUIDE.ja.md#配管の口を円形に整える">円形に整える手順</a></div></article>
+
+<article><div class="edge-seam"><span></span><i></i><i></i><i></i><small>シームを保って辺を分割</small></div><div><p class="feature-label">辺の印を保つ</p><h3>辺を分割しても、シームを引き継ぐ。</h3><p>シーム付きの辺を分割すると、分割後の各辺にもシームが残ります。</p><a href="https://github.com/T0y-9n/meldor/blob/meldor-v0.22.0/meldor/AI.ja.md#辺を細分割して印の引き継ぎを確かめる">AI向けの実行例</a></div></article>
+</div></section>
+
+<section class="ai"><div><h2>AIの変更案も、<br/>検査してから使う。</h2><p>Python APIで変更案を計算し、手で編集した部品への影響や形状検査の結果を確認できます。条件に合わない場合は、保存を止めて元の状態へ戻せます。</p><a href="https://github.com/T0y-9n/meldor/blob/meldor-v0.22.0/meldor/AI.ja.md">AI向けガイドの例を見る</a></div><pre><code>import meldor as m
+
+group = m.create("@hull")
+proposal = m.preview(group, length=45)
+
+if proposal["blocked"]:
+    raise RuntimeError("Protected parts")
+
+change = m.apply(group, proposal)
+report = m.inspect(group)</code></pre></section>
+
+<section class="roadmap" id="roadmap"><h2>ロードマップ</h2><p>利用できる機能と、開発中・検討中の内容を分けています。</p><div class="timeline">
+
+<article><span class="released status">公開済み</span><div><h3>材質を最大9枚の画像に焼き付ける</h3><p>ノイズ、ボロノイ、ガボールで作った模様を焼き付けます。基本の4枚に、必要に応じてコート、その法線、光沢、鏡面反射、透過の画像を加えます。元の材質は編集できるまま残ります。</p><small>Meldor 0.22.0</small><a class="source-link" href="https://github.com/T0y-9n/meldor/blob/meldor-v0.22.0/meldor/GUIDE.ja.md#材質を画像に焼き付ける">材質ガイド</a></div></article>
+
+<article><span class="released status">公開済み</span><div><h3>配管の開口部を円形に整え、シームを保って辺を分割</h3><p>配管の口を円形に調整できます。辺を分割した後もシームが各辺に残ります。</p><a class="source-link" href="https://github.com/T0y-9n/meldor/blob/meldor-v0.22.0/meldor/GUIDE.ja.md#配管の口を円形に整える">円形開口の手順</a> <a class="source-link" href="https://github.com/T0y-9n/meldor/blob/meldor-v0.22.0/meldor/AI.ja.md#辺を細分割して印の引き継ぎを確かめる">シーム分割の例</a></div></article>
+
+<article><span class="released status">公開済み</span><div><h3>可逆圧縮の .meld 保存と、.blend のコピー</h3><p>新規プロジェクトの保存は .meld を標準とし、Blender用の .blend コピーを作れます。宇宙ステーションの例では6,196,907バイトから718,585バイトになりました。</p><a class="source-link" href="https://github.com/T0y-9n/meldor/blob/meldor-v0.22.0/meldor/GUIDE.ja.md#プロジェクトを小さく保存する">保存の手順</a></div></article>
+
+<article><span class="released status">公開済み</span><div><h3>造形台本の画面再生と、画面なしの書き出し</h3><p>途中の形を一手ずつ確認し、同じ造形命令を画面なしで実行してGLBやOBJへ出力できます。</p><a class="source-link" href="https://github.com/T0y-9n/meldor/blob/meldor-v0.22.0/meldor/AI.ja.md#造形台本を検査してから反映する">台本の再生と実行</a></div></article>
+
+<article><span class="released status">公開済み</span><div><h3>カーブに沿う配管と、経路長に合わせる直線配列</h3><p>曲線から配管を作り、カーブの長さから収まる部品数を決められます。メッシュを曲げる操作は別の機能です。</p><a class="source-link" href="https://github.com/T0y-9n/meldor/blob/meldor-v0.22.0/meldor/GUIDE.ja.md#カーブに沿って配管や部品を作る">カーブの手順</a></div></article>
+
+<article><span class="released status">公開済み</span><div><h3>寸法設計とモデル検査</h3><p>寸法変更、部品の履歴、形状の検査、減面、光の事前確認を利用できます。</p><a class="source-link" href="https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.22.0">0.22.0の案内</a></div></article>
+
+<article><span class="planned status">検証中</span><div><h3>Windows向けポータブル版</h3><p>フォルダーから起動できるWindows版を検証しています。通常のBlenderと設定を分けて使えるようにします。</p></div></article>
+
+<article><span class="planned status">予定</span><div><h3>球と円柱以外の同軸形状にも対応</h3><p>同じ軸に置いた球と円柱では、切り抜き、結合、交差部分の抽出ができます。この操作をほかの形の組み合わせにも広げる予定です。</p></div></article>
+
+<article><span class="planned status">次の候補</span><div><h3>変更前に、部品ごとの差を見比べる</h3><p>変更される部品、保護される部品、検査結果を画面で確かめてから適用できる操作を検討しています。</p></div></article>
+
+<article><span class="status">研究中</span><div><h3>描いた形からの指示と、形状の復元</h3><p>線や画像から寸法と形状をどう読み取り、確かな結果として検査するかを調べています。</p></div></article>
+</div></section>
+
+<section class="join" id="join"><div><h2>ソースと使い方</h2><p>画面での操作は使い方ガイドに、Pythonで自動化する手順はAI向けガイドにまとめました。</p><a class="guide-link" href="https://github.com/T0y-9n/meldor/blob/meldor-v0.22.0/meldor/GUIDE.ja.md">使い方ガイド</a><a class="guide-link" href="https://github.com/T0y-9n/meldor/blob/meldor-v0.22.0/meldor/AI.ja.md">AI向けガイド</a></div><div><a class="button" href="https://github.com/T0y-9n/meldor">GitHubのソースを見る</a><a class="button secondary" href="https://github.com/T0y-9n/meldor/discussions">質問や改善案を共有する</a><p class="support"><b>いただいたご支援は、Meldorの開発を続けるために使います。</b></p><small>支援窓口は準備中です。</small></div></section>
+</main>
+
+<footer><a class="brand" href="#top"><img alt="" class="brand-icon" src="meldor-mark.svg"/><span>MELDOR<small>ゲーム向け3D設計ツール</small></span></a><p>形を考え、確かめ、つくる。</p><a href="https://github.com/T0y-9n/meldor">GitHub</a><small>独立したBlenderベースのプロジェクト</small></footer>
+</body>
+</html>
