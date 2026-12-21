@@ -33,13 +33,13 @@ def encode(state):
     return text
 
 
-def read(group):
-    if not isinstance(group, bpy.types.Collection) or KEY not in group:
+def read(group, *, storage=KEY, format_name=FORMAT):
+    if not isinstance(group, bpy.types.Collection) or storage not in group:
         raise ValueError("Select a Meldor assembly")
     try:
-        payload = json.loads(group[KEY])
+        payload = json.loads(group[storage])
         state = payload["state"]
-        if (state["format"] != FORMAT or digest(state) != payload["checksum"] or
+        if (state["format"] != format_name or digest(state) != payload["checksum"] or
                 not (0 <= state["cursor"] < len(state["revisions"])) or
                 not isinstance(state["members"], dict)):
             raise ValueError("Incorrect assembly state")
@@ -204,7 +204,8 @@ def _make_mesh(name, raw, mat, created):
     return mesh
 
 
-def commit(context, group, geo, revisions, cursor, expected=None):
+def commit(context, group, geo, revisions, cursor, expected=None, *,
+           storage=KEY, format_name=FORMAT, mesh_builder=None):
     """Validate all replacements first, then change only affected objects."""
     if context.mode != 'OBJECT':
         raise ValueError("Return to Object Mode to update an assembly")
@@ -212,7 +213,7 @@ def commit(context, group, geo, revisions, cursor, expected=None):
         raise ValueError("A local scene is required")
     if not math.isclose(context.scene.unit_settings.scale_length, 1.0, abs_tol=1e-7):
         raise ValueError("Designs use metres. Use a scene with unit scale 1.0")
-    original = read(group) if group else None
+    original = read(group, storage=storage, format_name=format_name) if group else None
     if group and (group.library or group.override_library or
                   group not in context.scene.collection.children_recursive):
         raise ValueError("Edit this assembly in its local source scene")
@@ -229,12 +230,21 @@ def commit(context, group, geo, revisions, cursor, expected=None):
         obj = existing[name]
         if obj.library or obj.data.library or len(obj.users_collection) != 1 or obj.children:
             raise ValueError("Externally referenced part protected: " + name)
-    if not geo["instances"]:
+    if mesh_builder is not None and group:
+        if group.users != 1 or any(c.instance_collection == group for c in bpy.data.objects):
+            raise ValueError("Shared recipe protected")
+        for name in touched:
+            obj = existing[name]
+            if (obj.users != 1 or obj.data.users != 1 or obj.data.animation_data or
+                    obj.data.shape_keys or obj.override_library or obj.data.override_library or
+                    obj.data.keys() or set(obj.keys()) - {ID, PART, PROTOTYPE}):
+                raise ValueError("Externally edited part protected: " + name)
+    if not geo["instances"] and (mesh_builder is None or group is None):
         raise ValueError("The design did not place any parts")
     if len(geo["instances"]) > 32768:
         raise ValueError("Too many objects for one assembly")
     saved = original["members"] if original else {}
-    state = {"id": original["id"] if original else uuid4().hex, "format": FORMAT,
+    state = {"id": original["id"] if original else uuid4().hex, "format": format_name,
              "cursor": cursor, "revisions": revisions, "members": _specifications(geo)}
     meshes, materials = {}, {}
     for key, obj in existing.items():
@@ -250,7 +260,7 @@ def commit(context, group, geo, revisions, cursor, expected=None):
     fresh = group is None
     if fresh:
         group = bpy.data.collections.new("Meldor · " + revisions[cursor]["label"][:45])
-    prior = group.get(KEY)
+    prior = group.get(storage)
     linked = False
     try:
         prepared = {}
@@ -260,6 +270,10 @@ def commit(context, group, geo, revisions, cursor, expected=None):
             if key not in meshes:
                 tag = key[0]
                 raw = geo["meshes"][tag]
+                if mesh_builder is not None:
+                    meshes[key] = mesh_builder(tag, raw, new_meshes, new_mats, materials)
+                    prepared[name] = meshes[key]
+                    continue
                 finish = raw["material"]
                 params = geo["materials"][finish]
                 mat_key = finish, digest(params)
@@ -293,7 +307,7 @@ def commit(context, group, geo, revisions, cursor, expected=None):
             obj.rotation_euler = (0.0, 0.0, pose["angle"])
             obj.scale = (1.0, pose["mirror"], 1.0)
             state["members"][name]["actual"] = _object_stamp(obj, mesh_cache, mat_cache)
-        group[KEY] = encode(state)
+        group[storage] = encode(state)
         for name in changes["remove"]:
             obj = existing[name]
             old_meshes.add(obj.data)
@@ -316,7 +330,7 @@ def commit(context, group, geo, revisions, cursor, expected=None):
         if fresh:
             bpy.data.collections.remove(group)
         elif prior is not None:
-            group[KEY] = prior
+            group[storage] = prior
         _discard(bpy.data.meshes, new_meshes)
         _discard(bpy.data.materials, new_mats)
         raise

@@ -8,14 +8,17 @@ if(WIN32 AND MSVC AND WITH_GMP AND NOT CMAKE_SYSTEM_PROCESSOR MATCHES "ARM64|aar
     set(POLARIS_DIR "${CMAKE_SOURCE_DIR}/polaris")
     set(POLARIS_OUT "${CMAKE_BINARY_DIR}/polaris")
     set(POLARIS_LIBRARY "${POLARIS_OUT}/polaris_boolean.lib")
+    set(MELDOR_COMMAND "${POLARIS_OUT}/meldor-command.exe")
     file(GLOB POLARIS_MODULES CONFIGURE_DEPENDS "${POLARIS_DIR}/src/*.rt")
     add_custom_command(
-      OUTPUT "${POLARIS_LIBRARY}"
+      OUTPUT "${POLARIS_LIBRARY}" "${MELDOR_COMMAND}"
       COMMAND "${PYTHON_EXECUTABLE}" -B "${POLARIS_DIR}/native/build_boolean.py"
               "${POLARIS_OUT}" --rustc "${POLARIS_RUSTC}"
       DEPENDS
         "${POLARIS_DIR}/native/build_boolean.py"
         "${POLARIS_DIR}/native/bridge.rs"
+        "${POLARIS_DIR}/native/command_bridge.rs"
+        "${POLARIS_DIR}/native/meldor_command.rt"
         "${POLARIS_DIR}/native/stack.rt"
         "${POLARIS_DIR}/native/panel.rt"
         "${POLARIS_DIR}/native/engine.rs"
@@ -23,7 +26,10 @@ if(WIN32 AND MSVC AND WITH_GMP AND NOT CMAKE_SYSTEM_PROCESSOR MATCHES "ARM64|aar
       COMMENT "Building the Polaris geometry kernel"
       VERBATIM
     )
-    add_custom_target(polaris_boolean_kernel DEPENDS "${POLARIS_LIBRARY}")
+    add_custom_target(polaris_boolean_kernel DEPENDS "${POLARIS_LIBRARY}" "${MELDOR_COMMAND}")
+    if(NOT WITH_PYTHON_MODULE)
+      install(PROGRAMS "${MELDOR_COMMAND}" DESTINATION ".")
+    endif()
     set_property(SOURCE intern/mesh_boolean.cc APPEND PROPERTY
       COMPILE_DEFINITIONS WITH_POLARIS_BOOLEAN)
     set_property(SOURCE intern/mesh_boolean.cc APPEND PROPERTY

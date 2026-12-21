@@ -140,3 +140,48 @@ def archive_project(folder):
 ```
 
 Use `FAST` for frequent saves, `HIGH` for the default level, or `MAXIMUM` when space matters most. The file contains a native Meldor project. To exchange a scene with Blender, use a `.blend` path and omit `meld_compression`. Keep external dependencies with the scene.
+
+## Check a modeling script before applying it
+
+Run the example in Object Mode in a local scene with unit scale 1. In the application, scripts are limited to 256 KiB of UTF-8 text, 4,096 lines and 128 parts. The scene operation accepts up to 262,144 vertices and 1,048,576 face corners.
+
+```python
+import bpy
+import meldor as m
+
+source = """cube plate size=1
+scale plate 0.12 0.02 0.08
+bevel plate width=0.004 segments=3
+check plate
+"""
+preview = m.command_preview(source)
+line = next(s for s in preview["report"].splitlines() if s.startswith("check "))
+fields = dict(item.split("=", 1) for item in line.split()[3:])
+if fields["closed"] != "true" or fields["nonmanifold_edges"] != "0":
+    raise ValueError(line)
+
+group = m.create_recipe(source, label="Plate")
+m.append_command(group, "move plate 0 0 0.1")
+previous = m.recipe_text(group)
+m.replace_recipe(group, previous.replace("width=0.004", "width=0.002"))
+```
+
+`command_preview` returns geometry and a line-by-line report without changing the scene. Use `check` to read boundary and non-manifold edge counts, bounds and face counts. Choose appropriate tolerances for the part. Passing `check plate` to `append_command` returns a report without adding to the saved script. This checks the scripted shape. Inspect the actual scene mesh separately after manual edits.
+
+After reopening the project, look up the collection in `bpy.data.collections` and read its script with `recipe_text`. An update stops if it would overwrite a manually edited part. Parts with the same name in different scripts stay independent.
+
+### Play a script in an open window
+
+Call this on the main thread when the user chooses playback. This example builds a separate collection using a text block held in memory.
+
+```python
+draft = bpy.data.texts.new("Plate.pol")
+draft.from_string(source)
+result = bpy.ops.text.meldor_play('EXEC_DEFAULT', text_name=draft.name, interval=0.6)
+if 'FINISHED' not in result:
+    raise RuntimeError("Playback did not start")
+```
+
+`FINISHED` means playback started. Verify completion against the resulting collection's script and inspection results. Use `bpy.ops.wm.meldor_stop_script()` to stop.
+
+For a headless run, pass a UTF-8 script to `meldor-command.exe` as a file or on standard input. Exit codes are 0 for success, 1 for a refused operation, 2 for a command or input error and 3 for a file or output error. A line's `passed` field describes the geometry checks. Review those fields and the `check` report even when the exit code is zero.

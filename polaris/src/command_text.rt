@@ -1,0 +1,361 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: text helpers for the command. Commands, names and
+// reports are bytes (ASCII); numbers are read and written here without
+// the standard library's float parsing or formatting.
+//
+// - words(line): the line split at spaces and tabs;
+// - number(word): a decimal number (sign, digits, point, exponent);
+//   read exactly as the nearest double when it has at most 15 significant
+//   digits and an exponent within +-22 (every number a script needs);
+//   otherwise the nearest that two roundings give;
+// - put_int / put_num: an integer, or a number with up to 6 decimals
+//   (trailing zeros dropped), as text.
+
+pub fn is_space(b: u8) -> bool {
+    b == b' ' || b == b'\t' || b == b'\r'
+}
+
+// The lines of a text (without their line ends).
+pub fn lines(text: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut cur = Vec::new();
+    for i in 0..text.len() {
+        if text[i] == b'\n' {
+            out.push(cur);
+            cur = Vec::new();
+        } else {
+            cur.push(text[i]);
+        }
+    }
+    if cur.len() > 0 {
+        out.push(cur);
+    }
+    out
+}
+
+// Words of a line; a '#' starts a comment to the end of the line.
+pub fn words(line: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut cur = Vec::new();
+    for i in 0..line.len() {
+        let b = line[i];
+        if b == b'#' {
+            break;
+        }
+        if is_space(b) {
+            if cur.len() > 0 {
+                out.push(cur);
+                cur = Vec::new();
+            }
+        } else {
+            cur.push(b);
+        }
+    }
+    if cur.len() > 0 {
+        out.push(cur);
+    }
+    out
+}
+
+pub fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+// A key=value word split at its first '='; None without one.
+pub fn key_value(w: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    for i in 0..w.len() {
+        if w[i] == b'=' {
+            let mut k = Vec::new();
+            let mut v = Vec::new();
+            for j in 0..i {
+                k.push(w[j]);
+            }
+            for j in i + 1..w.len() {
+                v.push(w[j]);
+            }
+            return Some((k, v));
+        }
+    }
+    None
+}
+
+// Pieces of a word split at commas ("1,0,0").
+pub fn commas(w: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut cur = Vec::new();
+    for i in 0..w.len() {
+        if w[i] == b',' {
+            out.push(cur);
+            cur = Vec::new();
+        } else {
+            cur.push(w[i]);
+        }
+    }
+    out.push(cur);
+    out
+}
+
+// Whole number below 2^52 as a double (no integer-to-float cast).
+pub fn whole(n: u64) -> f64 {
+    f64::from_bits(0x4330000000000000u64 + n) - 4503599627370496.0
+}
+
+fn pow10(k: usize) -> f64 {
+    let mut p = 1.0;
+    for _ in 0..k {
+        p *= 10.0;
+    }
+    p
+}
+
+// A decimal number, or None if the word is not one or is out of range.
+pub fn number(w: &[u8]) -> Option<f64> {
+    let mut i = 0;
+    let mut neg = false;
+    if i < w.len() && (w[i] == b'-' || w[i] == b'+') {
+        neg = w[i] == b'-';
+        i += 1;
+    }
+    let mut mant: u64 = 0;
+    let mut digits = 0usize; // significant digits kept
+    let mut dropped: i64 = 0; // integer digits beyond 17 (scale up)
+    let mut frac: i64 = 0; // fraction digits kept (scale down)
+    let mut any = false;
+    while i < w.len() && w[i] >= b'0' && w[i] <= b'9' {
+        any = true;
+        if digits < 17 {
+            mant = mant * 10 + ((w[i] - b'0') as u64);
+            if mant > 0 {
+                digits += 1;
+            }
+        } else {
+            dropped += 1;
+        }
+        i += 1;
+    }
+    if i < w.len() && w[i] == b'.' {
+        i += 1;
+        while i < w.len() && w[i] >= b'0' && w[i] <= b'9' {
+            any = true;
+            if digits < 17 {
+                mant = mant * 10 + ((w[i] - b'0') as u64);
+                if mant > 0 {
+                    digits += 1;
+                }
+                frac += 1;
+            }
+            i += 1;
+        }
+    }
+    if !any {
+        return None;
+    }
+    let mut exp: i64 = 0;
+    if i < w.len() && (w[i] == b'e' || w[i] == b'E') {
+        i += 1;
+        let mut eneg = false;
+        if i < w.len() && (w[i] == b'-' || w[i] == b'+') {
+            eneg = w[i] == b'-';
+            i += 1;
+        }
+        let mut edig = false;
+        while i < w.len() && w[i] >= b'0' && w[i] <= b'9' {
+            edig = true;
+            if exp < 1000 {
+                exp = exp * 10 + ((w[i] - b'0') as i64);
+            }
+            i += 1;
+        }
+        if !edig {
+            return None;
+        }
+        if eneg {
+            exp = -exp;
+        }
+    }
+    if i != w.len() {
+        return None;
+    }
+    let e = exp + dropped - frac;
+    if mant >= (1u64 << 52) {
+        // Above 2^52: split into two exact halves.
+        let hi = mant / 1_000_000;
+        let lo = mant % 1_000_000;
+        let base = whole(hi) * 1_000_000.0 + whole(lo);
+        return finish(base, e, neg);
+    }
+    finish(whole(mant), e, neg)
+}
+
+fn finish(m: f64, e: i64, neg: bool) -> Option<f64> {
+    if e < -330 || e > 310 {
+        if m == 0.0 || e < -330 {
+            return Some(if neg { -0.0 } else { 0.0 });
+        }
+        return None;
+    }
+    let mut v = m;
+    if e >= 0 {
+        let mut k = e;
+        while k > 22 {
+            v *= 1e22;
+            k -= 22;
+        }
+        let mut kk = 0usize;
+        while (kk as i64) < k {
+            kk += 1;
+        }
+        v *= pow10(kk);
+    } else {
+        let mut k = -e;
+        while k > 22 {
+            v /= 1e22;
+            k -= 22;
+        }
+        let mut kk = 0usize;
+        while (kk as i64) < k {
+            kk += 1;
+        }
+        v /= pow10(kk);
+    }
+    if !v.is_finite() {
+        return None;
+    }
+    Some(if neg { -v } else { v })
+}
+
+// A whole number (digits only), or None.
+pub fn count(w: &[u8]) -> Option<usize> {
+    if w.len() == 0 || w.len() > 15 {
+        return None;
+    }
+    let mut n = 0usize;
+    for i in 0..w.len() {
+        if w[i] < b'0' || w[i] > b'9' {
+            return None;
+        }
+        n = n * 10 + ((w[i] - b'0') as usize);
+    }
+    Some(n)
+}
+
+pub fn put(out: &mut Vec<u8>, s: &[u8]) {
+    for i in 0..s.len() {
+        out.push(s[i]);
+    }
+}
+
+pub fn put_int(out: &mut Vec<u8>, n: usize) {
+    let mut d = Vec::new();
+    let mut x = n;
+    loop {
+        d.push(b'0' + ((x % 10) as u8));
+        x /= 10;
+        if x == 0 {
+            break;
+        }
+    }
+    let mut i = d.len();
+    while i > 0 {
+        i -= 1;
+        out.push(d[i]);
+    }
+}
+
+// Nearest whole number of a non-negative double below 2^51 (half away
+// from zero), as an integer, without a float-to-integer cast.
+fn round_whole(x: f64) -> u64 {
+    let big = 6755399441055744.0; // 1.5 x 2^52
+    let r = (x + big) - big; // nearest, ties to even
+    let r2 = if r - x == 0.5 && x - (r - 1.0) == 0.5 { r } else { r };
+    (r2 + 4503599627370496.0).to_bits() - 4503599627370496.0f64.to_bits()
+}
+
+// A number with up to `places` decimals (0..=9), trailing zeros dropped;
+// "nan" or "inf" when not finite.
+pub fn put_fixed(out: &mut Vec<u8>, x: f64, places: usize) {
+    if !x.is_finite() {
+        put(out, if x != x { b"nan" } else if x > 0.0 { b"inf" } else { b"-inf" });
+        return;
+    }
+    let mut scale = 1.0;
+    let mut p = 1u64;
+    for _ in 0..places {
+        scale *= 10.0;
+        p *= 10;
+    }
+    let a = if x < 0.0 { -x } else { x };
+    if a * scale >= 2.0e15 {
+        // Too large for fixed decimals: whole part only, in exponent form.
+        put_sci(out, x);
+        return;
+    }
+    let n = round_whole(a * scale);
+    if n == 0 {
+        out.push(b'0');
+        return;
+    }
+    if x < 0.0 {
+        out.push(b'-');
+    }
+    let int_part = n / p;
+    let mut f = n % p;
+    put_int(out, int_part as usize);
+    if f > 0 {
+        let mut digits = Vec::new();
+        let mut k = places;
+        while k > 0 {
+            digits.push(b'0' + ((f % 10) as u8));
+            f /= 10;
+            k -= 1;
+        }
+        // digits are least significant first; drop trailing zeros
+        let mut start = 0;
+        while start < digits.len() && digits[start] == b'0' {
+            start += 1;
+        }
+        out.push(b'.');
+        let mut i = digits.len();
+        while i > start {
+            i -= 1;
+            out.push(digits[i]);
+        }
+    }
+}
+
+pub fn put_num(out: &mut Vec<u8>, x: f64) {
+    put_fixed(out, x, 6);
+}
+
+// Large magnitudes: d.dddddde+XX.
+fn put_sci(out: &mut Vec<u8>, x: f64) {
+    let mut a = if x < 0.0 { -x } else { x };
+    let mut e = 0usize;
+    while a >= 10.0 && e < 400 {
+        a /= 10.0;
+        e += 1;
+    }
+    if x < 0.0 {
+        out.push(b'-');
+    }
+    put_fixed(out, a, 6);
+    put(out, b"e+");
+    put_int(out, e);
+}
+
+pub fn put_vec(out: &mut Vec<u8>, v: [f64; 3]) {
+    put_num(out, v[0]);
+    out.push(b',');
+    put_num(out, v[1]);
+    out.push(b',');
+    put_num(out, v[2]);
+}

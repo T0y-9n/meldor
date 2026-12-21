@@ -1,0 +1,252 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: reading and writing Wavefront OBJ text for the command
+//. Read: `v x y z`, `vt u v`, `f` with v, v/vt, v//vn or
+// v/vt/vn corners (1-based; negative counts from the end), `usemtl` (each
+// new name becomes a material slot, base colour Blender's default),
+// `s 1` / `s off` (smooth or flat for the faces after it); other lines
+// are skipped. Faces with fewer than 3 corners or repeated neighbours are
+// refused with the line number. Written: one `o` block per object, its
+// vertices with 9 decimals, a `vt` per corner when it has UVs, `usemtl`
+// before each run of faces of a slot, and `s` for the shading.
+
+use crate::command_mesh::*;
+use crate::command_text::{lines, number, put, put_fixed, put_int, same, words};
+
+pub struct ObjRead {
+    pub object: Option<Object>,
+    pub bad_line: usize, // 1-based, 0 when read
+}
+
+fn index_of(w: &[u8], n: usize) -> Option<usize> {
+    if w.len() == 0 {
+        return None;
+    }
+    let neg = w[0] == b'-';
+    let digits = if neg { &w[1..] } else { w };
+    let k = match crate::command_text::count(digits) {
+        Some(k) => k,
+        None => return None,
+    };
+    if neg {
+        if k == 0 || k > n {
+            return None;
+        }
+        return Some(n - k);
+    }
+    if k == 0 || k > n {
+        return None;
+    }
+    Some(k - 1)
+}
+
+pub fn read(text: &[u8], name: &[u8], serial: usize) -> ObjRead {
+    let mut lines_seen = 0;
+    for i in 0..text.len() {
+        if text[i] == b'\n' { lines_seen += 1; }
+        if lines_seen > 2_000_000 { return ObjRead { object: None, bad_line: lines_seen }; }
+    }
+    let mut corners_seen = 0;
+    let ls = lines(text);
+    let mut pos: Vec<[f64; 3]> = Vec::new();
+    let mut tex: Vec<[f64; 2]> = Vec::new();
+    let mut faces: Vec<Vec<usize>> = Vec::new();
+    let mut face_uv: Vec<Vec<usize>> = Vec::new(); // NONE for missing
+    let mut face_mat: Vec<usize> = Vec::new();
+    let mut face_smooth: Vec<bool> = Vec::new();
+    let mut mats: Vec<Vec<u8>> = Vec::new();
+    let mut cur_mat = NONE;
+    let mut smooth = false;
+    let bad = |l: usize| ObjRead { object: None, bad_line: l + 1 };
+    for li in 0..ls.len() {
+        if ls[li].len() > 262_144 { return bad(li); }
+        let w = words(&ls[li]);
+        if w.len() == 0 {
+            continue;
+        }
+        if same(&w[0], b"v") {
+            if w.len() < 4 {
+                return bad(li);
+            }
+            let mut p = [0.0; 3];
+            for k in 0..3 {
+                match number(&w[k + 1]) {
+                    Some(x) => p[k] = x,
+                    None => return bad(li),
+                }
+            }
+            if pos.len() >= crate::command::MAX_VERTICES { return bad(li); }
+            pos.push(p);
+        } else if same(&w[0], b"vt") {
+            if w.len() < 3 {
+                return bad(li);
+            }
+            let u = match number(&w[1]) {
+                Some(x) => x,
+                None => return bad(li),
+            };
+            let v = match number(&w[2]) {
+                Some(x) => x,
+                None => return bad(li),
+            };
+            if !u.is_finite() || !v.is_finite() || u.abs() > 1.0e6 || v.abs() > 1.0e6 {
+                return bad(li);
+            }
+            tex.push([u, v]);
+        } else if same(&w[0], b"f") {
+            if w.len() < 4 {
+                return bad(li);
+            }
+            corners_seen += w.len() - 1;
+            if corners_seen > crate::command::MAX_CORNERS || w.len() > 4097 { return bad(li); }
+            let mut f = Vec::new();
+            let mut fu = Vec::new();
+            for k in 1..w.len() {
+                let parts = {
+                    let mut p: Vec<Vec<u8>> = Vec::new();
+                    let mut cur = Vec::new();
+                    for i in 0..w[k].len() {
+                        if w[k][i] == b'/' {
+                            p.push(cur);
+                            cur = Vec::new();
+                        } else {
+                            cur.push(w[k][i]);
+                        }
+                    }
+                    p.push(cur);
+                    p
+                };
+                let vi = match index_of(&parts[0], pos.len()) {
+                    Some(i) => i,
+                    None => return bad(li),
+                };
+                f.push(vi);
+                if parts.len() > 1 && parts[1].len() > 0 {
+                    match index_of(&parts[1], tex.len()) {
+                        Some(i) => fu.push(i),
+                        None => return bad(li),
+                    }
+                } else {
+                    fu.push(NONE);
+                }
+            }
+            for k in 0..f.len() {
+                if f[k] == f[(k + 1) % f.len()] {
+                    return bad(li);
+                }
+            }
+            faces.push(f);
+            face_uv.push(fu);
+            face_mat.push(cur_mat);
+            face_smooth.push(smooth);
+        } else if same(&w[0], b"usemtl") {
+            let nm = if w.len() > 1 { w[1].clone() } else { b"Material".to_vec() };
+            let mut found = NONE;
+            for i in 0..mats.len() {
+                if same(&mats[i], &nm) {
+                    found = i;
+                }
+            }
+            if found == NONE {
+                found = mats.len();
+                if mats.len() >= 4096 || nm.len() > 255 { return bad(li); }
+                mats.push(nm);
+            }
+            cur_mat = found;
+        } else if same(&w[0], b"s") {
+            smooth = w.len() > 1 && !same(&w[1], b"off") && !same(&w[1], b"0");
+        }
+    }
+    let nf = faces.len();
+    let mut any_uv = false;
+    for f in 0..nf {
+        for k in 0..face_uv[f].len() {
+            if face_uv[f][k] != NONE {
+                any_uv = true;
+            }
+        }
+    }
+    let mut o = new_object(name, serial, pos, faces);
+    if any_uv {
+        for f in 0..nf {
+            for k in 0..face_uv[f].len() {
+                let t = face_uv[f][k];
+                o.uvs.push(if t == NONE { [0.0, 0.0] } else { tex[t] });
+            }
+        }
+    }
+    for f in 0..nf {
+        o.materials[f] = if face_mat[f] == NONE { 0 } else { face_mat[f] };
+        o.smooth[f] = face_smooth[f];
+    }
+    for m in &mats {
+        let mut d = default_material();
+        d.name = m.clone();
+        o.slots.push(d);
+    }
+    if !valid(&o) {
+        return ObjRead { object: None, bad_line: 0 };
+    }
+    ObjRead { object: Some(o), bad_line: 0 }
+}
+
+pub fn write(objects: &Vec<&Object>) -> Vec<u8> {
+    let mut out = Vec::new();
+    put(&mut out, b"# Polaris command\n");
+    let mut vbase = 1usize;
+    let mut tbase = 1usize;
+    for o in objects {
+        put(&mut out, b"o ");
+        put(&mut out, &o.name);
+        out.push(b'\n');
+        for p in &o.positions {
+            put(&mut out, b"v ");
+            put_fixed(&mut out, p[0], 9);
+            out.push(b' ');
+            put_fixed(&mut out, p[1], 9);
+            out.push(b' ');
+            put_fixed(&mut out, p[2], 9);
+            out.push(b'\n');
+        }
+        let has_uv = o.uvs.len() == o.corners.len();
+        if has_uv {
+            for t in &o.uvs {
+                put(&mut out, b"vt ");
+                put_fixed(&mut out, t[0], 9);
+                out.push(b' ');
+                put_fixed(&mut out, t[1], 9);
+                out.push(b'\n');
+            }
+        }
+        let mut cur_mat = NONE;
+        let mut cur_s = 2usize;
+        for f in 0..face_count(o) {
+            if o.slots.len() > 0 && o.materials[f] != cur_mat {
+                cur_mat = o.materials[f];
+                put(&mut out, b"usemtl ");
+                put(&mut out, &o.slots[cur_mat.min(o.slots.len() - 1)].name);
+                out.push(b'\n');
+            }
+            let s = if o.smooth[f] { 1 } else { 0 };
+            if s != cur_s {
+                cur_s = s;
+                put(&mut out, if s == 1 { b"s 1\n" } else { b"s off\n" });
+            }
+            out.push(b'f');
+            for c in o.face_starts[f]..o.face_starts[f + 1] {
+                out.push(b' ');
+                put_int(&mut out, vbase + o.corners[c]);
+                if has_uv {
+                    out.push(b'/');
+                    put_int(&mut out, tbase + c);
+                }
+            }
+            out.push(b'\n');
+        }
+        vbase += o.positions.len();
+        if has_uv {
+            tbase += o.uvs.len();
+        }
+    }
+    out
+}

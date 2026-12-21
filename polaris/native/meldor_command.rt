@@ -1,0 +1,339 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Windows host for the same modeling commands that run inside Meldor.
+#![allow(dead_code)]
+mod bevel;
+mod bevel_build;
+mod bevel_check;
+mod bevel_patch;
+mod bevel_shape;
+mod boolean;
+mod boolean_cdt;
+mod boolean_check;
+mod boolean_classify;
+mod boolean_cut;
+mod cleanup;
+mod collapse_cost;
+mod collapse_guard;
+mod command;
+mod command_glb;
+mod command_mesh;
+mod command_obj;
+mod command_ops;
+mod command_text;
+mod decimate;
+mod decimate_collapse;
+mod decimate_mesh;
+mod decimate_planar;
+mod decimate_unsubdivide;
+mod generate;
+mod generate_array;
+mod generate_mirror;
+mod generate_order;
+mod generate_solidify;
+mod glb_check_json;
+mod glb_check_read;
+mod loft;
+mod loft_exact;
+mod loft_profile;
+mod loft_skin;
+mod numeric;
+mod quadrics;
+mod remesh;
+mod remesh_check;
+mod remesh_grid;
+mod remesh_nets;
+mod remesh_sharp;
+mod subdivision;
+mod subdivision_rules;
+mod subdivision_topo;
+mod weighted_normals;
+mod weighted_normals_check;
+mod weighted_normals_topo;
+
+use std::io::{Read, Write};
+use std::fs::Metadata;
+use std::path::{Component, Path, PathBuf};
+use std::os::windows::fs::MetadataExt;
+
+const MAX_SCRIPT: usize = 8 * 1024 * 1024;
+const MAX_INPUT: usize = 256 * 1024 * 1024;
+const MAX_OUTPUT: usize = 256 * 1024 * 1024;
+const MAX_NAME: usize = 240;
+
+fn lower_ascii(b: u8) -> u8 {
+    if b >= b'A' && b <= b'Z' { b + 32 } else { b }
+}
+
+fn same_ascii_fold(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0..a.len() { if lower_ascii(a[i]) != lower_ascii(b[i]) { return false; } }
+    true
+}
+
+fn is_reparse(meta: &Metadata) -> bool {
+    meta.file_type().is_symlink() || (meta.file_attributes() & 0x400) != 0
+}
+
+fn has_reparse_component(path: &Path) -> bool {
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        current.push(component.as_os_str());
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) => { if is_reparse(&meta) { return true; } }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
+fn device_component(s: &str) -> bool {
+    let stem = s.split('.').next().unwrap_or("");
+    if same_ascii_fold(stem.as_bytes(), b"con") || same_ascii_fold(stem.as_bytes(), b"prn") ||
+       same_ascii_fold(stem.as_bytes(), b"aux") || same_ascii_fold(stem.as_bytes(), b"nul") ||
+       same_ascii_fold(stem.as_bytes(), b"conin$") || same_ascii_fold(stem.as_bytes(), b"conout$") { return true; }
+    for prefix in [b"com" as &[u8], b"lpt"] {
+        if stem.len() == 4 && same_ascii_fold(&stem.as_bytes()[0..3], prefix) &&
+           stem.as_bytes()[3] >= b'1' && stem.as_bytes()[3] <= b'9' { return true; }
+    }
+    false
+}
+
+// Script asset and export names use forward-slash relative paths only.
+fn safe_relative(name: &[u8]) -> Option<PathBuf> {
+    if name.len() == 0 || name.len() > MAX_NAME { return None; }
+    let s = match std::str::from_utf8(name) { Ok(v) => v, Err(_) => return None };
+    if s.starts_with('/') || s.starts_with('\\') || s.ends_with('/') || s.contains("//") || s.contains('\\') || s.contains(':') { return None; }
+    for part in s.split('/') { if part.is_empty() || part == "." || part == ".." { return None; } }
+    for ch in s.chars() { if ch == '\0' || ch.is_control() { return None; } }
+    let mut parts = Vec::new();
+    for c in Path::new(s).components() {
+        match c {
+            Component::Normal(part) => {
+                let p = match part.to_str() { Some(v) => v, None => return None };
+                if p.is_empty() || p == "." || p == ".." || p.ends_with('.') || p.ends_with(' ') || device_component(p) { return None; }
+                for ch in p.chars() {
+                    if ch == '<' || ch == '>' || ch == '"' || ch == '|' || ch == '?' || ch == '*' { return None; }
+                }
+                parts.push(p);
+            }
+            _ => return None,
+        }
+    }
+    if parts.len() == 0 { return None; }
+    Some(PathBuf::from(s))
+}
+
+fn folded_path(name: &[u8]) -> Option<String> {
+    let s = std::str::from_utf8(name).ok()?;
+    let mut out = String::new();
+    for (i, part) in s.split('/').enumerate() {
+        if i > 0 { out.push('/'); }
+        for ch in part.chars() { out.push(ch.to_lowercase().next().unwrap_or(ch)); }
+    }
+    Some(out)
+}
+
+fn read_bounded<R: Read>(mut input: R, limit: usize) -> Result<Vec<u8>, ()> {
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 16384];
+    loop {
+        let n = match input.read(&mut chunk) { Ok(n) => n, Err(_) => return Err(()) };
+        if n == 0 { break; }
+        if bytes.len() > limit || n > limit - bytes.len() { return Err(()); }
+        bytes.extend_from_slice(&chunk[..n]);
+    }
+    Ok(bytes)
+}
+
+fn read_asset(base: &Path, name: &[u8]) -> Option<Vec<u8>> {
+    let rel = safe_relative(name)?;
+    let mut path = base.to_path_buf();
+    for c in rel.components() {
+        let part = match c { Component::Normal(v) => v, _ => return None };
+        path.push(part);
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        if is_reparse(&meta) { return None; }
+    }
+    let meta = std::fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_INPUT as u64 { return None; }
+    let file = match std::fs::File::open(path) { Ok(f) => f, Err(_) => return None };
+    read_bounded(file, MAX_INPUT).ok()
+}
+
+fn ensure_output_dirs(root: &Path, rel: &Path) -> Result<(), ()> {
+    let mut dir = root.to_path_buf();
+    let count = rel.components().count();
+    let mut index = 0;
+    for c in rel.components() {
+        index += 1;
+        let part = match c { Component::Normal(v) => v, _ => return Err(()) };
+        dir.push(part);
+        if index == count { break; }
+        match std::fs::symlink_metadata(&dir) {
+            Ok(meta) => { if is_reparse(&meta) || !meta.is_dir() { return Err(()); } }
+            Err(_) => { std::fs::create_dir(&dir).map_err(|_| ())?; }
+        }
+    }
+    Ok(())
+}
+
+fn check_output_dirs(root: &Path, rel: &Path) -> Result<(), ()> {
+    let mut dir = root.to_path_buf();
+    let count = rel.components().count();
+    let mut index = 0;
+    for c in rel.components() {
+        index += 1;
+        let part = match c { Component::Normal(v) => v, _ => return Err(()) };
+        dir.push(part);
+        if index == count { break; }
+        match std::fs::symlink_metadata(&dir) {
+            Ok(meta) => { if is_reparse(&meta) || !meta.is_dir() { return Err(()); } }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(()),
+        }
+    }
+    Ok(())
+}
+
+fn path_is_missing(path: &Path) -> Result<bool, ()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(_) => Err(()),
+    }
+}
+
+fn main() -> std::process::ExitCode {
+    let args: Vec<String> = std::env::args().collect();
+    let cwd = match std::env::current_dir() {
+        Ok(p) => p,
+        Err(e) => { eprintln!("cannot resolve current folder: {}", e); return std::process::ExitCode::from(3); }
+    };
+    let mut script_name: Option<String> = None;
+    let mut out_dir = PathBuf::from(".");
+    let mut saw_out = false;
+    let mut i = 1;
+    while i < args.len() {
+        if args[i] == "--out" {
+            if saw_out || i + 1 >= args.len() || args[i + 1].is_empty() || args[i + 1].starts_with("--") {
+                eprintln!("usage: meldor-command [SCRIPT] [--out FOLDER]");
+                return std::process::ExitCode::from(2);
+            }
+            out_dir = PathBuf::from(&args[i + 1]);
+            saw_out = true;
+            i += 2;
+        } else if args[i].is_empty() || args[i].starts_with("--") || script_name.is_some() {
+            eprintln!("usage: meldor-command [SCRIPT] [--out FOLDER]");
+            return std::process::ExitCode::from(2);
+        } else {
+            script_name = Some(args[i].clone());
+            i += 1;
+        }
+    }
+
+    let script: Vec<u8>;
+    let base = if let Some(ref name) = script_name {
+        let p = Path::new(name);
+        let full_script_path = if p.is_absolute() { p.to_path_buf() } else { cwd.join(p) };
+        if has_reparse_component(&full_script_path) {
+            eprintln!("script path contains a reparse point");
+            return std::process::ExitCode::from(3);
+        }
+        let meta = match std::fs::symlink_metadata(p) {
+            Ok(m) => m,
+            Err(e) => { eprintln!("cannot read script: {}", e); return std::process::ExitCode::from(3); }
+        };
+        if is_reparse(&meta) || !meta.is_file() || meta.len() > MAX_SCRIPT as u64 {
+            eprintln!("script is a link, not a regular file, or too large");
+            return std::process::ExitCode::from(3);
+        }
+        let file = match std::fs::File::open(p) { Ok(f) => f, Err(e) => { eprintln!("cannot read script: {}", e); return std::process::ExitCode::from(3); } };
+        script = match read_bounded(file, MAX_SCRIPT) { Ok(b) => b, Err(_) => { eprintln!("script is too large or could not be read"); return std::process::ExitCode::from(3); } };
+        let parent = p.parent().filter(|v| !v.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let parent_abs = if parent.is_absolute() { parent.to_path_buf() } else { cwd.join(parent) };
+        match std::fs::canonicalize(parent_abs) { Ok(v) => v, Err(e) => { eprintln!("cannot resolve script folder: {}", e); return std::process::ExitCode::from(3); } }
+    } else {
+        if has_reparse_component(&cwd) {
+            eprintln!("current folder contains a reparse point");
+            return std::process::ExitCode::from(3);
+        }
+        script = match read_bounded(std::io::stdin(), MAX_SCRIPT) { Ok(b) => b, Err(_) => { eprintln!("script input is too large or could not be read"); return std::process::ExitCode::from(3); } };
+        cwd.clone()
+    };
+    let script = script.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&script);
+    if script.contains(&0) || std::str::from_utf8(script).is_err() {
+        eprintln!("script must be UTF-8");
+        return std::process::ExitCode::from(2);
+    }
+
+    let r = command::run(script, |name: &[u8]| read_asset(&base, name));
+    let mut code = r.status as u8;
+    if r.status == command::RUN_DONE {
+        let mut names: Vec<String> = Vec::new();
+        let mut total = 0usize;
+        for f in &r.files {
+            if code != command::RUN_DONE as u8 { break; }
+            match safe_relative(&f.name) {
+                Some(_) => (),
+                None => { eprintln!("unsafe export name"); code = 3; break; }
+            };
+            let folded = match folded_path(&f.name) { Some(s) => s, None => { code = 3; break; } };
+            if f.bytes.len() > MAX_OUTPUT || total > MAX_OUTPUT * 2 - f.bytes.len() || names.iter().any(|n| *n == folded || folded.starts_with(&(n.clone() + "/")) || n.starts_with(&(folded.clone() + "/"))) {
+                eprintln!("duplicate export name or export is too large"); code = 3; break;
+            }
+            names.push(folded);
+            total += f.bytes.len();
+        }
+        let out_abs = if out_dir.is_absolute() { out_dir.clone() } else { cwd.join(&out_dir) };
+        let out_root = if code == command::RUN_DONE as u8 && r.files.len() > 0 {
+            if has_reparse_component(&out_abs) { None } else { match std::fs::create_dir_all(&out_abs).and_then(|_| std::fs::canonicalize(&out_abs)) {
+                Ok(p) => {
+                    if !has_reparse_component(&out_abs) && std::fs::metadata(&p).map(|m| m.is_dir()).unwrap_or(false) { Some(p) } else { None }
+                }
+                Err(_) => None,
+            } }
+        } else { None };
+        if code == command::RUN_DONE as u8 && r.files.len() > 0 && out_root.is_none() {
+            eprintln!("cannot create or resolve output folder");
+            code = 3;
+        }
+        for f in &r.files {
+            if code != command::RUN_DONE as u8 { break; }
+            let rel = match safe_relative(&f.name) { Some(p) => p, None => { code = 3; break; } };
+            let root = out_root.as_ref().unwrap();
+            let path = root.join(&rel);
+            match path_is_missing(&path) {
+                Ok(true) => {}
+                Ok(false) => { eprintln!("refusing to overwrite an existing path"); code = 3; break; }
+                Err(_) => { eprintln!("cannot inspect export path"); code = 3; break; }
+            }
+            if check_output_dirs(root, &rel).is_err() { eprintln!("unsafe or unavailable output folder"); code = 3; break; }
+        }
+        if code == command::RUN_DONE as u8 {
+            for f in &r.files {
+                let rel = match safe_relative(&f.name) { Some(p) => p, None => { code = 3; break; } };
+                if ensure_output_dirs(out_root.as_ref().unwrap(), &rel).is_err() { eprintln!("cannot create output folder"); code = 3; break; }
+            }
+        }
+        if code == command::RUN_DONE as u8 {
+            for f in &r.files {
+                let rel = match safe_relative(&f.name) { Some(p) => p, None => { code = 3; break; } };
+                let path = out_root.as_ref().unwrap().join(rel);
+                let mut file = match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                    Ok(v) => v,
+                    Err(e) => { eprintln!("cannot create export: {}", e); code = 3; break; }
+                };
+                if file.write_all(&f.bytes).is_err() { eprintln!("cannot write export"); code = 3; break; }
+            }
+        }
+    }
+    if code == 3 {
+        // A generated buffer is not a saved file when output validation or writing failed.
+        eprintln!("output failed");
+    } else if std::io::stdout().write_all(&r.report).is_err() {
+        return std::process::ExitCode::from(3);
+    }
+    std::process::ExitCode::from(code)
+}

@@ -1,0 +1,900 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: the command's objects. One mesh type shared by
+// every command, with what the engine's operations read and keep:
+// positions, faces (corner lists), a material slot per face, UVs per
+// corner, sharp and seam edges, flat or smooth shading per face, custom
+// normals per corner (weighted normals) and where each face came from
+// (the object it was first made in and its face there).
+//
+// Also here: Blender 5.3.1's primitives with the same vertices, faces and
+// UVs (cube, plane, grid and cylinder in Blender's order; the UV sphere
+// with Blender's positions, faces and UVs, its vertices numbered column by
+// column), moving, turning and scaling, measurements (size, volume,
+// open and non-manifold edges), the edges a bevel's angle limit selects,
+// corner normals (as Blender shades: flat faces, smooth fans split at
+// sharp edges, weighted by the corner angle) and triangles for export.
+
+use crate::numeric::{angle, cosine, root, sine, TAU};
+
+pub const NONE: usize = usize::MAX;
+
+#[derive(Clone)]
+pub struct Material {
+    pub name: Vec<u8>,
+    pub color: [f64; 4],
+    pub metallic: f64,
+    pub roughness: f64,
+}
+
+pub fn default_material() -> Material {
+    // Blender's default for a new material: base colour 0.8, roughness 0.5.
+    Material { name: b"Material".to_vec(), color: [0.8, 0.8, 0.8, 1.0], metallic: 0.0, roughness: 0.5 }
+}
+
+#[derive(Clone)]
+pub struct Object {
+    pub name: Vec<u8>,
+    pub serial: usize, // which object first made the faces of `face_sources`
+    pub positions: Vec<[f64; 3]>,
+    pub face_starts: Vec<usize>, // face f is corners[face_starts[f]..face_starts[f + 1]]
+    pub corners: Vec<usize>,
+    pub materials: Vec<usize>,   // per face: slot
+    pub slots: Vec<Material>,    // empty: no material (exported with the default)
+    pub uvs: Vec<[f64; 2]>,      // per corner, or empty
+    pub sharp: Vec<[usize; 2]>,
+    pub seams: Vec<[usize; 2]>,
+    pub smooth: Vec<bool>,       // per face
+    pub normals: Vec<[f64; 3]>,  // custom per corner, or empty
+    pub face_sources: Vec<[usize; 2]>, // per face: [serial, face], or [NONE, NONE] for a new face
+}
+
+pub fn face_count(o: &Object) -> usize {
+    o.face_starts.len() - 1
+}
+
+pub fn new_object(name: &[u8], serial: usize, positions: Vec<[f64; 3]>, faces: Vec<Vec<usize>>) -> Object {
+    let mut fs = vec![0];
+    let mut corners = Vec::new();
+    for f in &faces {
+        for k in 0..f.len() {
+            corners.push(f[k]);
+        }
+        fs.push(corners.len());
+    }
+    let nf = faces.len();
+    let mut sources = Vec::with_capacity(nf);
+    for f in 0..nf {
+        sources.push([serial, f]);
+    }
+    Object {
+        name: name.to_vec(),
+        serial: serial,
+        positions: positions,
+        face_starts: fs,
+        corners: corners,
+        materials: vec![0; nf],
+        slots: Vec::new(),
+        uvs: Vec::new(),
+        sharp: Vec::new(),
+        seams: Vec::new(),
+        smooth: vec![false; nf],
+        normals: Vec::new(),
+        face_sources: sources,
+    }
+}
+
+// Faces must use existing vertices, have 3 or more distinct corners.
+pub fn valid(o: &Object) -> bool {
+    let nv = o.positions.len();
+    if o.face_starts.len() == 0 || o.face_starts[0] != 0 || o.face_starts[o.face_starts.len() - 1] != o.corners.len() {
+        return false;
+    }
+    for i in 0..nv {
+        let p = o.positions[i];
+        if !(p[0].is_finite() && p[1].is_finite() && p[2].is_finite()) {
+            return false;
+        }
+    }
+    let mut marked = vec![NONE; nv];
+    for f in 0..face_count(o) {
+        let a = o.face_starts[f];
+        let b = o.face_starts[f + 1];
+        if b > o.corners.len() || b < a + 3 {
+            return false;
+        }
+        for c in a..b {
+            if o.corners[c] >= nv {
+                return false;
+            }
+            let vertex = o.corners[c];
+            if marked[vertex] == f {
+                return false;
+            }
+            marked[vertex] = f;
+        }
+    }
+    true
+}
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn scale(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+pub fn unit(a: [f64; 3]) -> [f64; 3] {
+    let l = root(dot(a, a));
+    if l > 0.0 {
+        scale(a, 1.0 / l)
+    } else {
+        [0.0, 0.0, 0.0]
+    }
+}
+
+fn real_of(n: usize) -> f64 {
+    crate::numeric::real(n)
+}
+
+// ---------------------------------------------------------------- primitives
+
+// Blender's cube: half size `s`, vertices (-,-,-), (-,-,+), (-,+,-), ...
+pub fn cube(name: &[u8], serial: usize, size: f64) -> Object {
+    let h = 0.5 * size;
+    let mut p = Vec::new();
+    for x in [-h, h] {
+        for y in [-h, h] {
+            for z in [-h, h] {
+                p.push([x, y, z]);
+            }
+        }
+    }
+    let faces = vec![vec![0, 1, 3, 2], vec![2, 3, 7, 6], vec![6, 7, 5, 4], vec![4, 5, 1, 0], vec![2, 6, 4, 0], vec![7, 3, 1, 5]];
+    let mut o = new_object(name, serial, p, faces);
+    let uv = [
+        [[0.375, 0.0], [0.625, 0.0], [0.625, 0.25], [0.375, 0.25]],
+        [[0.375, 0.25], [0.625, 0.25], [0.625, 0.5], [0.375, 0.5]],
+        [[0.375, 0.5], [0.625, 0.5], [0.625, 0.75], [0.375, 0.75]],
+        [[0.375, 0.75], [0.625, 0.75], [0.625, 1.0], [0.375, 1.0]],
+        [[0.125, 0.5], [0.375, 0.5], [0.375, 0.75], [0.125, 0.75]],
+        [[0.625, 0.5], [0.875, 0.5], [0.875, 0.75], [0.625, 0.75]],
+    ];
+    for f in 0..6 {
+        for k in 0..4 {
+            o.uvs.push(uv[f][k]);
+        }
+    }
+    o
+}
+
+// Blender's grid: x by y faces over size x size in the XY plane (a plane
+// is the 1 x 1 grid).
+pub fn grid(name: &[u8], serial: usize, nx: usize, ny: usize, size: f64) -> Object {
+    let h = 0.5 * size;
+    let mut p = Vec::new();
+    for j in 0..=ny {
+        for i in 0..=nx {
+            p.push([-h + size * real_of(i) / real_of(nx), -h + size * real_of(j) / real_of(ny), 0.0]);
+        }
+    }
+    let w = nx + 1;
+    let mut faces = Vec::new();
+    let mut uvs = Vec::new();
+    for j in 0..ny {
+        for i in 0..nx {
+            faces.push(vec![j * w + i, j * w + i + 1, (j + 1) * w + i + 1, (j + 1) * w + i]);
+            let u0 = real_of(i) / real_of(nx);
+            let u1 = real_of(i + 1) / real_of(nx);
+            let v0 = real_of(j) / real_of(ny);
+            let v1 = real_of(j + 1) / real_of(ny);
+            uvs.push([u0, v0]);
+            uvs.push([u1, v0]);
+            uvs.push([u1, v1]);
+            uvs.push([u0, v1]);
+        }
+    }
+    let mut o = new_object(name, serial, p, faces);
+    o.uvs = uvs;
+    o
+}
+
+// Blender's cylinder: `n` vertices round, radius r, height d; vertex 2k
+// at the bottom and 2k + 1 at the top, at angle k / n of a turn from +Y
+// towards +X; the top cap after the first n - 2 sides, as Blender.
+pub fn cylinder(name: &[u8], serial: usize, n: usize, r: f64, d: f64) -> Object {
+    let mut p = Vec::new();
+    let mut ring = Vec::new();
+    for k in 0..n {
+        let a = TAU * real_of(k) / real_of(n);
+        let s = sine(a);
+        let c = cosine(a);
+        ring.push([s, c]);
+        p.push([r * s, r * c, -0.5 * d]);
+        p.push([r * s, r * c, 0.5 * d]);
+    }
+    let mut faces = Vec::new();
+    let mut uvs = Vec::new();
+    let side = |k: usize, faces: &mut Vec<Vec<usize>>, uvs: &mut Vec<[f64; 2]>| {
+        let k2 = (k + 1) % n;
+        faces.push(vec![2 * k, 2 * k + 1, 2 * k2 + 1, 2 * k2]);
+        let u0 = 1.0 - real_of(k) / real_of(n);
+        let u1 = 1.0 - real_of(k + 1) / real_of(n);
+        uvs.push([u0, 0.5]);
+        uvs.push([u0, 1.0]);
+        uvs.push([u1, 1.0]);
+        uvs.push([u1, 0.5]);
+    };
+    for k in 0..n - 2 {
+        side(k, &mut faces, &mut uvs);
+    }
+    // Top: 3, 1, 2n - 1, 2n - 3, ..., 5.
+    let mut top = vec![3usize, 1];
+    let mut k = n - 1;
+    while k >= 2 {
+        top.push(2 * k + 1);
+        k -= 1;
+    }
+    for &v in &top {
+        let q = ring[v / 2];
+        uvs.push([0.25 + 0.24 * q[0], 0.25 + 0.24 * q[1]]);
+    }
+    faces.push(top);
+    side(n - 2, &mut faces, &mut uvs);
+    side(n - 1, &mut faces, &mut uvs);
+    let mut bottom = Vec::new();
+    for k in 0..n {
+        bottom.push(2 * k);
+        let q = ring[k];
+        uvs.push([0.75 + 0.24 * q[0], 0.25 + 0.24 * q[1]]);
+    }
+    faces.push(bottom);
+    let mut o = new_object(name, serial, p, faces);
+    o.uvs = uvs;
+    o
+}
+
+// Blender's UV sphere: `seg` columns and `rings` rows, radius r; column s
+// at angle s / seg of a turn from +Y towards +X, row k at k / rings of a
+// half turn from +Z. Vertices: the top pole, column 0, the bottom pole,
+// then columns 1.. (Blender numbers larger spheres differently; the
+// positions, faces and UVs are Blender's).
+pub fn uv_sphere(name: &[u8], serial: usize, seg: usize, rings: usize, r: f64) -> Object {
+    let mut p = Vec::new();
+    let col = |s: usize, k: usize| -> usize {
+        // k in 1..rings
+        if s == 0 {
+            k
+        } else {
+            rings + 1 + (s - 1) * (rings - 1) + (k - 1)
+        }
+    };
+    let top = 0usize;
+    let bottom = rings;
+    let at = |s: usize, k: usize| -> [f64; 3] {
+        let th = 0.5 * TAU * real_of(k) / real_of(rings);
+        let ph = TAU * real_of(s) / real_of(seg);
+        let st = sine(th);
+        [r * st * sine(ph), r * st * cosine(ph), r * cosine(th)]
+    };
+    p.push([0.0, 0.0, r]);
+    for k in 1..rings {
+        p.push(at(0, k));
+    }
+    p.push([0.0, 0.0, -r]);
+    for s in 1..seg {
+        for k in 1..rings {
+            p.push(at(s, k));
+        }
+    }
+    // u of column s: Blender starts at the multiple of 1/seg at or below 0.75.
+    let mut first = 0usize;
+    while real_of(first + 1) <= 0.75 * real_of(seg) {
+        first += 1;
+    }
+    let mut faces = Vec::new();
+    let mut uvs = Vec::new();
+    let du = 1.0 / real_of(seg);
+    for s in 0..seg {
+        let s2 = (s + 1) % seg;
+        // start u in (0, 1]
+        let mut ui = first + seg - (s % seg);
+        while ui > seg {
+            ui -= seg;
+        }
+        if ui == 0 {
+            ui = seg;
+        }
+        let ua = real_of(ui) / real_of(seg);
+        let ub = ua - du;
+        let v = |k: usize| -> f64 { 1.0 - real_of(k) / real_of(rings) };
+        // top triangle
+        faces.push(vec![col(s, 1), top, col(s2, 1)]);
+        uvs.push([ua, v(1)]);
+        uvs.push([ua - 0.5 * du, 1.0]);
+        uvs.push([ub, v(1)]);
+        for k in 1..rings - 1 {
+            faces.push(vec![col(s, k + 1), col(s, k), col(s2, k), col(s2, k + 1)]);
+            uvs.push([ua, v(k + 1)]);
+            uvs.push([ua, v(k)]);
+            uvs.push([ub, v(k)]);
+            uvs.push([ub, v(k + 1)]);
+        }
+        faces.push(vec![bottom, col(s, rings - 1), col(s2, rings - 1)]);
+        uvs.push([ua - 0.5 * du, 0.0]);
+        uvs.push([ua, v(rings - 1)]);
+        uvs.push([ub, v(rings - 1)]);
+    }
+    let mut o = new_object(name, serial, p, faces);
+    o.uvs = uvs;
+    o
+}
+
+// ---------------------------------------------------------------- transforms
+
+pub fn translate(o: &mut Object, d: [f64; 3]) {
+    for i in 0..o.positions.len() {
+        o.positions[i] = add(o.positions[i], d);
+    }
+}
+
+// Turn about the X, Y or Z axis through the origin by `deg` degrees.
+pub fn rotate(o: &mut Object, axis: usize, deg: f64) {
+    let a = deg * TAU / 360.0;
+    let s = sine(a);
+    let c = cosine(a);
+    let turn = |v: [f64; 3]| -> [f64; 3] {
+        if axis == 0 {
+            [v[0], c * v[1] - s * v[2], s * v[1] + c * v[2]]
+        } else if axis == 1 {
+            [c * v[0] + s * v[2], v[1], -s * v[0] + c * v[2]]
+        } else {
+            [c * v[0] - s * v[1], s * v[0] + c * v[1], v[2]]
+        }
+    };
+    for i in 0..o.positions.len() {
+        o.positions[i] = turn(o.positions[i]);
+    }
+    for i in 0..o.normals.len() {
+        o.normals[i] = turn(o.normals[i]);
+    }
+}
+
+// Scale about the origin; a negative product turns the faces round so
+// they still face out.
+pub fn rescale(o: &mut Object, k: [f64; 3]) {
+    for i in 0..o.positions.len() {
+        let p = o.positions[i];
+        o.positions[i] = [p[0] * k[0], p[1] * k[1], p[2] * k[2]];
+    }
+    if o.normals.len() > 0 {
+        for i in 0..o.normals.len() {
+            let n = o.normals[i];
+            o.normals[i] = unit([n[0] * k[1] * k[2], n[1] * k[0] * k[2], n[2] * k[0] * k[1]]);
+        }
+    }
+    if k[0] * k[1] * k[2] < 0.0 {
+        flip(o);
+    }
+}
+
+// Reverse every face (keeping each face's first corner), with its UVs and
+// normals.
+pub fn flip(o: &mut Object) {
+    for f in 0..face_count(o) {
+        let a = o.face_starts[f];
+        let b = o.face_starts[f + 1];
+        let mut i = a + 1;
+        let mut j = b - 1;
+        while i < j {
+            o.corners.swap(i, j);
+            if o.uvs.len() > 0 {
+                o.uvs.swap(i, j);
+            }
+            if o.normals.len() > 0 {
+                o.normals.swap(i, j);
+            }
+            i += 1;
+            j -= 1;
+        }
+    }
+    for i in 0..o.normals.len() {
+        let n = o.normals[i];
+        o.normals[i] = [-n[0], -n[1], -n[2]];
+    }
+}
+
+// ---------------------------------------------------------------- measurements
+
+pub struct Stats {
+    pub vertices: usize,
+    pub faces: usize,
+    pub triangles: usize,
+    pub edges: usize,
+    pub boundary_edges: usize,
+    pub nonmanifold_edges: usize,
+    pub closed: bool,
+    pub volume: f64, // signed, of the closed whole (0 when open)
+    pub lo: [f64; 3],
+    pub hi: [f64; 3],
+}
+
+fn edge_key(a: usize, b: usize) -> u64 {
+    let (x, y) = if a < b { (a, b) } else { (b, a) };
+    ((x as u64) << 32) | (y as u64)
+}
+
+// Edge records sorted by key: (key, face, corner).
+pub fn edge_uses(o: &Object) -> Vec<(u64, usize, usize)> {
+    // (edge key, face, corner) for every corner, ordered by key and then
+    // by corner: a counting pass on the lower vertex, then a stable
+    // insertion pass on the higher one inside each (short) bucket.
+    let nv = o.positions.len();
+    let nc = o.corners.len();
+    let mut count = vec![0usize; nv + 1];
+    let mut lo_of = Vec::with_capacity(nc);
+    let mut hi_of = Vec::with_capacity(nc);
+    let mut face_of = Vec::with_capacity(nc);
+    for f in 0..face_count(o) {
+        let a = o.face_starts[f];
+        let b = o.face_starts[f + 1];
+        for c in a..b {
+            let n = if c + 1 < b { c + 1 } else { a };
+            let (x, y) = if o.corners[c] < o.corners[n] { (o.corners[c], o.corners[n]) } else { (o.corners[n], o.corners[c]) };
+            lo_of.push(x);
+            hi_of.push(y);
+            face_of.push(f);
+            count[x + 1] += 1;
+        }
+    }
+    for v in 0..nv {
+        count[v + 1] += count[v];
+    }
+    let starts = count.clone();
+    let mut slot = vec![0usize; nc];
+    for c in 0..nc {
+        slot[count[lo_of[c]]] = c;
+        count[lo_of[c]] += 1;
+    }
+    for v in 0..nv {
+        let (a, b) = (starts[v], starts[v + 1]);
+        for i in a + 1..b {
+            let c = slot[i];
+            let mut j = i;
+            while j > a && hi_of[slot[j - 1]] > hi_of[c] {
+                slot[j] = slot[j - 1];
+                j -= 1;
+            }
+            slot[j] = c;
+        }
+    }
+    let mut out = Vec::with_capacity(nc);
+    for i in 0..nc {
+        let c = slot[i];
+        out.push((edge_key(lo_of[c], hi_of[c]), face_of[c], c));
+    }
+    out
+}
+
+pub fn stats(o: &Object) -> Stats {
+    let mut lo = [0.0; 3];
+    let mut hi = [0.0; 3];
+    for i in 0..o.positions.len() {
+        for k in 0..3 {
+            let x = o.positions[i][k];
+            if i == 0 || x < lo[k] {
+                lo[k] = x;
+            }
+            if i == 0 || x > hi[k] {
+                hi[k] = x;
+            }
+        }
+    }
+    let uses = edge_uses(o);
+    let mut edges = 0;
+    let mut boundary = 0;
+    let mut nonman = 0;
+    let mut consistent = true;
+    let mut i = 0;
+    while i < uses.len() {
+        let mut j = i + 1;
+        while j < uses.len() && uses[j].0 == uses[i].0 {
+            j += 1;
+        }
+        edges += 1;
+        let n = j - i;
+        if n == 1 {
+            boundary += 1;
+        } else if n > 2 {
+            nonman += 1;
+        } else {
+            // two faces: they must run the edge in opposite directions
+            let c1 = uses[i].2;
+            let c2 = uses[i + 1].2;
+            if o.corners[c1] == o.corners[c2] {
+                consistent = false;
+            }
+        }
+        i = j;
+    }
+    let mut tris = 0;
+    let mut vol = 0.0;
+    for f in 0..face_count(o) {
+        let a = o.face_starts[f];
+        let b = o.face_starts[f + 1];
+        tris += b - a - 2;
+        let p0 = o.positions[o.corners[a]];
+        for c in a + 1..b - 1 {
+            let p1 = o.positions[o.corners[c]];
+            let p2 = o.positions[o.corners[c + 1]];
+            vol += dot(p0, cross(p1, p2)) / 6.0;
+        }
+    }
+    let closed = boundary == 0 && nonman == 0 && consistent && face_count(o) > 0;
+    Stats {
+        vertices: o.positions.len(),
+        faces: face_count(o),
+        triangles: tris,
+        edges: edges,
+        boundary_edges: boundary,
+        nonmanifold_edges: nonman,
+        closed: closed,
+        volume: if closed { vol } else { 0.0 },
+        lo: lo,
+        hi: hi,
+    }
+}
+
+// Newell normal of a face (not unit).
+pub fn face_normal(o: &Object, f: usize) -> [f64; 3] {
+    let a = o.face_starts[f];
+    let b = o.face_starts[f + 1];
+    let mut n = [0.0; 3];
+    for c in a..b {
+        let p = o.positions[o.corners[c]];
+        let q = o.positions[o.corners[if c + 1 < b { c + 1 } else { a }]];
+        n[0] += (p[1] - q[1]) * (p[2] + q[2]);
+        n[1] += (p[2] - q[2]) * (p[0] + q[0]);
+        n[2] += (p[0] - q[0]) * (p[1] + q[1]);
+    }
+    n
+}
+
+// Edges whose two faces meet at more than `limit` radians (Blender's
+// bevel angle limit), and open edges when `open` is set.
+pub fn edges_by_angle(o: &Object, limit: f64) -> Vec<[usize; 2]> {
+    let uses = edge_uses(o);
+    let mut normals = Vec::with_capacity(face_count(o));
+    for f in 0..face_count(o) {
+        normals.push(unit(face_normal(o, f)));
+    }
+    let cl = cosine(limit);
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < uses.len() {
+        let mut j = i + 1;
+        while j < uses.len() && uses[j].0 == uses[i].0 {
+            j += 1;
+        }
+        if j - i == 2 {
+            let d = dot(normals[uses[i].1], normals[uses[i + 1].1]);
+            if d < cl {
+                let c = uses[i].2;
+                let f = uses[i].1;
+                let nxt = if c + 1 < o.face_starts[f + 1] { c + 1 } else { o.face_starts[f] };
+                out.push([o.corners[c], o.corners[nxt]]);
+            }
+        }
+        i = j;
+    }
+    out
+}
+
+// Every edge once.
+// Make the UVs of corners that meet across a shared edge equal where they
+// differ by no more than `tol` at both ends of that edge. A boolean gives
+// cut points UVs interpolated within each face, so the two sides of a new
+// edge can disagree in the last bits; the subdivision module joins UVs
+// only when they are equal and refuses a corner where one end of an edge
+// joins and the other does not. Each joined group takes the UV of its
+// first corner. Returns the number of corners whose UV changed.
+pub fn weld_uvs(o: &mut Object, tol: f64) -> usize {
+    if o.uvs.len() != o.corners.len() {
+        return 0;
+    }
+    let nc = o.corners.len();
+    let mut parent: Vec<usize> = Vec::with_capacity(nc);
+    for k in 0..nc {
+        parent.push(k);
+    }
+    let uses = edge_uses(o);
+    let mut i = 0;
+    while i < uses.len() {
+        let mut j = i + 1;
+        while j < uses.len() && uses[j].0 == uses[i].0 {
+            j += 1;
+        }
+        if j == i + 2 {
+            let (_, f0, c0) = uses[i];
+            let (_, f1, c1) = uses[i + 1];
+            let n0 = next_in_face(o, f0, c0);
+            let n1 = next_in_face(o, f1, c1);
+            // Pair the corners of each face by the vertex they sit on.
+            let (p1, q1) = if o.corners[c1] == o.corners[c0] { (c1, n1) } else { (n1, c1) };
+            if near_uv(o.uvs[c0], o.uvs[p1], tol) && near_uv(o.uvs[n0], o.uvs[q1], tol) {
+                join_root(&mut parent, c0, p1);
+                join_root(&mut parent, n0, q1);
+            }
+        }
+        i = j;
+    }
+    let mut changed = 0;
+    for k in 0..nc {
+        let r = root_of(&mut parent, k);
+        if o.uvs[k][0] != o.uvs[r][0] || o.uvs[k][1] != o.uvs[r][1] {
+            o.uvs[k] = o.uvs[r];
+            changed += 1;
+        }
+    }
+    changed
+}
+
+fn next_in_face(o: &Object, f: usize, c: usize) -> usize {
+    if c + 1 < o.face_starts[f + 1] { c + 1 } else { o.face_starts[f] }
+}
+
+fn near_uv(a: [f64; 2], b: [f64; 2], tol: f64) -> bool {
+    (a[0] - b[0]).abs() <= tol && (a[1] - b[1]).abs() <= tol
+}
+
+fn root_of(parent: &mut Vec<usize>, x: usize) -> usize {
+    let mut r = x;
+    while parent[r] != r {
+        r = parent[r];
+    }
+    let mut y = x;
+    while parent[y] != r {
+        let n = parent[y];
+        parent[y] = r;
+        y = n;
+    }
+    r
+}
+
+// The smaller corner becomes the root, so each group takes its first corner's UV.
+fn join_root(parent: &mut Vec<usize>, a: usize, b: usize) {
+    let x = root_of(parent, a);
+    let y = root_of(parent, b);
+    if x < y {
+        parent[y] = x;
+    } else if y < x {
+        parent[x] = y;
+    }
+}
+
+pub fn all_edges(o: &Object) -> Vec<[usize; 2]> {
+    let uses = edge_uses(o);
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < uses.len() {
+        let mut j = i + 1;
+        while j < uses.len() && uses[j].0 == uses[i].0 {
+            j += 1;
+        }
+        let c = uses[i].2;
+        let f = uses[i].1;
+        let nxt = if c + 1 < o.face_starts[f + 1] { c + 1 } else { o.face_starts[f] };
+        out.push([o.corners[c], o.corners[nxt]]);
+        i = j;
+    }
+    out
+}
+
+// ---------------------------------------------------------------- shading
+
+fn corner_angle(o: &Object, f: usize, c: usize) -> f64 {
+    let a = o.face_starts[f];
+    let b = o.face_starts[f + 1];
+    let prev = if c > a { c - 1 } else { b - 1 };
+    let next = if c + 1 < b { c + 1 } else { a };
+    let p = o.positions[o.corners[c]];
+    let u = sub(o.positions[o.corners[prev]], p);
+    let v = sub(o.positions[o.corners[next]], p);
+    let cr = cross(u, v);
+    angle(root(dot(cr, cr)), dot(u, v))
+}
+
+fn find(parent: &mut Vec<usize>, x: usize) -> usize {
+    let mut r = x;
+    while parent[r] != r {
+        r = parent[r];
+    }
+    let mut y = x;
+    while parent[y] != r {
+        let n = parent[y];
+        parent[y] = r;
+        y = n;
+    }
+    r
+}
+
+// A normal for every corner: the custom ones if given; else the face's
+// own on a flat face; else the corner-angle-weighted sum of the face
+// normals around the vertex that are joined to it through smooth faces
+// across edges that are not sharp (Blender's shading of smooth faces).
+pub fn corner_normals(o: &Object) -> Vec<[f64; 3]> {
+    if o.normals.len() == o.corners.len() {
+        return o.normals.clone();
+    }
+    let nf = face_count(o);
+    let mut fnorm = Vec::with_capacity(nf);
+    for f in 0..nf {
+        fnorm.push(unit(face_normal(o, f)));
+    }
+    let nc = o.corners.len();
+    let mut any_smooth = false;
+    for f in 0..nf {
+        if o.smooth[f] {
+            any_smooth = true;
+            break;
+        }
+    }
+    if !any_smooth {
+        let mut out = Vec::with_capacity(nc);
+        for f in 0..nf {
+            for _ in o.face_starts[f]..o.face_starts[f + 1] {
+                out.push(fnorm[f]);
+            }
+        }
+        return out;
+    }
+    let mut parent: Vec<usize> = Vec::with_capacity(nc);
+    for c in 0..nc {
+        parent.push(c);
+    }
+    let mut sharp_keys: Vec<u64> = Vec::with_capacity(o.sharp.len());
+    for e in &o.sharp {
+        sharp_keys.push(edge_key(e[0], e[1]));
+    }
+    let so = crate::generate_order::order_of(&sharp_keys);
+    let mut sk = Vec::with_capacity(sharp_keys.len());
+    for i in 0..so.len() {
+        sk.push(sharp_keys[so[i]]);
+    }
+    let is_sharp = |k: u64| -> bool {
+        let mut lo = 0usize;
+        let mut hi = sk.len();
+        while lo < hi {
+            let m = (lo + hi) / 2;
+            if sk[m] < k {
+                lo = m + 1;
+            } else {
+                hi = m;
+            }
+        }
+        lo < sk.len() && sk[lo] == k
+    };
+    let uses = edge_uses(o);
+    let mut i = 0;
+    while i < uses.len() {
+        let mut j = i + 1;
+        while j < uses.len() && uses[j].0 == uses[i].0 {
+            j += 1;
+        }
+        if j - i == 2 {
+            let (_, f1, c1) = uses[i];
+            let (_, f2, c2) = uses[i + 1];
+            if o.smooth[f1] && o.smooth[f2] && !is_sharp(uses[i].0) && o.corners[c1] != o.corners[c2] {
+                // c1 runs a->b in f1, c2 runs b->a in f2: join a's and b's corners.
+                let n1 = if c1 + 1 < o.face_starts[f1 + 1] { c1 + 1 } else { o.face_starts[f1] };
+                let n2 = if c2 + 1 < o.face_starts[f2 + 1] { c2 + 1 } else { o.face_starts[f2] };
+                let r1 = find(&mut parent, c1);
+                let r2 = find(&mut parent, n2);
+                if r1 != r2 {
+                    parent[r1] = r2;
+                }
+                let r3 = find(&mut parent, n1);
+                let r4 = find(&mut parent, c2);
+                if r3 != r4 {
+                    parent[r3] = r4;
+                }
+            }
+        }
+        i = j;
+    }
+    let mut face_of = Vec::with_capacity(nc);
+    for f in 0..nf {
+        for _ in o.face_starts[f]..o.face_starts[f + 1] {
+            face_of.push(f);
+        }
+    }
+    let mut sum = vec![[0.0f64; 3]; nc];
+    for c in 0..nc {
+        let f = face_of[c];
+        let r = find(&mut parent, c);
+        let w = corner_angle(o, f, c);
+        sum[r] = add(sum[r], scale(fnorm[f], w));
+    }
+    let mut out = Vec::with_capacity(nc);
+    for c in 0..nc {
+        let f = face_of[c];
+        if !o.smooth[f] {
+            out.push(fnorm[f]);
+        } else {
+            let r = find(&mut parent, c);
+            let n = unit(sum[r]);
+            out.push(if dot(n, n) > 0.0 { n } else { fnorm[f] });
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- triangles
+
+// Each face's triangles as corner indices: a triangle as it is, a convex
+// or concave polygon by ear clipping in its own plane (boolean_cdt), a
+// fan when that fails (a face that is not a simple polygon).
+fn cross2(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+pub fn triangles(o: &Object) -> Vec<[usize; 3]> {
+    let mut out = Vec::new();
+    for f in 0..face_count(o) {
+        let a = o.face_starts[f];
+        let b = o.face_starts[f + 1];
+        let n = b - a;
+        if n == 3 {
+            out.push([a, a + 1, a + 2]);
+            continue;
+        }
+        let nrm = face_normal(o, f);
+        // Drop the largest component of the normal for a 2D view that
+        // keeps the face counter-clockwise.
+        let ax = [nrm[0].abs(), nrm[1].abs(), nrm[2].abs()];
+        let k = if ax[0] >= ax[1] && ax[0] >= ax[2] { 0 } else if ax[1] >= ax[2] { 1 } else { 2 };
+        let mut pts = Vec::with_capacity(n);
+        for c in a..b {
+            let p = o.positions[o.corners[c]];
+            let q = if k == 0 { [p[1], p[2]] } else if k == 1 { [p[2], p[0]] } else { [p[0], p[1]] };
+            pts.push(if nrm[k] < 0.0 { [q[1], q[0]] } else { q });
+        }
+        if n == 4 {
+            // As Blender's loop triangles: split along corners 0-2 unless
+            // that diagonal lies outside the quad, then along 1-3.
+            if cross2(pts[0], pts[1], pts[2]) > 0.0 && cross2(pts[0], pts[2], pts[3]) > 0.0 {
+                out.push([a, a + 1, a + 2]);
+                out.push([a, a + 2, a + 3]);
+            } else {
+                out.push([a + 1, a + 2, a + 3]);
+                out.push([a + 1, a + 3, a]);
+            }
+            continue;
+        }
+        let mut loop_ = Vec::with_capacity(n);
+        for i in 0..n {
+            loop_.push(i);
+        }
+        match crate::boolean_cdt::polygon_triangles(&pts, &loop_) {
+            Some(t) if t.len() == n - 2 => {
+                for i in 0..t.len() {
+                    out.push([a + t[i][0], a + t[i][1], a + t[i][2]]);
+                }
+            }
+            _ => {
+                for i in 1..n - 1 {
+                    out.push([a, a + i, a + i + 1]);
+                }
+            }
+        }
+    }
+    out
+}

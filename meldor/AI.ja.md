@@ -140,3 +140,48 @@ def archive_project(folder):
 ```
 
 作業中の頻繁な保存には `FAST`、標準の強さには `HIGH`、容量を優先する場合には `MAXIMUM` を使います。シーンのデータはMeldorの形式で記録されます。Blenderへの受け渡しには出力先を `.blend` に変更し、`meld_compression` を省きます。外部参照は別に管理してください。
+
+## 造形台本を検査してから反映する
+
+ローカルシーンで単位の倍率を1にし、オブジェクトモードで実行します。台本の長さはUTF-8で256 KiB、行数は4,096行、部品は128個までです。画面で一度に扱えるのは262,144頂点と1,048,576面コーナーまでです。
+
+```python
+import bpy
+import meldor as m
+
+source = """cube plate size=1
+scale plate 0.12 0.02 0.08
+bevel plate width=0.004 segments=3
+check plate
+"""
+preview = m.command_preview(source)
+line = next(s for s in preview["report"].splitlines() if s.startswith("check "))
+fields = dict(item.split("=", 1) for item in line.split()[3:])
+if fields["closed"] != "true" or fields["nonmanifold_edges"] != "0":
+    raise ValueError(line)
+
+group = m.create_recipe(source, label="Plate")
+m.append_command(group, "move plate 0 0 0.1")
+previous = m.recipe_text(group)
+m.replace_recipe(group, previous.replace("width=0.004", "width=0.002"))
+```
+
+`command_preview` は形状と行ごとの報告を返し、シーンを変更しません。`check` では穴の有無や非多様体の辺、境界、面数を確認できます。用途に応じて許容する値を決めてください。`append_command` に `check plate` を渡すと、台本の履歴を変えずに報告を返します。台本が表す形を調べる操作です。手作業後のメッシュはシーン側でも検査してください。
+
+保存後は `bpy.data.collections` から対象を取得し直し、`recipe_text` で台本を読みます。変更先の部品に手作業の変更があれば、上書きを避けるために更新を中止します。別の台本に同名の部品があっても独立しています。
+
+### 開いている画面で再生する
+
+利用者が再生を選んだときにメインスレッドで呼びます。次の例は別のコレクションに造形します。テキストはMeldorのメモリ上に置きます。
+
+```python
+draft = bpy.data.texts.new("Plate.pol")
+draft.from_string(source)
+result = bpy.ops.text.meldor_play('EXEC_DEFAULT', text_name=draft.name, interval=0.6)
+if 'FINISHED' not in result:
+    raise RuntimeError("Playback did not start")
+```
+
+`FINISHED` は再生を開始したという意味です。最後まで処理したことは完成したコレクションの台本と検査結果で確かめてください。再生を止めるには `bpy.ops.wm.meldor_stop_script()` を使います。
+
+画面なしで動かす場合は `meldor-command.exe` にUTF-8の台本を標準入力またはファイルで渡します。終了値は成功が0、造形の拒否が1、構文や入力の誤りが2、ファイルの読み書きや出力先の問題が3です。行ごとの `passed` は形状の判定です。終了値が0でも、形状を採用する前に各行の判定と `check` を確認します。

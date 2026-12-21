@@ -34,6 +34,7 @@ macro_rules! println {
 
 include!("main.rs");
 mod bridge;
+mod command_bridge;
 mod panel;
 mod stack;
 
@@ -75,6 +76,13 @@ pub unsafe extern "C" fn polaris_evaluate_binary(
     };
     if !command.bytes().all(|c| (32..=126).contains(&c)) {
         return std::ptr::null_mut();
+    }
+    if command == "commands 1" {
+        let input = std::slice::from_raw_parts(data, len);
+        return run_reply(reply, || {
+            command_bridge::execute(input);
+            println!("end");
+        });
     }
     if command == "bloom 1" {
         let input = std::slice::from_raw_parts(data, len);

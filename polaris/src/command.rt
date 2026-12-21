@@ -1,0 +1,1414 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: the Polaris command. An AI writes a short script,
+// one command per line; the command keeps named objects between lines,
+// runs the engine's operations on them and answers every line with one
+// report line it can read. Nothing here reads or writes files: `run`
+// takes the script and a function that hands over the bytes of a file
+// the script names (`load`), and returns the report, the files that
+// `save` made (GLB or OBJ bytes) and the objects. A thin program
+// (native/meldor_command.rt) does the file work; Meldor can keep a Session
+// and feed it lines as they come.
+//
+// Commands (Blender 5.3.1's defaults where Blender has the same tool):
+//   cube NAME [size=2]                plane NAME [size=2]
+//   grid NAME [x=10] [y=10] [size=2]  cylinder NAME [vertices=32] [radius=1] [depth=2]
+//   uv_sphere NAME [segments=32] [rings=16] [radius=1]
+//   mesh NAME, then lines `v x y z` and `f i j k ...` (0-based)
+//   load NAME FILE (.obj or .glb)     copy NAME NEW   rename NAME NEW
+//   delete NAME                       join NAME OTHER (OTHER goes into NAME)
+//   move NAME X Y Z    rotate NAME x|y|z DEGREES    scale NAME S | SX SY SZ
+//   bevel NAME [width=0.1] [segments=1] [profile=0.5] [angle=30] [all] [vertices] [noclamp]
+//   boolean NAME union|difference|intersect OTHER [keep]
+//   subdivide NAME [levels=1]         decimate NAME ratio=R
+//   mirror NAME [x] [y] [z] [merge=0.001] [nomerge]
+//   array NAME [count=2] [relative=1,0,0] [constant=X,Y,Z] [fit=LENGTH] [merge=D]
+//   solidify NAME [thickness=0.01] [offset=-1] [even] [norim]
+//   merge NAME [distance=0.0001]      remesh NAME voxel=V
+//   smooth NAME    flat NAME    weighted_normals NAME [weight=50]
+//   material NAME MATERIAL [color=R,G,B[,A]] [metallic=0] [roughness=0.5]
+//   check NAME                        save FILE.glb|FILE.obj [NAME ...]
+//   end
+// A `#` starts a comment. The first error stops the script: the line,
+// what was wrong and what would be right are reported, and nothing after
+// it runs. The CLI writes files only when the script succeeds.
+//
+// Report lines:
+//   ok LINE COMMAND NAME status=done passed=true vertices=.. faces=.. closed=.. volume=.. size=X,Y,Z [module numbers]
+//   check LINE NAME vertices=.. faces=.. triangles=.. edges=.. open_edges=.. nonmanifold_edges=.. closed=.. volume=.. min=.. max=.. materials=.. uv=..
+//   saved LINE FILE bytes=.. objects=.. triangles=..
+//   failed LINE COMMAND NAME status=invalid|rejected|unsafe reason=WORD|N   (the object is left as it was; the script stops)
+//   error LINE message
+//   end status=done|failed|error lines=N objects=N
+// `status` says whether the operation was done; `passed` whether the
+// module's checks found nothing (and a closed mesh stayed closed).
+
+use crate::command_mesh::*;
+use crate::command_ops::*;
+use crate::command_text::*;
+use crate::numeric::TAU;
+
+pub const RUN_DONE: usize = 0;
+pub const RUN_FAILED: usize = 1; // an operation was refused
+pub const RUN_ERROR: usize = 2;  // a line could not be run
+
+pub const MAX_OBJECTS: usize = 512;
+pub const MAX_VERTICES: usize = 1_000_000;
+pub const MAX_CORNERS: usize = 4_000_000;
+const MAX_FILE_BYTES: usize = 256 * 1024 * 1024;
+const MAX_SCRIPT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SCRIPT_LINES: usize = 131_072;
+const MAX_LINE: usize = 16_384;
+
+// Check totals across the session. A chain of small, valid copies can still
+// exhaust memory even if each individual mesh fits the operator limits.
+fn fits(s: &Session, extra: &Object, skip: usize, other: usize) -> bool {
+    let mut vertices = extra.positions.len();
+    let mut corners = extra.corners.len();
+    let mut slots = extra.slots.len();
+    for i in 0..s.objects.len() {
+        if i != skip && i != other {
+            vertices += s.objects[i].positions.len();
+            corners += s.objects[i].corners.len();
+            slots += s.objects[i].slots.len();
+        }
+    }
+    vertices <= MAX_VERTICES && corners <= MAX_CORNERS && slots <= 4096
+}
+
+fn safe_coordinates(o: &Object) -> bool {
+    for p in &o.positions {
+        for k in 0..3 {
+            if !(p[k] >= -1.0e6 && p[k] <= 1.0e6) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub struct File {
+    pub name: Vec<u8>,
+    pub bytes: Vec<u8>,
+}
+
+pub struct Session {
+    pub objects: Vec<Object>,
+    pub serial: usize,
+    pub files: Vec<File>,
+    pub report: Vec<u8>,
+    pub status: usize,
+    pub lines: usize,
+    pub ended: bool,
+    building: Option<Object>,
+    building_line: usize,
+}
+
+pub struct Run {
+    pub status: usize,
+    pub report: Vec<u8>,
+    pub files: Vec<File>,
+    pub objects: Vec<Object>,
+}
+
+pub fn session() -> Session {
+    Session {
+        objects: Vec::new(),
+        serial: 0,
+        files: Vec::new(),
+        report: Vec::new(),
+        status: RUN_DONE,
+        lines: 0,
+        ended: false,
+        building: None,
+        building_line: 0,
+    }
+}
+
+pub fn run<F: Fn(&[u8]) -> Option<Vec<u8>>>(script: &[u8], read: F) -> Run {
+    let mut s = session();
+    let mut line_count = 0;
+    for i in 0..script.len() {
+        if script[i] == b'\n' { line_count += 1; }
+    }
+    if script.len() > MAX_SCRIPT_BYTES || line_count > MAX_SCRIPT_LINES {
+        error(&mut s, 0, &[b"script_limit"]);
+        finish(&mut s);
+        return Run { status: s.status, report: s.report, files: s.files, objects: s.objects };
+    }
+    let ls = lines(script);
+    for i in 0..ls.len() {
+        if s.status != RUN_DONE || s.ended {
+            break;
+        }
+        step(&mut s, &ls[i], &read);
+    }
+    finish(&mut s);
+    Run { status: s.status, report: s.report, files: s.files, objects: s.objects }
+}
+
+// Close a mesh being built and write the closing line.
+pub fn finish(s: &mut Session) {
+    close_building(s);
+    put(&mut s.report, b"end status=");
+    put(&mut s.report, if s.status == RUN_DONE { b"done" as &[u8] } else if s.status == RUN_FAILED { b"failed" } else { b"error" });
+    put(&mut s.report, b" lines=");
+    put_int(&mut s.report, s.lines);
+    put(&mut s.report, b" objects=");
+    put_int(&mut s.report, s.objects.len());
+    s.report.push(b'\n');
+}
+
+fn error(s: &mut Session, line: usize, parts: &[&[u8]]) {
+    put(&mut s.report, b"error ");
+    put_int(&mut s.report, line);
+    for p in parts {
+        s.report.push(b' ');
+        put(&mut s.report, p);
+    }
+    s.report.push(b'\n');
+    s.status = RUN_ERROR;
+}
+
+fn find(s: &Session, name: &[u8]) -> usize {
+    for i in 0..s.objects.len() {
+        if same(&s.objects[i].name, name) {
+            return i;
+        }
+    }
+    NONE
+}
+
+fn good_name(n: &[u8]) -> bool {
+    if n.len() == 0 || n.len() > 63 {
+        return false;
+    }
+    for i in 0..n.len() {
+        let c = n[i];
+        let ok = (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9') || c == b'_' || c == b'-' || c == b'.';
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+const COMMANDS: [&[u8]; 31] = [
+    b"cube", b"plane", b"grid", b"cylinder", b"uv_sphere", b"mesh", b"load", b"copy", b"rename", b"delete", b"join",
+    b"move", b"rotate", b"scale", b"bevel", b"boolean", b"subdivide", b"decimate", b"mirror", b"array", b"solidify",
+    b"merge", b"remesh", b"smooth", b"flat", b"weighted_normals", b"material", b"check", b"save", b"end", b"polaris",
+];
+
+// Letters two words do not share, in order (a small edit distance).
+fn distance(a: &[u8], b: &[u8]) -> usize {
+    let n = b.len();
+    let mut prev: Vec<usize> = Vec::with_capacity(n + 1);
+    for j in 0..=n {
+        prev.push(j);
+    }
+    for i in 0..a.len() {
+        let mut cur = Vec::with_capacity(n + 1);
+        cur.push(i + 1);
+        for j in 0..n {
+            let sub = prev[j] + if a[i] == b[j] { 0 } else { 1 };
+            let del = prev[j + 1] + 1;
+            let ins = cur[j] + 1;
+            cur.push(sub.min(del).min(ins));
+        }
+        prev = cur;
+    }
+    prev[n]
+}
+
+fn closest(word: &[u8], choices: &[&[u8]]) -> Option<Vec<u8>> {
+    let mut best = NONE;
+    let mut bd = 3usize;
+    for i in 0..choices.len() {
+        let d = distance(word, choices[i]);
+        if d < bd {
+            bd = d;
+            best = i;
+        }
+    }
+    if best == NONE {
+        None
+    } else {
+        Some(choices[best].to_vec())
+    }
+}
+
+// Options of a command: key=value pairs and bare flags, checked against
+// what the command takes.
+struct Opts {
+    keys: Vec<Vec<u8>>,
+    values: Vec<Vec<u8>>,
+    flags: Vec<Vec<u8>>,
+}
+
+fn opts(words: &[Vec<u8>]) -> Opts {
+    let mut o = Opts { keys: Vec::new(), values: Vec::new(), flags: Vec::new() };
+    for w in words {
+        match key_value(w) {
+            Some((k, v)) => {
+                o.keys.push(k);
+                o.values.push(v);
+            }
+            None => o.flags.push(w.clone()),
+        }
+    }
+    o
+}
+
+// The first option the command does not take, with a suggestion.
+fn unknown(o: &Opts, keys: &[&[u8]], flags: &[&[u8]]) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+    for k in &o.keys {
+        let mut ok = false;
+        for a in keys {
+            if same(k, a) {
+                ok = true;
+            }
+        }
+        if !ok {
+            return Some((k.clone(), closest(k, keys)));
+        }
+    }
+    for f in &o.flags {
+        let mut ok = false;
+        for a in flags {
+            if same(f, a) {
+                ok = true;
+            }
+        }
+        if !ok {
+            return Some((f.clone(), closest(f, flags)));
+        }
+    }
+    None
+}
+
+fn has_flag(o: &Opts, f: &[u8]) -> bool {
+    for x in &o.flags {
+        if same(x, f) {
+            return true;
+        }
+    }
+    false
+}
+
+fn value<'a>(o: &'a Opts, k: &[u8]) -> Option<&'a Vec<u8>> {
+    for i in 0..o.keys.len() {
+        if same(&o.keys[i], k) {
+            return Some(&o.values[i]);
+        }
+    }
+    None
+}
+
+// A number option within [lo, hi], or the default; Err with the key when
+// it is not a number in range.
+fn num_opt(o: &Opts, k: &[u8], default: f64, lo: f64, hi: f64) -> Result<f64, Vec<u8>> {
+    match value(o, k) {
+        None => Ok(default),
+        Some(v) => match number(v) {
+            Some(x) if x >= lo && x <= hi => Ok(x),
+            _ => Err(k.to_vec()),
+        },
+    }
+}
+
+fn count_opt(o: &Opts, k: &[u8], default: usize, lo: usize, hi: usize) -> Result<usize, Vec<u8>> {
+    match value(o, k) {
+        None => Ok(default),
+        Some(v) => match count(v) {
+            Some(x) if x >= lo && x <= hi => Ok(x),
+            _ => Err(k.to_vec()),
+        },
+    }
+}
+
+fn vec_opt(o: &Opts, k: &[u8], n: usize) -> Result<Option<Vec<f64>>, Vec<u8>> {
+    match value(o, k) {
+        None => Ok(None),
+        Some(v) => {
+            let parts = commas(v);
+            if parts.len() != n && !(n == 4 && parts.len() == 3) {
+                return Err(k.to_vec());
+            }
+            let mut out = Vec::new();
+            for p in &parts {
+                match number(p) {
+                    Some(x) if x.is_finite() && x > -1.0e6 && x < 1.0e6 => out.push(x),
+                    _ => return Err(k.to_vec()),
+                }
+            }
+            Ok(Some(out))
+        }
+    }
+}
+
+fn put_object_line(s: &mut Session, line: usize, cmd: &[u8], name: &[u8], status: usize, passed: bool, notes: &Vec<(&'static [u8], f64)>) {
+    let i = find(s, name);
+    let st = stats(&s.objects[i]);
+    let r = &mut s.report;
+    put(r, b"ok ");
+    put_int(r, line);
+    r.push(b' ');
+    put(r, cmd);
+    r.push(b' ');
+    put(r, name);
+    put(r, b" status=");
+    put(r, status_word(status));
+    put(r, b" passed=");
+    put(r, if passed { b"true" as &[u8] } else { b"false" });
+    put(r, b" vertices=");
+    put_int(r, st.vertices);
+    put(r, b" faces=");
+    put_int(r, st.faces);
+    put(r, b" closed=");
+    put(r, if st.closed { b"true" as &[u8] } else { b"false" });
+    if st.closed {
+        put(r, b" volume=");
+        put_num(r, st.volume);
+    }
+    put(r, b" size=");
+    put_vec(r, [st.hi[0] - st.lo[0], st.hi[1] - st.lo[1], st.hi[2] - st.lo[2]]);
+    for (k, v) in notes {
+        r.push(b' ');
+        put(r, k);
+        r.push(b'=');
+        put_num(r, *v);
+    }
+    r.push(b'\n');
+}
+
+fn put_check(s: &mut Session, line: usize, name: &[u8]) {
+    let i = find(s, name);
+    let o = &s.objects[i];
+    let st = stats(o);
+    let r = &mut s.report;
+    put(r, b"check ");
+    put_int(r, line);
+    r.push(b' ');
+    put(r, name);
+    put(r, b" vertices=");
+    put_int(r, st.vertices);
+    put(r, b" faces=");
+    put_int(r, st.faces);
+    put(r, b" triangles=");
+    put_int(r, st.triangles);
+    put(r, b" edges=");
+    put_int(r, st.edges);
+    put(r, b" open_edges=");
+    put_int(r, st.boundary_edges);
+    put(r, b" nonmanifold_edges=");
+    put_int(r, st.nonmanifold_edges);
+    put(r, b" closed=");
+    put(r, if st.closed { b"true" as &[u8] } else { b"false" });
+    put(r, b" volume=");
+    put_num(r, st.volume);
+    put(r, b" min=");
+    put_vec(r, st.lo);
+    put(r, b" max=");
+    put_vec(r, st.hi);
+    put(r, b" materials=");
+    put_int(r, o.slots.len());
+    put(r, b" uv=");
+    put(r, if o.uvs.len() == o.corners.len() && o.corners.len() > 0 { b"yes" as &[u8] } else { b"no" });
+    r.push(b'\n');
+}
+
+fn add_object(s: &mut Session, o: Object) {
+    s.objects.push(o);
+}
+
+fn next_serial(s: &mut Session) -> usize {
+    s.serial += 1;
+    s.serial
+}
+
+fn close_building(s: &mut Session) {
+    let b = s.building.take();
+    match b {
+        None => {}
+        Some(mut o) => {
+            let nf = o.face_starts.len() - 1;
+            o.materials = vec![0; nf];
+            o.smooth = vec![false; nf];
+            let mut src = Vec::with_capacity(nf);
+            for f in 0..nf {
+                src.push([o.serial, f]);
+            }
+            o.face_sources = src;
+            let line = s.building_line;
+            if !fits(s, &o, NONE, NONE) || !safe_coordinates(&o) {
+                error(s, line, &[b"geometry_limit"]);
+                return;
+            }
+            if !valid(&o) || nf == 0 {
+                error(s, line, &[b"mesh", &o.name, b"has a face with fewer than 3 corners, a repeated corner or a missing vertex, or no faces"]);
+                return;
+            }
+            let name = o.name.clone();
+            add_object(s, o);
+            put_object_line(s, line, b"mesh", &name, DONE, true, &Vec::new());
+        }
+    }
+}
+
+// One line of a script.
+pub fn step<F: Fn(&[u8]) -> Option<Vec<u8>>>(s: &mut Session, text: &[u8], read: &F) {
+    if s.status != RUN_DONE || s.ended {
+        return;
+    }
+    if text.len() > MAX_LINE || s.lines >= MAX_SCRIPT_LINES || s.report.len() >= MAX_SCRIPT_BYTES {
+        let n = s.lines + 1;
+        error(s, n, &[b"command_limit"]);
+        return;
+    }
+    s.lines += 1;
+    let line = s.lines;
+    let w = words(text);
+    if w.len() == 0 {
+        return;
+    }
+    if w[0].len() > 64 {
+        error(s, line, &[b"command_name_limit"]);
+        return;
+    }
+    let cmd = w[0].clone();
+    // Mesh being built: v and f lines belong to it.
+    if s.building.is_some() && (same(&cmd, b"v") || same(&cmd, b"f")) {
+        let mut b = s.building.take().unwrap_or_else(|| new_object(b"x", 0, Vec::new(), Vec::new()));
+        if same(&cmd, b"v") {
+            if w.len() != 4 {
+                s.building = Some(b);
+                error(s, line, &[b"v takes three numbers: v X Y Z"]);
+                return;
+            }
+            let mut p = [0.0; 3];
+            for k in 0..3 {
+                match number(&w[k + 1]) {
+                    Some(x) if x.is_finite() => p[k] = x,
+                    _ => {
+                        s.building = Some(b);
+                        error(s, line, &[b"v takes three numbers: v X Y Z"]);
+                        return;
+                    }
+                }
+            }
+            if b.positions.len() >= MAX_VERTICES {
+                s.building = Some(b);
+                error(s, line, &[b"too many vertices"]);
+                return;
+            }
+            b.positions.push(p);
+        } else {
+            if w.len() > 4097 || b.corners.len() + w.len() - 1 > MAX_CORNERS {
+                s.building = Some(b);
+                error(s, line, &[b"corner_limit"]);
+                return;
+            }
+            if w.len() < 4 {
+                s.building = Some(b);
+                error(s, line, &[b"f takes three or more vertex numbers (from 0)"]);
+                return;
+            }
+            for k in 1..w.len() {
+                match count(&w[k]) {
+                    Some(i) => b.corners.push(i),
+                    None => {
+                        s.building = Some(b);
+                        error(s, line, &[b"f takes three or more vertex numbers (from 0)"]);
+                        return;
+                    }
+                }
+            }
+            b.face_starts.push(b.corners.len());
+        }
+        s.building = Some(b);
+        return;
+    }
+    close_building(s);
+    if s.status != RUN_DONE {
+        return;
+    }
+    let mut known = false;
+    for i in 0..COMMANDS.len() {
+        if same(&cmd, COMMANDS[i]) {
+            known = true;
+        }
+    }
+    if !known {
+        match closest(&cmd, &COMMANDS) {
+            Some(c) => error(s, line, &[b"unknown command", &cmd, b"(did you mean", &c, b"?)"]),
+            None => error(s, line, &[b"unknown command", &cmd]),
+        }
+        return;
+    }
+    if same(&cmd, b"polaris") {
+        return;
+    }
+    if same(&cmd, b"end") {
+        if w.len() != 1 {
+            error(s, line, &[b"end takes no arguments"]);
+            return;
+        }
+        s.ended = true;
+        return;
+    }
+    if same(&cmd, b"save") {
+        save(s, line, &w);
+        return;
+    }
+    if w.len() < 2 {
+        error(s, line, &[&cmd, b"needs an object name"]);
+        return;
+    }
+    let name = w[1].clone();
+    let creates = same(&cmd, b"cube") || same(&cmd, b"plane") || same(&cmd, b"grid") || same(&cmd, b"cylinder") || same(&cmd, b"uv_sphere") || same(&cmd, b"mesh") || same(&cmd, b"load");
+    if creates {
+        if !good_name(&name) {
+            error(s, line, &[b"name", &name, b"must be 1 to 63 letters, digits, _ - or ."]);
+            return;
+        }
+        if find(s, &name) != NONE {
+            error(s, line, &[b"an object named", &name, b"already exists (delete or rename it first)"]);
+            return;
+        }
+        if s.objects.len() >= MAX_OBJECTS {
+            error(s, line, &[b"too many objects"]);
+            return;
+        }
+        create(s, line, &cmd, &name, &w[2..], read);
+        return;
+    }
+    let oi = find(s, &name);
+    if oi == NONE {
+        error(s, line, &[b"no object named", &name]);
+        return;
+    }
+    let o = opts(&w[2..]);
+    if same(&cmd, b"check") {
+        if w.len() != 2 {
+            error(s, line, &[b"check takes only an object name"]);
+            return;
+        }
+        put_check(s, line, &name);
+        return;
+    }
+    if same(&cmd, b"delete") {
+        if w.len() != 2 {
+            error(s, line, &[b"delete takes only an object name"]);
+            return;
+        }
+        s.objects.remove(oi);
+        put(&mut s.report, b"ok ");
+        put_int(&mut s.report, line);
+        put(&mut s.report, b" delete ");
+        put(&mut s.report, &name);
+        s.report.push(b'\n');
+        return;
+    }
+    if same(&cmd, b"copy") || same(&cmd, b"rename") {
+        if w.len() != 3 || !good_name(&w[2]) || find(s, &w[2]) != NONE {
+            error(s, line, &[&cmd, b"takes an object and a new, unused name of letters, digits, _ - or ."]);
+            return;
+        }
+        if same(&cmd, b"copy") {
+            if s.objects.len() >= MAX_OBJECTS || !fits(s, &s.objects[oi], NONE, NONE) {
+                error(s, line, &[b"copy_limit"]);
+                return;
+            }
+            let mut c = s.objects[oi].clone();
+            c.name = w[2].clone();
+            add_object(s, c);
+        } else {
+            s.objects[oi].name = w[2].clone();
+        }
+        let nm = w[2].clone();
+        put_object_line(s, line, &cmd, &nm, DONE, true, &Vec::new());
+        return;
+    }
+    if same(&cmd, b"join") {
+        if w.len() != 3 {
+            error(s, line, &[b"join takes two object names: join NAME OTHER"]);
+            return;
+        }
+        let bi = find(s, &w[2]);
+        if bi == NONE || bi == oi {
+            error(s, line, &[b"no other object named", &w[2]]);
+            return;
+        }
+        let other = s.objects[bi].clone();
+        join(&mut s.objects[oi], &other);
+        s.objects.remove(bi);
+        put_object_line(s, line, &cmd, &name, DONE, true, &Vec::new());
+        return;
+    }
+    if same(&cmd, b"move") || same(&cmd, b"scale") || same(&cmd, b"rotate") {
+        transform(s, line, &cmd, oi, &w);
+        return;
+    }
+    if same(&cmd, b"smooth") || same(&cmd, b"flat") {
+        if w.len() != 2 {
+            error(s, line, &[&cmd, b"takes only an object name"]);
+            return;
+        }
+        let sm = same(&cmd, b"smooth");
+        let ob = &mut s.objects[oi];
+        for f in 0..ob.smooth.len() {
+            ob.smooth[f] = sm;
+        }
+        ob.normals = Vec::new();
+        put_object_line(s, line, &cmd, &name, DONE, true, &Vec::new());
+        return;
+    }
+    if same(&cmd, b"material") {
+        material(s, line, oi, &w);
+        return;
+    }
+    operate(s, line, &cmd, oi, &w, &o);
+}
+
+fn create<F: Fn(&[u8]) -> Option<Vec<u8>>>(s: &mut Session, line: usize, cmd: &[u8], name: &[u8], rest: &[Vec<u8>], read: &F) {
+    let serial = next_serial(s);
+    if same(cmd, b"mesh") {
+        if rest.len() != 0 {
+            error(s, line, &[b"mesh takes only a name; give v and f lines after it"]);
+            return;
+        }
+        let mut b = new_object(name, serial, Vec::new(), Vec::new());
+        b.face_starts = vec![0];
+        s.building = Some(b);
+        s.building_line = line;
+        return;
+    }
+    if same(cmd, b"load") {
+        if rest.len() != 1 {
+            error(s, line, &[b"load takes a name and a file: load NAME FILE.obj|FILE.glb"]);
+            return;
+        }
+        let file = &rest[0];
+        let bytes = match read(file) {
+            Some(b) => b,
+            None => {
+                error(s, line, &[b"cannot read", file]);
+                return;
+            }
+        };
+        let o = if ends_with(file, b".obj") {
+            let r = crate::command_obj::read(&bytes, name, serial);
+            match r.object {
+                Some(o) => o,
+                None => {
+                    let mut msg = Vec::new();
+                    put(&mut msg, b"line ");
+                    put_int(&mut msg, r.bad_line);
+                    error(s, line, &[b"cannot read OBJ", file, &msg]);
+                    return;
+                }
+            }
+        } else if ends_with(file, b".glb") {
+            match from_glb(&bytes, name, serial) {
+                Some(o) => o,
+                None => {
+                    error(s, line, &[b"cannot read GLB", file, b"(triangle meshes in the file's own buffer only)"]);
+                    return;
+                }
+            }
+        } else {
+            error(s, line, &[b"load reads .obj or .glb files"]);
+            return;
+        };
+        if !fits(s, &o, NONE, NONE) || !safe_coordinates(&o) || !valid(&o) {
+            error(s, line, &[b"invalid_input_mesh"]);
+            return;
+        }
+        let nm = name.to_vec();
+        add_object(s, o);
+        put_object_line(s, line, b"load", &nm, DONE, true, &Vec::new());
+        return;
+    }
+    let o = opts(rest);
+    let (keys, flags): (&[&[u8]], &[&[u8]]) = if same(cmd, b"cube") || same(cmd, b"plane") {
+        (&[b"size"], &[])
+    } else if same(cmd, b"grid") {
+        (&[b"x", b"y", b"size"], &[])
+    } else if same(cmd, b"cylinder") {
+        (&[b"vertices", b"radius", b"depth"], &[])
+    } else {
+        (&[b"segments", b"rings", b"radius"], &[])
+    };
+    match unknown(&o, keys, flags) {
+        Some((k, sug)) => {
+            match sug {
+                Some(g) => error(s, line, &[cmd, b"has no option", &k, b"(did you mean", &g, b"?)"]),
+                None => error(s, line, &[cmd, b"has no option", &k]),
+            }
+            return;
+        }
+        None => {}
+    }
+    let made: Result<Object, Vec<u8>> = (|| {
+        if same(cmd, b"cube") {
+            let size = num_opt(&o, b"size", 2.0, 1e-9, 1e6);
+            return match size {
+                Ok(sz) => Ok(cube(name, serial, sz)),
+                Err(k) => Err(k),
+            };
+        }
+        if same(cmd, b"plane") {
+            return match num_opt(&o, b"size", 2.0, 1e-9, 1e6) {
+                Ok(sz) => Ok(grid(name, serial, 1, 1, sz)),
+                Err(k) => Err(k),
+            };
+        }
+        if same(cmd, b"grid") {
+            let x = match count_opt(&o, b"x", 10, 1, 4000) {
+                Ok(v) => v,
+                Err(k) => return Err(k),
+            };
+            let y = match count_opt(&o, b"y", 10, 1, 4000) {
+                Ok(v) => v,
+                Err(k) => return Err(k),
+            };
+            let sz = match num_opt(&o, b"size", 2.0, 1e-9, 1e6) {
+                Ok(v) => v,
+                Err(k) => return Err(k),
+            };
+            if (x + 1) * (y + 1) > MAX_VERTICES || x * y > MAX_CORNERS / 4 {
+                return Err(b"grid_size".to_vec());
+            }
+            return Ok(grid(name, serial, x, y, sz));
+        }
+        if same(cmd, b"cylinder") {
+            let n = match count_opt(&o, b"vertices", 32, 3, 10000) {
+                Ok(v) => v,
+                Err(k) => return Err(k),
+            };
+            let r = match num_opt(&o, b"radius", 1.0, 1e-9, 1e6) {
+                Ok(v) => v,
+                Err(k) => return Err(k),
+            };
+            let d = match num_opt(&o, b"depth", 2.0, 1e-9, 1e6) {
+                Ok(v) => v,
+                Err(k) => return Err(k),
+            };
+            return Ok(cylinder(name, serial, n, r, d));
+        }
+        let seg = match count_opt(&o, b"segments", 32, 3, 10000) {
+            Ok(v) => v,
+            Err(k) => return Err(k),
+        };
+        let rings = match count_opt(&o, b"rings", 16, 3, 10000) {
+            Ok(v) => v,
+            Err(k) => return Err(k),
+        };
+        let r = match num_opt(&o, b"radius", 1.0, 1e-9, 1e6) {
+            Ok(v) => v,
+            Err(k) => return Err(k),
+        };
+        if seg * (rings - 1) + 2 > MAX_VERTICES || seg * rings > MAX_CORNERS / 4 {
+            return Err(b"sphere_size".to_vec());
+        }
+        Ok(uv_sphere(name, serial, seg, rings, r))
+    })();
+    match made {
+        Ok(ob) => {
+            if !fits(s, &ob, NONE, NONE) {
+                error(s, line, &[b"geometry_limit"]);
+                return;
+            }
+            let nm = name.to_vec();
+            add_object(s, ob);
+            put_object_line(s, line, cmd, &nm, DONE, true, &Vec::new());
+        }
+        Err(k) => error(s, line, &[cmd, b"option", &k, b"is not a number in range"]),
+    }
+}
+
+fn ends_with(a: &[u8], b: &[u8]) -> bool {
+    if a.len() < b.len() {
+        return false;
+    }
+    let off = a.len() - b.len();
+    for i in 0..b.len() {
+        let mut c = a[off + i];
+        if c >= b'A' && c <= b'Z' {
+            c = c + 32;
+        }
+        if c != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+// A GLB's meshes as one object (glTF +Y up back to +Z up, V turned back
+// over, every node's world matrix applied, vertices at the same position
+// joined, materials as slots with their names and Blender's default
+// factors). Faces stay triangles, shaded smooth.
+fn from_glb(bytes: &[u8], name: &[u8], serial: usize) -> Option<Object> {
+    use crate::glb_check_read as gr;
+    let mut limits = gr::limits();
+    limits.max_vertices = limits.max_vertices.min(MAX_VERTICES);
+    limits.max_triangles = limits.max_triangles.min(MAX_CORNERS / 3);
+    let m = gr::read(bytes, &limits);
+    if m.error != gr::READ_OK {
+        return None;
+    }
+    let mut pos: Vec<[f64; 3]> = Vec::new();
+    let mut faces: Vec<Vec<usize>> = Vec::new();
+    let mut uvs: Vec<[f64; 2]> = Vec::new();
+    let mut mats: Vec<usize> = Vec::new();
+    let mut any_uv = false;
+    for p in 0..m.parts.len() {
+        let part = &m.parts[p];
+        for q in 0..part.prims.len() {
+            let pr = &part.prims[q];
+            if pr.uvs.len() > 0 {
+                any_uv = true;
+            }
+        }
+    }
+    for p in 0..m.parts.len() {
+        let part = &m.parts[p];
+        for q in 0..part.prims.len() {
+            let pr = &part.prims[q];
+            if pos.len() + pr.positions.len() > MAX_VERTICES ||
+                faces.len() + pr.tris.len() > MAX_CORNERS / 3 {
+                return None;
+            }
+            let base = pos.len();
+            for i in 0..pr.positions.len() {
+                let g = gr::apply(&part.world, pr.positions[i]);
+                pos.push([g[0], -g[2], g[1]]);
+            }
+            for t in 0..pr.tris.len() {
+                let tri = pr.tris[t];
+                faces.push(vec![base + tri[0], base + tri[1], base + tri[2]]);
+                mats.push(if pr.material == gr::NONE { 0 } else { pr.material });
+                for k in 0..3 {
+                    if any_uv {
+                        if pr.uvs.len() > 0 {
+                            let t2 = pr.uvs[0][tri[k]];
+                            uvs.push([t2[0], 1.0 - t2[1]]);
+                        } else {
+                            uvs.push([0.0, 0.0]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // glTF splits vertices by normal and UV: join those at the same
+    // position again (bit for bit), so a closed surface reads as closed.
+    let mut keys: Vec<u64> = Vec::with_capacity(pos.len());
+    for p in &pos {
+        let mut h = 0xcbf29ce484222325u64;
+        for k in 0..3 {
+            h = (h ^ p[k].to_bits()).wrapping_mul(0x100000001b3);
+        }
+        keys.push(h);
+    }
+    let order = crate::generate_order::order_of(&keys);
+    let mut remap = vec![NONE; pos.len()];
+    let mut welded: Vec<[f64; 3]> = Vec::new();
+    let mut i = 0;
+    while i < order.len() {
+        let mut j = i + 1;
+        while j < order.len() && keys[order[j]] == keys[order[i]] {
+            j += 1;
+        }
+        let start = welded.len();
+        for a in i..j {
+            let p = pos[order[a]];
+            let mut found = NONE;
+            for w in start..welded.len() {
+                if welded[w][0].to_bits() == p[0].to_bits() && welded[w][1].to_bits() == p[1].to_bits() && welded[w][2].to_bits() == p[2].to_bits() {
+                    found = w;
+                }
+            }
+            if found == NONE {
+                found = welded.len();
+                welded.push(p);
+            }
+            remap[order[a]] = found;
+        }
+        i = j;
+    }
+    // Keep the file's vertex order for the welded vertices.
+    let mut first = vec![NONE; welded.len()];
+    let mut renum = vec![NONE; welded.len()];
+    let mut ordered: Vec<[f64; 3]> = Vec::with_capacity(welded.len());
+    for v in 0..pos.len() {
+        let w = remap[v];
+        if first[w] == NONE {
+            first[w] = v;
+            renum[w] = ordered.len();
+            ordered.push(welded[w]);
+        }
+    }
+    for f in 0..faces.len() {
+        for k in 0..faces[f].len() {
+            faces[f][k] = renum[remap[faces[f][k]]];
+        }
+    }
+    let mut o = new_object(name, serial, ordered, faces);
+    o.uvs = uvs;
+    for i in 0..m.materials.len() {
+        let gm = &m.materials[i];
+        // The reader keeps texture links, not the factors: Blender's default
+        // factors are taken.
+        let mut d = default_material();
+        d.name = gm.name.as_bytes().to_vec();
+        o.slots.push(d);
+    }
+    for f in 0..mats.len() {
+        o.materials[f] = if o.slots.len() == 0 { 0 } else { mats[f].min(o.slots.len() - 1) };
+        o.smooth[f] = true;
+    }
+    if !valid(&o) {
+        return None;
+    }
+    Some(o)
+}
+
+fn join(a: &mut Object, b: &Object) {
+    let base = a.positions.len();
+    let cbase = a.corners.len();
+    let had_uv = a.uvs.len() == a.corners.len() && a.corners.len() > 0;
+    let b_uv = b.uvs.len() == b.corners.len() && b.corners.len() > 0;
+    if !had_uv && b_uv {
+        a.uvs = vec![[0.0, 0.0]; cbase];
+    }
+    let slot_base = a.slots.len().max(if a.slots.len() == 0 && b.slots.len() > 0 { 1 } else { 0 });
+    if a.slots.len() == 0 && b.slots.len() > 0 {
+        a.slots.push(default_material());
+    }
+    for p in &b.positions {
+        a.positions.push(*p);
+    }
+    for f in 0..face_count(b) {
+        for c in b.face_starts[f]..b.face_starts[f + 1] {
+            a.corners.push(b.corners[c] + base);
+            if had_uv || b_uv {
+                a.uvs.push(if b_uv { b.uvs[c] } else { [0.0, 0.0] });
+            }
+        }
+        a.face_starts.push(a.corners.len());
+        a.materials.push(if b.slots.len() == 0 { 0 } else { slot_base + b.materials[f] });
+        a.smooth.push(b.smooth[f]);
+        a.face_sources.push(b.face_sources[f]);
+    }
+    for sl in &b.slots {
+        a.slots.push(sl.clone());
+    }
+    for e in &b.sharp {
+        a.sharp.push([e[0] + base, e[1] + base]);
+    }
+    for e in &b.seams {
+        a.seams.push([e[0] + base, e[1] + base]);
+    }
+    if a.normals.len() > 0 || b.normals.len() > 0 {
+        a.normals = Vec::new();
+    }
+}
+
+fn transform(s: &mut Session, line: usize, cmd: &[u8], oi: usize, w: &[Vec<u8>]) {
+    let name = w[1].clone();
+    let mut moved = s.objects[oi].clone();
+    if same(cmd, b"rotate") {
+        if w.len() != 4 {
+            error(s, line, &[b"rotate takes an axis and degrees: rotate NAME x|y|z DEGREES"]);
+            return;
+        }
+        let axis = if same(&w[2], b"x") { 0 } else if same(&w[2], b"y") { 1 } else if same(&w[2], b"z") { 2 } else { NONE };
+        let deg = number(&w[3]);
+        match (axis, deg) {
+            (a, Some(d)) if a != NONE && d.is_finite() && d > -36000.0 && d < 36000.0 => rotate(&mut moved, a, d),
+            _ => {
+                error(s, line, &[b"rotate takes an axis and degrees: rotate NAME x|y|z DEGREES"]);
+                return;
+            }
+        }
+    } else {
+        let n = w.len() - 2;
+        let mut v = Vec::new();
+        for k in 2..w.len() {
+            match number(&w[k]) {
+                Some(x) if x.is_finite() && x > -1.0e6 && x < 1.0e6 => v.push(x),
+                _ => {}
+            }
+        }
+        if same(cmd, b"move") {
+            if n != 3 || v.len() != 3 {
+                error(s, line, &[b"move takes three numbers: move NAME X Y Z"]);
+                return;
+            }
+            translate(&mut moved, [v[0], v[1], v[2]]);
+        } else {
+            if !((n == 1 && v.len() == 1) || (n == 3 && v.len() == 3)) {
+                error(s, line, &[b"scale takes one number or three: scale NAME S or scale NAME SX SY SZ"]);
+                return;
+            }
+            let k = if v.len() == 1 { [v[0], v[0], v[0]] } else { [v[0], v[1], v[2]] };
+            if k[0] == 0.0 || k[1] == 0.0 || k[2] == 0.0 {
+                error(s, line, &[b"scale by 0 would flatten the object; use a small number instead"]);
+                return;
+            }
+            rescale(&mut moved, k);
+        }
+    }
+    if !safe_coordinates(&moved) {
+        error(s, line, &[b"coordinate_limit"]);
+        return;
+    }
+    s.objects[oi] = moved;
+    put_object_line(s, line, cmd, &name, DONE, true, &Vec::new());
+}
+
+fn material(s: &mut Session, line: usize, oi: usize, w: &[Vec<u8>]) {
+    if w.len() < 3 || !good_name(&w[2]) {
+        error(s, line, &[b"material takes an object and a material name: material NAME MATERIAL [color=R,G,B[,A]] [metallic=0] [roughness=0.5]"]);
+        return;
+    }
+    let o = opts(&w[3..]);
+    match unknown(&o, &[b"color", b"metallic", b"roughness"], &[]) {
+        Some((k, sug)) => {
+            match sug {
+                Some(g) => error(s, line, &[b"material has no option", &k, b"(did you mean", &g, b"?)"]),
+                None => error(s, line, &[b"material has no option", &k]),
+            }
+            return;
+        }
+        None => {}
+    }
+    let mut m = default_material();
+    m.name = w[2].clone();
+    match vec_opt(&o, b"color", 4) {
+        Ok(Some(c)) => {
+            for k in 0..c.len() {
+                if !(c[k] >= 0.0 && c[k] <= 1.0) {
+                    error(s, line, &[b"color values go from 0 to 1"]);
+                    return;
+                }
+            }
+            m.color = [c[0], c[1], c[2], if c.len() > 3 { c[3] } else { 1.0 }];
+        }
+        Ok(None) => {}
+        Err(_) => {
+            error(s, line, &[b"color takes three or four numbers: color=R,G,B[,A]"]);
+            return;
+        }
+    }
+    match (num_opt(&o, b"metallic", 0.0, 0.0, 1.0), num_opt(&o, b"roughness", 0.5, 0.0, 1.0)) {
+        (Ok(me), Ok(ro)) => {
+            m.metallic = me;
+            m.roughness = ro;
+        }
+        _ => {
+            error(s, line, &[b"metallic and roughness go from 0 to 1"]);
+            return;
+        }
+    }
+    let ob = &mut s.objects[oi];
+    ob.slots = vec![m];
+    for f in 0..ob.materials.len() {
+        ob.materials[f] = 0;
+    }
+    let name = w[1].clone();
+    put_object_line(s, line, b"material", &name, DONE, true, &Vec::new());
+}
+
+fn bad_option(s: &mut Session, line: usize, cmd: &[u8], found: Option<(Vec<u8>, Option<Vec<u8>>)>) -> bool {
+    match found {
+        Some((k, sug)) => {
+            match sug {
+                Some(g) => error(s, line, &[cmd, b"has no option", &k, b"(did you mean", &g, b"?)"]),
+                None => error(s, line, &[cmd, b"has no option", &k]),
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+fn operate(s: &mut Session, line: usize, cmd: &[u8], oi: usize, w: &[Vec<u8>], o: &Opts) {
+    let name = w[1].clone();
+    let ob = s.objects[oi].clone();
+    let result: OpResult;
+    let mut consumed = NONE;
+    if same(cmd, b"bevel") {
+        if bad_option(s, line, cmd, unknown(o, &[b"width", b"segments", b"profile", b"angle"], &[b"all", b"vertices", b"noclamp"])) {
+            return;
+        }
+        let width = num_opt(o, b"width", 0.1, 0.0, 1e6);
+        let segs = count_opt(o, b"segments", 1, 1, crate::bevel::MAX_SEGMENTS);
+        let prof = num_opt(o, b"profile", 0.5, 0.0, 1.0);
+        let ang = num_opt(o, b"angle", 30.0, 0.0, 180.0);
+        match (width, segs, prof, ang) {
+            (Ok(wd), Ok(sg), Ok(pf), Ok(an)) => {
+                result = bevel(&ob, &BevelOptions { width: wd, segments: sg, profile: pf, clamp: !has_flag(o, b"noclamp"), all_edges: has_flag(o, b"all"), angle: an * TAU / 360.0, vertices: has_flag(o, b"vertices") });
+            }
+            _ => {
+                error(s, line, &[b"bevel: width >= 0, segments 1..64, profile 0..1, angle 0..180 degrees"]);
+                return;
+            }
+        }
+    } else if same(cmd, b"boolean") {
+        if w.len() < 4 || w.len() > 5 {
+            error(s, line, &[b"boolean takes: boolean NAME union|difference|intersect OTHER [keep]"]);
+            return;
+        }
+        let op = if same(&w[2], b"union") { BOOL_UNION } else if same(&w[2], b"difference") { BOOL_DIFFERENCE } else if same(&w[2], b"intersect") { BOOL_INTERSECT } else { NONE };
+        if op == NONE {
+            error(s, line, &[b"boolean takes union, difference or intersect, not", &w[2]]);
+            return;
+        }
+        let keep = w.len() == 5 && same(&w[4], b"keep");
+        if w.len() == 5 && !keep {
+            error(s, line, &[b"boolean: the last word may only be keep"]);
+            return;
+        }
+        let bi = find(s, &w[3]);
+        if bi == NONE || bi == oi {
+            error(s, line, &[b"boolean: no other object named", &w[3]]);
+            return;
+        }
+        let other = s.objects[bi].clone();
+        result = boolean(&ob, &other, op);
+        if !keep {
+            consumed = bi;
+        }
+    } else if same(cmd, b"subdivide") {
+        if bad_option(s, line, cmd, unknown(o, &[b"levels"], &[])) {
+            return;
+        }
+        match count_opt(o, b"levels", 1, 0, 6) {
+            Ok(l) => result = subdivide(&ob, l),
+            Err(_) => {
+                error(s, line, &[b"subdivide: levels 0..6"]);
+                return;
+            }
+        }
+    } else if same(cmd, b"decimate") {
+        if bad_option(s, line, cmd, unknown(o, &[b"ratio"], &[])) {
+            return;
+        }
+        match num_opt(o, b"ratio", 1.0, 0.0, 1.0) {
+            Ok(r) => result = decimate(&ob, r),
+            Err(_) => {
+                error(s, line, &[b"decimate: ratio 0..1"]);
+                return;
+            }
+        }
+    } else if same(cmd, b"mirror") {
+        if bad_option(s, line, cmd, unknown(o, &[b"merge"], &[b"x", b"y", b"z", b"nomerge"])) {
+            return;
+        }
+        let mut axes = [has_flag(o, b"x"), has_flag(o, b"y"), has_flag(o, b"z")];
+        if !axes[0] && !axes[1] && !axes[2] {
+            axes[0] = true;
+        }
+        match num_opt(o, b"merge", 0.001, 0.0, 1e3) {
+            Ok(d) => result = mirror(&ob, axes, !has_flag(o, b"nomerge"), d),
+            Err(_) => {
+                error(s, line, &[b"mirror: merge is a distance >= 0"]);
+                return;
+            }
+        }
+    } else if same(cmd, b"array") {
+        if bad_option(s, line, cmd, unknown(o, &[b"count", b"relative", b"constant", b"fit", b"merge"], &[])) {
+            return;
+        }
+        let count_v = count_opt(o, b"count", 2, 1, 100000);
+        let rel = vec_opt(o, b"relative", 3);
+        let con = vec_opt(o, b"constant", 3);
+        let fit = num_opt(o, b"fit", 0.0, 0.0, 1e6);
+        let merge = value(o, b"merge").is_some();
+        let md = num_opt(o, b"merge", 0.01, 0.0, 1e3);
+        match (count_v, rel, con, fit, md) {
+            (Ok(c), Ok(r), Ok(k), Ok(f), Ok(d)) => {
+                let relative = match (&r, &k) {
+                    (Some(v), _) => Some([v[0], v[1], v[2]]),
+                    (None, Some(_)) => None,
+                    (None, None) => Some([1.0, 0.0, 0.0]),
+                };
+                let constant = match &k {
+                    Some(v) => Some([v[0], v[1], v[2]]),
+                    None => None,
+                };
+                result = array(&ob, c, relative, constant, f, merge, d);
+            }
+            _ => {
+                error(s, line, &[b"array: count 1..100000, relative=X,Y,Z, constant=X,Y,Z, fit and merge >= 0"]);
+                return;
+            }
+        }
+    } else if same(cmd, b"solidify") {
+        if bad_option(s, line, cmd, unknown(o, &[b"thickness", b"offset"], &[b"even", b"norim"])) {
+            return;
+        }
+        match (num_opt(o, b"thickness", 0.01, -1e3, 1e3), num_opt(o, b"offset", -1.0, -1.0, 1.0)) {
+            (Ok(t), Ok(off)) => result = solidify(&ob, t, off, has_flag(o, b"even"), !has_flag(o, b"norim")),
+            _ => {
+                error(s, line, &[b"solidify: thickness a distance, offset -1..1"]);
+                return;
+            }
+        }
+    } else if same(cmd, b"merge") {
+        if bad_option(s, line, cmd, unknown(o, &[b"distance"], &[])) {
+            return;
+        }
+        match num_opt(o, b"distance", 0.0001, 0.0, 1e3) {
+            Ok(d) => result = merge_by_distance(&ob, d),
+            Err(_) => {
+                error(s, line, &[b"merge: distance >= 0"]);
+                return;
+            }
+        }
+    } else if same(cmd, b"remesh") {
+        if bad_option(s, line, cmd, unknown(o, &[b"voxel"], &[])) {
+            return;
+        }
+        match num_opt(o, b"voxel", 0.0, 1e-6, 1e3) {
+            Ok(v) if value(o, b"voxel").is_some() => result = remesh(&ob, v),
+            _ => {
+                error(s, line, &[b"remesh needs voxel=SIZE (metres, > 0)"]);
+                return;
+            }
+        }
+    } else {
+        // weighted_normals
+        if bad_option(s, line, cmd, unknown(o, &[b"weight"], &[])) {
+            return;
+        }
+        match count_opt(o, b"weight", 50, 1, 100) {
+            Ok(wt) => result = weighted_normals(&ob, wt),
+            Err(_) => {
+                error(s, line, &[b"weighted_normals: weight 1..100"]);
+                return;
+            }
+        }
+    }
+    match result.object {
+        Some(mut out) => {
+            out.name = name.clone();
+            if !fits(s, &out, oi, consumed) || !safe_coordinates(&out) || !valid(&out) {
+                error(s, line, &[b"invalid_or_oversized_result"]);
+                return;
+            }
+            s.objects[oi] = out;
+            if consumed != NONE {
+                s.objects.remove(consumed);
+            }
+            put_object_line(s, line, cmd, &name, result.status, result.passed, &result.notes);
+        }
+        None => {
+            let r = &mut s.report;
+            put(r, b"failed ");
+            put_int(r, line);
+            r.push(b' ');
+            put(r, cmd);
+            r.push(b' ');
+            put(r, &name);
+            put(r, b" status=");
+            put(r, status_word(result.status));
+            put(r, b" reason=");
+            let wd = reason_word(result.module, result.why);
+            if wd.len() > 0 {
+                put(r, wd);
+            } else {
+                put_int(r, result.why);
+            }
+            for (k, v) in &result.notes {
+                r.push(b' ');
+                put(r, k);
+                r.push(b'=');
+                put_num(r, *v);
+            }
+            r.push(b'\n');
+            s.status = RUN_FAILED;
+        }
+    }
+}
+
+fn save(s: &mut Session, line: usize, w: &[Vec<u8>]) {
+    if w.len() < 2 {
+        error(s, line, &[b"save takes a file name: save FILE.glb|FILE.obj [NAME ...]"]);
+        return;
+    }
+    let file = w[1].clone();
+    let glb = ends_with(&file, b".glb");
+    if !glb && !ends_with(&file, b".obj") {
+        error(s, line, &[b"save writes .glb or .obj files"]);
+        return;
+    }
+    let mut idx = Vec::new();
+    if w.len() == 2 {
+        for i in 0..s.objects.len() {
+            idx.push(i);
+        }
+    } else {
+        for k in 2..w.len() {
+            let i = find(s, &w[k]);
+            if i == NONE {
+                error(s, line, &[b"save: no object named", &w[k]]);
+                return;
+            }
+            idx.push(i);
+        }
+    }
+    if idx.len() == 0 {
+        error(s, line, &[b"save: there are no objects"]);
+        return;
+    }
+    let mut used = 0;
+    for existing in &s.files {
+        if same(&existing.name, &file) {
+            error(s, line, &[b"duplicate export", &file]);
+            return;
+        }
+        used += existing.bytes.len();
+    }
+    if s.files.len() >= 128 || idx.len() > s.objects.len() {
+        error(s, line, &[b"export_limit"]);
+        return;
+    }
+    let mut seen = vec![false; s.objects.len()];
+    for &id in &idx {
+        if seen[id] {
+            error(s, line, &[b"duplicate object in export"]);
+            return;
+        }
+        seen[id] = true;
+    }
+    let bytes;
+    let mut tris = 0;
+    {
+        let mut list: Vec<&Object> = Vec::new();
+        for &i in &idx {
+            list.push(&s.objects[i]);
+            tris += stats(&s.objects[i]).triangles;
+        }
+        bytes = if glb { crate::command_glb::write(&list) } else { crate::command_obj::write(&list) };
+    }
+    if used + bytes.len() > MAX_FILE_BYTES {
+        error(s, line, &[b"export_size_limit"]);
+        return;
+    }
+    let r = &mut s.report;
+    put(r, b"saved ");
+    put_int(r, line);
+    r.push(b' ');
+    put(r, &file);
+    put(r, b" bytes=");
+    put_int(r, bytes.len());
+    put(r, b" objects=");
+    put_int(r, idx.len());
+    put(r, b" triangles=");
+    put_int(r, tris);
+    r.push(b'\n');
+    s.files.push(File { name: file, bytes: bytes });
+}

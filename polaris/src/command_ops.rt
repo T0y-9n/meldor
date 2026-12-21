@@ -1,0 +1,586 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: the command's operations. Each takes the command's
+// object, hands the engine's own module the mesh in that module's form,
+// and brings the result back with every face's material slot, shading
+// and source (the object and face it was first made in) carried through
+// the module's own face mapping. Nothing is computed here that the
+// modules compute: bevel.rt, boolean.rt, subdivision.rt, decimate.rt,
+// generate_mirror/array/solidify.rt, cleanup.rt (merge by distance),
+// weighted_normals.rt and remesh.rt do the work and the checks.
+//
+// The result of an operation is adopted only when its module says so
+// (done or partial; "unsafe" and refused results leave the object as it
+// was). Whether it was done (`status`) and whether its checks passed
+// (`passed`) are reported apart; an operation that opens a closed mesh
+// never passes.
+
+use crate::command_mesh::*;
+
+pub const DONE: usize = 0;
+pub const PARTIAL: usize = 1;
+pub const INVALID: usize = 2;
+pub const REJECTED: usize = 3;
+pub const UNSAFE: usize = 4;
+
+pub fn status_word(s: usize) -> &'static [u8] {
+    if s == DONE {
+        b"done"
+    } else if s == PARTIAL {
+        b"partial"
+    } else if s == INVALID {
+        b"invalid"
+    } else if s == REJECTED {
+        b"rejected"
+    } else {
+        b"unsafe"
+    }
+}
+
+// The module's reason as a word (boolean and bevel; other modules give a
+// number only).
+pub fn reason_word(module: usize, why: usize) -> &'static [u8] {
+    let boolean: [&'static [u8]; 20] = [
+        b"none", b"settings", b"count", b"non_finite", b"range", b"index", b"face", b"non_manifold", b"open",
+        b"self_intersection", b"attribute", b"numeric", b"classify", b"contact", b"degenerate", b"flipped",
+        b"topology", b"duplicate", b"intersection", b"volume",
+    ];
+    let bevel: [&'static [u8]; 17] = [
+        b"none", b"settings", b"count", b"non_finite", b"range", b"index", b"face", b"non_manifold", b"attribute",
+        b"selection", b"unsupported", b"geometry", b"overlap", b"degenerate", b"flipped", b"topology", b"intersection",
+    ];
+    if module == MODULE_BOOLEAN && why < boolean.len() {
+        return boolean[why];
+    }
+    if module == MODULE_BEVEL && why < bevel.len() {
+        return bevel[why];
+    }
+    let generate: [&'static [u8]; 6] = [b"none", b"settings", b"count", b"coordinate", b"face", b"too_big"];
+    if module == MODULE_GENERATE && why < generate.len() {
+        return generate[why];
+    }
+    let subdivision: [&'static [u8]; 11] = [
+        b"none", b"settings", b"count", b"coordinate", b"face", b"non_manifold_edge", b"non_manifold_vertex",
+        b"attribute", b"crease_edge", b"unsupported", b"check",
+    ];
+    if module == MODULE_SUBDIVISION && why < subdivision.len() {
+        return subdivision[why];
+    }
+    b""
+}
+
+pub const MODULE_OTHER: usize = 0;
+pub const MODULE_BOOLEAN: usize = 1;
+pub const MODULE_BEVEL: usize = 2;
+pub const MODULE_GENERATE: usize = 3; // mirror, array, solidify, merge (generate::INVALID_*)
+pub const MODULE_SUBDIVISION: usize = 4;
+
+pub struct OpResult {
+    pub status: usize,
+    pub passed: bool,
+    pub object: Option<Object>,
+    pub notes: Vec<(&'static [u8], f64)>, // numbers the module reported
+    pub why: usize,                       // the module's own reason code when not done
+    pub module: usize,                    // MODULE_*: whose reason code
+}
+
+fn fail(status: usize, why: usize) -> OpResult {
+    OpResult { status: status, passed: false, object: None, notes: Vec::new(), why: why, module: MODULE_OTHER }
+}
+
+// Carry slots, shading and sources from `o` to `out` through `src` (per
+// new face: a face of `o`, or NONE for a new face, which takes slot 0
+// and the shading most of `o` has).
+fn carry(o: &Object, out: &mut Object, src: &Vec<usize>) {
+    let nf = face_count(out);
+    let mut smooth_count = 0;
+    for f in 0..face_count(o) {
+        if o.smooth[f] {
+            smooth_count += 1;
+        }
+    }
+    let default_smooth = 2 * smooth_count > face_count(o);
+    out.materials = Vec::with_capacity(nf);
+    out.smooth = Vec::with_capacity(nf);
+    out.face_sources = Vec::with_capacity(nf);
+    for f in 0..nf {
+        let s = if f < src.len() { src[f] } else { NONE };
+        if s != NONE && s < face_count(o) {
+            out.materials.push(o.materials[s]);
+            out.smooth.push(o.smooth[s]);
+            out.face_sources.push(o.face_sources[s]);
+        } else {
+            out.materials.push(0);
+            out.smooth.push(default_smooth);
+            out.face_sources.push([NONE, NONE]);
+        }
+    }
+}
+
+fn shell(o: &Object, positions: Vec<[f64; 3]>, face_starts: Vec<usize>, corners: Vec<usize>) -> Object {
+    Object {
+        name: o.name.clone(),
+        serial: o.serial,
+        positions: positions,
+        face_starts: face_starts,
+        corners: corners,
+        materials: Vec::new(),
+        slots: o.slots.clone(),
+        uvs: Vec::new(),
+        sharp: Vec::new(),
+        seams: Vec::new(),
+        smooth: Vec::new(),
+        normals: Vec::new(),
+        face_sources: Vec::new(),
+    }
+}
+
+// Closed in, open out: not passed.
+fn keeps_closed(before: &Object, after: &Object) -> bool {
+    !stats(before).closed || stats(after).closed
+}
+
+// ---------------------------------------------------------------- bevel
+
+pub struct BevelOptions {
+    pub width: f64,
+    pub segments: usize,
+    pub profile: f64,
+    pub clamp: bool,
+    pub all_edges: bool,
+    pub angle: f64, // radians (Blender's angle limit, 30 degrees by default)
+    pub vertices: bool,
+}
+
+pub fn bevel(o: &Object, b: &BevelOptions) -> OpResult {
+    use crate::bevel as bv;
+    let m = bv::Mesh {
+        positions: o.positions.clone(),
+        face_starts: o.face_starts.clone(),
+        corners: o.corners.clone(),
+        materials: o.materials.clone(),
+        uvs: o.uvs.clone(),
+        sharp: o.sharp.clone(),
+        seams: o.seams.clone(),
+    };
+    let mut s = bv::settings(if b.vertices { bv::AFFECT_VERTICES } else { bv::AFFECT_EDGES }, b.width);
+    s.segments = b.segments;
+    s.profile = b.profile;
+    s.clamp = b.clamp;
+    let edges = if b.all_edges { all_edges(o) } else { edges_by_angle(o, b.angle) };
+    if b.vertices {
+        let mut vs = Vec::new();
+        let mut seen = vec![false; o.positions.len()];
+        for e in &edges {
+            for k in 0..2 {
+                if !seen[e[k]] {
+                    seen[e[k]] = true;
+                    vs.push(e[k]);
+                }
+            }
+        }
+        s.vertices = vs;
+    } else {
+        s.edges = edges;
+    }
+    let selected = if b.vertices { s.vertices.len() } else { s.edges.len() };
+    let r = bv::bevel(&m, &s);
+    if r.status != bv::STATUS_DONE && r.status != bv::STATUS_PARTIAL {
+        let mut f = fail(if r.status == bv::STATUS_INVALID { INVALID } else { REJECTED }, r.error);
+        f.module = MODULE_BEVEL;
+        return f;
+    }
+    let mut out = shell(o, r.mesh.positions, r.mesh.face_starts, r.mesh.corners);
+    out.uvs = r.mesh.uvs;
+    out.sharp = r.mesh.sharp;
+    out.seams = r.mesh.seams;
+    carry(o, &mut out, &r.face_origin);
+    // New faces take the slot the module chose from their neighbours.
+    for f in 0..face_count(&out) {
+        if f < r.mesh.materials.len() {
+            out.materials[f] = r.mesh.materials[f];
+        }
+    }
+    let status = if r.status == bv::STATUS_DONE { DONE } else { PARTIAL };
+    let passed = status == DONE && keeps_closed(o, &out);
+    OpResult {
+        status: status,
+        passed: passed,
+        notes: vec![
+            (b"selected", crate::command_text::whole(selected as u64)),
+            (b"beveled", crate::command_text::whole(r.beveled as u64)),
+            (b"skipped", crate::command_text::whole(r.skipped.len() as u64)),
+            (b"clamp", r.clamp),
+        ],
+        object: Some(out),
+        why: 0,
+        module: MODULE_OTHER,
+    }
+}
+
+// ---------------------------------------------------------------- boolean
+
+pub const BOOL_UNION: usize = 0;
+pub const BOOL_DIFFERENCE: usize = 1;
+pub const BOOL_INTERSECT: usize = 2;
+
+// A op B. B's material slots are added after A's (its faces keep their
+// own materials); its faces keep their sources.
+// UVs that differ by no more than this across a new edge of a boolean are
+// made equal (see command_mesh::weld_uvs).
+pub const UV_WELD: f64 = 1e-9;
+
+pub fn boolean(a: &Object, b: &Object, op: usize) -> OpResult {
+    use crate::boolean as bl;
+    let base = a.slots.len().max(1);
+    let both_uv = a.uvs.len() > 0 || b.uvs.len() > 0;
+    let uv_of = |o: &Object| -> Vec<[f64; 2]> {
+        if o.uvs.len() == o.corners.len() {
+            o.uvs.clone()
+        } else if both_uv {
+            vec![[0.0, 0.0]; o.corners.len()]
+        } else {
+            Vec::new()
+        }
+    };
+    let ma = bl::Mesh { positions: a.positions.clone(), face_starts: a.face_starts.clone(), corners: a.corners.clone(), materials: a.materials.clone(), uvs: uv_of(a) };
+    let mut bm = Vec::with_capacity(b.materials.len());
+    for f in 0..b.materials.len() {
+        bm.push(b.materials[f] + base);
+    }
+    let mb = bl::Mesh { positions: b.positions.clone(), face_starts: b.face_starts.clone(), corners: b.corners.clone(), materials: bm, uvs: uv_of(b) };
+    let mode = if op == BOOL_UNION { bl::OP_UNION } else if op == BOOL_DIFFERENCE { bl::OP_DIFFERENCE } else { bl::OP_INTERSECTION };
+    let r = bl::boolean(&ma, &mb, &bl::settings(mode));
+    if r.status != bl::STATUS_DONE && r.status != bl::STATUS_PARTIAL {
+        let mut f = fail(if r.status == bl::STATUS_INVALID { INVALID } else { REJECTED }, r.error);
+        f.module = MODULE_BOOLEAN;
+        return f;
+    }
+    let mut out = shell(a, r.mesh.positions, r.mesh.face_starts, r.mesh.corners);
+    if both_uv {
+        out.uvs = r.mesh.uvs;
+    }
+    let mut slots = a.slots.clone();
+    if slots.len() == 0 {
+        slots.push(default_material());
+    }
+    for s in &b.slots {
+        slots.push(s.clone());
+    }
+    if b.slots.len() == 0 {
+        slots.push(default_material());
+    }
+    out.slots = if a.slots.len() == 0 && b.slots.len() == 0 { Vec::new() } else { slots };
+    let nf = face_count(&out);
+    out.smooth = Vec::with_capacity(nf);
+    out.face_sources = Vec::with_capacity(nf);
+    out.materials = Vec::with_capacity(nf);
+    for f in 0..nf {
+        let from_b = r.face_mesh[f] == 1;
+        let src = r.face_origin[f];
+        let o = if from_b { b } else { a };
+        if src != NONE && src < face_count(o) {
+            out.smooth.push(o.smooth[src]);
+            out.face_sources.push(o.face_sources[src]);
+        } else {
+            out.smooth.push(false);
+            out.face_sources.push([NONE, NONE]);
+        }
+        let mat = if f < r.mesh.materials.len() { r.mesh.materials[f] } else { 0 };
+        out.materials.push(if out.slots.len() == 0 { 0 } else { mat });
+    }
+    let welded = crate::command_mesh::weld_uvs(&mut out, UV_WELD);
+    let status = if r.status == bl::STATUS_DONE { DONE } else { PARTIAL };
+    let passed = status == DONE && r.near_pairs == 0 && (stats(&out).closed || !stats(a).closed);
+    OpResult {
+        status: status,
+        passed: passed,
+        notes: vec![
+            (b"empty", if r.empty { 1.0 } else { 0.0 }),
+            (b"cut_faces", crate::command_text::whole((r.cut_faces[0] + r.cut_faces[1]) as u64)),
+            (b"near_pairs", crate::command_text::whole(r.near_pairs as u64)),
+            (b"components", crate::command_text::whole(r.components as u64)),
+            (b"uv_welded", crate::command_text::whole(welded as u64)),
+        ],
+        object: Some(out),
+        why: 0,
+        module: MODULE_OTHER,
+    }
+}
+
+// ---------------------------------------------------------------- subdivision
+
+pub fn subdivide(o: &Object, levels: usize) -> OpResult {
+    use crate::subdivision as sd;
+    let m = sd::Mesh {
+        positions: o.positions.clone(),
+        face_starts: o.face_starts.clone(),
+        corners: o.corners.clone(),
+        uvs: o.uvs.clone(),
+        crease_edges: Vec::new(),
+        crease_values: Vec::new(),
+        vertex_creases: Vec::new(),
+    };
+    let mut s = sd::settings();
+    s.levels = levels;
+    s.max_faces = s.max_faces.min(crate::command::MAX_CORNERS / 4);
+    let r = sd::subdivide(&m, &s);
+    if r.status != sd::STATUS_DONE && r.status != sd::STATUS_PARTIAL {
+        let mut f = fail(INVALID, r.invalid);
+        f.module = MODULE_SUBDIVISION;
+        return f;
+    }
+    let mut out = shell(o, r.mesh.positions, r.mesh.face_starts, r.mesh.corners);
+    out.uvs = r.mesh.uvs;
+    carry(o, &mut out, &r.face_source);
+    let status = if r.status == sd::STATUS_DONE { DONE } else { PARTIAL };
+    OpResult {
+        status: status,
+        passed: status == DONE && keeps_closed(o, &out),
+        notes: vec![(b"levels", crate::command_text::whole(r.levels_done as u64))],
+        object: Some(out),
+        why: 0,
+        module: MODULE_OTHER,
+    }
+}
+
+// ---------------------------------------------------------------- decimate
+
+pub fn decimate(o: &Object, ratio: f64) -> OpResult {
+    use crate::decimate as dc;
+    let m = dc::Mesh {
+        positions: o.positions.clone(),
+        face_starts: o.face_starts.clone(),
+        corners: o.corners.clone(),
+        materials: o.materials.clone(),
+        uvs: o.uvs.clone(),
+        seams: o.seams.clone(),
+        sharp: o.sharp.clone(),
+        weights: Vec::new(),
+        pinned: Vec::new(),
+        protected_edges: Vec::new(),
+    };
+    let mut s = dc::settings(dc::MODE_COLLAPSE);
+    s.ratio = ratio;
+    let r = dc::decimate(&m, &s);
+    if r.status != dc::STATUS_DONE && r.status != dc::STATUS_PARTIAL {
+        return fail(INVALID, r.invalid);
+    }
+    let mut src = Vec::with_capacity(r.face_source_starts.len());
+    for f in 0..r.mesh.face_starts.len() - 1 {
+        if f + 1 < r.face_source_starts.len() && r.face_source_starts[f] < r.face_source_starts[f + 1] {
+            src.push(r.face_sources[r.face_source_starts[f]]);
+        } else {
+            src.push(NONE);
+        }
+    }
+    let mut out = shell(o, r.mesh.positions, r.mesh.face_starts, r.mesh.corners);
+    out.uvs = r.mesh.uvs;
+    out.sharp = r.mesh.sharp;
+    out.seams = r.mesh.seams;
+    carry(o, &mut out, &src);
+    for f in 0..face_count(&out) {
+        if f < r.mesh.materials.len() {
+            out.materials[f] = r.mesh.materials[f];
+        }
+    }
+    let status = if r.status == dc::STATUS_DONE { DONE } else { PARTIAL };
+    OpResult {
+        status: status,
+        passed: status == DONE && keeps_closed(o, &out),
+        notes: vec![
+            (b"triangles_before", crate::command_text::whole(r.triangles_before as u64)),
+            (b"triangles_after", crate::command_text::whole(r.triangles_after as u64)),
+        ],
+        object: Some(out),
+        why: 0,
+        module: MODULE_OTHER,
+    }
+}
+
+// ---------------------------------------------------------------- generate
+
+fn to_generate(o: &Object) -> crate::generate::Mesh {
+    crate::generate::Mesh {
+        positions: o.positions.clone(),
+        face_starts: o.face_starts.clone(),
+        corners: o.corners.clone(),
+        uvs: if o.uvs.len() == o.corners.len() { vec![o.uvs.clone()] } else { Vec::new() },
+        sharp: o.sharp.clone(),
+        face_sources: Vec::new(),
+    }
+}
+
+fn from_generate(o: &Object, status: usize, invalid: usize, m: crate::generate::Mesh, src: &Vec<usize>, rep: &crate::generate::Report, extra: Vec<(&'static [u8], f64)>) -> OpResult {
+    if status != crate::generate::STATUS_DONE {
+        let mut f = fail(if status == crate::generate::STATUS_INVALID { INVALID } else { UNSAFE }, invalid);
+        f.module = MODULE_GENERATE;
+        return f;
+    }
+    let mut out = shell(o, m.positions, m.face_starts, m.corners);
+    if m.uvs.len() > 0 {
+        out.uvs = m.uvs[0].clone();
+    }
+    out.sharp = m.sharp;
+    carry(o, &mut out, src);
+    let mut notes = vec![
+        (b"merged" as &'static [u8], crate::command_text::whole(rep.merged as u64)),
+        (b"near_misses", crate::command_text::whole(rep.near_misses as u64)),
+        (b"inverted_faces", crate::command_text::whole(rep.inverted_faces as u64)),
+    ];
+    for e in extra {
+        notes.push(e);
+    }
+    let passed = rep.near_misses == 0 && rep.inverted_faces == 0 && keeps_closed(o, &out);
+    OpResult { status: DONE, passed: passed, notes: notes, object: Some(out), why: 0, module: MODULE_OTHER }
+}
+
+pub fn mirror(o: &Object, axes: [bool; 3], merge: bool, distance: f64) -> OpResult {
+    use crate::generate_mirror as gm;
+    let mut s = gm::settings();
+    s.axes = axes;
+    s.merge = merge;
+    s.merge_distance = distance;
+    let r = gm::mirror(&to_generate(o), &s);
+    from_generate(o, r.status, r.invalid, r.mesh, &r.face_source, &r.report, Vec::new())
+}
+
+pub fn array(o: &Object, count: usize, relative: Option<[f64; 3]>, constant: Option<[f64; 3]>, fit_length: f64, merge: bool, distance: f64) -> OpResult {
+    use crate::generate_array as ga;
+    let mut s = ga::settings();
+    s.count = count;
+    s.fit_length = fit_length;
+    match relative {
+        Some(r) => {
+            s.use_relative = true;
+            s.relative = r;
+        }
+        None => {
+            s.use_relative = false;
+        }
+    }
+    match constant {
+        Some(c) => {
+            s.use_constant = true;
+            s.constant = c;
+        }
+        None => {}
+    }
+    s.merge = merge;
+    s.merge_distance = distance;
+    let r = ga::array(&to_generate(o), &s);
+    from_generate(o, r.status, r.invalid, r.mesh, &r.face_source, &r.report, Vec::new())
+}
+
+pub fn solidify(o: &Object, thickness: f64, offset: f64, even: bool, rim: bool) -> OpResult {
+    use crate::generate_solidify as gs;
+    let mut s = gs::settings();
+    s.thickness = thickness;
+    s.offset = offset;
+    s.even = even;
+    s.rim = rim;
+    let r = gs::solidify(&to_generate(o), &s);
+    from_generate(o, r.status, r.invalid, r.mesh, &r.face_source, &r.report, Vec::new())
+}
+
+pub fn merge_by_distance(o: &Object, distance: f64) -> OpResult {
+    let r = crate::cleanup::merge_by_distance(&to_generate(o), distance, false);
+    if r.status != crate::generate::STATUS_DONE {
+        let mut f = fail(if r.status == crate::generate::STATUS_INVALID { INVALID } else { UNSAFE }, r.invalid);
+        f.module = MODULE_GENERATE;
+        return f;
+    }
+    let mut out = shell(o, r.mesh.positions, r.mesh.face_starts, r.mesh.corners);
+    if r.mesh.uvs.len() > 0 {
+        out.uvs = r.mesh.uvs[0].clone();
+    }
+    out.sharp = r.mesh.sharp;
+    carry(o, &mut out, &r.face_source);
+    OpResult {
+        status: DONE,
+        passed: r.check.nonmanifold_edges == 0 && r.check.flipped_edges == 0 && r.check.zero_area_faces == 0,
+        notes: vec![
+            (b"merged", crate::command_text::whole(r.changes.merged as u64)),
+            (b"removed_faces", crate::command_text::whole(r.changes.removed_faces as u64)),
+        ],
+        object: Some(out),
+        why: 0,
+        module: MODULE_OTHER,
+    }
+}
+
+// ---------------------------------------------------------------- normals
+
+// Blender's Weighted Normal modifier (Face Area, weight 50, threshold
+// 0.01, keep sharp): custom normals per corner; faces are shaded smooth.
+pub fn weighted_normals(o: &Object, weight: usize) -> OpResult {
+    use crate::weighted_normals as wn;
+    let mut flat = Vec::with_capacity(o.smooth.len());
+    for _ in 0..o.smooth.len() {
+        flat.push(false);
+    }
+    let m = wn::Mesh {
+        positions: o.positions.clone(),
+        face_starts: o.face_starts.clone(),
+        corners: o.corners.clone(),
+        uvs: o.uvs.clone(),
+        materials: o.materials.clone(),
+        sharp_edges: o.sharp.clone(),
+        flat_faces: flat,
+        face_strength: Vec::new(),
+    };
+    let mut s = wn::settings(wn::MODE_AREA);
+    s.weight = wn::blender_weight(weight);
+    let r = wn::normals(&m, &s);
+    if r.status != wn::STATUS_DONE && r.status != wn::STATUS_PARTIAL {
+        return fail(INVALID, r.invalid);
+    }
+    let mut out = o.clone();
+    out.normals = r.normals;
+    for f in 0..out.smooth.len() {
+        out.smooth[f] = true;
+    }
+    let status = if r.status == wn::STATUS_DONE { DONE } else { PARTIAL };
+    OpResult {
+        status: status,
+        passed: status == DONE && r.undefined_corners.len() == 0,
+        notes: vec![
+            (b"degenerate_faces", crate::command_text::whole(r.degenerate_faces.len() as u64)),
+            (b"undefined_corners", crate::command_text::whole(r.undefined_corners.len() as u64)),
+        ],
+        object: Some(out),
+        why: 0,
+        module: MODULE_OTHER,
+    }
+}
+
+// ---------------------------------------------------------------- remesh
+
+pub fn remesh(o: &Object, voxel: f64) -> OpResult {
+    use crate::remesh as rm;
+    let m = rm::Mesh { positions: o.positions.clone(), face_starts: o.face_starts.clone(), corners: o.corners.clone() };
+    let r = rm::remesh(&m, &rm::settings(voxel));
+    if r.status != rm::STATUS_DONE && r.status != rm::STATUS_PARTIAL {
+        let mut f = fail(INVALID, r.invalid);
+        f.notes.push((b"suggested_voxel", r.suggested_voxel));
+        return f;
+    }
+    let mut out = shell(o, r.mesh.positions, r.mesh.face_starts, r.mesh.corners);
+    let nf = face_count(&out);
+    out.materials = vec![0; nf];
+    out.smooth = vec![false; nf];
+    out.face_sources = vec![[NONE, NONE]; nf];
+    let status = if r.status == rm::STATUS_DONE { DONE } else { PARTIAL };
+    OpResult {
+        status: status,
+        passed: status == DONE && r.lost_parts.len() == 0,
+        notes: vec![
+            (b"voxel", r.voxel_used),
+            (b"volume_change", r.volume_change),
+            (b"deviation_max", r.deviation_max),
+        ],
+        object: Some(out),
+        why: 0,
+        module: MODULE_OTHER,
+    }
+}

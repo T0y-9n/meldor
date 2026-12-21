@@ -506,3 +506,43 @@ Compression Level defaults to High. Choose Fast for frequent saves or Maximum fo
 With a `.meld` project open, choose Save a Blender Copy from the File menu. This writes a `.blend` file and leaves the project active. Renaming a file does not convert it. Keep external images and libraries with the copy. If a linked library is a `.meld` project, save a Blender copy of that library first and check the link in the exported scene.
 
 Use `.pma` to share just the design or `.pmz` to package an assembly with its inspection results and editable scene. Assembly revisions survive a save and reopen. The regular Undo stack lasts for the current session.
+
+## Build a model one line at a time
+
+Make a 120 mm plate with a 36 mm hole and a reinforcing rib. Use Object Mode in a local scene with a unit scale of 1. Enable Global Undo so you can step back through the changes.
+
+Create a text block in the Text Editor and paste the following lines. Open the Text menu and choose Play as New Script to see each change. You can stop playback in the top bar. Choose Build New from Script to see the finished part immediately.
+
+```
+cube plate size=1
+scale plate 0.12 0.02 0.08
+bevel plate width=0.004 segments=3
+cylinder hole vertices=48 radius=0.018 depth=0.1
+rotate hole x 90
+move hole 0.025 0 0
+boolean plate difference hole
+cube rib size=1
+scale rib 0.01 0.05 0.06
+move rib -0.035 0.03 0
+boolean plate union rib
+material plate steel color=0.55,0.56,0.58 metallic=1 roughness=0.35
+weighted_normals plate
+check plate
+```
+
+The bracket measures 120 × 65 × 80 mm. We counted 200 distinct vertex positions, 154 faces, 400 triangles and no open edges. GLB may store multiple vertices at one position where UV coordinates or normals differ.
+
+Select the part and open Modeling Script in the Object menu to add a command or edit the script. To enlarge the hole, choose Edit Script and change `radius=0.018`. In the Text Editor, choose Update Original from Script in the Text menu. If the change would overwrite a manually edited part, Meldor stops. Choose Build New from Script to keep both versions.
+
+The collection stores its script in the `.meld` project. Opening the file never starts playback. Undo, changing scenes or editing the text stops playback. You can undo individual steps up to the limit in Preferences. A `mesh` block with its vertices and faces counts as one step.
+
+### Export without opening a window
+
+Save the script as a UTF-8 file named `bracket.pol` and append the following lines. File commands are available only in the command-line program.
+
+```
+save bracket.glb plate
+save bracket.obj plate
+```
+
+From your Windows build directory, run `meldor-command.exe bracket.pol --out output`. Use paths relative to the output directory. The program refuses to overwrite existing files. Place any input OBJ or GLB assets in the script directory. When reading standard input, the program looks for assets in the working directory.
