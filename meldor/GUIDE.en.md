@@ -207,3 +207,22 @@ Basic Edit handles one UV layer. It stops when it cannot preserve data such as s
 ### Inset foldovers
 
 In Blender 5.3.1, an even inset of 0.6 on the top face of a unit cube produced crossing edges on all four rim faces. At 0.5 the inner vertices coincided. By default, Meldor’s Rattle implementation rejects both edits and preserves the original. An inset of 0.49 succeeded. These values apply to a unit square.
+
+## Reduce a mesh to fit its screen size
+
+In Object Mode, open Meldor Reduce Mesh and choose Automatic (Screen Error). Enter the projected long side of the object in pixels. Try 720 for a close view, 360 for a medium view or 120 for a distant one. With a tolerance of one pixel, the six outlines and sampled surface distances must stay within one pixel. Openings and connected regions must keep their counts.
+
+UV drift is measured in texels and normal error in degrees. At least 90% of the samples must match in each direction. The 95th percentile of each error must fall within its limit. Select any images to check with a single UV map in the unit tile. Base color uses the root mean square of the RGB differences. Roughness, metallic and ambient occlusion use the red channel. The image limit applies to every measured point. Baking checks the normals reconstructed from a packed tangent-space image and leaves the material connections intact.
+
+The source stays visible. The lightest passing copy starts hidden at the same position. If nothing passes, no copy remains. Static meshes can have up to 65,536 triangles. With a bounded number of attempts and samples, the result is not a guarantee for every angle or a global minimum.
+
+```python
+import bpy
+import meldor as m
+
+print(m.arc_segments(360, error_px=1))
+result = m.auto_reduce(bpy.context.active_object, pixels=360, error_px=1)
+print(result["passed"], result["triangles"], result["trials"])
+```
+
+For a circular arc the minimum equal segment count can be found directly. At a diameter of 360 pixels, 30 sides give about 0.986 pixels of maximum deviation. With 29 sides the error reaches 1.055 pixels. Set `arc_deg` for a partial arc and `multiple` for a required segment multiple.

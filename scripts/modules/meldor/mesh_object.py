@@ -184,6 +184,12 @@ def bevel_object(obj, *, context=None, beside=False, **options):
 
 def reduce_object(obj, *, context=None, beside=False, protect_selection=False, **options):
     """Reduce a base mesh. The lod method returns a pair of distance variants."""
+    if options.get("mode") == "auto":
+        from .adaptive import auto_reduce
+        if beside or protect_selection:
+            raise ValueError("Automatic reduction uses the original transform in Object Mode")
+        del options["mode"]
+        return auto_reduce(obj, context=context, **options)
     if options.get("mode") == "lod":
         from .mesh_lod import lod_object
         if beside or protect_selection or set(options) - {"mode", "medium", "far"}:

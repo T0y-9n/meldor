@@ -102,6 +102,13 @@ def _discard(result):
         bpy.data.meshes.remove(mesh)
 
 
+def _hide_variant(source, item):
+    item.hide_render = True
+    for layer in source.ctx.scene.view_layers:
+        if layer.objects.get(item.name) == item:
+            item.hide_set(True, view_layer=layer)
+
+
 def _level(source, original, detail, ratio, created):
     before = len(original["f"])
     retained = tuple(created)
@@ -112,10 +119,7 @@ def _level(source, original, detail, ratio, created):
     for attempt in range(limit):
         item = _reduced(source, False, "LOD" + str(detail), dict(ratio=ratio, pins=sorted(pinned)))
         created.append(item)
-        item.hide_render = True
-        for layer in source.ctx.scene.view_layers:
-            if layer.objects.get(item.name) == item:
-                item.hide_set(True, view_layer=layer)
+        _hide_variant(source, item)
         entry = _check(source, item, detail, ratio, original, before)
         entry["protected_vertices"] = len(pinned)
         if best is None or _rank(entry) < _rank(best):
@@ -150,14 +154,7 @@ def _level(source, original, detail, ratio, created):
     return best
 
 
-def lod_object(obj, *, medium=0.60, far=0.30, context=None):
-    """Keep the source visible. Build both levels directly from the same base mesh.
-
-    The two returned objects are independent, hidden in the scene's view layers
-    and disabled for rendering. Inspect passed before using either candidate.
-    Structural errors roll back both additions.
-    """
-    ctx = context or bpy.context
+def _lod_source(obj, ctx):
     if obj is None or obj.type != 'MESH' or obj.mode != 'OBJECT' or ctx.mode != 'OBJECT':
         raise ValueError("Choose a static mesh in Object Mode")
     if obj.find_armature() or obj.parent_type == 'BONE' or any(
@@ -166,12 +163,26 @@ def lod_object(obj, *, medium=0.60, far=0.30, context=None):
         raise ValueError("Choose a static mesh without animation or rigging")
     if obj.modifiers or obj.instance_type != 'NONE':
         raise ValueError("Apply modifiers and realize instances on a copy first")
-    if any(type(x) not in (float, int) or not 0 < x < 1 for x in (medium, far)) or far >= medium:
-        raise ValueError("Use 0 < far < medium < 1")
+    if len(obj.data.loops) - 2 * len(obj.data.polygons) > 65_536:
+        raise ValueError("Distance models support up to 65,536 input triangles")
     ctx.view_layer.update()
     source = _snapshot(obj, ctx, group=True)
     _no_creases(source)
     original = _surface(obj, source.matrix, source.matrix.translation)
+    return source, original
+
+
+def lod_object(obj, *, medium=0.60, far=0.30, context=None):
+    """Keep the source visible. Build both levels directly from the same base mesh.
+
+    The two returned objects are independent, hidden in the scene's view layers
+    and disabled for rendering. Inspect passed before using either candidate.
+    Structural errors roll back both additions.
+    """
+    ctx = context or bpy.context
+    if any(type(x) not in (float, int) or not 0 < x < 1 for x in (medium, far)) or far >= medium:
+        raise ValueError("Use 0 < far < medium < 1")
+    source, original = _lod_source(obj, ctx)
     before = len(original["f"])
     if math.floor(before * far) < 4:
         raise ValueError("Choose a far budget of at least four triangles")

@@ -365,15 +365,29 @@ def compare_views(reference, candidate):
     return _compare_frames(_coverage(a, cameras), _coverage(b, cameras), pixels, limit)
 
 
-def compare_mesh_views(original, reduced, detail):
-    """Compare static meshes at equal projected long-side lengths per direction."""
-    def scene(mesh):
-        pose = dict(mesh="surface", position=(0, 0, 0), angle=0, mirror=1)
-        return dict(meshes={"surface": mesh}, instances={"surface": pose})
+def _single_scene(mesh):
+    pose = dict(mesh="surface", position=(0, 0, 0), angle=0, mirror=1)
+    return dict(meshes={"surface": mesh}, instances={"surface": pose})
 
-    pixels, limit, _ = _tier(detail)
-    cameras = _cameras(_bounds(original["v"]), _bounds(reduced["v"]), pixels, longest=True)
-    near, far = (_coverage(scene(m), cameras, edge_on=True) for m in (original, reduced))
+
+def _reference_views(original, pixels):
+    bounds = _bounds(original["v"])
+    cameras = _cameras(bounds, bounds, pixels, longest=True)
+    return bounds, _coverage(_single_scene(original), cameras, edge_on=True)
+
+
+def compare_mesh_views(original, reduced, detail=None, *, pixels=None, limit=None, reference=None):
+    """Compare static meshes at equal projected long-side lengths per direction."""
+    if detail is not None:
+        pixels, limit, _ = _tier(detail)
+    elif (type(pixels) is not int or not 16 <= pixels <= 1024
+          or type(limit) not in (int, float) or not 0 < limit <= 32):
+        raise ValueError("Specify a projected size of 16–1024 pixels and a positive error up to 32 pixels")
+    if reference is None:
+        reference = _reference_views(original, pixels)
+    bounds, near = reference
+    cameras = _cameras(bounds, _bounds(reduced["v"]), pixels, longest=True)
+    far = _coverage(_single_scene(reduced), cameras, edge_on=True)
     result = _compare_frames(near, far, pixels, limit)
     result["projected_long_side_px"] = result.pop("projected_height_px")
     return result

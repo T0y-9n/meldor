@@ -1,0 +1,110 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use crate::numeric::{real, sine, TAU};
+
+// Bound the integer conversions to the range supported by numeric::real.
+const MAX_SEGMENTS: usize = 10_000_000;
+
+pub struct Budget {
+    pub segments: usize,
+    pub error_px: f64,
+    pub previous_px: Option<f64>,
+}
+
+fn deviation(diameter: f64, arc_deg: f64, segments: usize) -> f64 {
+    let count = real(segments);
+    // These angles have exact rational sagitta factors.
+    if arc_deg == 120.0 * count {
+        return diameter * 0.25;
+    }
+    if arc_deg == 180.0 * count {
+        return diameter * 0.5;
+    }
+    if arc_deg == 240.0 * count {
+        return diameter * 0.75;
+    }
+    // R(1 - cos(a/2)) = D sin²(a/4), where a spans one segment.
+    // Multiply by the diameter first so small sine values can still yield a
+    // representable deviation when their square alone would underflow.
+    let s = sine((arc_deg * (TAU / 1440.0)) / count).min(1.0);
+    (diameter * s) * s
+}
+
+pub fn arc_segments(
+    diameter_px: f64, error_px: f64, arc_deg: f64, multiple: usize, max_segments: usize,
+) -> Result<Budget, &'static str> {
+    if !diameter_px.is_finite() || diameter_px <= 0.0
+        || !error_px.is_finite() || error_px <= 0.0
+        || !arc_deg.is_finite() || arc_deg <= 0.0 || arc_deg > 360.0
+        || multiple == 0 || multiple > MAX_SEGMENTS
+        || max_segments == 0 || max_segments > MAX_SEGMENTS
+    {
+        return Err("invalid_input");
+    }
+
+    let min_segments = if arc_deg == 360.0 { 3 } else { 1 };
+    let first = (min_segments + multiple - 1) / multiple;
+    let mut low = first;
+    let mut high = max_segments / multiple;
+    if low > high || deviation(diameter_px, arc_deg, high * multiple) > error_px {
+        return Err("segment_limit");
+    }
+    // Deviation decreases with the segment count for arcs of at most one turn.
+    // Search only valid multiples, without rounding an inverse trigonometric result.
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if deviation(diameter_px, arc_deg, middle * multiple) <= error_px {
+            high = middle;
+        } else {
+            low = middle + 1;
+        }
+    }
+    let segments = low * multiple;
+    let previous_px = if low == first {
+        None
+    } else {
+        Some(deviation(diameter_px, arc_deg, segments - multiple))
+    };
+    Ok(Budget { segments, error_px: deviation(diameter_px, arc_deg, segments), previous_px })
+}
+
+fn integer(word: &str) -> Option<usize> {
+    if word.len() > 8 {
+        return None;
+    }
+    let value = word.parse::<usize>().ok()?;
+    if value <= MAX_SEGMENTS { Some(value) } else { None }
+}
+
+fn number(word: &str) -> Option<f64> {
+    if let Some(bits) = word.strip_prefix("~") {
+        if bits.len() > 20 {
+            return None;
+        }
+        Some(f64::from_bits(bits.parse::<u64>().ok()?))
+    } else {
+        Some(real(integer(word)?))
+    }
+}
+
+fn request(items: &[&str]) -> Option<Result<Budget, &'static str>> {
+    if let [diameter, error, sweep, multiple, cap] = items {
+        Some(arc_segments(number(diameter)?, number(error)?, number(sweep)?, integer(multiple)?, integer(cap)?))
+    } else {
+        None
+    }
+}
+
+// Request: diameter error arc_degrees multiple max_segments.
+// Reply: ok segments ~error_bits ~previous_bits, with "-" for no previous candidate.
+pub fn run(items: &[&str]) {
+    match request(items) {
+        Some(Ok(out)) => match out.previous_px {
+            Some(previous) => println!("ok {} ~{} ~{}", out.segments, out.error_px.to_bits(), previous.to_bits()),
+            None => println!("ok {} ~{} -", out.segments, out.error_px.to_bits()),
+        },
+        Some(Err(reason)) => println!("error {}", reason),
+        None => println!("error invalid_input"),
+    }
+}

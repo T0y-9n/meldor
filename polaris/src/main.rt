@@ -18,6 +18,7 @@ mod clip_plane;
 mod collapse_cost;
 mod collapse_guard;
 mod csg;
+mod curve_budget;
 mod decimate;
 mod decimate_collapse;
 mod decimate_mesh;
@@ -305,6 +306,7 @@ fn evaluate(src: &str) -> std::process::ExitCode {
             "measure" => measures::run(&a[1..]),
             "uvpack" => uv_io::run(&a[1..]),
             "editmesh" => edit_io::run(&a[1..]),
+            "arc" => curve_budget::run(&a[1..]),
             "modify" | "reduce" | "fillet" | "triangulate" => {
                 assert!(!solid.is_empty());
                 if !tools.is_empty() {

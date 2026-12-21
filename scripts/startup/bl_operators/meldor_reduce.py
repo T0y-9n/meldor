@@ -1,16 +1,21 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Create a reduced copy of the selected mesh."""
 
-import bpy
-from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty
+from math import isfinite
 
-from .meldor_mesh_ui import MeshAction, available, draw_fields, enum_items
+import bpy
+from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
+
+import meldor as m
+
+from .meldor_mesh_ui import MeshAction, available, draw_fields, enum_items, mesh_object, text
 
 _METHOD = (
     ('collapse', "Collapse Edges", "辺を縮約"),
     ('unsubdivide', "Reverse Subdivision", "細分割を戻す"),
     ('planar', "Dissolve Planar Edges", "平面内の辺を溶解"),
     ('lod', "Distance Models (LOD)", "距離別モデル（LOD）"),
+    ('auto', "Automatic (Screen Error)", "自動（画面の誤差）"),
 )
 _SYMMETRY = (
     ('NONE', "None", "なし"),
@@ -25,6 +30,55 @@ _PLANAR_FLAGS = (
     ("delimit_seam", "Preserve Seams", "シームを保護"),
     ("delimit_sharp", "Preserve Sharp Edges", "シャープ辺を保護"),
     ("delimit_uv", "Preserve UV Boundaries", "UV の境界を保護"),
+)
+
+_AUTO_UNAVAILABLE = (
+    "Automatic reduction is unavailable in this build.",
+    "このビルドでは自動減面を利用できません。",
+)
+_AUTO_SELECT = (
+    "Select the source mesh in Object Mode.",
+    "オブジェクトモードで元のメッシュを選択してください。",
+)
+_MAPS = (
+    ("base_color", "Base Color", "ベースカラー"),
+    ("roughness", "Roughness", "粗さ"),
+    ("metallic", "Metallic", "金属度"),
+    ("ao", "Ambient Occlusion", "環境遮蔽"),
+)
+_REASONS = {
+    "silhouette": ("Outline or opening changed", "輪郭や穴が変化"),
+    "surface_coverage": ("Too few matching samples", "対応点が不足"),
+    "surface_distance": ("Surface too far from the original", "表面のずれが大きすぎます"),
+    "surface_unmeasurable": ("Surface could not be measured", "表面を測定できません"),
+    "normal_unmeasurable": ("Missing normals", "法線を測定できません"),
+    "normal_angle": ("Normal error too high", "法線のずれが大きすぎます"),
+    "uv_degenerate": ("Collapsed UVs", "UVがつぶれています"),
+    "uv_coverage": ("Insufficient UV coverage", "UVの測定点が不足"),
+    "uv_drift": ("UV error too high", "UVのずれが大きすぎます"),
+    "bake_angle": ("Baked normal error too high", "焼き付け後の法線のずれが大きすぎます"),
+    "bake_failed": ("Check UVs and bake resolution", "UVと焼き付け解像度を確認してください"),
+    "bake_coverage": ("Baked normals lack coverage", "焼き付けた法線の測定点が不足"),
+    "minimum_size": ("Already at minimum size", "これ以上減らせません"),
+    "no_safe_reduction": ("No safe reduction", "形を保ったまま減面できません"),
+}
+
+
+def _stop_reason(code):
+    if code in _REASONS:
+        return text(*_REASONS[code])
+    for key, en, ja in _MAPS:
+        if code == key + "_error":
+            return text(en + " error too high", ja + "の誤差が大きすぎます")
+        if code == key + "_unmeasurable":
+            return text("Could not measure " + en, ja + "を測定できません")
+    return code
+
+
+_AUTO_FIELDS = (
+    ("pixels", "On-Screen Object Size (px)", "物体の画面上の大きさ (px)"),
+    ("error_px", "Allowed Screen Error (px)", "画面上の許容誤差 (px)"),
+    ("attempts", "Maximum Attempts", "試行回数の上限"),
 )
 
 
@@ -42,6 +96,19 @@ class OBJECT_OT_meldor_reduce(MeshAction, bpy.types.Operator):
     protect_selection: BoolProperty(default=False, options={'SKIP_SAVE'})
     medium: IntProperty(default=60, min=1, max=99, subtype='PERCENTAGE')
     far: IntProperty(default=30, min=1, max=99, subtype='PERCENTAGE')
+    pixels: IntProperty(default=360, min=16, max=1024)
+    error_px: FloatProperty(default=1.0, min=0.001, max=32.0, soft_max=4.0, precision=3)
+    attempts: IntProperty(default=7, min=1, max=16)
+    compare_maps: BoolProperty(default=False, options={'SKIP_SAVE'})
+    base_color: StringProperty(options={'SKIP_SAVE'})
+    roughness: StringProperty(options={'SKIP_SAVE'})
+    metallic: StringProperty(options={'SKIP_SAVE'})
+    ao: StringProperty(options={'SKIP_SAVE'})
+    map_error: FloatProperty(default=0.04, min=0, max=1, precision=3)
+    uv_px: FloatProperty(default=8, min=0, max=65_536, soft_max=32)
+    normal_deg: FloatProperty(default=10, min=0, max=90)
+    bake: BoolProperty(default=False, options={'SKIP_SAVE'})
+    bake_size: IntProperty(default=256, min=16, max=1024)
     ratio: FloatProperty(default=0.5, min=0, max=1, subtype='FACTOR')
     triangulate: BoolProperty(default=False)
     symmetry: EnumProperty(items=enum_items(_SYMMETRY), default='NONE')
@@ -64,6 +131,9 @@ class OBJECT_OT_meldor_reduce(MeshAction, bpy.types.Operator):
         if self.mode == 'lod':
             from .meldor_mesh_lod import draw_levels
             draw_levels(self, _context)
+            return
+        if self.mode == 'auto':
+            self._draw_auto(_context)
             return
         if _context.mode == 'EDIT_MESH':
             draw_fields(layout, self, (("protect_selection", "Protect Selection", "選択箇所を保護"),))
@@ -91,7 +161,105 @@ class OBJECT_OT_meldor_reduce(MeshAction, bpy.types.Operator):
         if self.mode == 'lod':
             from .meldor_mesh_lod import execute_levels
             return execute_levels(self, context)
+        if self.mode == 'auto':
+            return self._execute_auto(context)
         return super().execute(context)
+
+    def _draw_auto(self, context):
+        layout = self.layout
+        draw_fields(layout, self, _AUTO_FIELDS)
+        layout.prop(self, "normal_deg", text=text("Normal Limit (degrees)", "法線の許容角度（度）"), translate=False)
+        layout.prop(self, "uv_px", text=text("UV Limit at 1024 px", "UVの許容誤差（1024 px換算）"), translate=False)
+        layout.prop(self, "compare_maps", text=text("Check Texture Images", "テクスチャ画像を比較"), translate=False)
+        if self.compare_maps:
+            box = layout.box()
+            for key, en, ja in _MAPS:
+                box.prop_search(self, key, bpy.data, "images", text=text(en, ja), translate=False)
+            box.prop(self, "map_error", text=text("Maximum Difference", "差の上限"), translate=False)
+        layout.prop(self, "bake", text=text("Bake and Check Normals", "法線を焼き付けて検査"), translate=False)
+        if self.bake:
+            layout.prop(self, "bake_size", text=text("Map Size (px)", "一辺の画素数"), translate=False)
+        layout.label(text=text("Example object sizes are 720 px near, 360 px medium, and 120 px far.",
+                               "画素の例　近景 720 px、中景 360 px、遠景 120 px。"), translate=False)
+        layout.label(text=text("Choose the size the object occupies at the intended distance.",
+                               "使う距離で、物体が画面に占める大きさを指定します。"), translate=False)
+        layout.label(text=text("A passing copy starts hidden at the source location.",
+                               "基準を満たしたコピーは元と同じ位置に非表示で追加します。"), translate=False)
+        layout.label(text=text("Keep the source if no candidate passes.",
+                               "基準を満たす候補がなければ、元のメッシュだけを残します。"), translate=False)
+        if not available("auto_reduce"):
+            layout.label(text=text(*_AUTO_UNAVAILABLE), icon='ERROR', translate=False)
+        elif context.mode != 'OBJECT':
+            layout.label(text=text(*_AUTO_SELECT), icon='ERROR', translate=False)
+
+    def _execute_auto(self, context):
+        if not available("auto_reduce"):
+            self.report({'ERROR'}, text(*_AUTO_UNAVAILABLE))
+            return {'CANCELLED'}
+        obj = mesh_object(context) if context.mode == 'OBJECT' else None
+        if obj is None:
+            self.report({'ERROR'}, text(*_AUTO_SELECT))
+            return {'CANCELLED'}
+        if obj != getattr(self, "_source", obj) or getattr(self, "_source_mode", 'OBJECT') != 'OBJECT':
+            self.report({'ERROR'}, text("The source changed. Reopen Meldor Reduce Mesh.",
+                                         "元のメッシュかモードが変わりました。Meldor 減面を開き直してください。"))
+            return {'CANCELLED'}
+        if not isfinite(self.error_px):
+            self.report({'ERROR'}, text("Enter a finite screen error.", "画面上の許容誤差に有限の値を入力してください。"))
+            return {'CANCELLED'}
+        try:
+            maps = {}
+            if self.compare_maps:
+                for key, en, ja in _MAPS:
+                    name = getattr(self, key)
+                    if name:
+                        image = bpy.data.images.get(name)
+                        if image is None:
+                            raise ValueError(text("Missing image for " + en, ja + "の画像が見つかりません"))
+                        maps[key] = image
+                if not maps:
+                    raise ValueError(text("Choose at least one image", "比較する画像を選んでください"))
+            if (maps or self.bake) and not obj.data.uv_layers.active:
+                raise ValueError(text("Unwrap the mesh first", "先にUVを展開してください"))
+            result = m.auto_reduce(obj, pixels=self.pixels, error_px=self.error_px,
+                                   attempts=self.attempts, context=context, maps=maps,
+                                   map_error=self.map_error, uv_px=self.uv_px, normal_deg=self.normal_deg,
+                                   bake_size=self.bake_size if self.bake else None)
+            passed = result["passed"]
+            copy = result["object"]
+            before, triangles = result["before"], result["triangles"]
+            stop, attempts = result["stop"], result["attempts"]
+        except (ValueError, RuntimeError, ReferenceError, ArithmeticError, TypeError, KeyError) as exc:
+            reason = text("Automatic reduction failed. ", "自動減面に失敗しました。") + str(exc)
+            self.report({'ERROR'}, reason)
+            return {'CANCELLED'}
+
+        count = text("Attempts {count}", "試行 {count}回").format(count=attempts)
+        reason = _stop_reason(stop) if stop and not passed else None
+        if not passed:
+            if copy is not None and copy != obj:
+                self.report({'ERROR'}, text("An unsuccessful calculation returned a new mesh.",
+                                             "未達の計算から新しいメッシュが返りました。"))
+                return {'CANCELLED'}
+            summary = text("Screen error target unmet. Kept the original.",
+                           "画面上の許容誤差を満たす候補がなく、元のメッシュを残しました。")
+            original = text("Source triangles {count}", "元の三角形数 {count}").format(count=before)
+            candidate = text("Candidate triangles {count}", "候補の三角形数 {count}").format(
+                count=triangles,
+            ) if triangles is not None else None
+            self.report({'WARNING'}, " · ".join(part for part in (summary, original, candidate, count, reason) if part))
+            return {'CANCELLED'}
+
+        if copy is None or copy == obj or copy.type != 'MESH':
+            self.report({'ERROR'}, text("The calculation returned no new mesh.",
+                                         "計算から新しいメッシュが返りませんでした。"))
+            return {'CANCELLED'}
+        summary = text("Created hidden copy {name}", "非表示のコピー「{name}」を作成しました。").format(name=copy.name)
+        comparison = text("Triangles {before} → {after}", "三角形数 {before} → {after}").format(
+            before=before, after=triangles,
+        )
+        self.report({'INFO'}, " · ".join(part for part in (summary, comparison, count, reason) if part))
+        return {'FINISHED'}
 
     def _shape_options(self):
         options = dict(mode=self.mode, protect_selection=self.protect_selection,

@@ -32,6 +32,10 @@ from .uv_object import uv_object
 from .uv_review import uv_review
 from .editing import edit_mesh
 from .edit_object import edit_object
+from .curve_budget import arc_segments
+from .surface_quality import map_quality
+from .bake_check import baked_normal_quality
+from .adaptive import auto_reduce
 __version__ = VERSION
 _MAX_INPUT = 4 * 1024 * 1024
 
