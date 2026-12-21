@@ -33,6 +33,7 @@ _PLANAR_FLAGS = (
 )
 
 _AUTO_ERRORS = {
+    "fit_mm must be a finite positive number": "寸法の許容差には0より大きい数値を指定してください。",
     **_MESH_ERRORS,
     "Automatic reduction uses the original transform in Object Mode":
         "自動減面はオブジェクトモードで元の変換を保持したまま実行してください。",
@@ -58,6 +59,7 @@ _MAPS = (
     ("ao", "Ambient Occlusion", "環境遮蔽"),
 )
 _REASONS = {
+    "fit": ("Size or center exceeds the tolerance", "寸法か中心のずれが許容差を超えています"),
     "silhouette": ("Outline or opening changed", "輪郭や穴が変化"),
     "surface_coverage": ("Too few matching samples", "対応点が不足"),
     "surface_distance": ("Surface too far from the original", "表面のずれが大きすぎます"),
@@ -90,6 +92,7 @@ _AUTO_FIELDS = (
     ("pixels", "On-Screen Object Size (px)", "物体の画面上の大きさ (px)"),
     ("error_px", "Allowed Screen Error (px)", "画面上の許容誤差 (px)"),
     ("attempts", "Maximum Attempts", "試行回数の上限"),
+    ("keep_bounds", "Preserve Size and Center", "寸法と中心を保つ"),
 )
 
 
@@ -109,6 +112,8 @@ class OBJECT_OT_meldor_reduce(MeshAction, bpy.types.Operator):
     far: IntProperty(default=30, min=1, max=99, subtype='PERCENTAGE')
     pixels: IntProperty(default=360, min=16, max=1024)
     error_px: FloatProperty(default=1.0, min=0.001, max=32.0, soft_max=4.0, precision=3)
+    keep_bounds: BoolProperty(default=False)
+    fit_mm: FloatProperty(default=1.0, min=0.001, soft_max=10, precision=3)
     attempts: IntProperty(default=7, min=1, max=16)
     compare_maps: BoolProperty(default=False, options={'SKIP_SAVE'})
     base_color: StringProperty(options={'SKIP_SAVE'})
@@ -179,6 +184,8 @@ class OBJECT_OT_meldor_reduce(MeshAction, bpy.types.Operator):
     def _draw_auto(self, context):
         layout = self.layout
         draw_fields(layout, self, _AUTO_FIELDS)
+        if self.keep_bounds:
+            layout.prop(self, "fit_mm", text=text("Tolerance per Axis (mm)", "各軸の許容差 (mm)"), translate=False)
         layout.prop(self, "normal_deg", text=text("Normal Limit (degrees)", "法線の許容角度（度）"), translate=False)
         layout.prop(self, "uv_px", text=text("UV Limit at 1024 px", "UVの許容誤差（1024 px換算）"), translate=False)
         layout.prop(self, "compare_maps", text=text("Check Texture Images", "テクスチャ画像を比較"), translate=False)
@@ -234,6 +241,7 @@ class OBJECT_OT_meldor_reduce(MeshAction, bpy.types.Operator):
                 raise ValueError(text("Unwrap the mesh first", "先にUVを展開してください"))
             result = m.auto_reduce(obj, pixels=self.pixels, error_px=self.error_px,
                                    attempts=self.attempts, context=context, maps=maps,
+                                   fit_mm=self.fit_mm if self.keep_bounds else None,
                                    map_error=self.map_error, uv_px=self.uv_px, normal_deg=self.normal_deg,
                                    bake_size=self.bake_size if self.bake else None)
             passed = result["passed"]
@@ -250,13 +258,20 @@ class OBJECT_OT_meldor_reduce(MeshAction, bpy.types.Operator):
 
         count = text("Attempts {count}", "試行 {count}回").format(count=attempts)
         reason = _stop_reason(stop) if stop and not passed else None
+        fit = (result if passed else result.get("last", {})).get("fit")
+        if fit:
+            size = max(map(abs, fit["size_delta_mm"]))
+            center = max(map(abs, fit["center_delta_mm"]))
+            delta = text("Size Δ {size:.4g} mm, center Δ {center:.4g} mm",
+                         "寸法差 {size:.4g} mm、中心のずれ {center:.4g} mm").format(size=size, center=center)
+            reason = " · ".join(filter(None, (reason, delta)))
         if not passed:
             if copy is not None and copy != obj:
                 self.report({'ERROR'}, text("An unsuccessful calculation returned a new mesh.",
                                              "未達の計算から新しいメッシュが返りました。"))
                 return {'CANCELLED'}
-            summary = text("Screen error target unmet. Kept the original.",
-                           "画面上の許容誤差を満たす候補がなく、元のメッシュを残しました。")
+            summary = text("No candidate met the limits. Kept the original.",
+                           "設定した条件を満たす候補がなく、元のメッシュを残しました。")
             original = text("Source triangles {count}", "元の三角形数 {count}").format(count=before)
             candidate = text("Candidate triangles {count}", "候補の三角形数 {count}").format(
                 count=triangles,

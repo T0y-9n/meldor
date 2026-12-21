@@ -96,6 +96,23 @@ def _bake_stop(report, normal_deg):
     return None
 
 
+def _extremes(vertices):
+    # One anchor per side is enough even when a whole face shares an extreme.
+    return {pick(range(len(vertices)), key=lambda i: vertices[i][axis])
+            for axis in range(3) for pick in (min, max)}
+
+
+def _fit(bounds, vertices, mm_per_unit, limit):
+    # Both meshes use the same origin. Subtract before converting to mm so
+    # that moving the pair far from the world origin cannot change the result.
+    delta = [(a - low, b - high) for (low, high), (a, b) in
+             zip(bounds, lod_views._bounds(vertices), strict=True)]
+    size = [(b - a) * mm_per_unit for a, b in delta]
+    center = [(a + b) * 0.5 * mm_per_unit for a, b in delta]
+    return dict(size_delta_mm=size, center_delta_mm=center,
+                passed=all(abs(x) <= limit for x in size + center))
+
+
 def _measure(source, obj, original, reference, scale, settings, maps, images):
     meta = mesh_report(obj)
     count = meta["triangles"]
@@ -106,6 +123,10 @@ def _measure(source, obj, original, reference, scale, settings, maps, images):
     reduced = _surface(obj, obj.matrix_world, source.matrix.translation)
     if len(reduced["f"]) != count or len(original["f"]) != meta["triangles_before"]:
         raise ValueError("Triangle count changed during conversion")
+    if "fit_mm" in settings:
+        current["fit"] = _fit(reference[0], reduced["v"], settings["mm_per_unit"], settings["fit_mm"])
+        if not current["fit"]["passed"]:
+            return "fit", current
     if _uv_failure(obj.data):
         return "uv_degenerate", current
     views = lod_views.compare_mesh_views(original, reduced, pixels=settings["pixels"],
@@ -149,7 +170,7 @@ def _drop(objects, images, keep=None, image=None):
 
 def auto_reduce(obj, *, pixels=360, error_px=1.0, attempts=7, normal_deg=10.0,
                 texture=(1024, 1024), uv_px=8.0, maps=None, map_error=0.04,
-                bake_size=None, max_samples=2048, context=None):
+                bake_size=None, max_samples=2048, fit_mm=None, context=None):
     """Return the lightest tested mesh meeting the limits, hidden in place.
 
     pixels is the projected long side in each of six cardinal views. Screen
@@ -159,12 +180,17 @@ def auto_reduce(obj, *, pixels=360, error_px=1.0, attempts=7, normal_deg=10.0,
     A bake_size requests a packed +Y normal map and checks reconstructed normals
     instead of grading uncorrected normals. Materials stay untouched.
 
+    Set fit_mm to bound each world-axis size and bounding-box center delta in
+    millimeters using the scene unit scale. Signed deltas are in Blender XYZ.
+
     Failed candidates are discarded. A failed search returns the trials and
     no mesh. A successful one includes object, image, quality, views and baked.
     This bounded search cannot guarantee a global minimum or cover every view.
     """
     _options(pixels, error_px, attempts, max_samples, texture, normal_deg, uv_px,
              map_error, bake_size, maps)
+    if fit_mm is not None and (type(fit_mm) not in (int, float) or not 0 < fit_mm < math.inf):
+        raise ValueError("fit_mm must be a finite positive number")
     source, original = _lod_source(obj, context or bpy.context)
     if (maps or bake_size is not None) and source.uvs is None:
         raise ValueError("The requested map checks need an active UV map")
@@ -174,6 +200,10 @@ def auto_reduce(obj, *, pixels=360, error_px=1.0, attempts=7, normal_deg=10.0,
                     texture=tuple(texture), uv_px=uv_px, map_error=map_error, bake_size=bake_size,
                     max_samples=max_samples, max_attempts=attempts,
                     maps={k: img.name for k, img in (maps or {}).items()})
+    anchors = set()
+    if fit_mm is not None:
+        settings.update(fit_mm=fit_mm, mm_per_unit=source.ctx.scene.unit_settings.scale_length * 1000.0)
+        anchors = _extremes(original["v"])
     count = len(original["f"])
     if count <= 4:
         return dict(passed=False, stop="minimum_size", object=None, image=None, before=count,
@@ -184,7 +214,7 @@ def auto_reduce(obj, *, pixels=360, error_px=1.0, attempts=7, normal_deg=10.0,
     # raising the face budget. Reuse the six source masks, never a prior mesh.
     low, high = 4, count - 1
     target = (low + high) // 2
-    pins, extra_tried = set(), False
+    pins, extra_tried = anchors, False
     objects, images, trials = [], [], []
     best, accepted, packed = None, None, None
     try:
@@ -201,6 +231,8 @@ def auto_reduce(obj, *, pixels=360, error_px=1.0, attempts=7, normal_deg=10.0,
             trial = dict(target=target, triangles=actual, pins=len(pins), passed=reason is None,
                          reason=reason, maximum_px=views["maximum_px"] if views else None,
                          kernel_stop=current["kernel_stop"])
+            if "fit" in current:
+                trial["fit"] = current["fit"]
             if current.get("bake_error"):
                 trial["bake_error"] = current["bake_error"]
             trials.append(trial)
@@ -216,7 +248,7 @@ def auto_reduce(obj, *, pixels=360, error_px=1.0, attempts=7, normal_deg=10.0,
                 if not 0 < len(outline) <= len(source.vertices) * ratio * 0.9:
                     outline = _outline_pins(original, views, pins)
                 if outline:
-                    pins = outline
+                    pins = anchors | outline
                     _drop(objects, images, accepted, packed)
                     continue
                 low = target + 1
@@ -224,7 +256,7 @@ def auto_reduce(obj, *, pixels=360, error_px=1.0, attempts=7, normal_deg=10.0,
                 low = target + 1
             _drop(objects, images, accepted, packed)
             target = (low + high) // 2
-            pins = set()
+            pins = anchors
         summary = dict(before=count, settings=settings, trials=trials, attempts=len(trials),
                        passed=best is not None, source=obj.name)
         if best is None:

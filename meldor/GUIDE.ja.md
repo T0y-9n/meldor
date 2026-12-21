@@ -391,3 +391,23 @@ print(after["new_faces"], after["uv_unwrap_required"])
 ```
 
 この例では4辺以下の穴だけを候補にします。材質の番号は0から始まります。新しい面は元の面番号を持ちません。UVがある場合、新しい角の値は仮に (0, 0) となるため、焼き付ける前に展開してください。閉じた形でも、面同士の交差がないことまでは保証しません。
+
+## 減面時に寸法と中心を保つ
+
+自動減面で「寸法と中心を保つ」をオンにし、各軸の許容差をミリで指定します。回転と拡大縮小を含めて、物体を囲む箱の幅、高さ、奥行きと中心を元の形と比べます。判定にはシーンの単位倍率を使います。取り付け穴など、箱の内側にある細部の位置は別に確かめてください。
+
+前の例の貨物容器で、遠景では幅が約16.24 mm増えていました。許容差を1 mmにすると近景350、中景332、遠景186三角形となり、GLBに書き出して読み直した後も全段で寸法と中心の差が1 mm以内に収まりました。
+
+```python
+import bpy
+import meldor
+
+result = meldor.auto_reduce(bpy.context.active_object, pixels=120, error_px=2,
+                            max_samples=768, fit_mm=1.0)
+if result["passed"]:
+    print(result["fit"]["size_delta_mm"], result["fit"]["center_delta_mm"])
+else:
+    print(result["stop"], result["trials"])
+```
+
+差はBlenderの世界座標のX、Y、Z順で、正の寸法差は元より大きいことを表します。候補ごとの記録にも、測定した場合は `fit` が入ります。許容差を省略すると画面と表面の検査だけを使います。

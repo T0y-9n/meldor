@@ -391,3 +391,23 @@ print(after["new_faces"], after["uv_unwrap_required"])
 ```
 
 This example considers openings with at most four edges. Material slots start at zero. A newly filled face has no source face. If the mesh has UVs, new corners start at (0, 0). Unwrap them before baking. A closed mesh can still contain intersections.
+
+## Keep the size and center during reduction
+
+In Automatic Reduction, turn on **Preserve Size and Center** and set a tolerance per axis in millimeters. Meldor compares the size and center of the world-aligned bounding box after rotation and scaling, using the scene unit scale. Check interior details such as mounting holes separately.
+
+In the cargo example above, the far model grew about 16.24 mm wider. A 1 mm tolerance gave 350, 332 and 186 triangles for the near, medium and far views. All three models stayed within 1 mm of the original size and center after GLB export and reimport.
+
+```python
+import bpy
+import meldor
+
+result = meldor.auto_reduce(bpy.context.active_object, pixels=120, error_px=2,
+                            max_samples=768, fit_mm=1.0)
+if result["passed"]:
+    print(result["fit"]["size_delta_mm"], result["fit"]["center_delta_mm"])
+else:
+    print(result["stop"], result["trials"])
+```
+
+Deltas follow Blender’s world X, Y and Z axes. A positive size delta means the model grew. Each measured trial includes a `fit` record. Omit the tolerance to use only the screen and surface checks.
