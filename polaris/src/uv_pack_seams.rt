@@ -25,7 +25,7 @@
 // seams go to the back and the sides, where artists hide them.
 
 use crate::numeric::root;
-use crate::uv_pack::{flatten_island_budgeted, Mesh, Settings};
+use crate::uv_pack::{flatten_island_budgeted, Mesh, Settings, SEAMS_COMPLETE};
 use crate::uv_pack_check::has_overlap;
 use crate::uv_pack_parts::{parts, Shell};
 use crate::uv_pack_islands::{binary_has, build_budgeted, order_of, seam_keys, Islands, WorkBudget, MAX_CORNERS, NONE};
@@ -442,11 +442,41 @@ fn add(out: &mut Added, keys: &mut Vec<u64>, nv: usize, a: usize, b: usize, why:
     Some(true)
 }
 
+enum Attempt {
+    Done(Added),
+    Blocked,
+}
+
 // Seams to add to mesh.seams. `hard_cos`: cut edges whose faces' normals
 // meet at more than the hard angle (cosine below it; use -2 for none).
 // None means incomplete work and must abort the public pack request.
 pub fn complete(mesh: &Mesh, s: &Settings, hard_cos: f64, stretch_limit: f64,
                 max_cuts: usize, work: &mut WorkBudget) -> Option<Added> {
+    let can_retry = s.seams == SEAMS_COMPLETE && hard_cos <= -1.5
+        && s.hard_angle < 180.0 && !work.exhausted;
+    if can_retry {
+        work.reserve_for_seam_fallback();
+    }
+    let first = complete_attempt(mesh, s, hard_cos, stretch_limit, max_cuts, work);
+    let reserved_stop = can_retry && work.release_seam_reserve();
+    let blocked = matches!(&first, Some(Attempt::Blocked));
+    match first {
+        Some(Attempt::Done(added)) => Some(added),
+        _ if can_retry && !work.exhausted && (blocked || reserved_stop) => {
+            // Restart from the original seams. Keep all prior charges and
+            // use the same limits on cuts, rounds and layout quality.
+            let retry_cos = crate::numeric::cosine(s.hard_angle * crate::numeric::TAU / 360.0);
+            match complete_attempt(mesh, s, retry_cos, stretch_limit, max_cuts, work)? {
+                Attempt::Done(added) => Some(added),
+                Attempt::Blocked => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn complete_attempt(mesh: &Mesh, s: &Settings, hard_cos: f64, stretch_limit: f64,
+                    max_cuts: usize, work: &mut WorkBudget) -> Option<Attempt> {
     if mesh.face_starts.len() < 2 || mesh.face_starts.len() > MAX_CORNERS + 1
         || mesh.corners.len() > MAX_CORNERS || mesh.positions.len() > MAX_CORNERS
         || mesh.seams.len() > MAX_CORNERS || max_cuts > 64
@@ -609,7 +639,7 @@ pub fn complete(mesh: &Mesh, s: &Settings, hard_cos: f64, stretch_limit: f64,
                 out.charts[island.faces[0]] = Some(ResolvedChart::new(&isl, ci, flat));
                 continue;
             }
-            if cuts_left == 0 { return None; }
+            if cuts_left == 0 { return Some(Attempt::Blocked); }
             // Worst vertex: largest stretch of its triangles.
             let mut score = vec![0.0; c.n];
             for t in 0..island.tris.len() {
@@ -783,7 +813,9 @@ pub fn complete(mesh: &Mesh, s: &Settings, hard_cos: f64, stretch_limit: f64,
                         changed |= add(&mut out, &mut keys, nv, island.vertex[c.ends[e][0]], island.vertex[c.ends[e][1]], 4, work)?;
                     }
                 }
-                if out.seams.len() == before { return None; }
+                if out.seams.len() == before {
+                    return Some(Attempt::Blocked);
+                }
                 cuts_left -= 1;
             } else if within {
                 pass(&mut passed, island);
@@ -793,7 +825,7 @@ pub fn complete(mesh: &Mesh, s: &Settings, hard_cos: f64, stretch_limit: f64,
             }
         }
         if !changed {
-            return Some(out);
+            return Some(Attempt::Done(out));
         }
     }
     None

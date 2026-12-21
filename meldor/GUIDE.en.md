@@ -411,3 +411,11 @@ else:
 ```
 
 Deltas follow Blender’s world X, Y and Z axes. A positive size delta means the model grew. Each measured trial includes a `fit` record. Omit the tolerance to use only the screen and surface checks.
+
+## Fix scene switching and UV unwrapping
+
+When you export a selection from multiple scenes, the exporter includes selected objects from each scene. Pass `use_active_scene=True` to restrict the export to the current scene.
+
+In Blender 5.3.1, switching scenes during an export under temporary scene and view layer overrides could leave the previous layer in use and cause a crash. Meldor checks that the layer belongs to the current scene. If it belongs to another scene, Meldor uses a layer from the new one, even when the names match.
+
+When seam completion stalls, Meldor can retry once from the original seams, cutting sharp edges first. Both attempts share the same work limit. Try `hard_angle=35` on mechanical parts and inspect the island count, padding and coverage. An angle of 180 degrees disables the retry.

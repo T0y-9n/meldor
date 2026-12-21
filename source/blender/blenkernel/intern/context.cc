@@ -1351,14 +1351,18 @@ Scene *CTX_data_sequencer_scene(const bContext *C)
 
 ViewLayer *CTX_data_view_layer(const bContext *C)
 {
+  Scene *scene = CTX_data_scene(C);
   ViewLayer *view_layer;
-
   if (ctx_data_pointer_verify(C, "view_layer", reinterpret_cast<void **>(&view_layer))) {
-    return view_layer;
+    /* A scene switch can outlive a temporary layer override. A dependency
+     * graph must never pair the new scene with a layer owned by the old one.
+     * Compare identity, since different scenes often use the same name. */
+    if (!view_layer || (scene && BLI_findindex(&scene->view_layers, view_layer) != -1)) {
+      return view_layer;
+    }
   }
 
   wmWindow *win = CTX_wm_window(C);
-  Scene *scene = CTX_data_scene(C);
   if (win) {
     view_layer = BKE_view_layer_find(scene, win->view_layer_name);
     if (view_layer) {

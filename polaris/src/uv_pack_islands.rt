@@ -21,17 +21,45 @@ pub const MAX_FACE_CORNERS: usize = 96;
 // Charge whole passes up front and data-dependent inner loops as they run.
 pub struct WorkBudget {
     left: usize,
+    seam_reserve: usize,
+    seam_reserve_hit: bool,
     pub exhausted: bool,
 }
 
 impl WorkBudget {
     pub fn new() -> WorkBudget {
         // Shared ceiling across seam finding, solvers, placement and verification.
-        WorkBudget { left: 1_500_000_000, exhausted: false }
+        WorkBudget { left: 1_500_000_000, seam_reserve: 0, seam_reserve_hit: false, exhausted: false }
+    }
+
+    // Keep part of the current budget for a sharp-edge fallback and the
+    // checks that follow seam completion. Every accepted charge stays spent.
+    pub(crate) fn reserve_for_seam_fallback(&mut self) {
+        // Leave half for the alternate charts plus an eighth for placement
+        // and verification. This only partitions the existing budget.
+        self.seam_reserve = self.left / 2 + self.left / 8;
+    }
+
+    // Only a stop at the reserve is recoverable. Ordinary exhaustion
+    // remains sticky and prevents the fallback.
+    pub(crate) fn release_seam_reserve(&mut self) -> bool {
+        self.seam_reserve = 0;
+        if !self.seam_reserve_hit {
+            return false;
+        }
+        self.seam_reserve_hit = false;
+        self.exhausted = false;
+        true
     }
 
     pub fn take(&mut self, work: usize) -> bool {
         if self.exhausted || work > self.left {
+            self.exhausted = true;
+            return false;
+        }
+        if work > self.left - self.seam_reserve {
+            self.seam_reserve_hit = true;
+            // Solvers must stop immediately, as for ordinary exhaustion.
             self.exhausted = true;
             return false;
         }
