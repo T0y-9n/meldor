@@ -39,6 +39,7 @@ const MAX_TRIANGLES: usize = 1_024;
 const MAX_PROTECTED_EDGES: usize = 3_072;
 const MAX_COORD: f64 = 1_000_000.0;
 const NONE: usize = 1_000_000_000;
+const EMPTY: u16 = u16::MAX;
 
 pub fn check(
     vertices: &[[f64; 3]],
@@ -84,10 +85,13 @@ pub fn check(
     }
 
     // Directed edge counts at a and b: out_x[w] counts x->w, in_x[w] w->x.
-    let mut out_a = vec![0usize; count];
-    let mut in_a = vec![0usize; count];
-    let mut out_b = vec![0usize; count];
-    let mut in_b = vec![0usize; count];
+    // Small fixed-size arrays on the stack (count <= MAX_VERTICES and at
+    // most MAX_TRIANGLES faces were checked above), so a call allocates
+    // nothing. Each face adds at most 1 to a count, so u16 cannot overflow.
+    let mut out_a = [0u16; MAX_VERTICES];
+    let mut in_a = [0u16; MAX_VERTICES];
+    let mut out_b = [0u16; MAX_VERTICES];
+    let mut in_b = [0u16; MAX_VERTICES];
     for f in 0..triangles.len() {
         let t = triangles[f];
         if t[0] >= count || t[1] >= count || t[2] >= count {
@@ -161,8 +165,9 @@ pub fn check(
 
     // Faces that keep exactly one endpoint move; check each one and record
     // its other two vertices for the duplicate test.
-    let mut low: Vec<usize> = Vec::new();
-    let mut high: Vec<usize> = Vec::new();
+    let mut low = [0u8; MAX_TRIANGLES];
+    let mut high = [0u8; MAX_TRIANGLES];
+    let mut moved = 0;
     for f in 0..triangles.len() {
         let t = triangles[f];
         let has_a = t[0] == a || t[1] == a || t[2] == a;
@@ -190,38 +195,40 @@ pub fn check(
                 return Some(false);
             }
             if others[0] < others[1] {
-                low.push(others[0]);
-                high.push(others[1]);
+                low[moved] = others[0] as u8;
+                high[moved] = others[1] as u8;
             } else {
-                low.push(others[1]);
-                high.push(others[0]);
+                low[moved] = others[1] as u8;
+                high[moved] = others[0] as u8;
             }
+            moved += 1;
         }
     }
 
     // Two moved faces with the same other pair would coincide.
-    let moved = low.len();
-    let mut head = vec![NONE; count];
-    let mut next = vec![NONE; moved];
+    let mut head = [EMPTY; MAX_VERTICES];
+    let mut next = [EMPTY; MAX_TRIANGLES];
     for k in 0..moved {
-        next[k] = head[low[k]];
-        head[low[k]] = k;
+        let l = low[k] as usize;
+        next[k] = head[l];
+        head[l] = k as u16;
     }
-    let mut seen = vec![NONE; count];
+    let mut seen = [EMPTY; MAX_VERTICES];
     for l in 0..count {
         let mut k = head[l];
-        while k != NONE {
-            if seen[high[k]] == l {
+        while k != EMPTY {
+            let h = high[k as usize] as usize;
+            if seen[h] == l as u16 {
                 return Some(false);
             }
-            seen[high[k]] = l;
-            k = next[k];
+            seen[h] = l as u16;
+            k = next[k as usize];
         }
     }
     Some(true)
 }
 
-fn closed(outgoing: usize, incoming: usize) -> bool {
+fn closed(outgoing: u16, incoming: u16) -> bool {
     (outgoing == 0 && incoming == 0) || (outgoing == 1 && incoming == 1)
 }
 

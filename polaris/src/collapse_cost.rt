@@ -28,17 +28,19 @@ const PIVOT: f64 = 1.0e-12;
 const NEGATIVE: f64 = 1.0e-12;
 
 pub fn evaluate(a: [f64; 3], b: [f64; 3], qa: [f64; 10], qb: [f64; 10]) -> Option<([f64; 3], f64)> {
+    // All checks are made before one decision (no early exit), which
+    // gives the same answer and lets the loops run without branches.
+    let mut fine = true;
     for index in 0..3 {
-        if !valid(a[index]) || !valid(b[index]) {
-            return None;
-        }
+        fine = fine & valid(a[index]) & valid(b[index]);
     }
     let mut q = [0.0; 10];
     for index in 0..10 {
-        if !component(qa[index]) || !component(qb[index]) {
-            return None;
-        }
+        fine = fine & component(qa[index]) & component(qb[index]);
         q[index] = qa[index] + qb[index];
+    }
+    if !fine {
+        return None;
     }
     let mid = [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), 0.5 * (a[2] + b[2])];
 
@@ -87,12 +89,23 @@ fn error(q: &[f64; 10], x: [f64; 3]) -> f64 {
         q[9],
     ];
     let mut sum = 0.0;
-    let mut size = 0.0;
     for index in 0..10 {
         sum += terms[index];
+    }
+    if !sum.is_finite() {
+        return f64::NAN;
+    }
+    if !(sum < 0.0) {
+        // With every coordinate within MAX_COORD and every component
+        // within 2 * MAX_COMPONENT, each term is below 1e45, so the sum of
+        // magnitudes is finite and only matters for a negative sum.
+        return sum;
+    }
+    let mut size = 0.0;
+    for index in 0..10 {
         size += terms[index].abs();
     }
-    if !sum.is_finite() || !size.is_finite() {
+    if !size.is_finite() {
         return f64::NAN;
     }
     let scale = if size > 1.0 { size } else { 1.0 };
@@ -160,10 +173,11 @@ fn stationary(q: &[f64; 10], x: &mut [f64; 3]) -> bool {
     x[0].is_finite() && x[1].is_finite() && x[2].is_finite()
 }
 
+// One comparison: it is false for NaN and for an infinity as well.
 fn valid(x: f64) -> bool {
-    x.is_finite() && x.abs() <= MAX_COORD
+    x.abs() <= MAX_COORD
 }
 
 fn component(x: f64) -> bool {
-    x.is_finite() && x.abs() <= MAX_COMPONENT
+    x.abs() <= MAX_COMPONENT
 }

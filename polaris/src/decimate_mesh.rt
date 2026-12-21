@@ -177,38 +177,67 @@ pub fn same(a: [u64; 4], b: [u64; 4]) -> bool {
 }
 
 // Stable bottom-up merge sort; returns indices of `keys` in order.
+const SMALL_SORT: usize = 48;
+
 pub fn sort_keys(keys: &Vec<[u64; 4]>) -> Vec<usize> {
+    // Stable LSD radix sort, 8 bits at a time from the last word to the
+    // first; only the bytes that differ between keys are sorted on, so
+    // small indices and unused words cost nothing. Same order as a stable
+    // comparison sort by `less`.
     let n = keys.len();
-    let mut a = Vec::new();
+    let mut a: Vec<usize> = Vec::with_capacity(n);
     for i in 0..n {
         a.push(i);
     }
-    let mut b = vec![0usize; n];
-    let mut width = 1;
-    while width < n {
-        let mut lo = 0;
-        while lo < n {
-            let mid = if lo + width < n { lo + width } else { n };
-            let hi = if lo + 2 * width < n { lo + 2 * width } else { n };
-            let mut i = lo;
-            let mut j = mid;
-            let mut k = lo;
-            while k < hi {
-                if i < mid && (j >= hi || !less(keys[a[j]], keys[a[i]])) {
-                    b[k] = a[i];
-                    i += 1;
-                } else {
-                    b[k] = a[j];
-                    j += 1;
-                }
-                k += 1;
+    if n < 2 {
+        return a;
+    }
+    if n <= SMALL_SORT {
+        // Few keys: a stable insertion sort gives the same order sooner.
+        for i in 1..n {
+            let held = a[i];
+            let mut j = i;
+            while j > 0 && less(keys[held], keys[a[j - 1]]) {
+                a[j] = a[j - 1];
+                j -= 1;
             }
-            lo = hi;
+            a[j] = held;
         }
-        let held = a;
-        a = b;
-        b = held;
-        width *= 2;
+        return a;
+    }
+    let mut differ = [0u64; 4];
+    for i in 1..n {
+        for w in 0..4 {
+            differ[w] = differ[w] | (keys[i][w] ^ keys[0][w]);
+        }
+    }
+    let mut b = vec![0usize; n];
+    let mut count = [0usize; 257];
+    let mut w = 4;
+    while w > 0 {
+        w -= 1;
+        for d in 0..8 {
+            let shift = 8 * d;
+            if (differ[w] >> shift) & 0xff != 0 {
+                for c in 0..257 {
+                    count[c] = 0;
+                }
+                for i in 0..n {
+                    count[((keys[i][w] >> shift) & 0xff) as usize + 1] += 1;
+                }
+                for c in 0..256 {
+                    count[c + 1] += count[c];
+                }
+                for i in 0..n {
+                    let digit = ((keys[a[i]][w] >> shift) & 0xff) as usize;
+                    b[count[digit]] = a[i];
+                    count[digit] += 1;
+                }
+                let held = a;
+                a = b;
+                b = held;
+            }
+        }
     }
     a
 }
@@ -451,20 +480,68 @@ pub fn simple_polygon(positions: &[[f64; 3]], ids: &Vec<usize>, normal: [f64; 3]
     if n == 3 {
         return true;
     }
+    if n <= SWEEP_FROM {
+        // Small polygons: every pair, after a box test (edges whose boxes
+        // do not meet cannot share a point).
+        let mut boxes: Vec<[f64; 4]> = Vec::with_capacity(n);
+        for i in 0..n {
+            let a = pts[i];
+            let b = pts[(i + 1) % n];
+            boxes.push([
+                if a[0] < b[0] { a[0] } else { b[0] },
+                if a[0] < b[0] { b[0] } else { a[0] },
+                if a[1] < b[1] { a[1] } else { b[1] },
+                if a[1] < b[1] { b[1] } else { a[1] },
+            ]);
+        }
+        for i in 0..n {
+            let bi = boxes[i];
+            for j in (i + 2)..n {
+                let bj = boxes[j];
+                let meet = bi[0] <= bj[1] && bj[0] <= bi[1] && bi[2] <= bj[3] && bj[2] <= bi[3];
+                if meet && !(i == 0 && j == n - 1) && touches(pts[i], pts[(i + 1) % n], pts[j], pts[(j + 1) % n]) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    // Larger polygons: only edges whose x ranges overlap can share a point,
+    // so sweep the edges in order of their lower x and test each against
+    // the ones that start before it ends (same pairs as above, minus those
+    // that cannot touch).
+    let mut lo: Vec<f64> = Vec::with_capacity(n);
+    let mut hi: Vec<f64> = Vec::with_capacity(n);
+    let mut keys: Vec<[u64; 4]> = Vec::with_capacity(n);
     for i in 0..n {
         let a = pts[i];
         let b = pts[(i + 1) % n];
-        for j in (i + 2)..n {
-            let c = pts[j];
-            let d = pts[(j + 1) % n];
-            let neighbours = i == 0 && j == n - 1;
-            if !neighbours && touches(a, b, c, d) {
+        let l = if a[0] < b[0] { a[0] } else { b[0] };
+        let h = if a[0] < b[0] { b[0] } else { a[0] };
+        lo.push(l);
+        hi.push(h);
+        keys.push([ordered(l), i as u64, 0, 0]);
+    }
+    let order = sort_keys(&keys);
+    for oi in 0..n {
+        let i = order[oi];
+        let mut oj = oi + 1;
+        while oj < n && lo[order[oj]] <= hi[i] {
+            let j = order[oj];
+            let first = if i < j { i } else { j };
+            let second = if i < j { j } else { i };
+            let near = second == first + 1 || (first == 0 && second == n - 1);
+            if !near && touches(pts[first], pts[(first + 1) % n], pts[second], pts[(second + 1) % n]) {
                 return false;
             }
+            oj += 1;
         }
     }
     true
 }
+
+const SWEEP_FROM: usize = 24;
+
 
 fn orient(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
     (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])

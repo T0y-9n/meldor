@@ -30,9 +30,11 @@
 //    image at the mirrored position (the two neighbourhoods must not
 //    touch); an edge on or across the plane collapses onto the plane.
 //    Edges that cannot keep the mirror are refused.
-// 6. Untouched quads come back as the original quads unless triangulate
-//    is set; everything else is returned as triangles, in original face
-//    order.
+// 6. Unless triangulate is set, the two triangles of an input quad come
+//    back as one quad while they still share their diagonal and the quad
+//    is convex (untouched quads as the original quads), as Blender joins
+//    them back after its collapse; everything else is returned as
+//    triangles, in original face order.
 //
 // Large meshes are never rejected as a whole: the 256-vertex limit only
 // applies to each local check. Each step is O(local patch + log heap).
@@ -74,10 +76,20 @@ struct State {
     local: Vec<usize>,
     stamp: usize,
     // Heap.
-    heap: Vec<usize>,
-    keys: Vec<[u64; 4]>,
+    // Heap entries [error key, lower vertex, higher vertex, entry id],
+    // stored in place so a comparison reads no other array. Entries with
+    // equal first three words are the same edge at the same error.
+    heap: Vec<[u64; 4]>,
     entry_ends: Vec<[usize; 4]>,
     entry_pos: Vec<[f64; 3]>,
+}
+
+// Buffers reused by every local check (no allocation per collapse).
+struct Scratch {
+    tris: Vec<usize>,
+    verts: Vec<[f64; 3]>,
+    faces: Vec<[usize; 3]>,
+    pins: Vec<bool>,
 }
 
 pub fn run(mesh: &Mesh, settings: &Settings, target: usize) -> Work {
@@ -105,15 +117,23 @@ pub fn run(mesh: &Mesh, settings: &Settings, target: usize) -> Work {
         local: vec![0; count],
         stamp: 0,
         heap: Vec::new(),
-        keys: Vec::new(),
-        entry_ends: Vec::new(),
-        entry_pos: Vec::new(),
+        entry_ends: Vec::with_capacity(8 * count + 16),
+        entry_pos: Vec::with_capacity(8 * count + 16),
     };
+    let mut scratch = Scratch { tris: Vec::new(), verts: Vec::new(), faces: Vec::new(), pins: Vec::new() };
+    s.heap.reserve(8 * count + 16);
+    let corners = mesh.face_starts[faces] - mesh.face_starts[0];
+    let room = if corners > 2 * faces { corners - 2 * faces } else { 0 };
+    s.tris.reserve(room);
+    s.tri_uv.reserve(room);
+    s.tri_face.reserve(room);
+    s.alive.reserve(room);
+    s.modified.reserve(room);
     for f in 0..faces {
         triangulate(mesh, f, &mut s);
     }
     for _ in 0..count {
-        s.adj.push(Vec::new());
+        s.adj.push(Vec::with_capacity(8));
     }
     for t in 0..s.tris.len() {
         for k in 0..3 {
@@ -162,7 +182,7 @@ pub fn run(mesh: &Mesh, settings: &Settings, target: usize) -> Work {
                 count_block(&mut work, blk);
             } else {
                 let p = s.entry_pos[id];
-                let removed = attempt(&mut s, settings, a, b, p, &mut work);
+                let removed = attempt(&mut s, &mut scratch, settings, a, b, p, &mut work);
                 if removed > 0 {
                     alive_tris -= removed;
                 }
@@ -204,6 +224,8 @@ pub fn run(mesh: &Mesh, settings: &Settings, target: usize) -> Work {
                 }
             }
             crate::decimate_mesh::push_polygon(&mut work, &ids, &uvs, material, &src);
+        } else if quad && !settings.triangulate && t1 != NONE && t2 != NONE && s.alive[t1] && s.alive[t2] && rejoin(&s, t1, t2, has_uv, &mut ids, &mut uvs) {
+            crate::decimate_mesh::push_polygon(&mut work, &ids, &uvs, material, &src);
         } else {
             let pair = [t1, t2];
             for k in 0..2 {
@@ -229,6 +251,65 @@ pub fn run(mesh: &Mesh, settings: &Settings, target: usize) -> Work {
     work.seams = mesh.seams.clone();
     work.sharp = mesh.sharp.clone();
     work
+}
+
+// The quad made of triangles t1 and t2 (from one input quad), when they
+// still share an edge (in opposite directions), have four different
+// corners with matching UVs at the shared ones, and form a strictly
+// convex quad seen along its normal. Writes the quad's corners and UVs.
+fn rejoin(s: &State, t1: usize, t2: usize, has_uv: bool, ids: &mut Vec<usize>, uvs: &mut Vec<[f64; 2]>) -> bool {
+    let a = s.tris[t1];
+    let b = s.tris[t2];
+    let mut i1 = NONE;
+    let mut i2 = NONE;
+    for k in 0..3 {
+        for j in 0..3 {
+            if a[k] == b[(j + 1) % 3] && a[(k + 1) % 3] == b[j] {
+                i1 = k;
+                i2 = j;
+            }
+        }
+    }
+    if i1 == NONE {
+        return false;
+    }
+    // a = (u, w, x) from i1; b = (w, u, y) from i2; quad u, y, w, x.
+    let u = a[i1];
+    let w = a[(i1 + 1) % 3];
+    let x = a[(i1 + 2) % 3];
+    let y = b[(i2 + 2) % 3];
+    if x == y || x == u || x == w || y == u || y == w {
+        return false;
+    }
+    let q = [u, y, w, x];
+    let mut quv = [[0.0; 2]; 4];
+    if has_uv {
+        let ua = s.tri_uv[t1];
+        let ub = s.tri_uv[t2];
+        if ua[i1] != ub[(i2 + 1) % 3] || ua[(i1 + 1) % 3] != ub[i2] {
+            return false;
+        }
+        quv = [ua[i1], ub[(i2 + 2) % 3], ua[(i1 + 1) % 3], ua[(i1 + 2) % 3]];
+    }
+    let p = [s.positions[q[0]], s.positions[q[1]], s.positions[q[2]], s.positions[q[3]]];
+    let n1 = cross(sub(p[2], p[0]), sub(p[3], p[0]));
+    let n2 = cross(sub(p[1], p[0]), sub(p[2], p[0]));
+    let n = [n1[0] + n2[0], n1[1] + n2[1], n1[2] + n2[2]];
+    for k in 0..4 {
+        let turn = cross(sub(p[(k + 1) % 4], p[k]), sub(p[(k + 2) % 4], p[(k + 1) % 4]));
+        if !(dot(turn, n) > 0.0) {
+            return false;
+        }
+    }
+    ids.clear();
+    uvs.clear();
+    for k in 0..4 {
+        ids.push(q[k]);
+        if has_uv {
+            uvs.push(quv[k]);
+        }
+    }
+    true
 }
 
 fn triangulate(mesh: &Mesh, f: usize, s: &mut State) {
@@ -297,24 +378,15 @@ fn classify(mesh: &Mesh, s: &mut State) {
         mark(s, mesh.sharp[i][1], BLOCK_ATTRIBUTE);
     }
     // Open-boundary vertices (an edge without its reverse) never move.
-    let mut keys = Vec::new();
+    // The reverse v -> u can only be in a triangle round u.
     for t in 0..s.tris.len() {
         for k in 0..3 {
-            let u = s.tris[t][k] as u64;
-            let v = s.tris[t][(k + 1) % 3] as u64;
-            keys.push([u, v, 0, 0]);
-        }
-    }
-    let order = sort_keys(&keys);
-    let mut sorted: Vec<[u64; 4]> = Vec::new();
-    for k in 0..order.len() {
-        sorted.push(keys[order[k]]);
-    }
-    for k in 0..sorted.len() {
-        let e = sorted[k];
-        if !has_directed(&sorted, e[1], e[0]) {
-            mark(s, e[0] as usize, BLOCK_OPEN);
-            mark(s, e[1] as usize, BLOCK_OPEN);
+            let u = s.tris[t][k];
+            let v = s.tris[t][(k + 1) % 3];
+            if !has_directed(s, v, u) {
+                mark(s, u, BLOCK_OPEN);
+                mark(s, v, BLOCK_OPEN);
+            }
         }
     }
     let mut material = vec![NONE; count];
@@ -342,19 +414,15 @@ fn classify(mesh: &Mesh, s: &mut State) {
     }
 }
 
-fn has_directed(sorted: &Vec<[u64; 4]>, u: u64, v: u64) -> bool {
-    let mut lo = 0;
-    let mut hi = sorted.len();
-    while lo < hi {
-        let mid = (lo + hi) / 2;
-        let e = sorted[mid];
-        if e[0] == u && e[1] == v {
-            return true;
-        }
-        if e[0] < u || (e[0] == u && e[1] < v) {
-            lo = mid + 1;
-        } else {
-            hi = mid;
+// Is there a triangle with the directed edge u -> v?
+fn has_directed(s: &State, u: usize, v: usize) -> bool {
+    let list = &s.adj[v];
+    for i in 0..list.len() {
+        let t = s.tris[list[i]];
+        for k in 0..3 {
+            if t[k] == u && t[(k + 1) % 3] == v {
+                return true;
+            }
         }
     }
     false
@@ -451,59 +519,78 @@ fn push_edge(s: &mut State, settings: &Settings, u: usize, v: usize, work: &mut 
     if penalty > 0.0 && settings.group_strength > 0.0 {
         cost += length(sub(s.positions[a], s.positions[b])) * penalty * settings.group_strength;
     }
-    let id = s.keys.len();
-    s.keys.push([ordered(cost), a as u64, b as u64, 0]);
+    let key = ordered(cost);
+    let id = s.entry_ends.len();
     s.entry_ends.push([a, b, s.version[a], s.version[b]]);
     s.entry_pos.push(p);
-    // Sift up.
-    s.heap.push(id);
+    // Sift up: move parents down until the new entry fits.
+    let entry = [key, a as u64, b as u64, id as u64];
+    s.heap.push(entry);
     let mut i = s.heap.len() - 1;
-    while i > 0 {
+    let mut going = true;
+    while going && i > 0 {
         let parent = (i - 1) / 2;
-        if crate::decimate_mesh::less(s.keys[s.heap[i]], s.keys[s.heap[parent]]) {
-            let held = s.heap[i];
+        if before(entry, s.heap[parent]) {
             s.heap[i] = s.heap[parent];
-            s.heap[parent] = held;
             i = parent;
         } else {
-            i = 0;
+            going = false;
         }
     }
+    s.heap[i] = entry;
 }
 
 fn pop(s: &mut State) -> usize {
-    let top = s.heap[0];
+    let top = s.heap[0][3] as usize;
     let last = s.heap.len() - 1;
-    s.heap[0] = s.heap[last];
+    let entry = s.heap[last];
     s.heap.pop();
-    let n = s.heap.len();
-    let mut i = 0;
-    let mut going = true;
-    while going {
-        let l = 2 * i + 1;
-        let r = l + 1;
-        let mut best = i;
-        if l < n && crate::decimate_mesh::less(s.keys[s.heap[l]], s.keys[s.heap[best]]) {
-            best = l;
-        }
-        if r < n && crate::decimate_mesh::less(s.keys[s.heap[r]], s.keys[s.heap[best]]) {
-            best = r;
-        }
-        if best == i {
-            going = false;
-        } else {
-            let held = s.heap[i];
-            s.heap[i] = s.heap[best];
-            s.heap[best] = held;
-            i = best;
-        }
+    if !s.heap.is_empty() {
+        sift_down(&mut s.heap, 0, entry);
     }
     top
 }
 
+// Put entry at slot i (whose old content is dropped) and move it down,
+// lifting the smaller child, until it is no larger than its children.
+fn sift_down(heap: &mut Vec<[u64; 4]>, start: usize, entry: [u64; 4]) {
+    let n = heap.len();
+    let mut i = start;
+    let mut going = true;
+    while going && 2 * i + 1 < n {
+        let l = 2 * i + 1;
+        let r = l + 1;
+        let mut c = l;
+        if r < n && before(heap[r], heap[l]) {
+            c = r;
+        }
+        if before(heap[c], entry) {
+            heap[i] = heap[c];
+            i = c;
+        } else {
+            going = false;
+        }
+    }
+    heap[i] = entry;
+}
+
+// Heap order: error, then the two vertices, then the entry id.
+fn before(x: [u64; 4], y: [u64; 4]) -> bool {
+    if x[0] != y[0] {
+        return x[0] < y[0];
+    }
+    if x[1] != y[1] {
+        return x[1] < y[1];
+    }
+    if x[2] != y[2] {
+        return x[2] < y[2];
+    }
+    x[3] < y[3]
+}
+
 // Try the collapse of edge (a, b) to p, with its mirror image when
 // symmetry is on. Returns the number of triangles removed (0 if refused).
-fn attempt(s: &mut State, settings: &Settings, a: usize, b: usize, p: [f64; 3], work: &mut Work) -> usize {
+fn attempt(s: &mut State, sc: &mut Scratch, settings: &Settings, a: usize, b: usize, p: [f64; 3], work: &mut Work) -> usize {
     let mut p = p;
     let mut second = false;
     let mut ma = NONE;
@@ -533,13 +620,13 @@ fn attempt(s: &mut State, settings: &Settings, a: usize, b: usize, p: [f64; 3], 
         }
     }
     let uv1 = edge_uv(s, a, b, p);
-    if !check(s, a, b, p, uv1, work) {
+    if !check(s, sc, a, b, p, uv1, work) {
         return 0;
     }
     let mut uv2 = [0.0; 2];
     if second {
         uv2 = edge_uv(s, ma, mb, q);
-        if !check(s, ma, mb, q, uv2, work) {
+        if !check(s, sc, ma, mb, q, uv2, work) {
             return 0;
         }
     }
@@ -630,15 +717,33 @@ fn corner_uv(s: &State, v: usize) -> [f64; 2] {
 }
 
 // Local patch, collapse guard and UV fold test.
-fn check(s: &mut State, a: usize, b: usize, p: [f64; 3], uv: [f64; 2], work: &mut Work) -> bool {
+fn check(s: &mut State, sc: &mut Scratch, a: usize, b: usize, p: [f64; 3], uv: [f64; 2], work: &mut Work) -> bool {
     s.stamp += 1;
     let stamp = s.stamp;
-    let mut tris: Vec<usize> = Vec::new();
+    sc.tris.clear();
+    sc.verts.clear();
+    sc.faces.clear();
+    check_with(s, a, b, p, uv, work, stamp, &mut sc.tris, &mut sc.verts, &mut sc.faces, &mut sc.pins)
+}
+
+fn check_with(
+    s: &mut State,
+    a: usize,
+    b: usize,
+    p: [f64; 3],
+    uv: [f64; 2],
+    work: &mut Work,
+    stamp: usize,
+    tris: &mut Vec<usize>,
+    verts: &mut Vec<[f64; 3]>,
+    faces: &mut Vec<[usize; 3]>,
+    pins: &mut Vec<bool>,
+) -> bool {
     let ends = [a, b];
     for e in 0..2 {
-        let list = s.adj[ends[e]].clone();
-        for i in 0..list.len() {
-            let t = list[i];
+        let n = s.adj[ends[e]].len();
+        for i in 0..n {
+            let t = s.adj[ends[e]][i];
             if s.alive[t] && s.tri_stamp[t] != stamp {
                 s.tri_stamp[t] = stamp;
                 tris.push(t);
@@ -649,8 +754,6 @@ fn check(s: &mut State, a: usize, b: usize, p: [f64; 3], uv: [f64; 2], work: &mu
         work.skipped[SKIP_LOCAL_LIMIT] += 1;
         return false;
     }
-    let mut verts: Vec<[f64; 3]> = Vec::new();
-    let mut faces: Vec<[usize; 3]> = Vec::new();
     for i in 0..tris.len() {
         let t = s.tris[tris[i]];
         let mut f = [0usize; 3];
@@ -669,9 +772,10 @@ fn check(s: &mut State, a: usize, b: usize, p: [f64; 3], uv: [f64; 2], work: &mu
         work.skipped[SKIP_LOCAL_LIMIT] += 1;
         return false;
     }
-    let pins = vec![false; verts.len()];
+    pins.clear();
+    pins.resize(verts.len(), false);
     let none: Vec<[usize; 2]> = Vec::new();
-    let r = collapse_guard::check(&verts, &faces, [s.local[a], s.local[b]], p, &pins, &none);
+    let r = collapse_guard::check(verts, faces, [s.local[a], s.local[b]], p, pins, &none);
     if r.is_none() {
         work.skipped[SKIP_OPEN] += 1;
         return false;
@@ -716,9 +820,9 @@ fn apply(s: &mut State, a: usize, b: usize, p: [f64; 3], uv: [f64; 2]) -> usize 
     let keep = if a < b { a } else { b };
     let gone = if a < b { b } else { a };
     let mut removed = 0;
-    let list = s.adj[gone].clone();
-    for i in 0..list.len() {
-        let t = list[i];
+    let n = s.adj[gone].len();
+    for i in 0..n {
+        let t = s.adj[gone][i];
         if s.alive[t] {
             let c = s.tris[t];
             if c[0] == keep || c[1] == keep || c[2] == keep {
@@ -734,12 +838,14 @@ fn apply(s: &mut State, a: usize, b: usize, p: [f64; 3], uv: [f64; 2]) -> usize 
             }
         }
     }
-    let mut fresh: Vec<usize> = Vec::new();
-    let list = s.adj[keep].clone();
-    for i in 0..list.len() {
-        let t = list[i];
+    // Keep the live triangles in place, in the same order.
+    let n = s.adj[keep].len();
+    let mut kept = 0;
+    for i in 0..n {
+        let t = s.adj[keep][i];
         if s.alive[t] {
-            fresh.push(t);
+            s.adj[keep][kept] = t;
+            kept += 1;
             s.modified[t] = true;
             for k in 0..3 {
                 if s.tris[t][k] == keep && s.has_uv {
@@ -748,7 +854,7 @@ fn apply(s: &mut State, a: usize, b: usize, p: [f64; 3], uv: [f64; 2]) -> usize 
             }
         }
     }
-    s.adj[keep] = fresh;
+    s.adj[keep].truncate(kept);
     s.adj[gone] = Vec::new();
     s.positions[keep] = p;
     for c in 0..10 {
@@ -768,9 +874,9 @@ fn refresh(s: &mut State, settings: &Settings, v: usize, work: &mut Work) {
     s.stamp += 1;
     let stamp = s.stamp;
     s.vertex_stamp[v] = stamp;
-    let list = s.adj[v].clone();
-    for i in 0..list.len() {
-        let t = list[i];
+    let n = s.adj[v].len();
+    for i in 0..n {
+        let t = s.adj[v][i];
         if s.alive[t] {
             for k in 0..3 {
                 let w = s.tris[t][k];

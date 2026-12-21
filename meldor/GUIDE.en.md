@@ -47,3 +47,15 @@ print(m.mesh_report(rounded))
 Use zero-based indices, for example `edges=[(0, 1)]`, `points=[0]` or `face_selection=[0]`. For an array result without a scene object, call `m.bevel(vertices, faces, edges=[(0, 1)])`. In the report, `clamp` gives the width multiplier. If you allow partial work with `strict=False`, check `skipped` as well.
 
 Mesh operations create a separate object from the base mesh. The panel places it beside the original. Python keeps its position unless you set `beside=True`. Use a single UV map. Modifiers and arbitrary custom attributes stay on the original. Bevel stops if it finds vertex groups, shape keys, color attributes, custom normals or creases.
+
+## Reduce mesh complexity
+
+Choose Collapse Edges in Meldor Reduce Mesh and set the fraction of triangles to keep. In Edit Mode, enable Protect Selection to keep selected vertices and edges. Reverse Subdivision works on regular grids. Dissolve Planar Edges merges flat regions and lets you preserve material borders, seams, sharp edges and UV boundaries separately.
+
+```python
+import bpy, meldor as m
+out = m.reduce_object(bpy.context.active_object, ratio=0.5, pins=[0], beside=True)
+print(m.mesh_report(out)["report"])
+```
+
+The result can retain one vertex group. For arrays, use `m.reduce(vertices, faces, mode="collapse", ratio=0.5)`. Set `max_faces` to request a face budget. Protected geometry can keep the result above that target. If `status` is `partial`, check `stop`, `skipped` and `face_goal_met`.

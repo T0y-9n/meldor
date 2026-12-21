@@ -128,7 +128,16 @@ class MeshAction:
             factor = report["clamp"]
             message += text(f" · width {factor:.1%}", f" ・幅を {factor:.1%} に調整")
             warning = True
-        if report.get("skipped"):
+        if warning and "stop" in report:
+            descriptions = {
+                "face_goal_unmet": ("Face target not reached", "目標の面数に未到達"),
+                "blocked": ("No safe edge remains", "安全に減らせる辺なし"),
+                "no_grid": ("No regular grid remains", "規則的な格子なし"),
+                "safety": ("Stopped to protect the surface", "表面の保護のため停止"),
+            }
+            reason = report["stop"]
+            message += " · " + text(*descriptions.get(reason, (reason, reason)))
+        if isinstance(report.get("skipped"), list) and report["skipped"]:
             count = len(report["skipped"])
             message += text(f" · skipped {count}", f" ・未処理 {count} 箇所")
         self.report({'WARNING'} if warning else {'INFO'}, message)

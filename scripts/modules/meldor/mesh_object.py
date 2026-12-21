@@ -10,6 +10,7 @@ import bpy
 from mathutils import Vector
 
 from .fillet import bevel
+from .reduction import reduce
 
 
 def _pair(edge):
@@ -32,7 +33,7 @@ def _mesh(obj):
         bpy.data.meshes.remove(disposable)
 
 
-def _snapshot(obj, context):
+def _snapshot(obj, context, *, group=False):
     if obj is None or obj.type != 'MESH' or obj.mode not in {'OBJECT', 'EDIT'}:
         raise ValueError("Choose a mesh in Object or Edit Mode")
     if context.scene.library or context.view_layer.objects.get(obj.name) != obj:
@@ -50,14 +51,17 @@ def _snapshot(obj, context):
         slots = [slot.material for slot in obj.material_slots]
         if any(m is None for m in slots):
             raise ValueError("Remove empty material slots")
-        if mesh.shape_keys or obj.data.shape_keys or obj.vertex_groups or mesh.color_attributes:
+        if mesh.shape_keys or obj.data.shape_keys or mesh.color_attributes or (obj.vertex_groups and (not group or len(obj.vertex_groups) > 1)):
             raise ValueError("Use an unrigged mesh without shape keys, groups or color attributes")
         if mesh.has_custom_normals:
             raise ValueError("Remove custom normals on a copy before changing topology")
         ce = mesh.attributes.get("crease_edge")
         cv = mesh.attributes.get("crease_vert")
+        weights = None
+        if obj.vertex_groups:
+            weights = [next((w.weight for w in v.groups if w.group == 0), 0.0) for v in mesh.vertices]
         return SimpleNamespace(
-            ctx=context, obj=obj, matrix=obj.matrix_world.copy(), slots=slots,
+            weights=weights, ctx=context, obj=obj, matrix=obj.matrix_world.copy(), slots=slots,
             vertices=[tuple(v.co) for v in mesh.vertices], faces=faces,
             edges=[_pair(e) for e in mesh.edges],
             selected_edges=[_pair(e) for e in mesh.edges if e.select and not e.hide],
@@ -107,6 +111,11 @@ def _finish(source, data, smooth, operation, beside):
         mesh.update()
         mesh.calc_loop_triangles()
         result = bpy.data.objects.new(title, mesh)
+        if source.weights is not None:
+            group = result.vertex_groups.new(name=source.obj.vertex_groups[0].name)
+            for i, weight in enumerate(data["weights"]):
+                if weight:
+                    group.add([i], weight, 'REPLACE')
         transform = source.matrix.copy()
         if beside:
             right = max((transform @ Vector(v)).x for v in source.vertices)
@@ -162,3 +171,23 @@ def bevel_object(obj, *, context=None, beside=False, **options):
                  seams=src.seams, sharp=src.sharp, **options)
     smooth = [src.smooth[i] if i is not None else True for i in data["face_origins"]]
     return _finish(src, data, smooth, "Bevel", beside)
+
+
+def reduce_object(obj, *, context=None, beside=False, protect_selection=False, **options):
+    """Reduce the base mesh, optionally protecting selected vertices or edges."""
+    src = _snapshot(obj, context or bpy.context, group=True)
+    _no_creases(src)
+    if protect_selection:
+        if obj.mode != 'EDIT' or not src.selected_points:
+            raise ValueError("Select the elements to protect in Edit Mode")
+        options["pins"] = sorted(set(options.get("pins", ())) | set(src.selected_points))
+        protected = {tuple(sorted(edge)) for edge in options.get("protected_edges", ())}
+        options["protected_edges"] = sorted(protected | set(src.selected_edges))
+    if src.weights is not None:
+        if "weights" in options:
+            raise ValueError("Specify either vertex weights or one source vertex group")
+        options["weights"] = src.weights
+    data = reduce(src.vertices, src.faces, uvs=src.uvs, materials=src.materials,
+                  seams=src.seams, sharp=src.sharp, **options)
+    smooth = [all(src.smooth[i] for i in sources) for sources in data["face_sources"]]
+    return _finish(src, data, smooth, "Reduce", beside)

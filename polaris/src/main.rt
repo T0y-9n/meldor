@@ -39,6 +39,7 @@ mod profiles;
 mod projection;
 mod proximity;
 mod quadrics;
+mod reduce_io;
 mod refine;
 mod relief;
 mod reshape;
@@ -264,6 +265,7 @@ fn evaluate(src: &str) -> std::process::ExitCode {
                 ));
             }
             "fillet" if a.get(1) == Some(&"mesh") => fillet_io::run(&a[1..]),
+            "reduce" if a.get(1) == Some(&"mesh") => reduce_io::run(&a[1..]),
             "modify" | "reduce" | "fillet" | "triangulate" => {
                 assert!(!solid.is_empty());
                 if !tools.is_empty() {

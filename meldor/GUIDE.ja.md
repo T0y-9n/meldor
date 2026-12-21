@@ -47,3 +47,15 @@ print(m.mesh_report(rounded))
 番号は 0 から始まります。対象の指定には `edges=[(0, 1)]`、`points=[0]`、`face_selection=[0]` を使えます。配列から形を計算する場合は `m.bevel(vertices, faces, edges=[(0, 1)])` を使います。`report` の `clamp` は適用した幅の倍率です。`strict=False` で部分的な加工を許した場合は `skipped` も確認します。
 
 メッシュ操作は元の形状に手を加えず、基本メッシュから新しい物体を作ります。画面では比較用に隣へ置き、Python では既定で元の位置を使います。UV は一層に対応します。モディファイアーや任意の独自属性はコピーしません。頂点グループ、シェイプキー、カラー属性、カスタム法線、折り目を持つ場合は面取りを中止します。
+
+## 取り付け位置を保った減面
+
+「Meldor 減面」で三角形を減らすときは「辺を縮約」を選び、残したい割合を設定します。編集モードでは「選択箇所を保護」を有効にすると、選んだ頂点や辺を優先して残せます。規則的な格子には「細分割を戻す」、平らな面には「平面内の辺を溶解」が向いています。平面の整理では材質、シーム、シャープ、UV の境界を個別に保護できます。
+
+```python
+import bpy, meldor as m
+out = m.reduce_object(bpy.context.active_object, ratio=0.5, pins=[0], beside=True)
+print(m.mesh_report(out)["report"])
+```
+
+頂点グループは一つまで引き継げます。配列を渡す場合は `m.reduce(vertices, faces, mode="collapse", ratio=0.5)` を使います。面数の上限を目標にする場合は `max_faces` を追加します。保護を優先した結果、目標を超えることがあります。`status` が `partial` のときは `stop`、`skipped`、`face_goal_met` を確認してください。

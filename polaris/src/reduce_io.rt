@@ -1,0 +1,432 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use crate::boolean_cut::face_triangles;
+use crate::decimate::{self, Mesh, Output, Settings};
+use crate::decimate_mesh::{check_polygons, has_edge, polygon_normal, simple_polygon, sorted_edges, CHECK_OK, NONE};
+use crate::num;
+use crate::numeric::{real, TAU};
+
+const MAX_VERTICES: usize = 131_072;
+const MAX_TRIANGLES: usize = 65_536;
+// Planar repeatedly scans growing regions, so use a tighter budget there.
+const MAX_PLANAR_TRIANGLES: usize = 4_096;
+const MAX_FACE_SIZE: usize = 128;
+const MAX_COLLAPSE_FAN: usize = 256;
+const MAX_MATERIAL: usize = 2_147_483_647;
+const HEADER: usize = 26;
+
+fn index(word: &str) -> usize {
+    if word.len() <= 10 {
+        if let Ok(value) = word.parse::<usize>() {
+            return value;
+        }
+    }
+    NONE
+}
+
+fn value(word: &str) -> f64 {
+    if word.len() <= 21 {
+        if let Some(bits) = word.strip_prefix("~") {
+            if let Ok(bits) = bits.parse::<u64>() {
+                let x = f64::from_bits(bits);
+                if x.is_finite() && x.abs() <= decimate::MAX_COORD {
+                    return num(word);
+                }
+            }
+        } else if let Ok(x) = word.parse::<i64>() {
+            if x >= -1_000_000 && x <= 1_000_000 {
+                return num(word);
+            }
+        }
+    }
+    decimate::MAX_COORD + 1.0
+}
+
+fn read_settings(items: &[&str]) -> Option<Settings> {
+    let mode = index(items[1]);
+    let ratio = value(items[2]);
+    let triangulate = index(items[3]);
+    let symmetry = index(items[4]); // X, Y, Z, or 3 for off
+    let invert = index(items[5]);
+    let strength = value(items[6]);
+    let iterations = index(items[7]);
+    let angle = value(items[8]);
+    if mode > decimate::MODE_PLANAR || ratio < 0.0 || ratio > 1.0
+        || triangulate > 1 || symmetry > 3 || invert > 1 || strength < 0.0 || strength > 1.0
+        || iterations > decimate::MAX_ITERATIONS || angle < 0.0 || angle > 180.0
+    {
+        return None;
+    }
+    let mut flag = [false; 6];
+    for i in 0..flag.len() {
+        let bit = index(items[9 + i]);
+        if bit > 1 {
+            return None;
+        }
+        flag[i] = bit == 1;
+    }
+    let mut settings = decimate::settings(mode);
+    settings.ratio = ratio;
+    settings.triangulate = triangulate == 1;
+    settings.symmetry = symmetry != 3;
+    if settings.symmetry {
+        settings.symmetry_axis = symmetry;
+    }
+    settings.invert_group = invert == 1;
+    settings.group_strength = strength;
+    settings.iterations = iterations;
+    settings.angle_limit = (angle / 180.0) * (TAU * 0.5);
+    settings.dissolve_boundaries = flag[0];
+    settings.delimit_normal = flag[1];
+    settings.delimit_material = flag[2];
+    settings.delimit_seam = flag[3];
+    settings.delimit_sharp = flag[4];
+    settings.delimit_uv = flag[5];
+    Some(settings)
+}
+
+// After the settings and optional face goal: nv nf nc has_uv has_material
+// nseam nsharp nprotect npins has_weights. The payload follows that order
+// (each face starts with its size, and a pin is one vertex index).
+fn read_mesh(items: &[&str], mode: usize) -> Result<Mesh, &'static str> {
+    let nv = index(items[16]);
+    let nf = index(items[17]);
+    let nc = index(items[18]);
+    let has_uv = index(items[19]);
+    let has_material = index(items[20]);
+    let nseam = index(items[21]);
+    let nsharp = index(items[22]);
+    let nprotect = index(items[23]);
+    let npins = index(items[24]);
+    let has_weights = index(items[25]);
+    if nv == 0 || nv > MAX_VERTICES || nf == 0 || nf > MAX_TRIANGLES
+        || nc < 3 * nf || nc > 3 * MAX_TRIANGLES || has_uv > 1 || has_material > 1
+        || nseam > nc || nsharp > nc || npins > nv || nprotect > nc || has_weights > 1
+    {
+        return Err("counts");
+    }
+    let triangles = nc - 2 * nf;
+    if triangles > MAX_TRIANGLES || (mode == decimate::MODE_PLANAR && triangles > MAX_PLANAR_TRIANGLES) {
+        return Err("work_limit");
+    }
+    if items.len() != HEADER + 3 * nv + nf + nc + 2 * has_uv * nc + has_material * nf
+        + 2 * (nseam + nsharp + nprotect) + npins + has_weights * nv
+    {
+        return Err("layout");
+    }
+    let mut mesh = decimate::empty_mesh();
+    let mut k = HEADER;
+    for _ in 0..nv {
+        let p = [value(items[k]), value(items[k + 1]), value(items[k + 2])];
+        if p[0] > decimate::MAX_COORD || p[1] > decimate::MAX_COORD || p[2] > decimate::MAX_COORD {
+            return Err("coordinate");
+        }
+        mesh.positions.push(p);
+        k += 3;
+    }
+    let face_end = k + nf + nc;
+    let mut edges: Vec<[usize; 2]> = Vec::new();
+    for _ in 0..nf {
+        if k >= face_end {
+            return Err("face_layout");
+        }
+        let size = index(items[k]);
+        k += 1;
+        if size < 3 || size > MAX_FACE_SIZE || size > face_end - k {
+            return Err("face_layout");
+        }
+        let start = mesh.corners.len();
+        for _ in 0..size {
+            let v = index(items[k]);
+            if v >= nv {
+                return Err("face_index");
+            }
+            mesh.corners.push(v);
+            k += 1;
+        }
+        for i in 0..size {
+            edges.push([mesh.corners[start + i], mesh.corners[start + (i + 1) % size]]);
+        }
+        mesh.face_starts.push(mesh.corners.len());
+    }
+    if k != face_end {
+        return Err("face_layout");
+    }
+    if has_uv == 1 {
+        for _ in 0..nc {
+            let uv = [value(items[k]), value(items[k + 1])];
+            if uv[0] > decimate::MAX_COORD || uv[1] > decimate::MAX_COORD {
+                return Err("uv");
+            }
+            mesh.uvs.push(uv);
+            k += 2;
+        }
+    }
+    if has_material == 1 {
+        for _ in 0..nf {
+            let material = index(items[k]);
+            if material > MAX_MATERIAL {
+                return Err("material");
+            }
+            mesh.materials.push(material);
+            k += 1;
+        }
+    }
+    let edges = sorted_edges(&edges);
+    let mut attributes: Vec<Vec<[usize; 2]>> = Vec::new();
+    for n in [nseam, nsharp, nprotect] {
+        let mut list = Vec::new();
+        for _ in 0..n {
+            let i = index(items[k]);
+            let j = index(items[k + 1]);
+            if i >= nv || j >= nv || i == j || !has_edge(&edges, i, j) {
+                return Err("edge_reference");
+            }
+            list.push([i, j]);
+            k += 2;
+        }
+        attributes.push(sorted_edges(&list));
+    }
+    mesh.seams = attributes[0].clone();
+    mesh.sharp = attributes[1].clone();
+    mesh.protected_edges = attributes[2].clone();
+    if npins > 0 {
+        mesh.pinned = vec![false; nv];
+        for _ in 0..npins {
+            let v = index(items[k]);
+            if v >= nv {
+                return Err("pin_index");
+            }
+            mesh.pinned[v] = true;
+            k += 1;
+        }
+    }
+    if has_weights == 1 {
+        for _ in 0..nv {
+            let weight = value(items[k]);
+            if weight < 0.0 || weight > 1.0 {
+                return Err("weight");
+            }
+            mesh.weights.push(weight);
+            k += 1;
+        }
+    }
+    Ok(mesh)
+}
+
+// Reuse the existing triangulator for faces the reduction backend cannot read.
+// Keep input quads, including the grid the Un-Subdivide mode needs.
+fn triangulate_ngons(input: &Mesh) -> Option<(Mesh, Vec<usize>)> {
+    let mut mesh = decimate::empty_mesh();
+    let mut source = Vec::new();
+    mesh.positions = input.positions.clone();
+    mesh.seams = input.seams.clone();
+    mesh.sharp = input.sharp.clone();
+    mesh.pinned = input.pinned.clone();
+    mesh.weights = input.weights.clone();
+    mesh.protected_edges = input.protected_edges.clone();
+    for f in 0..input.face_starts.len() - 1 {
+        let start = input.face_starts[f];
+        let end = input.face_starts[f + 1];
+        let ids = input.corners[start..end].to_vec();
+        if ids.len() <= 4 {
+            append_face(&mut mesh, input, f, &ids);
+            source.push(f);
+        } else {
+            let triangles = match face_triangles(&input.positions, &ids) {
+                Some(triangles) => triangles,
+                None => return None,
+            };
+            if triangles.len() != ids.len() - 2 {
+                return None;
+            }
+            for tri in &triangles {
+                append_face(&mut mesh, input, f, tri);
+                source.push(f);
+            }
+        }
+    }
+    Some((mesh, source))
+}
+
+fn append_face(mesh: &mut Mesh, input: &Mesh, face: usize, ids: &[usize]) {
+    for i in 0..ids.len() {
+        mesh.corners.push(ids[i]);
+        if !input.uvs.is_empty() {
+            for k in input.face_starts[face]..input.face_starts[face + 1] {
+                if input.corners[k] == ids[i] {
+                    mesh.uvs.push(input.uvs[k]);
+                    break;
+                }
+            }
+        }
+    }
+    mesh.face_starts.push(mesh.corners.len());
+    if !input.materials.is_empty() {
+        mesh.materials.push(input.materials[face]);
+    }
+}
+
+fn collapse_fan_ok(mesh: &Mesh) -> bool {
+    let mut counts = vec![0usize; mesh.positions.len()];
+    for f in 0..mesh.face_starts.len() - 1 {
+        let start = mesh.face_starts[f];
+        let end = mesh.face_starts[f + 1];
+        for k in start..end {
+            let v = mesh.corners[k];
+            counts[v] += end - start - 2;
+            if counts[v] > MAX_COLLAPSE_FAN {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub fn run(items: &[&str]) {
+    if items.len() < HEADER || items[0] != "mesh" {
+        println!("rejected layout");
+        return;
+    }
+    let mut settings = match read_settings(items) {
+        Some(settings) => settings,
+        None => {
+            println!("rejected settings");
+            return;
+        }
+    };
+    let goal = if items[15] == "-" { NONE } else { index(items[15]) };
+    if items[15] != "-" && goal > MAX_TRIANGLES {
+        println!("rejected face_goal");
+        return;
+    }
+    let input = match read_mesh(items, settings.mode) {
+        Ok(mesh) => mesh,
+        Err(reason) => {
+            println!("rejected {}", reason);
+            return;
+        }
+    };
+    let code = check_polygons(&input.positions, &input.face_starts, &input.corners);
+    if code != CHECK_OK {
+        println!("rejected polygon {}", code);
+        return;
+    }
+    let mut ngons = false;
+    for f in 0..input.face_starts.len() - 1 {
+        let start = input.face_starts[f];
+        let end = input.face_starts[f + 1];
+        if end - start > 3 {
+            let ids = input.corners[start..end].to_vec();
+            let normal = polygon_normal(&input.positions, &ids);
+            if !simple_polygon(&input.positions, &ids, normal) {
+                println!("rejected face_shape {}", f);
+                return;
+            }
+            ngons = ngons || end - start > 4;
+        }
+    }
+    if ngons {
+        match triangulate_ngons(&input) {
+            Some((mesh, source)) => reduce(&input, &mesh, &source, &mut settings, goal),
+            None => println!("rejected ngon_triangulation"),
+        }
+    } else {
+        reduce(&input, &input, &[], &mut settings, goal);
+    }
+}
+
+fn reduce(input: &Mesh, normalized: &Mesh, source: &[usize], settings: &mut Settings, goal: usize) {
+    if settings.mode == decimate::MODE_COLLAPSE && !collapse_fan_ok(normalized) {
+        println!("rejected vertex_fan_limit");
+        return;
+    }
+    let out = decimate::decimate(normalized, settings);
+    if out.status == decimate::STATUS_INVALID {
+        println!("rejected engine {}", out.invalid);
+        return;
+    }
+    // Keep the ordinary result if the requested ratio already meets the face
+    // goal. Otherwise a triangle ceiling is a conservative second target.
+    if settings.mode == decimate::MODE_COLLAPSE && out.status == decimate::STATUS_DONE
+        && goal < out.faces_after && out.target_triangles > goal
+    {
+        settings.ratio = (real(goal) + 0.5) / real(out.triangles_before);
+        let tighter = decimate::decimate(normalized, settings);
+        if tighter.status != decimate::STATUS_INVALID && tighter.stop != decimate::STOP_SAFETY
+            && tighter.faces_after <= out.faces_after
+            && tighter.mesh.protected_edges.len() == input.protected_edges.len()
+        {
+            emit(input, normalized, source, &tighter, false);
+            return;
+        }
+    }
+    let preserve = settings.mode == decimate::MODE_UNSUBDIVIDE && out.done == 0;
+    emit(input, normalized, source, &out, preserve);
+}
+
+fn emit(input: &Mesh, normalized: &Mesh, source: &[usize], out: &Output, preserve: bool) {
+    let fallback = out.stop == decimate::STOP_SAFETY
+        || out.mesh.protected_edges.len() != input.protected_edges.len();
+    let original = fallback || preserve;
+    let mesh = if original { input } else { &out.mesh };
+    let status = if fallback { decimate::STATUS_PARTIAL } else { out.status };
+    let stop = if fallback { decimate::STOP_SAFETY } else { out.stop };
+    let done = if fallback { 0 } else { out.done };
+    let nf = mesh.face_starts.len() - 1;
+    println!(
+        "result {} {} {} {} {} {} {} {} {} {}",
+        status, stop, done, input.face_starts.len() - 1, out.triangles_before, nf,
+        decimate::triangle_count(&mesh.face_starts), out.target_triangles,
+        mesh.positions.len(), normalized.face_starts.len() - 1
+    );
+    let mut skipped = String::from("skipped");
+    for n in &out.skipped {
+        skipped.push_str(&format!(" {}", n));
+    }
+    println!("{}", skipped);
+    for i in 0..mesh.positions.len() {
+        let v = mesh.positions[i];
+        let origin = if original { i } else { out.vertex_source[i] };
+        println!("v {} {} {} {}", origin, v[0], v[1], v[2]);
+    }
+    let mut seen = vec![NONE; input.face_starts.len() - 1];
+    let mut origins = Vec::new();
+    for f in 0..nf {
+        origins.clear();
+        if original {
+            origins.push(f);
+        } else {
+            for k in out.face_source_starts[f]..out.face_source_starts[f + 1] {
+                let id = out.face_sources[k];
+                let original = if source.is_empty() { id } else { source[id] };
+                if seen[original] != f {
+                    origins.push(original);
+                    seen[original] = f;
+                }
+            }
+        }
+        let material = if mesh.materials.is_empty() { 0 } else { mesh.materials[f] };
+        let mut line = format!("f {} {}", material, origins.len());
+        for id in &origins {
+            line.push_str(&format!(" {}", id));
+        }
+        for k in mesh.face_starts[f]..mesh.face_starts[f + 1] {
+            line.push_str(&format!(" {}", mesh.corners[k]));
+        }
+        println!("{}", line);
+    }
+    for uv in &mesh.uvs {
+        println!("uv {} {}", uv[0], uv[1]);
+    }
+    print_edges("seam", &mesh.seams);
+    print_edges("sharp", &mesh.sharp);
+    print_edges("protected", &mesh.protected_edges);
+}
+
+fn print_edges(tag: &str, edges: &Vec<[usize; 2]>) {
+    for e in edges {
+        println!("{} {} {}", tag, e[0], e[1]);
+    }
+}
