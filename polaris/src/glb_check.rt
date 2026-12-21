@@ -1,0 +1,803 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: read-back check of an exported GLB with levels of detail
+// (Issue #59, the technique guide's "Make the lighter levels one at a
+// time" and "Export GLB for a game").
+//
+// check(bytes, settings) reads the GLB (glb_check_read.rt) and, for each
+// level (a node by name, the original first; or every mesh node in file
+// order), measures:
+// - shape: triangles and vertices, the world box against the design box
+//   (given in the design's Z-up metres, compared in glTF's +Y up:
+//   (x, y, z) -> (x, z, -y)) and against the original level (centre and
+//   size), duplicate triangles (the same three corner positions, any
+//   order) and triangles of zero area, the outline along the three axes
+//   against the original level (glb_check_view.rt);
+// - UVs: the sets present, values not finite, the UV set each texture of
+//   the material reads present on the primitive, vertices outside 0..1
+//   (reported, not a problem: repeats are common);
+// - normals and tangents: present, unit length (glTF requires it), the
+//   tangent's w exactly +1 or -1, and the tangents against MikkTSpace
+//   recomputed (bake_tangent.rt) from positions, normals and the normal
+//   texture's UV set in the exporter convention (u, -v): the largest angle, and a sign that differs;
+// - materials: the same materials (by name) on every level as on the
+//   original, textures whose image is embedded PNG or JPEG with a matching
+//   mimeType, occlusion packed with metallic-roughness (noted).
+//
+// The status is DONE only when nothing is wrong and everything was
+// checked: anything the reader could not read, or a view whose work
+// budget ran out, gives UNCHECKED (or PROBLEMS if something was found
+// too); a file that cannot be read gives INVALID with the reader's error.
+// The file is only read. check_independent keeps the same node selection
+// and per-node checks, including the optional design box, without LOD
+// comparisons.
+
+use crate::bake_tangent::tangents;
+use crate::glb_check_read::{apply, read, Limits, Model, Part, NONE, READ_OK, READ_STRUCTURE,
+    IMAGE_UNKNOWN, READ_TOO_BIG, Prim, UNREAD_NO_LEVELS, UNREAD_TANGENT, UNREAD_SHAPE};
+use crate::glb_check_view::{difference, frame, mask};
+use crate::numeric::{angle, root};
+
+pub const STATUS_DONE: usize = 0;
+pub const STATUS_PROBLEMS: usize = 1;
+pub const STATUS_UNCHECKED: usize = 2;
+pub const STATUS_INVALID: usize = 3;
+
+// Problems (with the level, NONE for the file).
+pub const P_LEVEL_MISSING: usize = 1;     // no node of that name with a mesh
+pub const P_LEVEL_TWICE: usize = 2;       // two nodes of that name
+pub const P_NO_TRIANGLES: usize = 3;
+pub const P_SIZE_DESIGN: usize = 4;       // box differs from the design beyond the tolerance
+pub const P_CENTRE_SHIFT: usize = 5;      // box centre moved from the original level
+pub const P_SIZE_LEVEL: usize = 6;        // box size differs from the original level
+pub const P_NOT_FEWER: usize = 7;         // not fewer triangles than the level before
+pub const P_DUPLICATE: usize = 8;
+pub const P_ZERO_AREA: usize = 9;
+pub const P_UV_MISSING: usize = 10;       // a texture reads a UV set the primitive lacks
+pub const P_UV_NOT_FINITE: usize = 11;
+pub const P_NORMALS_MISSING: usize = 12;
+pub const P_NORMAL_NOT_UNIT: usize = 13;
+pub const P_TANGENTS_MISSING: usize = 14; // a normal texture without tangents
+pub const P_TANGENT_W: usize = 15;
+pub const P_TANGENT_NOT_UNIT: usize = 16;
+pub const P_TANGENT_ANGLE: usize = 17;    // differs from MikkTSpace beyond the limit, or sign differs
+pub const P_MATERIALS_DIFFER: usize = 18;
+pub const P_IMAGE: usize = 19;            // not PNG/JPEG, mimeType wrong, or not embedded
+pub const P_OUTLINE: usize = 20;          // outline difference over the limit
+pub const P_NOT_POSITIVE_SCALE: usize = 21; // a level's matrix mirrors or collapses it
+
+pub struct Problem {
+    pub kind: usize,
+    pub level: usize,
+    pub count: usize,
+}
+
+pub struct Settings {
+    pub level_names: Vec<String>, // empty: every mesh node in file order
+    pub has_design: bool,
+    pub design_min: [f64; 3],     // Z-up, metres
+    pub design_max: [f64; 3],
+    pub tolerance: f64,           // metres, for boxes and centres
+    pub outline_px: usize,
+    pub outline_limit: f64,       // largest allowed outline difference; 0: report only
+    pub unit_tolerance: f64,      // |length - 1| for normals and tangents
+    pub tangent_limit_deg: f64,
+    pub check_tangents: bool,
+    pub limits: Limits,
+    pub outline_work: usize,      // pixels tested in all views
+}
+
+pub fn settings() -> Settings {
+    Settings {
+        level_names: Vec::new(),
+        has_design: false,
+        design_min: [0.0; 3],
+        design_max: [0.0; 3],
+        tolerance: 0.001,
+        outline_px: 256,
+        outline_limit: 0.0,
+        unit_tolerance: 0.001,
+        tangent_limit_deg: 2.0,
+        check_tangents: true,
+        limits: crate::glb_check_read::limits(),
+        outline_work: 400_000_000,
+    }
+}
+
+pub struct CollapsedUv {
+    pub primitive: usize,
+    pub material: usize,
+    pub material_name: String,
+    pub uv: usize,
+    pub first_triangle: usize,
+    pub count: usize,
+}
+
+pub struct Level {
+    pub collapsed_uv: Vec<CollapsedUv>,
+    // Signed XYZ differences in glTF metres, measured before world translation rounding.
+    pub deltas: Option<([f64; 3], [f64; 3])>,
+    pub name: String,
+    pub node: usize,
+    pub triangles: usize,
+    pub vertices: usize,
+    pub min: [f64; 3],            // world, glTF axes
+    pub max: [f64; 3],
+    pub duplicates: usize,
+    pub zero_area: usize,
+    pub uv_sets: usize,           // fewest over the primitives
+    pub uv_outside: usize,        // vertices with a UV outside 0..1 (any set)
+    pub normals_bad: usize,
+    pub tangents_bad_w: usize,
+    pub tangents_not_unit: usize,
+    pub tangent_checked: usize,   // vertices compared with MikkTSpace
+    pub tangent_max_deg: f64,
+    pub tangent_sign_differs: usize,
+    pub materials: Vec<String>,
+    pub outline: [f64; 3],        // along x, y, z against the original; -1 not done
+    pub outline_max: f64,
+}
+
+pub struct Report {
+    pub status: usize,
+    pub read_error: usize,
+    pub read_at: usize,
+    pub levels: Vec<Level>,
+    pub problems: Vec<Problem>,
+    pub unread: Vec<usize>,
+    pub images: usize,
+    pub orm_packed: bool,         // occlusion and metallic-roughness share an image
+    pub outline_done: bool,
+}
+
+fn empty_level(name: &str, node: usize) -> Level {
+    Level { collapsed_uv: Vec::new(), deltas: None, name: name.to_string(), node: node, triangles: 0, vertices: 0, min: [f64::MAX; 3], max: [-f64::MAX; 3], duplicates: 0, zero_area: 0, uv_sets: 0, uv_outside: 0, normals_bad: 0, tangents_bad_w: 0, tangents_not_unit: 0, tangent_checked: 0, tangent_max_deg: 0.0, tangent_sign_differs: 0, materials: Vec::new(), outline: [-1.0; 3], outline_max: 0.0 }
+}
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn length(a: [f64; 3]) -> f64 {
+    root(dot(a, a))
+}
+
+fn det3(m: &[[f64; 4]; 4]) -> f64 {
+    let mut columns = [[0.0; 3]; 3];
+    for j in 0..3 {
+        let scale = m[0][j].abs().max(m[1][j].abs()).max(m[2][j].abs());
+        if scale == 0.0 {
+            return 0.0;
+        }
+        for i in 0..3 {
+            columns[j][i] = m[i][j] / scale;
+        }
+    }
+    dot(columns[0], cross(columns[1], columns[2]))
+}
+
+fn canonical(t: [[f64; 3]; 3]) -> [[u64; 3]; 3] {
+    let mut c = [[0; 3]; 3];
+    for r in 0..3 {
+        for k in 0..3 {
+            if t[r][k] != 0.0 {
+                c[r][k] = t[r][k].to_bits();
+            }
+        }
+    }
+    if c[1] < c[0] {
+        c.swap(0, 1);
+    }
+    if c[2] < c[1] {
+        c.swap(1, 2);
+    }
+    if c[1] < c[0] {
+        c.swap(0, 1);
+    }
+    c
+}
+
+const MAX_DUPLICATE_TRIANGLES: usize = 2_000_000;
+const MAX_OUTLINE_TRIANGLES: usize = 2_000_000;
+// Bound the corner arrays and the workspace expanded by MikkTSpace.
+const MAX_TANGENT_TRIANGLES: usize = 500_000;
+const MAX_TANGENT_VERTICES: usize = 1_500_000;
+const MAX_REPORT_NAME_BYTES: usize = 64 * 1024 * 1024;
+
+fn linear_matrix(part: &Part) -> [[f64; 4]; 4] {
+    let mut m = part.world;
+    for k in 0..3 {
+        m[k][3] = 0.0;
+    }
+    m
+}
+
+fn translation_delta(part: &Part, base: &Part) -> [f64; 3] {
+    let mut delta = [0.0; 3];
+    for k in 0..3 {
+        delta[k] = (part.world[k][3] - base.world[k][3])
+            + (part.translation_low[k] - base.translation_low[k]);
+    }
+    delta
+}
+
+fn shape(level: &mut Level, part: &Part, unread: &mut Vec<usize>) -> bool {
+    let m = linear_matrix(part);
+    for prim in part.prims.iter() {
+        level.triangles += prim.tris.len();
+        level.vertices += prim.positions.len();
+    }
+    let duplicates = level.triangles <= MAX_DUPLICATE_TRIANGLES;
+    let mut keys: Vec<[[u64; 3]; 3]> = Vec::new();
+    if duplicates {
+        keys.reserve(level.triangles);
+    } else {
+        unread.push(UNREAD_SHAPE);
+    }
+    for prim in part.prims.iter() {
+        let mut used = vec![false; prim.positions.len()];
+        for tri in prim.tris.iter() {
+            for index in tri {
+                used[*index] = true;
+            }
+        }
+        for v in 0..prim.positions.len() {
+            if !used[v] {
+                continue;
+            }
+            let w = apply(&m, prim.positions[v]);
+            for k in 0..3 {
+                if !w[k].is_finite() || !(part.world[k][3] + (part.translation_low[k] + w[k])).is_finite() {
+                    return false;
+                }
+                level.min[k] = level.min[k].min(w[k]);
+                level.max[k] = level.max[k].max(w[k]);
+            }
+        }
+        for tri in prim.tris.iter() {
+            let a = prim.positions[tri[0]];
+            let b = prim.positions[tri[1]];
+            let c = prim.positions[tri[2]];
+            let n = cross(sub(b, a), sub(c, a));
+            if !(dot(n, n) > 0.0) {
+                level.zero_area += 1;
+            }
+            if duplicates {
+                keys.push(canonical([a, b, c]));
+            }
+        }
+    }
+    keys.sort();
+    for i in 1..keys.len() {
+        if keys[i - 1] == keys[i] {
+            level.duplicates += 1;
+        }
+    }
+    true
+}
+
+fn world_triangles(part: &Part, base: &Part, count: usize) -> Vec<[[f64; 3]; 3]> {
+    let mut tris = Vec::with_capacity(count);
+    let mut m = linear_matrix(part);
+    let delta = translation_delta(part, base);
+    for k in 0..3 {
+        m[k][3] = delta[k];
+    }
+    for prim in part.prims.iter() {
+        for tri in prim.tris.iter() {
+            tris.push([apply(&m, prim.positions[tri[0]]), apply(&m, prim.positions[tri[1]]),
+                       apply(&m, prim.positions[tri[2]])]);
+        }
+    }
+    tris
+}
+
+fn deg(rad: f64) -> f64 {
+    rad * 57.29577951308232
+}
+
+fn has_uv(prim: &Prim, set: usize) -> bool {
+    set < prim.uvs.len() && !prim.uvs[set].is_empty()
+}
+
+fn compare_tangents(level: &mut Level, prim: &Prim, set: usize, material: &str,
+                    name_bytes: &mut usize) -> bool {
+    let nv = prim.positions.len();
+    let nt = prim.tris.len();
+    if nt == 0 || nt > MAX_TANGENT_TRIANGLES || nv > MAX_TANGENT_VERTICES
+        || prim.normals.is_empty() || !has_uv(prim, set) {
+        return false;
+    }
+    let uv = &prim.uvs[set];
+    for v in 0..nv {
+        if !uv[v][0].is_finite() || !uv[v][1].is_finite()
+            || !dot(prim.normals[v], prim.normals[v]).is_finite() {
+            return false;
+        }
+    }
+    let mut starts = Vec::with_capacity(nt + 1);
+    let mut corners = Vec::with_capacity(3 * nt);
+    let mut cn = Vec::with_capacity(3 * nt);
+    let mut cuv = Vec::with_capacity(3 * nt);
+    starts.push(0);
+    let mut complete = true;
+    let mut used = vec![false; nv];
+    let mut first = NONE;
+    let mut collapsed = 0;
+    for (triangle, tri) in prim.tris.iter().enumerate() {
+        for v in tri {
+            used[*v] = true;
+        }
+        let a = uv[tri[0]];
+        let b = uv[tri[1]];
+        let c = uv[tri[2]];
+        let uv_area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        let v0 = prim.positions[tri[0]];
+        let v1 = prim.positions[tri[1]];
+        let v2 = prim.positions[tri[2]];
+        let n = cross(sub(v1, v0), sub(v2, v0));
+        if uv_area == 0.0 {
+            first = first.min(triangle);
+            collapsed += 1;
+        }
+        if uv_area == 0.0 || dot(n, n) == 0.0 {
+            complete = false;
+            continue;
+        }
+        for v in tri {
+            corners.push(*v);
+            cn.push(prim.normals[*v]);
+            // Same orientation as 1 - v, without losing tiny UV differences.
+            cuv.push([uv[*v][0], -uv[*v][1]]);
+        }
+        starts.push(corners.len());
+    }
+    if collapsed > 0 {
+        if material.len() > *name_bytes {
+            return false;
+        }
+        *name_bytes -= material.len();
+        level.collapsed_uv.push(CollapsedUv {
+            primitive: prim.source_index, material: prim.material, material_name: material.to_string(),
+            uv: set, first_triangle: first, count: collapsed,
+        });
+    }
+    if corners.is_empty() {
+        return false;
+    }
+    let extra: Vec<Vec<[usize; 3]>> = Vec::new();
+    let mikk = tangents(&prim.positions, &starts, &corners, &cn, &cuv, &extra);
+    let mut counted = vec![false; nv];
+    let mut sign_differs = vec![false; nv];
+    for c in 0..corners.len() {
+        let v = corners[c];
+        let a = [mikk[c][0], mikk[c][1], mikk[c][2]];
+        let f = prim.tangents[v];
+        let b = [f[0], f[1], f[2]];
+        let ma = dot(a, a);
+        let mb = dot(b, b);
+        if !(ma > 0.0 && ma.is_finite() && mb > 0.0 && mb.is_finite())
+            || !(f[3] == 1.0 || f[3] == -1.0) {
+            complete = false;
+            continue;
+        }
+        let ang = deg(angle(length(cross(a, b)), dot(a, b)));
+        if !ang.is_finite() {
+            complete = false;
+            continue;
+        }
+        level.tangent_max_deg = level.tangent_max_deg.max(ang);
+        if !counted[v] {
+            counted[v] = true;
+            level.tangent_checked += 1;
+        }
+        if !sign_differs[v] && (mikk[c][3] < 0.0) != (f[3] < 0.0) {
+            sign_differs[v] = true;
+            level.tangent_sign_differs += 1;
+        }
+    }
+    for v in 0..nv {
+        if used[v] && !counted[v] {
+            complete = false;
+        }
+    }
+    complete
+}
+
+fn surface(level: &mut Level, part: &Part, model: &Model, s: &Settings,
+           problems: &mut Vec<Problem>, unread: &mut Vec<usize>, li: usize,
+           name_bytes: &mut usize) -> bool {
+    let mut fewest_sets = NONE;
+    let mut uv_missing = 0;
+    let mut uv_bad = 0;
+    let mut normals_missing = 0;
+    let mut tangents_missing = 0;
+    let mut names: Vec<(&str, usize)> = Vec::new();
+    for prim in part.prims.iter() {
+        let nv = prim.positions.len();
+        let mut sets = 0;
+        let mut outside = vec![false; nv];
+        for uv in prim.uvs.iter() {
+            if uv.is_empty() {
+                continue;
+            }
+            sets += 1;
+            for v in 0..nv {
+                let t = uv[v];
+                if !t[0].is_finite() || !t[1].is_finite() {
+                    uv_bad += 1;
+                } else if t[0] < 0.0 || t[0] > 1.0 || t[1] < 0.0 || t[1] > 1.0 {
+                    outside[v] = true;
+                }
+            }
+        }
+        fewest_sets = fewest_sets.min(sets);
+        level.uv_outside += outside.iter().filter(|v| **v).count();
+        let name = if prim.material == NONE { "" } else { &model.materials[prim.material].name };
+        names.push((name, names.len()));
+        // The UV sets the material's textures read.
+        let mut normal_set = NONE;
+        if prim.material != NONE {
+            let m = &model.materials[prim.material];
+            let refs = [&m.base_color, &m.metal_rough, &m.normal, &m.occlusion, &m.emissive];
+            for r in 0..5 {
+                if let Some(t) = refs[r] {
+                    if !has_uv(prim, t.tex_coord) {
+                        uv_missing += 1;
+                    }
+                }
+            }
+            if let Some(t) = &m.normal {
+                normal_set = t.tex_coord;
+            }
+        }
+        if prim.normals.is_empty() {
+            normals_missing += 1;
+        } else {
+            for v in 0..nv {
+                let l = length(prim.normals[v]);
+                if !((l - 1.0).abs() <= s.unit_tolerance) {
+                    level.normals_bad += 1;
+                }
+            }
+        }
+        if prim.tangents.is_empty() {
+            if normal_set != NONE {
+                tangents_missing += 1;
+            }
+        } else {
+            for v in 0..nv {
+                let t = prim.tangents[v];
+                if !(t[3] == 1.0 || t[3] == -1.0) {
+                    level.tangents_bad_w += 1;
+                }
+                let l = length([t[0], t[1], t[2]]);
+                if !((l - 1.0).abs() <= s.unit_tolerance) {
+                    level.tangents_not_unit += 1;
+                }
+            }
+        }
+        let set = if normal_set != NONE { normal_set } else { 0 };
+        if !prim.tangents.is_empty()
+            && (!s.check_tangents || !compare_tangents(level, prim, set, name, name_bytes)) {
+            unread.push(UNREAD_TANGENT);
+        }
+    }
+    // Deduplicate names and preserve their order of first appearance.
+    names.sort();
+    let mut unique = Vec::new();
+    for i in 0..names.len() {
+        if i == 0 || names[i - 1].0 != names[i].0 {
+            unique.push((names[i].1, names[i].0));
+        }
+    }
+    unique.sort();
+    for (_, name) in unique {
+        if name.len() > *name_bytes {
+            return false;
+        }
+        *name_bytes -= name.len();
+        level.materials.push(name.to_string());
+    }
+    level.uv_sets = if fewest_sets == NONE { 0 } else { fewest_sets };
+    let mut add = |kind: usize, count: usize| {
+        if count > 0 {
+            problems.push(Problem { kind: kind, level: li, count: count });
+        }
+    };
+    add(P_UV_MISSING, uv_missing);
+    add(P_UV_NOT_FINITE, uv_bad);
+    add(P_NORMALS_MISSING, normals_missing);
+    add(P_NORMAL_NOT_UNIT, level.normals_bad);
+    add(P_TANGENTS_MISSING, tangents_missing);
+    add(P_TANGENT_W, level.tangents_bad_w);
+    add(P_TANGENT_NOT_UNIT, level.tangents_not_unit);
+    let angle_bad = if level.tangent_max_deg > s.tangent_limit_deg { 1 } else { 0 };
+    add(P_TANGENT_ANGLE, angle_bad + level.tangent_sign_differs);
+    true
+}
+
+pub fn check(bytes: &[u8], s: &Settings) -> Report {
+    check_model(bytes, s, true)
+}
+
+/// Measure selected mesh nodes independently. An empty name list selects all.
+pub fn check_independent(bytes: &[u8], s: &Settings) -> Report {
+    check_model(bytes, s, false)
+}
+
+fn check_model(bytes: &[u8], s: &Settings, compare_levels: bool) -> Report {
+    let mut r = Report { status: STATUS_INVALID, read_error: READ_OK, read_at: 0, levels: Vec::new(), problems: Vec::new(), unread: Vec::new(), images: 0, orm_packed: false, outline_done: false };
+    if !(s.tolerance >= 0.0 && s.tolerance.is_finite()
+        && s.unit_tolerance >= 0.0 && s.unit_tolerance.is_finite()
+        && s.tangent_limit_deg >= 0.0 && s.tangent_limit_deg.is_finite()
+        && s.outline_limit >= 0.0 && s.outline_limit.is_finite()) {
+        r.read_error = READ_STRUCTURE;
+        return r;
+    }
+    if s.has_design {
+        for k in 0..3 {
+            if !s.design_min[k].is_finite() || !s.design_max[k].is_finite()
+                || s.design_min[k] > s.design_max[k] {
+                r.read_error = READ_STRUCTURE;
+                return r;
+            }
+        }
+    }
+    let model = read(bytes, &s.limits);
+    if model.error != READ_OK {
+        r.read_error = model.error;
+        r.read_at = model.at;
+        return r;
+    }
+    r.unread = model.unread.clone();
+    r.images = model.images.len();
+    // Images.
+    let mut image_bad = 0;
+    for k in 0..model.images.len() {
+        let im = &model.images[k];
+        if im.external || im.format == IMAGE_UNKNOWN || !im.mime_matches || im.width == 0 || im.height == 0 {
+            image_bad += 1;
+        }
+    }
+    if image_bad > 0 {
+        r.problems.push(Problem { kind: P_IMAGE, level: NONE, count: image_bad });
+    }
+    for m in 0..model.materials.len() {
+        let mat = &model.materials[m];
+        if let (Some(o), Some(mr)) = (&mat.occlusion, &mat.metal_rough) {
+            if model.texture_image[o.texture] != NONE && model.texture_image[o.texture] == model.texture_image[mr.texture] {
+                r.orm_packed = true;
+            }
+        }
+    }
+    // Levels.
+    let mut chosen: Vec<usize> = Vec::new();
+    if s.level_names.is_empty() {
+        for p in 0..model.parts.len() {
+            chosen.push(p);
+        }
+    } else {
+        for n in 0..s.level_names.len() {
+            let mut found = NONE;
+            let mut times = 0;
+            for p in 0..model.parts.len() {
+                if model.parts[p].name == s.level_names[n] {
+                    times += 1;
+                    if found == NONE {
+                        found = p;
+                    }
+                }
+            }
+            if times == 0 {
+                r.problems.push(Problem { kind: P_LEVEL_MISSING, level: n, count: 1 });
+            } else if times > 1 {
+                r.problems.push(Problem { kind: P_LEVEL_TWICE, level: n, count: times });
+            }
+            chosen.push(found);
+        }
+    }
+    if chosen.is_empty() {
+        r.unread.push(UNREAD_NO_LEVELS);
+    }
+    let mut complete = Vec::with_capacity(chosen.len());
+    let mut name_bytes = MAX_REPORT_NAME_BYTES;
+    for li in 0..chosen.len() {
+        let pi = chosen[li];
+        if pi == NONE {
+            r.levels.push(empty_level(&s.level_names[li], NONE));
+            complete.push(false);
+            continue;
+        }
+        let part = &model.parts[pi];
+        if part.name.len() > name_bytes {
+            r.read_error = READ_TOO_BIG;
+            r.read_at = part.node;
+            return r;
+        }
+        name_bytes -= part.name.len();
+        let mut level = empty_level(&part.name, part.node);
+        if !(det3(&part.world) > 0.0) {
+            r.problems.push(Problem { kind: P_NOT_POSITIVE_SCALE, level: li, count: 1 });
+        }
+        if !shape(&mut level, part, &mut r.unread) {
+            r.read_error = READ_STRUCTURE;
+            r.read_at = part.node;
+            r.levels.clear();
+            r.problems.clear();
+            return r;
+        }
+        if level.triangles == 0 && part.complete {
+            r.problems.push(Problem { kind: P_NO_TRIANGLES, level: li, count: 1 });
+        }
+        if level.duplicates > 0 {
+            r.problems.push(Problem { kind: P_DUPLICATE, level: li, count: level.duplicates });
+        }
+        if level.zero_area > 0 {
+            r.problems.push(Problem { kind: P_ZERO_AREA, level: li, count: level.zero_area });
+        }
+        if !surface(&mut level, part, &model, s, &mut r.problems, &mut r.unread, li, &mut name_bytes) {
+            r.read_error = READ_TOO_BIG;
+            r.read_at = part.node;
+            r.levels.clear();
+            r.problems.clear();
+            return r;
+        }
+        complete.push(part.complete && level.triangles > 0);
+        r.levels.push(level);
+    }
+
+    // Keep the bounds translation-free until comparisons are complete.
+    // Report world-space bounds at the existing interface.
+    let dmin = [s.design_min[0], s.design_min[2], -s.design_max[1]];
+    let dmax = [s.design_max[0], s.design_max[2], -s.design_min[1]];
+    let mut differences = vec![None; r.levels.len()];
+    let mut base_materials: Vec<&str> = Vec::new();
+    if compare_levels && !complete.is_empty() && complete[0] {
+        base_materials = r.levels[0].materials.iter().map(|name| name.as_str()).collect();
+        base_materials.sort();
+    }
+    for li in 0..r.levels.len() {
+        if !complete[li] {
+            continue;
+        }
+        let part = &model.parts[chosen[li]];
+        let (mn, mx) = (r.levels[li].min, r.levels[li].max);
+        if s.has_design {
+            let mut off = false;
+            for k in 0..3 {
+                let low = part.translation_low[k];
+                let high = part.world[k][3];
+                if ((high - dmin[k]) + (low + mn[k])).abs() > s.tolerance
+                    || ((high - dmax[k]) + (low + mx[k])).abs() > s.tolerance {
+                    off = true;
+                }
+            }
+            if off {
+                r.problems.push(Problem { kind: P_SIZE_DESIGN, level: li, count: 1 });
+            }
+        }
+        if compare_levels && li > 0 && complete[0] {
+            let (m0, x0) = (r.levels[0].min, r.levels[0].max);
+            let delta = translation_delta(part, &model.parts[chosen[0]]);
+            let mut shift = false;
+            let mut size = false;
+            let mut centre_delta = [0.0; 3];
+            let mut size_delta = [0.0; 3];
+            for k in 0..3 {
+                let centre = (0.5 * mn[k] + 0.5 * mx[k]) - (0.5 * m0[k] + 0.5 * x0[k]);
+                let displacement = delta[k] + centre;
+                centre_delta[k] = displacement;
+                if !displacement.is_finite() {
+                    r.unread.push(UNREAD_SHAPE);
+                } else if displacement.abs() > s.tolerance {
+                    shift = true;
+                }
+                let extent = mx[k] - mn[k];
+                let original = x0[k] - m0[k];
+                size_delta[k] = extent - original;
+                if !extent.is_finite() || !original.is_finite() {
+                    r.unread.push(UNREAD_SHAPE);
+                } else if (extent - original).abs() > s.tolerance {
+                    size = true;
+                }
+            }
+            if centre_delta.iter().chain(size_delta.iter()).all(|v| v.is_finite()) {
+                differences[li] = Some((centre_delta, size_delta));
+            }
+            if shift {
+                r.problems.push(Problem { kind: P_CENTRE_SHIFT, level: li, count: 1 });
+            }
+            if size {
+                r.problems.push(Problem { kind: P_SIZE_LEVEL, level: li, count: 1 });
+            }
+            let mut materials: Vec<&str> = r.levels[li].materials.iter().map(|name| name.as_str()).collect();
+            materials.sort();
+            if base_materials != materials {
+                r.problems.push(Problem { kind: P_MATERIALS_DIFFER, level: li, count: 1 });
+            }
+        }
+        if compare_levels && li > 0 && complete[li - 1] && r.levels[li].triangles >= r.levels[li - 1].triangles {
+            r.problems.push(Problem { kind: P_NOT_FEWER, level: li, count: 1 });
+        }
+    }
+
+    for (level, delta) in r.levels.iter_mut().zip(differences) {
+        level.deltas = delta;
+    }
+
+    // With no LOD comparison requested, complete geometry needs no masks.
+    r.outline_done = !complete.is_empty() && complete.iter().all(|ok| *ok);
+    if compare_levels && r.levels.len() > 1 && complete[0] {
+        let base = &model.parts[chosen[0]];
+        let f = frame(r.levels[0].min, r.levels[0].max, s.outline_px);
+        let mut work = s.outline_work;
+        let mut original = Vec::new();
+        let count = r.levels[0].triangles;
+        if count <= MAX_OUTLINE_TRIANGLES && crate::glb_check_view::can_mask(&f, count, work) {
+            let tris = world_triangles(base, base, count);
+            for axis in 0..3 {
+                match mask(&f, axis, &tris, &mut work) {
+                    Some(m) => original.push(m),
+                    None => break,
+                }
+            }
+        }
+        if original.len() != 3 {
+            r.outline_done = false;
+        } else {
+            for li in 1..r.levels.len() {
+                if !complete[li] {
+                    continue;
+                }
+                let count = r.levels[li].triangles;
+                if count > MAX_OUTLINE_TRIANGLES || !crate::glb_check_view::can_mask(&f, count, work) {
+                    r.outline_done = false;
+                    continue;
+                }
+                let tris = world_triangles(&model.parts[chosen[li]], base, count);
+                for axis in 0..3 {
+                    match mask(&f, axis, &tris, &mut work) {
+                        Some(m) => {
+                            let (d, _, _, _) = difference(&original[axis], &m);
+                            r.levels[li].outline[axis] = d;
+                            r.levels[li].outline_max = r.levels[li].outline_max.max(d);
+                        }
+                        None => r.outline_done = false,
+                    }
+                }
+                if s.outline_limit > 0.0 && r.levels[li].outline_max > s.outline_limit {
+                    r.problems.push(Problem { kind: P_OUTLINE, level: li, count: 1 });
+                }
+            }
+        }
+    }
+    for li in 0..r.levels.len() {
+        if r.levels[li].vertices == 0 {
+            continue;
+        }
+        let part = &model.parts[chosen[li]];
+        for k in 0..3 {
+            let hi = part.world[k][3];
+            let lo = part.translation_low[k];
+            r.levels[li].min[k] = hi + (lo + r.levels[li].min[k]);
+            r.levels[li].max[k] = hi + (lo + r.levels[li].max[k]);
+        }
+    }
+    r.status = if !r.problems.is_empty() {
+        STATUS_PROBLEMS
+    } else if !r.unread.is_empty() || !r.outline_done {
+        STATUS_UNCHECKED
+    } else {
+        STATUS_DONE
+    };
+    r
+}

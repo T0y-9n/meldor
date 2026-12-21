@@ -1,0 +1,1104 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: reading a GLB file (binary glTF 2.0) for the read-back check
+// (glb_check.rt). Only reads; the file is never changed.
+//
+// read(bytes, limits) checks the container (magic "glTF", version 2, a
+// JSON chunk then an optional BIN chunk, lengths that add up), parses the
+// JSON (glb_check_json.rt), and gathers what the check needs:
+// - every node that shows a mesh in the scene, with its name and world
+//   matrix (TRS or matrix, through its parents; a node reached twice or a
+//   cycle is refused);
+// - each triangle primitive of that mesh in its own (local) space:
+//   POSITION, NORMAL, TANGENT, TEXCOORD_0.., the triangles (indices or
+//   none), the material;
+// - materials (base colour, metallic-roughness, normal, occlusion and
+//   emissive textures with their texCoord), textures and images (embedded
+//   PNG or JPEG, their size from the header; a URI image is noted).
+//
+// Before anything is allocated from the file, sizes are checked: the
+// whole file against `max_bytes`, every accessor against its buffer view
+// and the view against the BIN chunk, and the running totals of vertices
+// and triangles against `max_vertices` and `max_triangles`. What the
+// check cannot read (sparse accessors, buffers other than the GLB's own,
+// primitives that are not triangles, Draco or other required extensions)
+// is listed in `unread` so the check never reports it as passed.
+
+use crate::glb_check_json::{get, index, items, parse, text, whole_real, num, Json, ERROR_NONE};
+use crate::numeric::root;
+
+pub const NONE: usize = usize::MAX;
+
+pub const READ_OK: usize = 0;
+pub const READ_TOO_BIG: usize = 1;     // over max_bytes, max_vertices or max_triangles
+pub const READ_CONTAINER: usize = 2;   // magic, version, chunk lengths or order
+pub const READ_JSON: usize = 3;        // `at` gives the byte offset in the JSON chunk
+pub const READ_STRUCTURE: usize = 4;   // a required field missing, an index out of range, a cycle
+pub const READ_ACCESSOR: usize = 5;    // an accessor that does not fit its view, or a bad type
+pub const READ_LAYER: usize = 8; // invalid material extension, at = material index
+pub const READ_NONFINITE: usize = 7; // nonfinite normal or tangent, at = accessor index
+pub const READ_VERSION: usize = 6;     // unsupported glTF version
+
+// What could not be read (listed per occurrence, the check is then not complete).
+pub const UNREAD_SPARSE: usize = 1;
+pub const UNREAD_EXTERNAL_BUFFER: usize = 2;
+pub const UNREAD_NOT_TRIANGLES: usize = 3;
+pub const UNREAD_REQUIRED_EXTENSION: usize = 4;
+pub const UNREAD_EXTERNAL_IMAGE: usize = 5;
+pub const UNREAD_UNSUPPORTED_FEATURE: usize = 6;
+pub const UNREAD_TANGENT: usize = 7;
+pub const UNREAD_NO_LEVELS: usize = 8;
+pub const UNREAD_SHAPE: usize = 9;
+
+const MAX_NODES: usize = 262_144;
+const MAX_PRIMITIVES: usize = 262_144;
+const MAX_JSON_BYTES: usize = 64 * 1024 * 1024;
+
+pub struct Limits {
+    pub max_bytes: usize,
+    pub max_json_values: usize,
+    pub max_vertices: usize,
+    pub max_triangles: usize,
+}
+
+pub fn limits() -> Limits {
+    Limits { max_bytes: 512 * 1024 * 1024, max_json_values: 4_000_000, max_vertices: 20_000_000, max_triangles: 20_000_000 }
+}
+
+pub struct Prim {
+    pub source_index: usize, // index before unsupported primitives were skipped
+    pub material: usize,             // NONE: the default material
+    pub positions: Vec<[f64; 3]>,    // local space
+    pub normals: Vec<[f64; 3]>,      // empty if absent
+    pub tangents: Vec<[f64; 4]>,     // empty if absent
+    pub uvs: Vec<Vec<[f64; 2]>>,     // TEXCOORD_0, _1, .. as present
+    pub tris: Vec<[usize; 3]>,
+}
+
+pub struct Part {
+    pub node: usize,
+    pub name: String,
+    pub mesh: usize,
+    pub world: [[f64; 4]; 4],        // row-major, column vectors: p' = M p
+    pub translation_low: [f64; 3],  // low part retained from parent composition
+    pub prims: Vec<Prim>,
+    pub complete: bool,              // all primitives could be read
+}
+
+pub struct TexRef {
+    pub texture: usize,
+    pub tex_coord: usize,
+}
+
+pub struct Material {
+    pub name: String,
+    pub base_color: Option<TexRef>,
+    pub metal_rough: Option<TexRef>,
+    pub normal: Option<TexRef>,
+    pub occlusion: Option<TexRef>,
+    pub emissive: Option<TexRef>,
+    pub double_sided: bool,
+}
+
+pub const IMAGE_UNKNOWN: usize = 0;
+pub const IMAGE_PNG: usize = 1;
+pub const IMAGE_JPEG: usize = 2;
+
+pub struct Image {
+    pub format: usize,      // from the bytes, not the mimeType
+    pub mime_matches: bool, // mimeType agrees with the bytes
+    pub width: usize,
+    pub height: usize,
+    pub external: bool,     // a URI, not embedded
+}
+
+pub struct Model {
+    pub error: usize,
+    pub at: usize,
+    pub parts: Vec<Part>,
+    pub materials: Vec<Material>,
+    pub texture_image: Vec<usize>, // per texture, NONE if none
+    pub images: Vec<Image>,
+    pub unread: Vec<usize>,        // UNREAD_* per occurrence
+    pub json_bytes: usize,
+    pub bin_bytes: usize,
+}
+
+fn failed(e: usize, at: usize) -> Model {
+    Model { error: e, at: at, parts: Vec::new(), materials: Vec::new(), texture_image: Vec::new(), images: Vec::new(), unread: Vec::new(), json_bytes: 0, bin_bytes: 0 }
+}
+
+fn u32_at(b: &[u8], i: usize) -> u32 {
+    (b[i] as u32) | ((b[i + 1] as u32) << 8) | ((b[i + 2] as u32) << 16) | ((b[i + 3] as u32) << 24)
+}
+
+fn u16_at(b: &[u8], i: usize) -> u32 {
+    (b[i] as u32) | ((b[i + 1] as u32) << 8)
+}
+
+// A float32 bit pattern as a float64, without a float cast.
+pub fn f32_value(bits: u32) -> f64 {
+    let sign = ((bits >> 31) as u64) << 63;
+    let exp = (bits >> 23) & 0xFF;
+    let mut man = (bits & 0x7F_FFFF) as u64;
+    if exp == 0xFF {
+        return f64::from_bits(sign | (0x7FFu64 << 52) | (man << 29));
+    }
+    if exp == 0 {
+        if man == 0 {
+            return f64::from_bits(sign);
+        }
+        let mut e: i64 = -126;
+        while man & 0x80_0000 == 0 {
+            man <<= 1;
+            e -= 1;
+        }
+        man &= 0x7F_FFFF;
+        return f64::from_bits(sign | (((e + 1023) as u64) << 52) | (man << 29));
+    }
+    f64::from_bits(sign | (((exp as i64 - 127 + 1023) as u64) << 52) | (man << 29))
+}
+
+const T_SCALAR: usize = 1;
+const T_VEC2: usize = 2;
+const T_VEC3: usize = 3;
+const T_VEC4: usize = 4;
+
+// Bound decoded mesh arrays independently of the encoded file size.
+const MAX_DECODED_BYTES: usize = 512 * 1024 * 1024;
+const MAX_UV_SETS: usize = 32;
+const A_POSITION: usize = 0;
+const A_NORMAL: usize = 1;
+const A_TANGENT: usize = 2;
+const A_UV: usize = 3;
+const A_INDEX: usize = 4;
+
+struct Accessor {
+    count: usize,
+    ct: usize,
+    size: usize,
+    base: usize,
+    stride: usize,
+    unread: usize,
+}
+
+fn optional_index(v: &Json, key: &str, default: usize) -> Option<usize> {
+    match get(v, key) {
+        Some(value) => index(Some(value)),
+        None => Some(default),
+    }
+}
+
+fn array_property<'a>(v: &'a Json, key: &str) -> Option<&'a [Json]> {
+    match get(v, key) {
+        Some(Json::Arr(entries)) => Some(entries.as_slice()),
+        Some(_) => None,
+        None => Some(&[]),
+    }
+}
+
+fn type_comps(t: Option<&str>) -> usize {
+    match t {
+        Some("SCALAR") => T_SCALAR,
+        Some("VEC2") => T_VEC2,
+        Some("VEC3") => T_VEC3,
+        Some("VEC4") => T_VEC4,
+        _ => 0,
+    }
+}
+
+// A view fits the declared buffer even when the buffer itself is external.
+struct BufferView {
+    offset: usize,
+    length: usize,
+    unread: usize,
+}
+
+fn buffer_view(doc: &Json, bin: &[u8], view: &Json) -> Option<BufferView> {
+    let buffers = items(get(doc, "buffers").unwrap_or(&Json::Null));
+    let buffer = index(get(view, "buffer"))?;
+    if buffer >= buffers.len() {
+        return None;
+    }
+    let source = &buffers[buffer];
+    let declared = index(get(source, "byteLength"))?;
+    let offset = optional_index(view, "byteOffset", 0)?;
+    let length = index(get(view, "byteLength"))?;
+    if length == 0 || offset > declared || length > declared - offset {
+        return None;
+    }
+    let unread = match get(source, "uri") {
+        Some(Json::Str(_)) => UNREAD_EXTERNAL_BUFFER,
+        Some(_) => return None,
+        None if buffer != 0 || declared > bin.len() => return None,
+        None => 0,
+    };
+    let unread = if get(view, "extensions").is_some() { UNREAD_UNSUPPORTED_FEATURE } else { unread };
+    Some(BufferView { offset: offset, length: length, unread: unread })
+}
+
+fn accessor(doc: &Json, bin: &[u8], id: usize, role: usize, quantization: bool) -> Option<Accessor> {
+    let accs = items(get(doc, "accessors").unwrap_or(&Json::Null));
+    let acc = accs.get(id)?;
+    let count = index(get(acc, "count"))?;
+    let comps = type_comps(text(get(acc, "type")));
+    let ct = index(get(acc, "componentType"))?;
+    let normalized = match get(acc, "normalized") {
+        Some(Json::Bool(flag)) => *flag,
+        Some(_) => return None,
+        None => false,
+    };
+    let valid = match role {
+        A_POSITION | A_NORMAL => comps == T_VEC3 && ct == 5126 && !normalized,
+        A_TANGENT => comps == T_VEC4 && ct == 5126 && !normalized,
+        A_UV => comps == T_VEC2 && ((ct == 5126 && !normalized) || ((ct == 5121 || ct == 5123) && normalized)),
+        A_INDEX => comps == T_SCALAR && (ct == 5121 || ct == 5123 || ct == 5125) && !normalized,
+        _ => false,
+    };
+    if count == 0 {
+        return None;
+    }
+    if !valid {
+        let quantized = match role {
+            A_POSITION => comps == T_VEC3 && (ct == 5120 || ct == 5121 || ct == 5122 || ct == 5123),
+            A_NORMAL => comps == T_VEC3 && normalized && (ct == 5120 || ct == 5122),
+            A_TANGENT => comps == T_VEC4 && normalized && (ct == 5120 || ct == 5122),
+            A_UV => comps == T_VEC2 && (ct == 5120 || ct == 5121 || ct == 5122 || ct == 5123),
+            _ => false,
+        };
+        if quantization && quantized {
+            return Some(Accessor { count: count, ct: ct, size: 0, base: 0, stride: 0,
+                unread: UNREAD_UNSUPPORTED_FEATURE });
+        }
+        return None;
+    }
+    let size = if ct == 5121 { 1 } else if ct == 5123 { 2 } else { 4 };
+    let elem = comps * size;
+    let local = optional_index(acc, "byteOffset", 0)?;
+    let mut desc = Accessor { count: count, ct: ct, size: size, base: 0, stride: elem, unread: 0 };
+    if let Some(sparse) = get(acc, "sparse") {
+        let sparse_count = index(get(sparse, "count"))?;
+        if sparse_count == 0 || sparse_count > count {
+            return None;
+        }
+        desc.unread = UNREAD_SPARSE;
+    }
+    let view_i = match get(acc, "bufferView") {
+        Some(v) => index(Some(v))?,
+        None => {
+            // Core glTF permits an accessor initialized to zero, also used by extensions.
+            if local != 0 {
+                return None;
+            }
+            if desc.unread == 0 {
+                desc.unread = UNREAD_UNSUPPORTED_FEATURE;
+            }
+            return Some(desc);
+        }
+    };
+    let views = items(get(doc, "bufferViews").unwrap_or(&Json::Null));
+    let view = views.get(view_i)?;
+    let data = buffer_view(doc, bin, view)?;
+    if get(view, "byteStride").is_some() {
+        desc.stride = index(get(view, "byteStride"))?;
+        if role == A_INDEX || desc.stride < 4 || desc.stride > 252 || desc.stride % 4 != 0 {
+            return None;
+        }
+    }
+    if role != A_INDEX && (local % 4 != 0 || (count > 1 && desc.stride % 4 != 0)) {
+        return None;
+    }
+    if desc.stride < elem || local % size != 0 || data.offset % size != 0 || local > data.length {
+        return None;
+    }
+    let span = desc.stride.checked_mul(count - 1)?;
+    if span > data.length - local || elem > data.length - local - span {
+        return None;
+    }
+    desc.base = data.offset + local;
+    if desc.unread == 0 {
+        desc.unread = data.unread;
+    }
+    Some(desc)
+}
+
+fn component(desc: &Accessor, bin: &[u8], i: usize, c: usize) -> f64 {
+    let offset = desc.base + i * desc.stride + c * desc.size;
+    match desc.ct {
+        5121 => whole_real(bin[offset] as u64) / 255.0,
+        5123 => whole_real(u16_at(bin, offset) as u64) / 65535.0,
+        _ => f32_value(u32_at(bin, offset)),
+    }
+}
+
+fn element_index(desc: &Accessor, bin: &[u8], i: usize) -> usize {
+    let offset = desc.base + i * desc.stride;
+    match desc.ct {
+        5121 => bin[offset] as usize,
+        5123 => u16_at(bin, offset) as usize,
+        _ => u32_at(bin, offset) as usize,
+    }
+}
+
+fn supported(desc: &Accessor, unread: &mut Vec<usize>) -> bool {
+    if desc.unread != 0 {
+        unread.push(desc.unread);
+        return false;
+    }
+    true
+}
+
+// Parse the set number once per attribute. Keep holes as empty slots, never
+// renumber a UV set that a material can address.
+fn uv_slot(key: &str) -> Option<usize> {
+    let digits = key.as_bytes();
+    if digits.len() < 10 || (digits[9] == b'0' && digits.len() > 10) {
+        return None;
+    }
+    let mut value = 0usize;
+    for i in 9..digits.len() {
+        let digit = digits[i];
+        if digit < b'0' || digit > b'9' {
+            return None;
+        }
+        if value < MAX_UV_SETS {
+            value = value * 10 + (digit - b'0') as usize;
+        }
+    }
+    Some(value)
+}
+
+type ReadIssue = (usize, usize);
+
+fn primitive(doc: &Json, bin: &[u8], pr: &Json, model: &mut Model,
+             vertices_left: usize, triangles_left: usize, bytes_left: usize, quantization: bool)
+    -> Result<Option<(Prim, usize)>, ReadIssue> {
+    let structure = (READ_STRUCTURE, 0);
+    if !matches!(pr, Json::Obj(_)) {
+        return Err(structure);
+    }
+    let mode = optional_index(pr, "mode", 4).ok_or(structure)?;
+    if mode > 6 {
+        return Err(structure);
+    }
+    if mode != 4 {
+        model.unread.push(UNREAD_NOT_TRIANGLES);
+        return Ok(None);
+    }
+    if get(pr, "targets").is_some() || get(pr, "extensions").is_some() {
+        model.unread.push(UNREAD_UNSUPPORTED_FEATURE);
+        return Ok(None);
+    }
+    let attrs = match get(pr, "attributes") {
+        Some(Json::Obj(attrs)) => attrs,
+        _ => return Err(structure),
+    };
+    let material = optional_index(pr, "material", NONE).ok_or(structure)?;
+    if material != NONE && material >= model.materials.len() {
+        return Err(structure);
+    }
+    let pa = index(get(get(pr, "attributes").unwrap_or(&Json::Null), "POSITION")).ok_or(structure)?;
+    let positions = accessor(doc, bin, pa, A_POSITION, quantization).ok_or((READ_ACCESSOR, pa))?;
+    let nv = positions.count;
+    if nv > vertices_left {
+        return Err((READ_TOO_BIG, pa));
+    }
+    if !supported(&positions, &mut model.unread) {
+        return Ok(None);
+    }
+    let (indices, nt) = match get(pr, "indices") {
+        Some(value) => {
+            let id = index(Some(value)).ok_or(structure)?;
+            let indices = accessor(doc, bin, id, A_INDEX, quantization).ok_or((READ_ACCESSOR, id))?;
+            if indices.count % 3 != 0 {
+                return Err((READ_ACCESSOR, id));
+            }
+            let nt = indices.count / 3;
+            if nt > triangles_left {
+                return Err((READ_TOO_BIG, id));
+            }
+            if !supported(&indices, &mut model.unread) {
+                return Ok(None);
+            }
+            (Some((id, indices)), nt)
+        }
+        None => {
+            if nv % 3 != 0 {
+                return Err((READ_ACCESSOR, pa));
+            }
+            if nv / 3 > triangles_left {
+                return Err((READ_TOO_BIG, pa));
+            }
+            (None, nv / 3)
+        }
+    };
+
+    let mut normal: Option<(usize, Accessor)> = None;
+    let mut tangent: Option<(usize, Accessor)> = None;
+    let mut uv: Vec<(usize, Accessor)> = Vec::new();
+    let mut slots = 0usize;
+    for (key, value) in attrs.iter() {
+        let (role, slot) = match key.as_str() {
+            "NORMAL" => (A_NORMAL, 0),
+            "TANGENT" => (A_TANGENT, 0),
+            _ if key.starts_with("TEXCOORD_") => (A_UV, uv_slot(key).ok_or(structure)?),
+            _ => continue,
+        };
+        if slot >= MAX_UV_SETS {
+            model.unread.push(UNREAD_UNSUPPORTED_FEATURE);
+            return Ok(None);
+        }
+        let id = index(Some(value)).ok_or(structure)?;
+        let desc = accessor(doc, bin, id, role, quantization).ok_or((READ_ACCESSOR, id))?;
+        if desc.count != nv {
+            return Err((READ_ACCESSOR, id));
+        }
+        if !supported(&desc, &mut model.unread) {
+            return Ok(None);
+        }
+        match role {
+            A_NORMAL => normal = Some((id, desc)),
+            A_TANGENT => tangent = Some((id, desc)),
+            _ => {
+                slots = slots.max(slot + 1);
+                uv.push((slot, desc));
+            }
+        }
+    }
+    let base_stride = 24 + if normal.is_some() { 24 } else { 0 }
+        + if tangent.is_some() { 32 } else { 0 };
+    let too_big = (READ_TOO_BIG, pa);
+    let vertex_bytes = nv.checked_mul(base_stride + 16 * uv.len()).ok_or(too_big)?;
+    let triangle_bytes = nt.checked_mul(24).ok_or(too_big)?;
+    let bytes = vertex_bytes.checked_add(triangle_bytes)
+        .and_then(|n| n.checked_add(24 * slots + 256)).ok_or(too_big)?;
+    if bytes > bytes_left {
+        return Err((READ_TOO_BIG, pa));
+    }
+
+    let mut prim = Prim { source_index: NONE, material: material, positions: Vec::with_capacity(nv),
+        normals: Vec::new(), tangents: Vec::new(), uvs: Vec::with_capacity(slots),
+        tris: Vec::with_capacity(nt) };
+    // Validate indices before reading the attribute arrays.
+    for i in 0..nt {
+        let start = 3 * i;
+        let tri = match &indices {
+            Some((id, desc)) => {
+                let tri = [element_index(desc, bin, start), element_index(desc, bin, start + 1),
+                           element_index(desc, bin, start + 2)];
+                if tri[0] >= nv || tri[1] >= nv || tri[2] >= nv {
+                    return Err((READ_ACCESSOR, *id));
+                }
+                tri
+            }
+            None => [start, start + 1, start + 2],
+        };
+        prim.tris.push(tri);
+    }
+    for i in 0..nv {
+        let p = [component(&positions, bin, i, 0), component(&positions, bin, i, 1),
+                 component(&positions, bin, i, 2)];
+        if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+            return Err((READ_ACCESSOR, pa));
+        }
+        prim.positions.push(p);
+    }
+    if let Some((id, desc)) = normal {
+        prim.normals.reserve(nv);
+        for i in 0..nv {
+            let value = [component(&desc, bin, i, 0), component(&desc, bin, i, 1), component(&desc, bin, i, 2)];
+            if !value.iter().all(|x| x.is_finite()) {
+                return Err((READ_NONFINITE, id));
+            }
+            prim.normals.push(value);
+        }
+    }
+    if let Some((id, desc)) = tangent {
+        prim.tangents.reserve(nv);
+        for i in 0..nv {
+            let value = [component(&desc, bin, i, 0), component(&desc, bin, i, 1),
+                                component(&desc, bin, i, 2), component(&desc, bin, i, 3)];
+            if !value.iter().all(|x| x.is_finite()) {
+                return Err((READ_NONFINITE, id));
+            }
+            prim.tangents.push(value);
+        }
+    }
+    for _ in 0..slots {
+        prim.uvs.push(Vec::new());
+    }
+    for (slot, desc) in uv.iter() {
+        let values = &mut prim.uvs[*slot];
+        values.reserve(nv);
+        for i in 0..nv {
+            values.push([component(desc, bin, i, 0), component(desc, bin, i, 1)]);
+        }
+    }
+    Ok(Some((prim, bytes)))
+}
+
+fn identity() -> [[f64; 4]; 4] {
+    [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]
+}
+
+pub fn multiply(a: &[[f64; 4]; 4], b: &[[f64; 4]; 4]) -> [[f64; 4]; 4] {
+    let mut m = [[0.0; 4]; 4];
+    for i in 0..4 {
+        for j in 0..4 {
+            m[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j] + a[i][3] * b[3][j];
+        }
+    }
+    m
+}
+
+fn numbers(v: Option<&Json>, n: usize) -> Option<Vec<f64>> {
+    match v {
+        Some(Json::Arr(a)) => {
+            if a.len() != n {
+                return None;
+            }
+            let mut out = Vec::with_capacity(n);
+            for k in 0..n {
+                match num(Some(&a[k])) {
+                    Some(x) if x.is_finite() => out.push(x),
+                    _ => return None,
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+// The node's own matrix; None if malformed.
+fn local(node: &Json) -> Option<[[f64; 4]; 4]> {
+    if let Some(m) = get(node, "matrix") {
+        let v = match numbers(Some(m), 16) {
+            Some(v) => v,
+            None => return None,
+        };
+        if get(node, "translation").is_some() || get(node, "rotation").is_some()
+            || get(node, "scale").is_some() || v[3] != 0.0 || v[7] != 0.0
+            || v[11] != 0.0 || v[15] != 1.0 {
+            return None;
+        }
+        // glTF stores columns.
+        let mut r = [[0.0; 4]; 4];
+        for c in 0..4 {
+            for row in 0..4 {
+                r[row][c] = v[c * 4 + row];
+            }
+        }
+        return Some(r);
+    }
+    let t = match get(node, "translation") {
+        Some(x) => match numbers(Some(x), 3) {
+            Some(v) => v,
+            None => return None,
+        },
+        None => vec![0.0, 0.0, 0.0],
+    };
+    let q = match get(node, "rotation") {
+        Some(x) => match numbers(Some(x), 4) {
+            Some(v) => v,
+            None => return None,
+        },
+        None => vec![0.0, 0.0, 0.0, 1.0],
+    };
+    let s = match get(node, "scale") {
+        Some(x) => match numbers(Some(x), 3) {
+            Some(v) => v,
+            None => return None,
+        },
+        None => vec![1.0, 1.0, 1.0],
+    };
+    let sq = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+    if !((sq - 1.0).abs() <= 1e-5) {
+        return None;
+    }
+    let norm = root(sq);
+    let (x, y, z, w) = (q[0] / norm, q[1] / norm, q[2] / norm, q[3] / norm);
+    let r = [
+        [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
+        [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
+        [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)],
+    ];
+    let mut m = identity();
+    for i in 0..3 {
+        for j in 0..3 {
+            m[i][j] = r[i][j] * s[j];
+        }
+        m[i][3] = t[i];
+    }
+    Some(m)
+}
+
+// Keep the sum's rounding error when a small child offset is added to a
+// large parent translation. Linear components still use ordinary f64.
+fn compose(parent: &[[f64; 4]; 4], low: [f64; 3], local: &[[f64; 4]; 4])
+    -> Option<([[f64; 4]; 4], [f64; 3])> {
+    let mut world = multiply(parent, local);
+    let mut tail = [0.0; 3];
+    for i in 0..3 {
+        let offset = parent[i][0] * local[0][3] + parent[i][1] * local[1][3]
+            + parent[i][2] * local[2][3];
+        let high = parent[i][3];
+        let sum = high + offset;
+        let right = sum - high;
+        let error = (high - (sum - right)) + (offset - right);
+        let residual = error + low[i];
+        let total = sum + residual;
+        tail[i] = residual - (total - sum);
+        world[i][3] = total;
+    }
+    for i in 0..3 {
+        if !tail[i].is_finite() {
+            return None;
+        }
+        for j in 0..4 {
+            if !world[i][j].is_finite() {
+                return None;
+            }
+        }
+    }
+    Some((world, tail))
+}
+
+// Validate only the scalar forms. Texture slots and unknown properties still require review.
+fn scalar_layers(value: &Json) -> Result<bool, ()> {
+    let Json::Obj(layers) = value else { return Err(()); };
+    let mut checked = true;
+    for (id, layer) in layers {
+        let coat = id == "KHR_materials_clearcoat";
+        if !coat && id != "KHR_materials_emissive_strength" {
+            checked = false;
+            continue;
+        }
+        let Json::Obj(properties) = layer else { return Err(()); };
+        for (name, v) in properties {
+            let supported = if coat {
+                name == "clearcoatFactor" || name == "clearcoatRoughnessFactor"
+            } else {
+                name == "emissiveStrength"
+            };
+            if !supported {
+                checked = false;
+                continue;
+            }
+            let Some(x) = num(Some(v)) else { return Err(()); };
+            if !x.is_finite() || x < 0.0 || (coat && x > 1.0) {
+                return Err(());
+            }
+        }
+    }
+    Ok(checked)
+}
+
+fn tex_ref(v: Option<&Json>, textures: usize) -> Result<Option<TexRef>, ()> {
+    match v {
+        None => Ok(None),
+        Some(t) => {
+            let ti = match index(get(t, "index")) {
+                Some(i) => i,
+                None => return Err(()),
+            };
+            if ti >= textures {
+                return Err(());
+            }
+            let tc = match get(t, "texCoord") {
+                Some(_) => match index(get(t, "texCoord")) {
+                    Some(c) => c,
+                    None => return Err(()),
+                },
+                None => 0,
+            };
+            Ok(Some(TexRef { texture: ti, tex_coord: tc }))
+        }
+    }
+}
+
+fn png_size(b: &[u8]) -> (usize, usize) {
+    if b.len() >= 33 && &b[8..16] == b"\0\0\0\x0DIHDR" {
+        let w = ((b[16] as usize) << 24) | ((b[17] as usize) << 16) | ((b[18] as usize) << 8) | (b[19] as usize);
+        let h = ((b[20] as usize) << 24) | ((b[21] as usize) << 16) | ((b[22] as usize) << 8) | (b[23] as usize);
+        return (w, h);
+    }
+    (0, 0)
+}
+
+fn jpeg_size(b: &[u8]) -> (usize, usize) {
+    // Walk the segments to the first start-of-frame marker.
+    let mut i = 2;
+    while i + 9 < b.len() {
+        if b[i] != 0xFF {
+            return (0, 0);
+        }
+        if b[i + 1] == 0xFF {
+            i += 1;
+            continue;
+        }
+        let m = b[i + 1];
+        let len = ((b[i + 2] as usize) << 8) | (b[i + 3] as usize);
+        if len < 2 || len > b.len() - i - 2 || m == 0xDA {
+            return (0, 0);
+        }
+        if (m >= 0xC0 && m <= 0xCF) && m != 0xC4 && m != 0xC8 && m != 0xCC {
+            if len < 8 || len != 8 + 3 * b[i + 9] as usize {
+                return (0, 0);
+            }
+            let h = ((b[i + 5] as usize) << 8) | (b[i + 6] as usize);
+            let w = ((b[i + 7] as usize) << 8) | (b[i + 8] as usize);
+            return (w, h);
+        }
+        i += 2 + len;
+    }
+    (0, 0)
+}
+
+pub fn read(bytes: &[u8], lim: &Limits) -> Model {
+    if bytes.len() > lim.max_bytes {
+        return failed(READ_TOO_BIG, 0);
+    }
+    if bytes.len() < 20 || &bytes[0..4] != b"glTF" {
+        return failed(READ_CONTAINER, 0);
+    }
+    if u32_at(bytes, 4) != 2 {
+        return failed(READ_VERSION, 4);
+    }
+    let total = u32_at(bytes, 8) as usize;
+    if total != bytes.len() {
+        return failed(READ_CONTAINER, 8);
+    }
+    let json_len = u32_at(bytes, 12) as usize;
+    if &bytes[16..20] != b"JSON" || json_len % 4 != 0 || json_len > bytes.len() - 20 {
+        return failed(READ_CONTAINER, 12);
+    }
+    if json_len > MAX_JSON_BYTES {
+        return failed(READ_TOO_BIG, 12);
+    }
+    let json = &bytes[20..20 + json_len];
+    let mut bin: &[u8] = &[];
+    let mut has_bin = false;
+    let mut at = 20 + json_len;
+    while at < bytes.len() {
+        if bytes.len() - at < 8 {
+            return failed(READ_CONTAINER, at);
+        }
+        let len = u32_at(bytes, at) as usize;
+        if len % 4 != 0 || len > bytes.len() - at - 8 {
+            return failed(READ_CONTAINER, at);
+        }
+        let kind = &bytes[at + 4..at + 8];
+        if kind == b"JSON" {
+            return failed(READ_CONTAINER, at);
+        }
+        if kind == b"BIN\0" {
+            if has_bin || at != 20 + json_len {
+                return failed(READ_CONTAINER, at);
+            }
+            has_bin = true;
+            bin = &bytes[at + 8..at + 8 + len];
+        }
+        at += 8 + len;
+    }
+    let parsed = parse(json, lim.max_json_values.min(4_000_000));
+    if parsed.error != ERROR_NONE {
+        return failed(READ_JSON, parsed.at);
+    }
+    let doc = &parsed.value;
+    let asset = get(doc, "asset").unwrap_or(&Json::Null);
+    match text(get(asset, "version")) {
+        Some("2.0") => {}
+        Some(_) => return failed(READ_VERSION, 0),
+        None => return failed(READ_STRUCTURE, 0),
+    }
+    if get(asset, "minVersion").is_some() && text(get(asset, "minVersion")) != Some("2.0") {
+        return failed(READ_VERSION, 0);
+    }
+    let mut model = failed(READ_OK, 0);
+    model.json_bytes = json_len;
+    model.bin_bytes = bin.len();
+    for key in ["accessors", "buffers", "bufferViews", "images", "textures", "materials",
+                "nodes", "meshes", "scenes", "extensionsUsed", "extensionsRequired"] {
+        if array_property(doc, key).is_none() {
+            return failed(READ_STRUCTURE, 0);
+        }
+    }
+    let required = items(get(doc, "extensionsRequired").unwrap_or(&Json::Null));
+    let mut quantization = false;
+    for entry in required {
+        match text(Some(entry)) {
+            Some("KHR_mesh_quantization") => quantization = true,
+            Some(_) => {}
+            None => return failed(READ_STRUCTURE, 0),
+        }
+        model.unread.push(UNREAD_REQUIRED_EXTENSION);
+    }
+    if let Some(source) = items(get(doc, "buffers").unwrap_or(&Json::Null)).get(0) {
+        if get(source, "uri").is_none() {
+            match index(get(source, "byteLength")) {
+                Some(size) if has_bin && size <= bin.len() && bin.len() - size <= 3 => {}
+                _ => return failed(READ_ACCESSOR, 0),
+            }
+        }
+    }
+    // Images and textures.
+    let images = items(get(doc, "images").unwrap_or(&Json::Null));
+    let views = items(get(doc, "bufferViews").unwrap_or(&Json::Null));
+    for k in 0..images.len() {
+        let im = &images[k];
+        let mut info = Image { format: IMAGE_UNKNOWN, mime_matches: false, width: 0, height: 0, external: false };
+        if get(im, "uri").is_some() {
+            if text(get(im, "uri")).is_none() || get(im, "bufferView").is_some() {
+                return failed(READ_STRUCTURE, 0);
+            }
+            info.external = true;
+            model.unread.push(UNREAD_EXTERNAL_IMAGE);
+        } else if let Some(v) = index(get(im, "bufferView")) {
+            if v >= views.len() {
+                return failed(READ_STRUCTURE, 0);
+            }
+            let data = match buffer_view(doc, bin, &views[v]) {
+                Some(data) => data,
+                None => return failed(READ_ACCESSOR, v),
+            };
+            if data.unread != 0 {
+                info.external = data.unread == UNREAD_EXTERNAL_BUFFER;
+                model.unread.push(data.unread);
+                model.images.push(info);
+                continue;
+            }
+            let b = &bin[data.offset..data.offset + data.length];
+            if b.len() >= 8 && &b[0..8] == b"\x89PNG\r\n\x1a\n" {
+                info.format = IMAGE_PNG;
+                let (w, h) = png_size(b);
+                info.width = w;
+                info.height = h;
+            } else if b.len() >= 3 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF {
+                info.format = IMAGE_JPEG;
+                let (w, h) = jpeg_size(b);
+                info.width = w;
+                info.height = h;
+            }
+            let mime = text(get(im, "mimeType")).unwrap_or("");
+            info.mime_matches = (info.format == IMAGE_PNG && mime == "image/png") || (info.format == IMAGE_JPEG && mime == "image/jpeg");
+        } else {
+            return failed(READ_STRUCTURE, 0);
+        }
+        model.images.push(info);
+    }
+    let textures = items(get(doc, "textures").unwrap_or(&Json::Null));
+    for k in 0..textures.len() {
+        let extended = get(&textures[k], "extensions").is_some();
+        if extended {
+            model.unread.push(UNREAD_UNSUPPORTED_FEATURE);
+        }
+        let src = match get(&textures[k], "source") {
+            Some(_) => match index(get(&textures[k], "source")) {
+                Some(s) => s,
+                None => return failed(READ_STRUCTURE, 0),
+            },
+            None if extended => NONE,
+            None => return failed(READ_STRUCTURE, 0),
+        };
+        if src != NONE && src >= images.len() {
+            return failed(READ_STRUCTURE, 0);
+        }
+        model.texture_image.push(src);
+    }
+    let mats = items(get(doc, "materials").unwrap_or(&Json::Null));
+    for k in 0..mats.len() {
+        let m = &mats[k];
+        let pbr = get(m, "pbrMetallicRoughness");
+        if pbr.is_some() && !matches!(pbr, Some(Json::Obj(_))) {
+            return failed(READ_STRUCTURE, 0);
+        }
+        if let Some(ext) = get(m, "extensions") {
+            match scalar_layers(ext) {
+                Ok(true) => {}
+                Ok(false) => model.unread.push(UNREAD_UNSUPPORTED_FEATURE),
+                Err(()) => return failed(READ_LAYER, k),
+            }
+        }
+        if get(pbr.unwrap_or(&Json::Null), "extensions").is_some() {
+            model.unread.push(UNREAD_UNSUPPORTED_FEATURE);
+        }
+        let p = pbr.unwrap_or(&Json::Null);
+        for t in [get(p, "baseColorTexture"), get(p, "metallicRoughnessTexture"),
+                  get(m, "normalTexture"), get(m, "occlusionTexture"), get(m, "emissiveTexture")] {
+            if get(t.unwrap_or(&Json::Null), "extensions").is_some() {
+                model.unread.push(UNREAD_UNSUPPORTED_FEATURE);
+            }
+        }
+        let nt = textures.len();
+        let base = match pbr {
+            Some(p) => tex_ref(get(p, "baseColorTexture"), nt),
+            None => Ok(None),
+        };
+        let mr = match pbr {
+            Some(p) => tex_ref(get(p, "metallicRoughnessTexture"), nt),
+            None => Ok(None),
+        };
+        let normal = tex_ref(get(m, "normalTexture"), nt);
+        let occ = tex_ref(get(m, "occlusionTexture"), nt);
+        let emi = tex_ref(get(m, "emissiveTexture"), nt);
+        match (base, mr, normal, occ, emi) {
+            (Ok(base), Ok(mr), Ok(normal), Ok(occ), Ok(emi)) => {
+                let double_sided = match get(m, "doubleSided") {
+                    Some(Json::Bool(b)) => *b,
+                    Some(_) => return failed(READ_STRUCTURE, 0),
+                    None => false,
+                };
+                model.materials.push(Material { name: text(get(m, "name")).unwrap_or("").to_string(), base_color: base, metal_rough: mr, normal: normal, occlusion: occ, emissive: emi, double_sided: double_sided });
+            }
+            _ => return failed(READ_STRUCTURE, 0),
+        }
+    }
+    let nodes = items(get(doc, "nodes").unwrap_or(&Json::Null));
+    let meshes = items(get(doc, "meshes").unwrap_or(&Json::Null));
+    if nodes.len() > MAX_NODES {
+        return failed(READ_TOO_BIG, 0);
+    }
+    let mut parent = vec![NONE; nodes.len()];
+    for n in 0..nodes.len() {
+        if !matches!(&nodes[n], Json::Obj(_)) {
+            return failed(READ_STRUCTURE, n);
+        }
+        let children = match array_property(&nodes[n], "children") {
+            Some(children) => children,
+            None => return failed(READ_STRUCTURE, n),
+        };
+        if !matches!(optional_index(&nodes[n], "mesh", NONE), Some(i) if i == NONE || i < meshes.len()) {
+            return failed(READ_STRUCTURE, n);
+        }
+        for child in children {
+            let ci = match index(Some(child)) {
+                Some(ci) if ci < nodes.len() && parent[ci] == NONE && ci != n => ci,
+                _ => return failed(READ_STRUCTURE, n),
+            };
+            parent[ci] = n;
+        }
+    }
+    // A cycle can be disconnected from every selected scene root.
+    let mut visited = vec![0; nodes.len()];
+    for n in 0..nodes.len() {
+        let mut p = n;
+        while p != NONE && visited[p] == 0 {
+            visited[p] = 1;
+            p = parent[p];
+        }
+        if p != NONE && visited[p] == 1 {
+            return failed(READ_STRUCTURE, p);
+        }
+        p = n;
+        while p != NONE && visited[p] == 1 {
+            visited[p] = 2;
+            p = parent[p];
+        }
+    }
+    let scenes = items(get(doc, "scenes").unwrap_or(&Json::Null));
+    let mut roots: Vec<usize> = Vec::new();
+    if scenes.is_empty() {
+        if get(doc, "scene").is_some() {
+            return failed(READ_STRUCTURE, 0);
+        }
+        for n in 0..nodes.len() {
+            if parent[n] == NONE {
+                roots.push(n);
+            }
+        }
+    } else {
+        let selected = match optional_index(doc, "scene", 0) {
+            Some(i) if i < scenes.len() => i,
+            _ => return failed(READ_STRUCTURE, 0),
+        };
+        let scene = &scenes[selected];
+        let rs = match array_property(scene, "nodes") {
+            Some(rs) if matches!(scene, Json::Obj(_)) => rs,
+            _ => return failed(READ_STRUCTURE, selected),
+        };
+        if get(scene, "extensions").is_some() {
+            model.unread.push(UNREAD_UNSUPPORTED_FEATURE);
+        }
+        for r in rs {
+            match index(Some(r)) {
+                Some(i) if i < nodes.len() && parent[i] == NONE && visited[i] == 2 => {
+                    visited[i] = 0;
+                    roots.push(i);
+                }
+                _ => return failed(READ_STRUCTURE, selected),
+            }
+        }
+    }
+    let mut stack: Vec<(usize, [[f64; 4]; 4], [f64; 3], bool)> = Vec::new();
+    for n in roots {
+        stack.push((n, identity(), [0.0; 3], false));
+    }
+    let mut vertices_left = lim.max_vertices;
+    let mut triangles_left = lim.max_triangles;
+    let mut bytes_left = MAX_DECODED_BYTES;
+    let mut primitives_left = MAX_PRIMITIVES;
+    while let Some((n, parent_m, parent_low, parent_extended)) = stack.pop() {
+        let node = &nodes[n];
+        let (m, low) = match local(node) {
+            Some(l) => match compose(&parent_m, parent_low, &l) {
+                Some(result) => result,
+                None => return failed(READ_STRUCTURE, n),
+            },
+            None => return failed(READ_STRUCTURE, n),
+        };
+        let has_extension = get(node, "extensions").is_some();
+        let skinned = get(node, "skin").is_some();
+        let extended = parent_extended || has_extension;
+        let unsupported = extended || skinned;
+        if has_extension || skinned {
+            model.unread.push(UNREAD_UNSUPPORTED_FEATURE);
+        }
+        if let Some(mi) = index(get(node, "mesh")) {
+            let mesh = &meshes[mi];
+            let prims = match array_property(mesh, "primitives") {
+                Some(prims) if !prims.is_empty() => prims,
+                _ => return failed(READ_STRUCTURE, mi),
+            };
+            if prims.len() > primitives_left {
+                return failed(READ_TOO_BIG, mi);
+            }
+            primitives_left -= prims.len();
+            let complete = !unsupported && get(mesh, "extensions").is_none();
+            if !unsupported && !complete {
+                model.unread.push(UNREAD_UNSUPPORTED_FEATURE);
+            }
+            let mut part = Part { node: n, name: text(get(node, "name")).unwrap_or("").to_string(),
+                mesh: mi, world: m, translation_low: low, prims: Vec::new(), complete: complete };
+            for (primitive_id, p) in prims.iter().enumerate() {
+                match primitive(doc, bin, p, &mut model, vertices_left, triangles_left, bytes_left, quantization) {
+                    Ok(Some((mut prim, bytes))) => {
+                        prim.source_index = primitive_id;
+                        vertices_left -= prim.positions.len();
+                        triangles_left -= prim.tris.len();
+                        bytes_left -= bytes;
+                        part.prims.push(prim);
+                    }
+                    Ok(None) => part.complete = false,
+                    Err((error, at)) => return failed(error, at),
+                }
+            }
+            model.parts.push(part);
+        }
+        let children = items(get(node, "children").unwrap_or(&Json::Null));
+        for child in children {
+            let ci = index(Some(child)).unwrap_or(0);
+            stack.push((ci, m, low, extended));
+        }
+    }
+    model.parts.sort_by_key(|part| part.node);
+    model
+}
+
+pub fn apply(m: &[[f64; 4]; 4], p: [f64; 3]) -> [f64; 3] {
+    [
+        m[0][0] * p[0] + m[0][1] * p[1] + m[0][2] * p[2] + m[0][3],
+        m[1][0] * p[0] + m[1][1] * p[1] + m[1][2] * p[2] + m[1][3],
+        m[2][0] * p[0] + m[2][1] * p[1] + m[2][2] * p[2] + m[2][3],
+    ]
+}

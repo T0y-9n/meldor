@@ -27,6 +27,14 @@ def query(line):
     return _call(line).removesuffix("end\n").strip()
 
 
+def binary_query(command, data):
+    from _bpy import polaris_evaluate_binary
+    result = polaris_evaluate_binary(command, data)
+    if not result.endswith("end\n"):
+        raise RuntimeError("The binary inspection report is incomplete")
+    return result[:-4].strip()
+
+
 def run(kernel, *, input, **_):
     if kernel is not KERNEL:
         raise ValueError("Only the built-in geometry kernel is supported")

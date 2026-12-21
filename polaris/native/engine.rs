@@ -56,7 +56,41 @@ pub unsafe extern "C" fn polaris_evaluate(
     let Ok(text) = std::str::from_utf8(std::slice::from_raw_parts(data, len)) else {
         return std::ptr::null_mut();
     };
-    let result = std::panic::catch_unwind(|| evaluate(text));
+    run_reply(reply, || { evaluate(text); })
+}
+
+/// The header never contains the model itself. Both borrowed slices belong
+/// to immutable Python arguments and may only be read during this call.
+#[no_mangle]
+pub unsafe extern "C" fn polaris_evaluate_binary(
+    header: *const u8, header_len: usize, data: *const u8, len: usize, reply: *mut Reply,
+) -> *mut String {
+    if header.is_null() || data.is_null() || reply.is_null()
+        || header_len == 0 || header_len > 270_336 || len > 512 * 1024 * 1024
+    {
+        return std::ptr::null_mut();
+    }
+    let Ok(command) = std::str::from_utf8(std::slice::from_raw_parts(header, header_len)) else {
+        return std::ptr::null_mut();
+    };
+    if !command.bytes().all(|c| (32..=126).contains(&c)) {
+        return std::ptr::null_mut();
+    }
+    let mut tokens = command.split_ascii_whitespace();
+    if tokens.next() != Some("glbcheck") {
+        return std::ptr::null_mut();
+    }
+    let input = std::slice::from_raw_parts(data, len);
+    run_reply(reply, || {
+        // At most 20 control words, 128 names and one sentinel for overflow.
+        let args: Vec<_> = tokens.take(149).collect();
+        glb_check_io::run(&args, input);
+        println!("end");
+    })
+}
+
+unsafe fn run_reply<F: FnOnce() + std::panic::UnwindSafe>(reply: *mut Reply, job: F) -> *mut String {
+    let result = std::panic::catch_unwind(job);
     let output = RESPONSE.with(|slot| slot.take());
     let (result, rejected) = match result {
         Ok(_) if output.ends_with("end\n") => (Box::new(output), 0),

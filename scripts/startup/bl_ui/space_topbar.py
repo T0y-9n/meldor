@@ -204,6 +204,10 @@ class TOPBAR_MT_file(Menu):
 
         layout.menu("TOPBAR_MT_file_import", icon='IMPORT')
         layout.menu("TOPBAR_MT_file_export", icon='EXPORT')
+        if hasattr(bpy.types, "WM_OT_meldor_glb_check"):
+            row = layout.row()
+            row.operator_context = 'INVOKE_DEFAULT'
+            row.operator("wm.meldor_glb_check", icon='CHECKMARK')
 
         layout.separator()
 

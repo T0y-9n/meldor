@@ -334,3 +334,22 @@ if layout["status"] == "done":
 Face indices start at zero. Pixel coordinates start at the lower left. Ray distances and copy offsets are in meters. The array interface takes the target first in `m.bake_texture(low, high)`. Use `repeat_offsets` for repeated parts and `wrap_u=True` for horizontal margins. To fit selected faces to a trim strip, call `m.fit_bake_band(mesh, faces, v0=0.2, v1=0.4)`. It returns the UVs, maximum stretch and whether the strip repeats horizontally.
 
 Each mesh can have up to 65,536 vertices and 65,536 corners, with at most 32 corners per face. The image can have up to 2,048 pixels per side and 1,048,576 pixels in total. Dense overlaps and high ray counts can reach the work limit earlier.
+
+## Check an exported GLB
+
+Choose **File** and then **Meldor Check GLB**. Use **Inspect Each Part** for an ordinary model. A door and its frame are inspected separately. The check leaves your scene and the file unchanged.
+
+To compare levels of detail, choose **Named Nodes** and enter an ordered list such as `["Original", "Near", "Far"]`. The first node is the reference. Use file order only when the mesh nodes are already in the right order.
+
+A small change on screen can still affect how parts fit. The default tolerance for dimensions and center position is 1 mm. Differences use glTF world axes in X, Y, Z order. If collapsed UVs prevent a tangent comparison, check the material, UV set, primitive, first affected triangle and count. Indices start at zero. Triangle numbers are local to the primitive.
+
+```python
+from pathlib import Path
+import meldor
+
+report = meldor.check_glb(Path("parts.glb").read_bytes(), compare_levels=False)
+for part in report["levels"]:
+    print(part["name"], part["collapsed_uv"])
+```
+
+Only `done` passes the requested checks. `unchecked` means a check was incomplete. `invalid` means the file could not be read. With `problems`, review both reported problems and unchecked items. Image checks cover PNG and JPEG headers. Verify full image decoding, animation and in-game switching separately. Clearcoat and emissive strength extensions are checked when they contain only scalar settings.

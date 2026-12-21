@@ -1,0 +1,230 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use crate::glb_check::{self, Report, Settings};
+use crate::glb_check_read::{self, Limits, NONE, UNREAD_SHAPE};
+use std::fmt::Write;
+
+const MAX_COMMAND: usize = 270_336;
+const MAX_BYTES: usize = 512 * 1024 * 1024;
+const MAX_VALUES: usize = 200_000;
+const MAX_GEOMETRY: usize = 750_000;
+const MAX_PARTS: usize = 4096;
+const MAX_NAMES: usize = 128;
+const MAX_NAME: usize = 1024;
+const MAX_NUMBER: f64 = 1.0e20;
+const MAX_RESPONSE: usize = 16 * 1024 * 1024;
+
+type RequestResult<T> = Result<T, &'static str>;
+
+fn integer(word: &str, min: usize, max: usize) -> RequestResult<usize> {
+    if word.is_empty() || word.len() > 9 || !word.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("integer");
+    }
+    let n = word.parse::<usize>().map_err(|_| "integer")?;
+    if n < min || n > max { Err("range") } else { Ok(n) }
+}
+
+fn digit(byte: u8) -> RequestResult<u8> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        _ => Err("hex"),
+    }
+}
+
+fn real(word: &str, min: f64, max: f64) -> RequestResult<f64> {
+    if word.len() != 16 {
+        return Err("real");
+    }
+    let mut bits = 0u64;
+    for byte in word.bytes() {
+        bits = (bits << 4) | u64::from(digit(byte)?);
+    }
+    let n = f64::from_bits(bits);
+    if !n.is_finite() || n < min || n > max { Err("range") } else { Ok(n) }
+}
+
+fn name(word: &str) -> RequestResult<String> {
+    if word.is_empty() || word.len() > 2 * MAX_NAME || word.len() % 2 != 0 {
+        return Err("names");
+    }
+    let mut bytes = Vec::with_capacity(word.len() / 2);
+    for pair in word.as_bytes().chunks_exact(2) {
+        bytes.push((digit(pair[0])? << 4) | digit(pair[1])?);
+    }
+    String::from_utf8(bytes).map_err(|_| "names")
+}
+
+fn request(words: &[&str]) -> RequestResult<Settings> {
+    if words.len() < 14 || words.len() > 20 + MAX_NAMES {
+        return Err("arity");
+    }
+    if words.iter().try_fold(8usize, |n, word| n.checked_add(word.len() + 1))
+        .map_or(true, |n| n > MAX_COMMAND)
+    {
+        return Err("size");
+    }
+    if words[0] != "1" && words[0] != "1p" {
+        return Err("version");
+    }
+    let n = integer(words[1], 0, MAX_NAMES)?;
+    let boxed = integer(words[2], 0, 1)? == 1;
+    let names_at = if boxed { 20 } else { 14 };
+    if words.len() != names_at + n {
+        return Err("arity");
+    }
+    let mut s = glb_check::settings();
+    s.has_design = boxed;
+    s.tolerance = real(words[3], 0.0, MAX_NUMBER)?;
+    s.outline_px = integer(words[4], 16, 1024)?;
+    s.outline_limit = real(words[5], 0.0, 1_048_576.0)?;
+    s.unit_tolerance = real(words[6], 0.0, 1.0)?;
+    s.tangent_limit_deg = real(words[7], 0.0, 180.0)?;
+    s.check_tangents = integer(words[8], 0, 1)? == 1;
+    s.outline_work = integer(words[9], 0, 400_000_000)?;
+    s.limits = Limits {
+        max_bytes: integer(words[10], 1, MAX_BYTES)?,
+        max_json_values: integer(words[11], 1, MAX_VALUES)?,
+        max_vertices: integer(words[12], 1, MAX_GEOMETRY)?,
+        max_triangles: integer(words[13], 1, MAX_GEOMETRY)?,
+    };
+    if boxed {
+        for k in 0..3 {
+            s.design_min[k] = real(words[14 + k], -MAX_NUMBER, MAX_NUMBER)?;
+            s.design_max[k] = real(words[17 + k], -MAX_NUMBER, MAX_NUMBER)?;
+            if s.design_min[k] > s.design_max[k] {
+                return Err("design");
+            }
+        }
+    }
+    for token in &words[names_at..] {
+        let decoded = name(token)?;
+        if s.level_names.contains(&decoded) {
+            return Err("names");
+        }
+        s.level_names.push(decoded);
+    }
+    Ok(s)
+}
+
+fn encode_name(value: &str) -> String {
+    const HEX: &[u8] = b"0123456789abcdef";
+    if value.is_empty() {
+        return "-".to_string();
+    }
+    let mut result = String::with_capacity(2 * value.len());
+    for byte in value.bytes() {
+        result.push(char::from(HEX[(byte >> 4) as usize]));
+        result.push(char::from(HEX[(byte & 15) as usize]));
+    }
+    result
+}
+
+fn optional_index(index: usize) -> String {
+    if index == NONE { "-".to_string() } else { index.to_string() }
+}
+
+fn reject(code: &str) {
+    println!("glb_rejected 1 {}", code);
+}
+
+fn invalid(error: usize, at: usize) {
+    println!("glb_report 1 3 {} {} 0 0 0 0 0 0", error, at);
+}
+
+fn print_report(r: &Report) {
+    if r.status == glb_check::STATUS_INVALID {
+        invalid(r.read_error, r.read_at);
+        return;
+    }
+    if r.levels.len() > MAX_PARTS {
+        reject("response");
+        return;
+    }
+    let mut budget = 512 + 512 * r.levels.len() + 64 * r.problems.len();
+    for l in &r.levels {
+        if l.name.len() > MAX_NAME || l.materials.iter().any(|name| name.len() > MAX_NAME) {
+            reject("response");
+            return;
+        }
+        budget += 2 * l.name.len() + 128;
+        for group in &l.collapsed_uv {
+            if group.material_name.len() > MAX_NAME {
+                reject("response");
+                return;
+            }
+            budget += 96 + 2 * group.material_name.len();
+        }
+        for material in &l.materials {
+            budget += 16 + 2 * material.len();
+        }
+    }
+    if budget > MAX_RESPONSE {
+        reject("response");
+        return;
+    }
+    let mut unread = [0usize; UNREAD_SHAPE + 1];
+    for &code in &r.unread {
+        if code == 0 || code > UNREAD_SHAPE {
+            reject("response");
+            return;
+        }
+        unread[code] += 1;
+    }
+    let n = unread.iter().filter(|&&count| count > 0).count();
+    println!("glb_report 1 {} {} {} {} {} {} {} {} {}", r.status, r.read_error, r.read_at, r.images,
+             usize::from(r.orm_packed), usize::from(r.outline_done), r.levels.len(), r.problems.len(), n);
+    for l in &r.levels {
+        let mut line = format!("level {} {} {} {}", encode_name(&l.name), optional_index(l.node), l.triangles, l.vertices);
+        for value in l.min.iter().chain(l.max.iter()) {
+            let _ = write!(line, " {:016x}", value.to_bits());
+        }
+        let _ = write!(line, " {} {} {} {} {} {} {} {} {:016x} {} {}", l.duplicates, l.zero_area,
+                       l.uv_sets, l.uv_outside, l.normals_bad, l.tangents_bad_w, l.tangents_not_unit,
+                       l.tangent_checked, l.tangent_max_deg.to_bits(), l.tangent_sign_differs, l.materials.len());
+        for value in l.outline.iter().chain(std::iter::once(&l.outline_max)) {
+            let _ = write!(line, " {:016x}", value.to_bits());
+        }
+        let _ = write!(line, " {} {}", l.collapsed_uv.len(), usize::from(l.deltas.is_some()));
+        println!("{}", line);
+        for material in &l.materials {
+            println!("material {}", encode_name(material));
+        }
+        for group in &l.collapsed_uv {
+            println!("collapsed {} {} {} {} {} {}", group.primitive, optional_index(group.material),
+                     encode_name(&group.material_name), group.uv, group.first_triangle, group.count);
+        }
+        if let Some((centre, size)) = l.deltas {
+            let mut delta = "delta".to_string();
+            for v in centre.iter().chain(size.iter()) {
+                let _ = write!(delta, " {:016x}", v.to_bits());
+            }
+            println!("{}", delta);
+        }
+    }
+    for p in &r.problems {
+        println!("problem {} {} {}", p.kind, optional_index(p.level), p.count);
+    }
+    for (code, &count) in unread.iter().enumerate() {
+        if count != 0 {
+            println!("unread {} {}", code, count);
+        }
+    }
+}
+
+pub fn run(items: &[&str], data: &[u8]) {
+    let s = match request(items) {
+        Ok(settings) => settings,
+        Err(code) => {
+            reject(code);
+            return;
+        }
+    };
+    let report = if items[0] == "1p" {
+        glb_check::check_independent(data, &s)
+    } else {
+        glb_check::check(data, &s)
+    };
+    print_report(&report);
+}

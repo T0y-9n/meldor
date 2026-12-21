@@ -696,6 +696,10 @@ static PyMethodDef bpy_methods[] = {
      reinterpret_cast<PyCFunction>(bpy_polaris_evaluate),
      METH_O,
      "Evaluate a validated Polaris model in memory."},
+    {"polaris_evaluate_binary",
+     reinterpret_cast<PyCFunction>(bpy_polaris_evaluate_binary),
+     METH_VARARGS,
+     "Inspect a binary glTF model in memory without loading a scene."},
 #endif
     {"script_paths",
      reinterpret_cast<PyCFunction>(bpy_script_paths),

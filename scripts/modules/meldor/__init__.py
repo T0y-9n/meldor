@@ -44,6 +44,7 @@ from .batch_editing import edit_mesh_batch
 from .edit_object import edit_object_batch
 from .baking import bake_texture, fit_bake_band
 from .bake_texture_object import bake_texture_object
+from .glb_validation import check_glb
 __version__ = VERSION
 _MAX_INPUT = 4 * 1024 * 1024
 
