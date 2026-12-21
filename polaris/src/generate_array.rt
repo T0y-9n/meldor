@@ -1,0 +1,286 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: array (Issue #62), as Blender's Array modifier.
+//
+// `count` copies of the mesh, copy c placed by the c-th power of one step:
+// step = translate(constant + relative x box size) x object, where
+// `object` is the offset object's matrix relative to the mesh (for a
+// radial array, a rotation about the centre: copies go round). With
+// `fit_length` the count is the number of steps that fit the length
+// (Blender's Fit Length). With `merge`, every vertex of copy c is merged
+// into the closest vertex of copy c - 1 within `merge_distance` (following
+// that vertex's own merge while it stays within the distance, as Blender),
+// and with `merge_first_last` the first and last copies are merged too
+// (closing a ring; the first copy's vertices merge into the last's, as in
+// Blender). Merged vertices take the position of the vertex they
+// merge into. UVs of copy c move by c x `uv_offset`.
+//
+// Reported: vertices merged, faces collapsed, near misses (a vertex of a
+// copy with a vertex of the copy before, or of the first copy for the
+// last, within ten times the merge distance but not merged: a joint that
+// almost closes), boundary edges and whether the result is closed.
+
+use crate::generate::*;
+use crate::generate_order::{grid, nearest_with_budget, MAX_NEAR_WORK};
+
+pub struct Settings {
+    pub count: usize,
+    pub fit_length: f64,          // > 0: count from the length instead
+    pub use_relative: bool,
+    pub relative: [f64; 3],
+    pub use_constant: bool,
+    pub constant: [f64; 3],
+    pub object: Option<[[f64; 4]; 4]>,
+    pub merge: bool,
+    pub merge_distance: f64,
+    pub merge_first_last: bool,
+    pub uv_offset: [f64; 2],
+}
+
+// Blender's defaults: 2 copies, relative offset 1 along x, merge 0.01 off.
+pub fn settings() -> Settings {
+    Settings {
+        count: 2,
+        fit_length: 0.0,
+        use_relative: true,
+        relative: [1.0, 0.0, 0.0],
+        use_constant: false,
+        constant: [0.0, 0.0, 0.0],
+        object: None,
+        merge: false,
+        merge_distance: 0.01,
+        merge_first_last: false,
+        uv_offset: [0.0, 0.0],
+    }
+}
+
+fn whole(n: usize) -> f64 {
+    f64::from_bits(0x4330000000000000u64 + n as u64) - 4503599627370496.0
+}
+
+// Map the vertices of `source` (a range) to the closest in `target` within
+// `dist`, skipping those already mapped, as Blender's double search.
+fn map_doubles(pos: &Vec<[f64; 3]>, map: &mut Vec<usize>, target: (usize, usize),
+               source: (usize, usize), dist: f64, near: &mut usize, work: &mut usize) -> bool {
+    let reach = 10.0 * dist;
+    let scan = target.1 + source.1;
+    if scan > *work {
+        return false;
+    }
+    *work -= scan;
+    // Only targets near the source's box, and sources near the targets'
+    // box, can meet: in a straight array, just the joint.
+    let mut slo = [f64::MAX; 3];
+    let mut shi = [-f64::MAX; 3];
+    for v in source.0..source.0 + source.1 {
+        for k in 0..3 {
+            slo[k] = slo[k].min(pos[v][k] - reach);
+            shi[k] = shi[k].max(pos[v][k] + reach);
+        }
+    }
+    let mut pts = Vec::new();
+    let mut idx = Vec::new();
+    let mut lo = [f64::MAX; 3];
+    let mut hi = [-f64::MAX; 3];
+    for v in target.0..target.0 + target.1 {
+        let p = pos[v];
+        if p[0] < slo[0] || p[0] > shi[0] || p[1] < slo[1] || p[1] > shi[1] || p[2] < slo[2] || p[2] > shi[2] {
+            continue;
+        }
+        pts.push(p);
+        idx.push(v);
+        for k in 0..3 {
+            lo[k] = lo[k].min(p[k] - reach);
+            hi[k] = hi[k].max(p[k] + reach);
+        }
+    }
+    if pts.is_empty() {
+        return true;
+    }
+    let setup = if pts.len() <= 16 { pts.len() * pts.len() } else { 6 * (2 * pts.len() + 2048) };
+    if setup > *work {
+        return false;
+    }
+    *work -= setup;
+    let g = grid(pts, idx, 2.0 * reach);
+    for v in source.0..source.0 + source.1 {
+        if map[v] != NONE {
+            continue;
+        }
+        let q = pos[v];
+        if q[0] < lo[0] || q[0] > hi[0] || q[1] < lo[1] || q[1] > hi[1] || q[2] < lo[2] || q[2] > hi[2] {
+            continue;
+        }
+        // The closest within the reach: merged if within the distance,
+        // a near miss otherwise.
+        let i = match nearest_with_budget(&g, q, reach, |_| false, work) {
+            Some(i) => i,
+            None => return false,
+        };
+        if i == NONE {
+            continue;
+        }
+        let d = sub(g.points[i], q);
+        if norm(d) > dist {
+            *near += 1;
+            continue;
+        }
+        let mut t = g.index[i];
+        // Follow the target's own merge while still within the distance.
+        while t != NONE && map[t] != NONE && map[t] != t {
+            if *work == 0 {
+                return false;
+            }
+            *work -= 1;
+            let u = map[t];
+            let d = sub(pos[u], q);
+            if norm(d) <= dist {
+                t = u;
+            } else {
+                t = NONE;
+            }
+        }
+        // The last copy can already reach this vertex through adjacent
+        // merges. The first/last pass must not close a cycle in the map.
+        if t != NONE && t != v {
+            map[v] = t;
+        }
+    }
+    true
+}
+
+pub fn array(m: &Mesh, s: &Settings) -> Output {
+    let (why, bad) = check_mesh(m);
+    if why != INVALID_NONE {
+        return invalid(why, bad);
+    }
+    for k in 0..3 {
+        if !finite_within(s.relative[k], MAX_COORD) || !finite_within(s.constant[k], MAX_COORD) {
+            return invalid(INVALID_SETTINGS, NONE);
+        }
+    }
+    if !(s.merge_distance >= 0.0 && s.merge_distance <= MAX_COORD) || !(s.fit_length >= 0.0 && s.fit_length <= MAX_COORD) || !finite_within(s.uv_offset[0], MAX_COORD) || !finite_within(s.uv_offset[1], MAX_COORD) {
+        return invalid(INVALID_SETTINGS, NONE);
+    }
+    if let Some(o) = &s.object {
+        if !matrix_ok(o) {
+            return invalid(INVALID_SETTINGS, NONE);
+        }
+    }
+    // The step.
+    let mut step = identity();
+    if s.use_constant {
+        for k in 0..3 {
+            step[k][3] += s.constant[k];
+        }
+    }
+    if s.use_relative && !m.positions.is_empty() {
+        let mut lo = [f64::MAX; 3];
+        let mut hi = [-f64::MAX; 3];
+        for v in 0..m.positions.len() {
+            for k in 0..3 {
+                lo[k] = lo[k].min(m.positions[v][k]);
+                hi[k] = hi[k].max(m.positions[v][k]);
+            }
+        }
+        for k in 0..3 {
+            step[k][3] += s.relative[k] * (hi[k] - lo[k]);
+        }
+    }
+    if let Some(o) = &s.object {
+        step = multiply(&step, o);
+    }
+    let mut count = s.count;
+    if s.fit_length > 0.0 {
+        let t = [step[0][3], step[1][3], step[2][3]];
+        let d = norm(t);
+        if d > 1e-6 {
+            // Whole steps in the length, plus the first copy.
+            let n = crate::generate_order::floor_int((s.fit_length + 1e-6) / d);
+            if n < 0 || n > 10_000_000 {
+                return invalid(INVALID_TOO_BIG, NONE);
+            }
+            count = (n as usize) + 1;
+        } else {
+            count = 1;
+        }
+    }
+    if count == 0 {
+        return invalid(INVALID_SETTINGS, NONE);
+    }
+    let nv = m.positions.len();
+    let nc = m.corners.len();
+    let nf = m.face_starts.len() - 1;
+    if !copies_fit(m, count) {
+        return invalid(INVALID_TOO_BIG, NONE);
+    }
+    if let Some(o) = &s.object {
+        if count > 1 && inverse(o).is_none() {
+            return invalid(INVALID_SETTINGS, NONE);
+        }
+    }
+    let mut positions = Vec::with_capacity(nv * count);
+    let mut starts = vec![0];
+    let mut corners = Vec::with_capacity(nc * count);
+    let mut uvs: Vec<Vec<[f64; 2]>> = Vec::new();
+    for _ in 0..m.uvs.len() {
+        uvs.push(Vec::with_capacity(nc * count));
+    }
+    let mut sharp = Vec::with_capacity(m.sharp.len() * count);
+    let mut vsrc = Vec::with_capacity(nv * count);
+    let mut fsrc = Vec::with_capacity(nf * count);
+    let mut current = identity();
+    for c in 0..if nv == 0 { 0 } else { count } {
+        if c > 0 {
+            current = multiply(&current, &step);
+        }
+        for v in 0..nv {
+            let p = apply(&current, m.positions[v]);
+            if !point_ok(p) {
+                return invalid(INVALID_COORDINATE, v);
+            }
+            positions.push(p);
+            vsrc.push(v);
+        }
+        let cf = whole(c);
+        for f in 0..nf {
+            for k in m.face_starts[f]..m.face_starts[f + 1] {
+                corners.push(m.corners[k] + c * nv);
+                for u in 0..m.uvs.len() {
+                    let t = m.uvs[u][k];
+                    let uv = [t[0] + cf * s.uv_offset[0], t[1] + cf * s.uv_offset[1]];
+                    if !finite_within(uv[0], MAX_COORD) || !finite_within(uv[1], MAX_COORD) {
+                        return invalid(INVALID_COORDINATE, NONE);
+                    }
+                    uvs[u].push(uv);
+                }
+            }
+            starts.push(corners.len());
+            fsrc.push(f);
+        }
+        for e in 0..m.sharp.len() {
+            sharp.push([m.sharp[e][0] + c * nv, m.sharp[e][1] + c * nv]);
+        }
+    }
+    let mut out = Output { status: STATUS_DONE, invalid: INVALID_NONE, bad: NONE, mesh: Mesh { positions: positions, face_starts: starts, corners: corners, uvs: uvs, sharp: sharp, face_sources: Vec::new() }, vertex_source: vsrc, face_source: fsrc, report: empty_report() };
+    if s.merge && count > 1 && nv > 0 {
+        let mut map = vec![NONE; nv * count];
+        let mut near = 0;
+        let mut work = MAX_NEAR_WORK;
+        for c in 1..count {
+            if !map_doubles(&out.mesh.positions, &mut map, ((c - 1) * nv, nv), (c * nv, nv),
+                            s.merge_distance, &mut near, &mut work) {
+                return invalid(INVALID_TOO_BIG, NONE);
+            }
+        }
+        if s.merge_first_last
+            && !map_doubles(&out.mesh.positions, &mut map, ((count - 1) * nv, nv), (0, nv),
+                            s.merge_distance, &mut near, &mut work) {
+            return invalid(INVALID_TOO_BIG, NONE);
+        }
+        out.report.near_misses = near;
+        merge(&mut out, &map);
+    }
+    finish_from(&mut out, m);
+    out
+}

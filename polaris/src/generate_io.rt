@@ -1,0 +1,547 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use crate::generate::{self, Mesh, Output, MAX_COORD, NONE};
+use crate::{generate_array, generate_mirror, generate_solidify, generate_split};
+use std::fmt::Write;
+
+const MAX_REQUEST: usize = 32 * 1024 * 1024 - 1;
+const MAX_RESPONSE: u64 = 64 * 1024 * 1024;
+const MAX_VERTS_IN: usize = 100_000;
+const MAX_FACES_IN: usize = 100_000;
+const MAX_CORNERS_IN: usize = 400_000;
+const MAX_VERTS: usize = 300_000;
+const MAX_CORNERS: usize = 800_000;
+const MAX_FACE: usize = 256;
+const MAX_UVS: usize = 4;
+const MAX_COPIES: usize = 1024;
+const MAX_PAIR_WORK: u64 = 128_000_000;
+const MAX_CUT_WORK: u64 = 64_000_000;
+
+#[derive(Clone, Copy)]
+struct Rejection {
+    code: &'static str,
+    invalid: usize,
+    bad: usize,
+}
+
+type Result<T> = std::result::Result<T, Rejection>;
+
+fn reject(code: &'static str, invalid: usize) -> Rejection {
+    Rejection { code, invalid, bad: NONE }
+}
+
+fn size_error() -> Rejection {
+    reject("budget", generate::INVALID_TOO_BIG)
+}
+
+fn settings_error() -> Rejection {
+    reject("settings", generate::INVALID_SETTINGS)
+}
+
+struct Input<'a>(std::str::SplitAsciiWhitespace<'a>);
+
+impl<'a> Input<'a> {
+    fn word(&mut self) -> Result<&'a str> {
+        self.0.next().ok_or(reject("layout", generate::INVALID_COUNT))
+    }
+
+    fn count(&mut self, max: usize) -> Result<usize> {
+        let token = self.word()?;
+        if token.is_empty() || token.len() > 7 || !token.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(reject("integer", generate::INVALID_COUNT));
+        }
+        let n = token.parse::<usize>().map_err(|_| reject("integer", generate::INVALID_COUNT))?;
+        if n <= max { Ok(n) } else { Err(reject("count", generate::INVALID_COUNT)) }
+    }
+
+    fn real(&mut self, low: f64, high: f64) -> Result<f64> {
+        let token = self.word()?;
+        if token.len() != 16 || !token.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+            return Err(reject("number", generate::INVALID_COORDINATE));
+        }
+        let bits = u64::from_str_radix(token, 16).map_err(|_| reject("number", generate::INVALID_COORDINATE))?;
+        let value = f64::from_bits(bits);
+        if value.is_finite() && low <= value && value <= high {
+            Ok(value)
+        } else {
+            Err(reject("number", generate::INVALID_COORDINATE))
+        }
+    }
+
+    fn vector<const N: usize>(&mut self) -> Result<[f64; N]> {
+        let mut result = [0.0; N];
+        for value in &mut result {
+            *value = self.real(-MAX_COORD, MAX_COORD)?;
+        }
+        Ok(result)
+    }
+
+    fn flag(&mut self) -> Result<bool> {
+        Ok(self.count(1)? != 0)
+    }
+
+    fn axes(&mut self) -> Result<[bool; 3]> {
+        Ok([self.flag()?, self.flag()?, self.flag()?])
+    }
+
+    fn matrix(&mut self) -> Result<Option<[[f64; 4]; 4]>> {
+        if !self.flag()? {
+            return Ok(None);
+        }
+        let m = [self.vector()?, self.vector()?, self.vector()?, self.vector()?];
+        if !generate::matrix_ok(&m) {
+            return Err(settings_error());
+        }
+        Ok(Some(m))
+    }
+}
+
+enum Operation {
+    Mirror(generate_mirror::Settings),
+    Array(generate_array::Settings),
+    Solidify(generate_solidify::Settings),
+    Split(generate_split::Settings),
+}
+
+fn settings(operation: &str, input: &mut Input<'_>) -> Result<Operation> {
+    match operation {
+        "mirror" => Ok(Operation::Mirror(generate_mirror::Settings {
+            axes: input.axes()?,
+            frame: input.matrix()?.unwrap_or_else(generate::identity),
+            merge: input.flag()?,
+            merge_distance: input.real(0.0, MAX_COORD)?,
+            bisect: input.axes()?,
+            bisect_flip: input.axes()?,
+            bisect_distance: input.real(0.0, MAX_COORD)?,
+            mirror_u: input.flag()?,
+            mirror_v: input.flag()?,
+            uv_offset: input.vector()?,
+            uv_offset_copy: input.vector()?,
+        })),
+        "array" => {
+            let count = input.count(MAX_COPIES)?;
+            if count == 0 {
+                return Err(settings_error());
+            }
+            Ok(Operation::Array(generate_array::Settings {
+                count,
+                fit_length: input.real(0.0, MAX_COORD)?,
+                use_relative: input.flag()?,
+                relative: input.vector()?,
+                use_constant: input.flag()?,
+                constant: input.vector()?,
+                object: input.matrix()?,
+                merge: input.flag()?,
+                merge_distance: input.real(0.0, MAX_COORD)?,
+                merge_first_last: input.flag()?,
+                uv_offset: input.vector()?,
+            }))
+        }
+        "solidify" => Ok(Operation::Solidify(generate_solidify::Settings {
+            thickness: input.real(-MAX_COORD, MAX_COORD)?,
+            offset: input.real(-1.0, 1.0)?,
+            even: input.flag()?,
+            rim: input.flag()?,
+            flip: input.flag()?,
+        })),
+        "split" => Ok(Operation::Split(generate_split::Settings {
+            by_angle: input.flag()?,
+            angle: input.real(0.0, 3.141592653589793)?,
+            by_sharp: input.flag()?,
+        })),
+        _ => Err(reject("operation", generate::INVALID_SETTINGS)),
+    }
+}
+
+struct Shape {
+    vertices: usize,
+    faces: usize,
+    corners: usize,
+    uv_sets: usize,
+    sharp: usize,
+}
+
+impl Shape {
+    fn of(m: &Mesh) -> Self {
+        Self {
+            vertices: m.positions.len(), faces: m.face_starts.len() - 1,
+            corners: m.corners.len(), uv_sets: m.uvs.len(), sharp: m.sharp.len(),
+        }
+    }
+
+    fn repeated(&mut self, count: usize) {
+        self.vertices *= count;
+        self.faces *= count;
+        self.corners *= count;
+        self.sharp *= count;
+    }
+
+    fn check_output(&self) -> Result<()> {
+        let bytes = 512 + 64 * self.vertices as u64 + 20 * self.faces as u64
+            + (8 + 36 * self.uv_sets as u64) * self.corners as u64 + 20 * self.sharp as u64;
+        if self.vertices > MAX_VERTS || self.corners > MAX_CORNERS || self.sharp > MAX_CORNERS
+            || bytes > MAX_RESPONSE
+        {
+            return Err(size_error());
+        }
+        Ok(())
+    }
+}
+
+fn read_mesh(input: &mut Input<'_>, shape: &Shape) -> Result<Mesh> {
+    let Shape { vertices, faces, corners, uv_sets, sharp } = *shape;
+    let words = 3 * vertices + faces + corners + 2 * uv_sets * corners + 2 * sharp;
+    if corners < 3 * faces || input.0.clone().count() != words {
+        return Err(reject("layout", generate::INVALID_COUNT));
+    }
+
+    let mut m = generate::empty_mesh();
+    m.positions.reserve(vertices);
+    m.face_starts.reserve(faces);
+    m.face_sources.reserve(faces);
+    m.corners.reserve(corners);
+    m.sharp.reserve(sharp);
+    for vertex in 0..vertices {
+        let p = input.vector().map_err(|r| Rejection { bad: vertex, ..r })?;
+        m.positions.push(p);
+    }
+    let mut marks = vec![NONE; vertices];
+    for face in 0..faces {
+        let r = Rejection { code: "face", invalid: generate::INVALID_FACE, bad: face };
+        let n = input.count(MAX_FACE).map_err(|_| r)?;
+        if n < 3 || n > corners - m.corners.len() || vertices == 0 {
+            return Err(r);
+        }
+        for _ in 0..n {
+            let v = input.count(vertices - 1).map_err(|_| r)?;
+            if marks[v] == face {
+                return Err(r);
+            }
+            marks[v] = face;
+            m.corners.push(v);
+        }
+        let corner_end = m.corners.len();
+        m.face_starts.push(corner_end);
+        m.face_sources.push(face);
+    }
+    if m.corners.len() != corners || (vertices == 0 && sharp != 0) {
+        return Err(reject("layout", generate::INVALID_COUNT));
+    }
+    for _ in 0..uv_sets {
+        let mut layer = Vec::with_capacity(corners);
+        for _ in 0..corners {
+            layer.push(input.vector()?);
+        }
+        m.uvs.push(layer);
+    }
+    for _ in 0..sharp {
+        let a = input.count(vertices - 1)?;
+        let b = input.count(vertices - 1)?;
+        if a == b {
+            return Err(reject("edge", generate::INVALID_COUNT));
+        }
+        m.sharp.push([a, b]);
+    }
+    Ok(m)
+}
+
+type Bounds = [[f64; 3]; 2];
+type Matrix = [[f64; 4]; 4];
+
+fn bounds(m: &Mesh) -> Bounds {
+    let mut b = [[0.0; 3]; 2];
+    if let Some(p) = m.positions.first() {
+        b = [*p, *p];
+        for p in &m.positions {
+            for axis in 0..3 {
+                b[0][axis] = b[0][axis].min(p[axis]);
+                b[1][axis] = b[1][axis].max(p[axis]);
+            }
+        }
+    }
+    b
+}
+
+fn transformed(bounds: &Bounds, matrix: &Matrix, limit: f64) -> Result<Bounds> {
+    let mut result = [[0.0; 3]; 2];
+    for axis in 0..3 {
+        for k in 0..3 {
+            let a = matrix[axis][k] * bounds[0][k];
+            let b = matrix[axis][k] * bounds[1][k];
+            if !a.is_finite() || !b.is_finite() {
+                return Err(reject("transformed", generate::INVALID_COORDINATE));
+            }
+            result[0][axis] += a.min(b);
+            result[1][axis] += a.max(b);
+        }
+        for row in &mut result {
+            row[axis] += matrix[axis][3];
+            if !generate::finite_within(row[axis], limit) {
+                return Err(reject("transformed", generate::INVALID_COORDINATE));
+            }
+        }
+    }
+    Ok(result)
+}
+
+fn mirror_budget(m: &Mesh, s: &generate_mirror::Settings) -> Result<()> {
+    let mut shape = Shape::of(m);
+    let inv = generate::inverse(&s.frame).ok_or(settings_error())?;
+    let mut box_world = bounds(m);
+    for axis in 0..3 {
+        if !s.axes[axis] {
+            continue;
+        }
+        if s.bisect[axis] {
+            let corners = shape.corners as u64;
+            if corners * corners > MAX_CUT_WORK {
+                return Err(size_error());
+            }
+            shape.vertices += shape.corners;
+            shape.corners *= 2;
+        }
+        shape.repeated(2);
+        shape.check_output()?;
+        let mut reflection = generate::identity();
+        reflection[axis][axis] = -1.0;
+        let matrix = generate::multiply(&s.frame, &generate::multiply(&reflection, &inv));
+        let image = transformed(&box_world, &matrix, MAX_COORD)?;
+        for k in 0..3 {
+            box_world[0][k] = box_world[0][k].min(image[0][k]);
+            box_world[1][k] = box_world[1][k].max(image[1][k]);
+        }
+    }
+    shape.check_output()
+}
+
+fn array_budget(m: &Mesh, s: &generate_array::Settings) -> Result<()> {
+    let b = bounds(m);
+    let mut step = generate::identity();
+    for k in 0..3 {
+        if s.use_constant {
+            step[k][3] = s.constant[k];
+        }
+        if s.use_relative {
+            step[k][3] += s.relative[k] * (b[1][k] - b[0][k]);
+        }
+    }
+    if let Some(matrix) = &s.object {
+        step = generate::multiply(&step, matrix);
+    }
+    let count = if s.fit_length > 0.0 {
+        let t = [step[0][3], step[1][3], step[2][3]];
+        let direct = crate::numeric::root(generate::dot(t, t));
+        let scale = t[0].abs().max(t[1].abs()).max(t[2].abs());
+        let scaled = if scale > 0.0 {
+            let unit = [t[0] / scale, t[1] / scale, t[2] / scale];
+            scale * crate::numeric::root(generate::dot(unit, unit))
+        } else {
+            0.0
+        };
+        // Both versions of the kernel use this cut-off. Budget for the
+        // larger count if their length calculations straddle a boundary.
+        let mut count = 1usize;
+        for distance in [direct, scaled] {
+            if distance > 1e-6 {
+                let steps = (s.fit_length + 1e-6) / distance;
+                if steps >= crate::numeric::real(MAX_COPIES) {
+                    return Err(size_error());
+                }
+                count = count.max(crate::generate_order::floor_int(steps) as usize + 1);
+            }
+        }
+        count
+    } else {
+        s.count
+    };
+    let mut shape = Shape::of(m);
+    shape.repeated(count);
+    shape.check_output()?;
+
+    let mut limit = MAX_COORD;
+    if s.merge && count > 1 {
+        let copies = count as u64;
+        let n = m.positions.len() as u64;
+        // Dense grid buckets and long chains in the merge map both cost work.
+        let pairs = copies - 1 + u64::from(s.merge_first_last);
+        if pairs * n * n + copies * copies * n > MAX_PAIR_WORK {
+            return Err(size_error());
+        }
+        let reach = if s.merge_distance == 0.0 { 1e-6 } else { 10.0 * s.merge_distance };
+        // Keep cell coordinates inside the exact range of the grid's floor conversion.
+        limit = limit.min(reach * 1_125_899_906_842_624.0);
+    }
+    let mut current = generate::identity();
+    for _ in 1..count {
+        current = generate::multiply(&current, &step);
+        transformed(&b, &current, limit)?;
+    }
+    if limit < MAX_COORD {
+        transformed(&b, &generate::identity(), limit)?;
+    }
+    Ok(())
+}
+
+fn solidify_budget(m: &Mesh, s: &generate_solidify::Settings) -> Result<()> {
+    let mut shape = Shape::of(m);
+    shape.repeated(2);
+    if s.rim {
+        let boundary = generate::corner_edge_uses(m).iter().filter(|&&n| n == 1).count();
+        shape.faces += boundary;
+        shape.corners += 4 * boundary;
+    }
+    shape.check_output()
+}
+
+fn split_budget(m: &Mesh) -> Result<()> {
+    let mut shape = Shape::of(m);
+    shape.vertices += shape.corners;
+    shape.sharp = shape.corners;
+    shape.check_output()?;
+    let work: u64 = generate::corner_edge_uses(m).iter().map(|&n| u64::from(n)).sum();
+    if work > MAX_PAIR_WORK {
+        return Err(size_error());
+    }
+    Ok(())
+}
+
+fn evaluate(m: &Mesh, op: &Operation) -> Result<Output> {
+    let out = match op {
+        Operation::Mirror(s) => {
+            mirror_budget(m, s)?;
+            generate_mirror::mirror(m, s)
+        }
+        Operation::Array(s) => {
+            array_budget(m, s)?;
+            generate_array::array(m, s)
+        }
+        Operation::Solidify(s) => {
+            solidify_budget(m, s)?;
+            generate_solidify::solidify(m, s)
+        }
+        Operation::Split(s) => {
+            split_budget(m)?;
+            generate_split::split(m, s)
+        }
+    };
+    if (out.status != generate::STATUS_DONE && out.invalid == generate::INVALID_NONE)
+        || out.report.inverted_faces != 0
+    {
+        return Err(Rejection { code: "unsafe", invalid: generate::INVALID_NONE, bad: out.bad });
+    }
+    if out.status != generate::STATUS_DONE {
+        return Err(Rejection { code: "kernel", invalid: out.invalid, bad: out.bad });
+    }
+    Shape::of(&out.mesh).check_output()?;
+    let (invalid, bad) = generate::check_mesh(&out.mesh);
+    if invalid != generate::INVALID_NONE {
+        return Err(Rejection { code: "output", invalid, bad });
+    }
+    Ok(out)
+}
+
+fn show_index(i: usize) -> String {
+    if i == NONE { "-".to_string() } else { i.to_string() }
+}
+
+fn check_face_sources(sources: &[usize], input_faces: &[usize], faces_out: usize, faces_in: usize) -> Result<()> {
+    if sources.len() != faces_out || input_faces.len() != faces_out {
+        return Err(reject("output", generate::INVALID_COUNT));
+    }
+    // This entry assigns identity provenance to its input faces.
+    for (face, (&source, &input_face)) in sources.iter().zip(input_faces.iter()).enumerate() {
+        if source >= faces_in || source != input_face {
+            return Err(Rejection { code: "output", invalid: generate::INVALID_FACE, bad: face });
+        }
+    }
+    Ok(())
+}
+
+fn print_output(operation: &str, out: &Output) {
+    let m = &out.mesh;
+    let shape = Shape::of(m);
+    let r = &out.report;
+    println!("generated 1 {} {} {} {} {} {} {} {} {} {} {} {} {} {}", operation,
+             shape.vertices, shape.faces, shape.corners, shape.uv_sets, shape.sharp,
+             r.merged, r.removed_faces, r.boundary_edges, r.nonmanifold_edges, usize::from(r.closed),
+             r.near_misses, r.inverted_faces, r.cut_faces);
+    for (p, &source) in m.positions.iter().zip(&out.vertex_source) {
+        println!("v {} {:016x} {:016x} {:016x}", show_index(source), p[0].to_bits(), p[1].to_bits(), p[2].to_bits());
+    }
+    for (f, &source) in m.face_sources.iter().enumerate() {
+        let face = &m.corners[m.face_starts[f]..m.face_starts[f + 1]];
+        let mut line = format!("f {} {}", source, face.len());
+        for vertex in face {
+            let _ = write!(line, " {}", vertex);
+        }
+        println!("{}", line);
+    }
+    for layer in &m.uvs {
+        for uv in layer {
+            println!("uv {:016x} {:016x}", uv[0].to_bits(), uv[1].to_bits());
+        }
+    }
+    for edge in &m.sharp {
+        println!("sharp {} {}", edge[0], edge[1]);
+    }
+}
+
+fn run(line: &str) -> Result<()> {
+    let mut input = Input(line.split_ascii_whitespace());
+    input.word()?;
+    if input.word()? != "1" {
+        return Err(reject("version", generate::INVALID_SETTINGS));
+    }
+    let operation = input.word()?;
+    let shape = Shape {
+        vertices: input.count(MAX_VERTS_IN)?,
+        faces: input.count(MAX_FACES_IN)?,
+        corners: input.count(MAX_CORNERS_IN)?,
+        uv_sets: input.count(MAX_UVS)?,
+        sharp: input.count(MAX_CORNERS_IN)?,
+    };
+    let op = settings(operation, &mut input).map_err(|r| Rejection {
+        invalid: generate::INVALID_SETTINGS, ..r
+    })?;
+    let mesh = read_mesh(&mut input, &shape)?;
+    let out = evaluate(&mesh, &op)?;
+    if out.vertex_source.len() != out.mesh.positions.len()
+        || out.mesh.uvs.len() != shape.uv_sets
+        || out.vertex_source.iter().any(|&i| i != NONE && i >= shape.vertices)
+    {
+        return Err(reject("output", generate::INVALID_COUNT));
+    }
+    check_face_sources(&out.mesh.face_sources, &out.face_source,
+                       out.mesh.face_starts.len() - 1, shape.faces)?;
+    print_output(operation, &out);
+    Ok(())
+}
+
+pub fn dispatch(src: &str) -> bool {
+    let mut found = None;
+    let mut lines = 0;
+    for line in src.lines() {
+        if let Some(word) = line.split_whitespace().next() {
+            lines += 1;
+            if word == "generate" {
+                found = Some(line);
+            }
+        }
+    }
+    let line = match found {
+        Some(line) => line,
+        None => return false,
+    };
+    let result = if src.len() > MAX_REQUEST {
+        Err(size_error())
+    } else if lines != 1 || !src.is_ascii() || src.as_bytes().contains(&0) {
+        Err(reject("layout", generate::INVALID_COUNT))
+    } else {
+        run(line)
+    };
+    if let Err(r) = result {
+        println!("generate_rejected 1 {} {} {}", r.code, r.invalid, show_index(r.bad));
+    }
+    true
+}

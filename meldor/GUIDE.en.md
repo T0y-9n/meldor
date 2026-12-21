@@ -353,3 +353,22 @@ for part in report["levels"]:
 ```
 
 Only `done` passes the requested checks. `unchecked` means a check was incomplete. `invalid` means the file could not be read. With `problems`, review both reported problems and unchecked items. Image checks cover PNG and JPEG headers. Verify full image decoding, animation and in-game switching separately. Clearcoat and emissive strength extensions are checked when they contain only scalar settings.
+
+## Mirror, array, solidify and split edges
+
+Select a mesh in Object Mode and open **Mesh Tools** in the 3D View. Each operation creates a separate editable mesh and leaves the original in place.
+
+For a mirror, choose the axes and an optional reference object. When cutting before mirroring, check which side to keep and how far apart vertices may be before merging. Arrays can use relative spacing, a fixed offset or a reference transform. Rotating the reference makes a circular array. Solidify can close the rim. Split Edges can use an angle, marked sharp edges or both.
+
+```python
+import bpy
+import meldor as m
+
+part = bpy.context.active_object
+result, info = m.array_object(part, count=4, relative=(1.1, 0, 0))
+print(info["mesh"]["face_sources"])
+```
+
+Each entry in `face_sources` identifies the original face for one output face, starting at zero. `closed` means each edge is used twice. Check winding and intersections separately.
+
+You can keep up to four UV sets. If an operation cannot preserve modifiers, shape keys, custom normals or other attributes, it stops without changing the original.

@@ -49,6 +49,7 @@ _modules = [
     "meldor_weighted",
     "meldor_baking",
     "meldor_glb_check",
+    "meldor_generating",
     "presets",
     "render",
     "rigidbody",

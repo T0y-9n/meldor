@@ -1,0 +1,165 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: ordering and nearest-point lookup for generate.rt (Issue #62),
+// without sort calls or float-to-int casts.
+//
+// order_of: a stable radix order of 64-bit keys.
+// Grid: points binned in cubes of side `cell` (keys from the integer cell
+// coordinates, hashed, radix-ordered); `nearest` returns the closest point
+// of the grid within `dist` of a query (ties to the lower index), looking
+// only at the 27 cells round it, so `cell` must be at least `dist`.
+
+pub const NONE: usize = usize::MAX;
+
+pub fn order_of(keys: &Vec<u64>) -> Vec<usize> {
+    let n = keys.len();
+    if n <= 16 {
+        let mut order: Vec<usize> = (0..n).collect();
+        for i in 1..n {
+            let mut j = i;
+            while j > 0 && keys[order[j - 1]] > keys[order[j]] {
+                order.swap(j - 1, j);
+                j -= 1;
+            }
+        }
+        return order;
+    }
+    let mut a: Vec<usize> = Vec::with_capacity(n);
+    for i in 0..n {
+        a.push(i);
+    }
+    let mut b = vec![0usize; n];
+    let mut shift = 0u32;
+    while shift < 64 {
+        let mut count = vec![0usize; 2049];
+        for i in 0..n {
+            count[((keys[a[i]] >> shift) & 2047) as usize + 1] += 1;
+        }
+        for d in 0..2048 {
+            count[d + 1] += count[d];
+        }
+        for i in 0..n {
+            let d = ((keys[a[i]] >> shift) & 2047) as usize;
+            b[count[d]] = a[i];
+            count[d] += 1;
+        }
+        let t = a;
+        a = b;
+        b = t;
+        shift += 11;
+    }
+    a
+}
+
+// Largest whole number <= x as a signed integer, for |x| < 2^51.
+pub fn floor_int(x: f64) -> i64 {
+    let shifted = x + 6755399441055744.0; // 1.5 x 2^52: rounds to the nearest whole number
+    let n = (shifted.to_bits() as i64) - (6755399441055744.0f64.to_bits() as i64);
+    let back = (f64::from_bits((6755399441055744.0f64.to_bits() as i64 + n) as u64)) - 6755399441055744.0;
+    if back > x {
+        n - 1
+    } else {
+        n
+    }
+}
+
+fn mix(h: u64, x: u64) -> u64 {
+    let mut z = h ^ x.wrapping_add(0x9E3779B97F4A7C15).wrapping_add(h << 6).wrapping_add(h >> 2);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+    z ^ (z >> 31)
+}
+
+fn cell_key(c: [i64; 3]) -> u64 {
+    mix(mix(mix(0, c[0] as u64), c[1] as u64), c[2] as u64)
+}
+
+pub struct Grid {
+    pub cell: f64,
+    pub points: Vec<[f64; 3]>,
+    pub index: Vec<usize>, // indices given with the points
+    keys: Vec<u64>,
+    order: Vec<usize>,
+}
+
+pub fn cell_of(p: [f64; 3], cell: f64) -> [i64; 3] {
+    [floor_int(p[0] / cell), floor_int(p[1] / cell), floor_int(p[2] / cell)]
+}
+
+pub fn grid(points: Vec<[f64; 3]>, index: Vec<usize>, cell: f64) -> Grid {
+    // This keeps coordinate / cell within floor_int's range for valid mesh points.
+    let cell = cell.max(1e-6);
+    let mut keys = Vec::with_capacity(points.len());
+    for i in 0..points.len() {
+        keys.push(cell_key(cell_of(points[i], cell)));
+    }
+    let order = order_of(&keys);
+    Grid { cell: cell, points: points, index: index, keys: keys, order: order }
+}
+
+fn first_with(g: &Grid, key: u64) -> usize {
+    // Binary search in the ordered keys.
+    let mut lo = 0;
+    let mut hi = g.order.len();
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if g.keys[g.order[mid]] < key {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+// The closest point within `dist` (squared distance compared), as the
+// position in `points`; NONE if none. `skip(i)` excludes points.
+pub fn nearest<F: Fn(usize) -> bool>(g: &Grid, q: [f64; 3], dist: f64, skip: F) -> usize {
+    let mut work = MAX_NEAR_WORK;
+    nearest_with_budget(g, q, dist, skip, &mut work).unwrap_or(NONE)
+}
+
+pub const MAX_NEAR_WORK: usize = 16_000_000;
+
+// Some(NONE) means no neighbour; None means the search could not finish.
+pub fn nearest_with_budget<F: Fn(usize) -> bool>(g: &Grid, q: [f64; 3], dist: f64, skip: F,
+                                                work: &mut usize) -> Option<usize> {
+    if !crate::generate::point_ok(q) || !(dist >= 0.0 && dist <= g.cell) {
+        return None;
+    }
+    // Charge grid lookups even when cells are empty.
+    if *work < 27 {
+        return None;
+    }
+    *work -= 27;
+    let c = cell_of(q, g.cell);
+    let mut best = NONE;
+    let mut best_d = dist;
+    for dx in 0..3 {
+        for dy in 0..3 {
+            for dz in 0..3 {
+                let cc = [c[0] + dx - 1, c[1] + dy - 1, c[2] + dz - 1];
+                let key = cell_key(cc);
+                let mut k = first_with(g, key);
+                while k < g.order.len() && g.keys[g.order[k]] == key {
+                    if *work == 0 {
+                        return None;
+                    }
+                    *work -= 1;
+                    let i = g.order[k];
+                    k += 1;
+                    if skip(i) {
+                        continue;
+                    }
+                    let dp = crate::generate::sub(g.points[i], q);
+                    let d = crate::generate::norm(dp);
+                    if d < best_d || (d == best_d && (best == NONE || i < best)) {
+                        best_d = d;
+                        best = i;
+                    }
+                }
+            }
+        }
+    }
+    Some(best)
+}

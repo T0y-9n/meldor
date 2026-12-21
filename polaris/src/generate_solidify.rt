@@ -1,0 +1,278 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: solidify (Issue #62), as Blender's Solidify modifier in its
+// Simple mode.
+//
+// The surface gets a second shell along the vertex normals (weighted by
+// corner angle, as Blender's): the two shells sit at ofs_orig and ofs_new
+// along the normal, ofs_orig = -(1 - offset) / 2 x thickness and
+// ofs_new = thickness + ofs_orig (offset -1: the surface stays and the
+// shell goes inwards; +1: outwards; 0: centred). The shell at the larger
+// offset keeps the faces' orientation and the other is the copy with its
+// faces reversed; `flip` swaps that. With `even`, each vertex moves further
+// where its faces meet at an angle, by the corner-angle-weighted mean of
+// 1 / |cos| between the vertex normal and each face normal (Blender's Even
+// Thickness), so walls keep the thickness. With `rim`, every boundary edge
+// gets a quad joining the two shells, oriented with them.
+//
+// Reported: faces of either shell that folded (the normal turned against
+// the source face, or an edge turned round: the thickness is larger than
+// the curve allows and the shell goes through itself), boundary edges and
+// whether the result is closed.
+
+use crate::generate::*;
+use crate::numeric::angle;
+
+pub struct Settings {
+    pub thickness: f64,
+    pub offset: f64,
+    pub even: bool,
+    pub rim: bool,
+    pub flip: bool,
+}
+
+// Blender's defaults: 0.01 thick, offset -1, rim filled.
+pub fn settings() -> Settings {
+    Settings { thickness: 0.01, offset: -1.0, even: false, rim: true, flip: false }
+}
+
+// Arctangents of k/16 (k = 0..16), from numeric::angle, for `turn`.
+fn atan_table() -> Vec<f64> {
+    let mut t = Vec::with_capacity(17);
+    for k in 0..17 {
+        t.push(angle(crate::numeric::real(k), 16.0));
+    }
+    t
+}
+
+// The angle of (x, y), as numeric::angle (within 1e-15) but without square
+// roots: the ratio is moved next to the nearest k/16, whose arctangent is in
+// the table, and the rest (at most 1/32) goes through six terms of the
+// arctangent series (the next is below 1e-19).
+fn turn(y: f64, x: f64, table: &Vec<f64>) -> f64 {
+    let a = x.abs();
+    let b = y.abs();
+    if a + b == 0.0 {
+        return 0.0;
+    }
+    let t = if a >= b { b / a } else { a / b };
+    let k = crate::generate_order::floor_int(t * 16.0 + 0.5);
+    let k = if k < 0 { 0 } else if k > 16 { 16 } else { k };
+    let c = crate::numeric::real(k as usize) / 16.0;
+    let u = (t - c) / (1.0 + t * c);
+    let u2 = u * u;
+    let series = u * (1.0 - u2 * (1.0 / 3.0 - u2 * (1.0 / 5.0 - u2 * (1.0 / 7.0 - u2 * (1.0 / 9.0 - u2 * (1.0 / 11.0))))));
+    let mut sum = table[k as usize] + series;
+    if b > a {
+        sum = crate::numeric::TAU * 0.25 - sum;
+    }
+    if x < 0.0 {
+        sum = crate::numeric::TAU * 0.5 - sum;
+    }
+    if y < 0.0 {
+        -sum
+    } else {
+        sum
+    }
+}
+
+// Scale before using a cross or dot product without changing its direction.
+fn rescale_direction(v: [f64; 3]) -> [f64; 3] {
+    let scale = v[0].abs().max(v[1].abs()).max(v[2].abs());
+    if scale == 0.0 {
+        v
+    } else {
+        [v[0] / scale, v[1] / scale, v[2] / scale]
+    }
+}
+
+pub fn solidify(m: &Mesh, s: &Settings) -> Output {
+    let (why, bad) = check_mesh(m);
+    if why != INVALID_NONE {
+        return invalid(why, bad);
+    }
+    if !finite_within(s.thickness, MAX_COORD) || s.thickness == 0.0 || !(s.offset >= -1.0 && s.offset <= 1.0) {
+        return invalid(INVALID_SETTINGS, NONE);
+    }
+    let nv = m.positions.len();
+    let nc = m.corners.len();
+    let nf = m.face_starts.len() - 1;
+    if !copies_fit(m, 2) {
+        return invalid(INVALID_TOO_BIG, NONE);
+    }
+    let (uses, conflict) = edge_counts(m);
+    if conflict || uses.iter().any(|u| *u > 2) {
+        return invalid(INVALID_FACE, NONE);
+    }
+    let rims = if s.rim { uses.iter().filter(|u| **u == 1).count() } else { 0 };
+    if !fits(2 * nv, 2 * nc + 4 * rims, 2 * nf + rims, 2 * m.sharp.len(), m.uvs.len()) {
+        return invalid(INVALID_TOO_BIG, NONE);
+    }
+    // Face normals, vertex normals by corner angle, and the even factor.
+    let mut fnorm = Vec::with_capacity(nf);
+    for f in 0..nf {
+        let n = face_vector(&m.positions, &m.corners, m.face_starts[f], m.face_starts[f + 1]);
+        if n == [0.0; 3] {
+            return invalid(INVALID_FACE, f);
+        }
+        fnorm.push(unit(n));
+    }
+    let mut vn = vec![[0.0; 3]; nv];
+    let mut accum = vec![0.0; nv];
+    let mut weighted = vec![0.0; nv];
+    let mut corner_angle = vec![0.0; nc];
+    let table = atan_table();
+    for f in 0..nf {
+        let (a, b) = (m.face_starts[f], m.face_starts[f + 1]);
+        for k in a..b {
+            let p = m.positions[m.corners[k]];
+            let prev = m.positions[m.corners[if k == a { b - 1 } else { k - 1 }]];
+            let next = m.positions[m.corners[if k + 1 == b { a } else { k + 1 }]];
+            let e1 = rescale_direction(sub(prev, p));
+            let e2 = rescale_direction(sub(next, p));
+            let c = cross(e1, e2);
+            let ang = turn(norm(c), dot(e1, e2), &table).max(1.1920929e-7);
+            corner_angle[k] = ang;
+            let v = m.corners[k];
+            for i in 0..3 {
+                vn[v][i] += ang * fnorm[f][i];
+            }
+        }
+    }
+    for v in 0..nv {
+        vn[v] = unit(vn[v]);
+    }
+    let mut scale = vec![1.0; nv];
+    if s.even {
+        for f in 0..nf {
+            for k in m.face_starts[f]..m.face_starts[f + 1] {
+                let v = m.corners[k];
+                let c = dot(vn[v], fnorm[f]).abs();
+                let d = if c < 1e-6 { 1.0 } else { 1.0 / c };
+                // Blender weights by the turn at the corner (pi minus the
+                // corner angle), not the corner angle; on a test sphere both
+                // keep the walls within the same 0.2 % of the thickness, so
+                // Blender's weights are kept for the same result.
+                let w = (3.141592653589793 - corner_angle[k]).max(1.1920929e-7);
+                accum[v] += w;
+                weighted[v] += w * d;
+            }
+        }
+        for v in 0..nv {
+            if accum[v] > 0.0 {
+                scale[v] = weighted[v] / accum[v];
+            }
+        }
+    }
+    let ofs_orig = -((1.0 - s.offset) * 0.5) * s.thickness;
+    let ofs_new = s.thickness + ofs_orig;
+    let (hi, lo) = if ofs_new >= ofs_orig { (ofs_new, ofs_orig) } else { (ofs_orig, ofs_new) };
+    // The shell keeping the orientation, and the reversed copy.
+    let (keep_ofs, copy_ofs) = if s.flip { (lo, hi) } else { (hi, lo) };
+    let mut positions = Vec::with_capacity(2 * nv);
+    for ofs in [keep_ofs, copy_ofs] {
+        for v in 0..nv {
+            let d = ofs * scale[v];
+            let p = [m.positions[v][0] + vn[v][0] * d, m.positions[v][1] + vn[v][1] * d,
+                     m.positions[v][2] + vn[v][2] * d];
+            if !point_ok(p) {
+                return invalid(INVALID_COORDINATE, v);
+            }
+            positions.push(p);
+        }
+    }
+    let mut starts = m.face_starts.clone();
+    let mut corners = m.corners.clone();
+    let mut uvs = m.uvs.clone();
+    let mut fsrc: Vec<usize> = (0..nf).collect();
+    for f in 0..nf {
+        let (a, b) = (m.face_starts[f], m.face_starts[f + 1]);
+        for i in 0..(b - a) {
+            let k = if i == 0 { a } else { b - i };
+            corners.push(m.corners[k] + nv);
+            for u in 0..m.uvs.len() {
+                let t = m.uvs[u][k];
+                uvs[u].push(t);
+            }
+        }
+        starts.push(nc + b);
+        fsrc.push(f);
+    }
+    // Rim: boundary edges (one face), in that face's direction a -> b:
+    // quad b, a, a', b'.
+    if s.rim {
+        for f in 0..nf {
+            let (a0, b0) = (m.face_starts[f], m.face_starts[f + 1]);
+            for k in a0..b0 {
+                if uses[k] != 1 {
+                    continue;
+                }
+                let kn = if k + 1 == b0 { a0 } else { k + 1 };
+                let (a, b) = (m.corners[k], m.corners[kn]);
+                corners.push(b);
+                corners.push(a);
+                corners.push(a + nv);
+                corners.push(b + nv);
+                for u in 0..m.uvs.len() {
+                    let ta = m.uvs[u][k];
+                    let tb = m.uvs[u][kn];
+                    uvs[u].push(tb);
+                    uvs[u].push(ta);
+                    uvs[u].push(ta);
+                    uvs[u].push(tb);
+                }
+                starts.push(corners.len());
+                fsrc.push(f);
+            }
+        }
+    }
+    let mut sharp = m.sharp.clone();
+    for e in 0..m.sharp.len() {
+        sharp.push([m.sharp[e][0] + nv, m.sharp[e][1] + nv]);
+    }
+    let mut vsrc: Vec<usize> = (0..nv).collect();
+    for v in 0..nv {
+        vsrc.push(v);
+    }
+    let mut out = Output { status: STATUS_DONE, invalid: INVALID_NONE, bad: NONE, mesh: Mesh { positions: positions, face_starts: starts, corners: corners, uvs: uvs, sharp: sharp, face_sources: Vec::new() }, vertex_source: vsrc, face_source: fsrc, report: empty_report() };
+    // Folded faces: a shell face whose normal turned against its source
+    // (the copy's faces are reversed, so their normal should be opposite),
+    // or one of whose edges points backwards (the shell went through the
+    // centre of the curve: a point reflection keeps the normal but turns
+    // every edge round).
+    let mut inverted = 0;
+    for f in 0..2 * nf {
+        let (a, b) = (out.mesh.face_starts[f], out.mesh.face_starts[f + 1]);
+        let n = face_vector(&out.mesh.positions, &out.mesh.corners, a, b);
+        let src = fnorm[f % nf];
+        let want = if f < nf { 1.0 } else { -1.0 };
+        let mut bad = want * dot(rescale_direction(n), src) <= 0.0;
+        for k in a..b {
+            let kn = if k + 1 == b { a } else { k + 1 };
+            let (x, y) = (out.mesh.corners[k], out.mesh.corners[kn]);
+            let (sx, sy) = (out.vertex_source[x], out.vertex_source[y]);
+            let edge = sub(out.mesh.positions[y], out.mesh.positions[x]);
+            if edge == [0.0; 3]
+                || out.mesh.positions[sx] == out.mesh.positions[sx + nv]
+                || dot(rescale_direction(edge), rescale_direction(sub(m.positions[sy], m.positions[sx]))) < 0.0 {
+                bad = true;
+            }
+        }
+        if bad {
+            inverted += 1;
+        }
+    }
+    for f in 2 * nf..2 * nf + rims {
+        let a = out.mesh.face_starts[f];
+        let b = out.mesh.face_starts[f + 1];
+        if face_vector(&out.mesh.positions, &out.mesh.corners, a, b) == [0.0; 3] {
+            inverted += 1;
+        }
+    }
+    out.report.inverted_faces = inverted;
+    if inverted > 0 {
+        out.status = STATUS_UNSAFE;
+    }
+    finish_from(&mut out, m);
+    out
+}

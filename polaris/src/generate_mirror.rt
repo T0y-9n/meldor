@@ -1,0 +1,382 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: mirror (Issue #62), as Blender's Mirror modifier.
+//
+// For each chosen axis in the order X, Y, Z (each on the result of the one
+// before): the mesh is copied and the copy reflected through the plane of
+// that axis in `frame` (the mirror object's matrix in the mesh's space;
+// identity for the mesh's own origin): reflection = frame S frame^-1. The
+// copy's faces have their corner order reversed (first corner kept, as
+// Blender) so they still face outwards. With `merge`, every vertex closer
+// than `merge_distance` to its own reflection is merged with it at the
+// midpoint (the original keeps the index). With `bisect`, faces are first
+// cut by the plane and the part on the far side removed: the side kept is
+// +axis, or -axis with `bisect_flip`; vertices within `bisect_distance` of
+// the plane count as on it. As in Blender, bisect acts only on mirrored
+// axes. UVs of the copy can be reflected (1 - u + offset)
+// and moved (`uv_offset_copy`).
+//
+// Reported: vertices merged, faces collapsed, faces cut, and near misses
+// (a vertex and its reflection apart by at least the merge distance but
+// less than ten times it: a seam that almost closes).
+
+use crate::generate::*;
+
+pub struct Settings {
+    pub axes: [bool; 3],
+    pub frame: [[f64; 4]; 4],
+    pub merge: bool,
+    pub merge_distance: f64,
+    pub bisect: [bool; 3],
+    pub bisect_flip: [bool; 3],
+    pub bisect_distance: f64,
+    pub mirror_u: bool,
+    pub mirror_v: bool,
+    pub uv_offset: [f64; 2],
+    pub uv_offset_copy: [f64; 2],
+}
+
+// Blender's defaults: X, merge 0.001, bisect distance 0.001.
+pub fn settings() -> Settings {
+    Settings {
+        axes: [true, false, false],
+        frame: identity(),
+        merge: true,
+        merge_distance: 0.001,
+        bisect: [false; 3],
+        bisect_flip: [false; 3],
+        bisect_distance: 0.001,
+        mirror_u: false,
+        mirror_v: false,
+        uv_offset: [0.0, 0.0],
+        uv_offset_copy: [0.0, 0.0],
+    }
+}
+
+fn copy_mesh(m: &Mesh) -> Mesh {
+    Mesh { positions: m.positions.clone(), face_starts: m.face_starts.clone(), corners: m.corners.clone(), uvs: m.uvs.clone(), sharp: m.sharp.clone(), face_sources: Vec::new() }
+}
+
+// Cut faces by the plane (point co, normal n pointing to the side kept);
+// vertices with side < -eps are removed. New vertices on cut edges are
+// shared between the two faces of the edge.
+fn bisect(out: &mut Output, co: [f64; 3], n: [f64; 3], eps: f64)
+    -> Result<(), (usize, usize)> {
+    let m = &out.mesh;
+    let nv = m.positions.len();
+    let nf = m.face_starts.len() - 1;
+    let mut side = vec![0.0; nv];
+    let mut cls = vec![0u8; nv]; // 0 in, 1 on, 2 out
+    for v in 0..nv {
+        let s = dot(sub(m.positions[v], co), n);
+        side[v] = s;
+        cls[v] = if s < -eps { 2 } else if s <= eps { 1 } else { 0 };
+    }
+    let edge_key = |a: usize, b: usize| -> u64 {
+        ((a.min(b) as u64) << 32) | b.max(a) as u64
+    };
+    let mut cross_count = 0;
+    for f in 0..nf {
+        let (s, e) = (m.face_starts[f], m.face_starts[f + 1]);
+        let mut inside = false;
+        let mut kept_runs = 0;
+        for k in s..e {
+            let kn = if k + 1 == e { s } else { k + 1 };
+            let (a, b) = (cls[m.corners[k]], cls[m.corners[kn]]);
+            inside |= a == 0;
+            if a == 2 && b != 2 {
+                kept_runs += 1;
+            }
+            if (a == 0 && b == 2) || (a == 2 && b == 0) {
+                cross_count += 1;
+            }
+        }
+        // A single output polygon cannot represent disconnected arcs
+        // without introducing bridging edges along the plane.
+        if inside && kept_runs > 1 {
+            return Err((INVALID_FACE, out.face_source[f]));
+        }
+    }
+    let nc = m.corners.len();
+    if !fits(nv + cross_count, nc + cross_count, nf, m.sharp.len(), m.uvs.len()) {
+        return Err((INVALID_TOO_BIG, NONE));
+    }
+    let mut keys = Vec::with_capacity(cross_count);
+    let mut edges = Vec::with_capacity(cross_count);
+    for f in 0..nf {
+        let (s, e) = (m.face_starts[f], m.face_starts[f + 1]);
+        for k in s..e {
+            let kn = if k + 1 == e { s } else { k + 1 };
+            let (a, b) = (m.corners[k], m.corners[kn]);
+            if (cls[a] == 0 && cls[b] == 2) || (cls[a] == 2 && cls[b] == 0) {
+                keys.push(edge_key(a, b));
+                edges.push((k, a, b));
+            }
+        }
+    }
+    let order = crate::generate_order::order_of(&keys);
+    // Determine the first occurrence of each shared cut edge, then create
+    // points in corner order to preserve stable vertex and source ordering.
+    let mut first = vec![NONE; nc];
+    let mut groups = Vec::new();
+    for j in 0..order.len() {
+        let i = order[j];
+        if j == 0 || keys[order[j - 1]] != keys[i] {
+            groups.push((keys[i], edges[i].0));
+        }
+        first[edges[i].0] = groups[groups.len() - 1].1;
+    }
+    let mut positions = m.positions.clone();
+    let mut vsrc = out.vertex_source.clone();
+    let mut cut_vertex = vec![NONE; nc];
+    for (k, a, b) in edges {
+        if first[k] == k {
+            let t = side[a] / (side[a] - side[b]);
+            let pa = m.positions[a];
+            let pb = m.positions[b];
+            cut_vertex[k] = positions.len();
+            positions.push([pa[0] + t * (pb[0] - pa[0]), pa[1] + t * (pb[1] - pa[1]),
+                            pa[2] + t * (pb[2] - pa[2])]);
+            vsrc.push(NONE);
+        } else {
+            cut_vertex[k] = cut_vertex[first[k]];
+        }
+    }
+    let mut starts = vec![0];
+    let mut corners: Vec<usize> = Vec::new();
+    let mut uvs: Vec<Vec<[f64; 2]>> = Vec::new();
+    for _ in 0..m.uvs.len() {
+        uvs.push(Vec::new());
+    }
+    let mut fsrc = Vec::new();
+    let mut cut_faces = 0;
+    for f in 0..nf {
+        let (s, e) = (m.face_starts[f], m.face_starts[f + 1]);
+        let mut any_out = false;
+        let mut any_in = false;
+        for k in s..e {
+            let c = cls[m.corners[k]];
+            if c == 2 {
+                any_out = true;
+            }
+            if c == 0 {
+                any_in = true;
+            }
+        }
+        if !any_out {
+            for k in s..e {
+                corners.push(m.corners[k]);
+                for u in 0..m.uvs.len() {
+                    uvs[u].push(m.uvs[u][k]);
+                }
+            }
+            starts.push(corners.len());
+            fsrc.push(out.face_source[f]);
+            continue;
+        }
+        if !any_in {
+            continue; // only on and out: removed with the far side
+        }
+        cut_faces += 1;
+        for k in s..e {
+            let kn = if k + 1 == e { s } else { k + 1 };
+            let (a, b) = (m.corners[k], m.corners[kn]);
+            if cls[a] != 2 {
+                corners.push(a);
+                for u in 0..m.uvs.len() {
+                    uvs[u].push(m.uvs[u][k]);
+                }
+            }
+            if cut_vertex[k] != NONE {
+                let t = side[a] / (side[a] - side[b]);
+                corners.push(cut_vertex[k]);
+                for u in 0..m.uvs.len() {
+                    let ua = m.uvs[u][k];
+                    let ub = m.uvs[u][kn];
+                    uvs[u].push([ua[0] + t * (ub[0] - ua[0]), ua[1] + t * (ub[1] - ua[1])]);
+                }
+            }
+        }
+        starts.push(corners.len());
+        fsrc.push(out.face_source[f]);
+    }
+    // Drop vertices on the far side (now unused) and renumber.
+    let mut used = vec![false; positions.len()];
+    for k in 0..corners.len() {
+        used[corners[k]] = true;
+    }
+    let mut map = vec![NONE; positions.len()];
+    let mut p2 = Vec::new();
+    let mut s2 = Vec::new();
+    for v in 0..positions.len() {
+        let keep = if v < nv { cls[v] != 2 } else { true };
+        if keep && (used[v] || v < nv) {
+            map[v] = p2.len();
+            p2.push(positions[v]);
+            s2.push(vsrc[v]);
+        }
+    }
+    for k in 0..corners.len() {
+        corners[k] = map[corners[k]];
+    }
+    let mut sharp = Vec::new();
+    for i in 0..m.sharp.len() {
+        let edge = m.sharp[i];
+        let (a, b) = (map[edge[0]], map[edge[1]]);
+        if a != NONE && b != NONE {
+            sharp.push([a, b]);
+        } else if a != NONE || b != NONE {
+            let key = edge_key(edge[0], edge[1]);
+            let (mut l, mut h) = (0, groups.len());
+            while l < h {
+                let mid = (l + h) / 2;
+                if groups[mid].0 < key {
+                    l = mid + 1;
+                } else {
+                    h = mid;
+                }
+            }
+            if l < groups.len() && groups[l].0 == key {
+                let cut = map[cut_vertex[groups[l].1]];
+                sharp.push([if a != NONE { a } else { b }, cut]);
+            }
+        }
+    }
+    out.mesh = Mesh { positions: p2, face_starts: starts, corners: corners, uvs: uvs, sharp: sharp, face_sources: Vec::new() };
+    out.vertex_source = s2;
+    out.face_source = fsrc;
+    out.report.cut_faces += cut_faces;
+    Ok(())
+}
+
+fn one_axis(out: &mut Output, axis: usize, s: &Settings, inv: &[[f64; 4]; 4]) -> Result<(), (usize, usize)> {
+    // Reflection in the frame.
+    let mut flip = identity();
+    flip[axis][axis] = -1.0;
+    let mtx = multiply(&s.frame, &multiply(&flip, inv));
+    if s.bisect[axis] {
+        let co = [s.frame[0][3], s.frame[1][3], s.frame[2][3]];
+        // Coordinates in the mirror frame are given by rows of its inverse.
+        let mut n = [inv[axis][0], inv[axis][1], inv[axis][2]];
+        if s.bisect_flip[axis] {
+            n = [-n[0], -n[1], -n[2]];
+        }
+        bisect(out, co, unit(n), s.bisect_distance)?;
+    }
+    if !copies_fit(&out.mesh, 2) {
+        return Err((INVALID_TOO_BIG, NONE));
+    }
+    // Take the mesh and grow its own arrays (no copies of the half kept).
+    let m = std::mem::replace(&mut out.mesh, empty_mesh());
+    let nv = m.positions.len();
+    let nc = m.corners.len();
+    let nf = m.face_starts.len() - 1;
+    let mut positions = m.positions;
+    positions.reserve(nv);
+    let mut map = Vec::new();
+    if s.merge {
+        map = vec![NONE; 2 * nv];
+    }
+    let mut near = 0;
+    for v in 0..nv {
+        let o = positions[v];
+        let p = apply(&mtx, o);
+        if !point_ok(p) {
+            return Err((INVALID_COORDINATE, out.vertex_source[v]));
+        }
+        let d = norm(sub(p, o));
+        if s.merge && d < s.merge_distance {
+            let mid = [0.5 * (p[0] + o[0]), 0.5 * (p[1] + o[1]), 0.5 * (p[2] + o[2])];
+            positions[v] = mid;
+            positions.push(mid);
+            map[nv + v] = v;
+        } else {
+            positions.push(p);
+            if s.merge && d < 10.0 * s.merge_distance {
+                near += 1;
+            }
+        }
+    }
+    let mut starts = m.face_starts;
+    starts.reserve(nf);
+    let mut corners = m.corners;
+    corners.reserve(nc);
+    let mut uvs = m.uvs;
+    for u in 0..uvs.len() {
+        uvs[u].reserve(nc);
+    }
+    for f in 0..nf {
+        let (a, b) = (starts[f], starts[f + 1]);
+        // Reversed, first corner kept: a, b-1, b-2, .., a+1.
+        for i in 0..(b - a) {
+            let k = if i == 0 { a } else { b - i };
+            let v = corners[k];
+            corners.push(v + nv);
+            for u in 0..uvs.len() {
+                let mut t = uvs[u][k];
+                if s.mirror_u {
+                    t[0] = 1.0 - t[0] + s.uv_offset[0];
+                }
+                if s.mirror_v {
+                    t[1] = 1.0 - t[1] + s.uv_offset[1];
+                }
+                t[0] += s.uv_offset_copy[0];
+                t[1] += s.uv_offset_copy[1];
+                if !finite_within(t[0], MAX_COORD) || !finite_within(t[1], MAX_COORD) {
+                    return Err((INVALID_COORDINATE, NONE));
+                }
+                uvs[u].push(t);
+            }
+        }
+        starts.push(nc + b);
+    }
+    let mut sharp = m.sharp;
+    let ns = sharp.len();
+    for i in 0..ns {
+        let e = sharp[i];
+        sharp.push([e[0] + nv, e[1] + nv]);
+    }
+    for v in 0..nv {
+        let x = out.vertex_source[v];
+        out.vertex_source.push(x);
+    }
+    for f in 0..nf {
+        let x = out.face_source[f];
+        out.face_source.push(x);
+    }
+    out.mesh = Mesh { positions: positions, face_starts: starts, corners: corners, uvs: uvs, sharp: sharp, face_sources: Vec::new() };
+    out.report.near_misses += near;
+    if s.merge {
+        merge(out, &map);
+        if out.status == STATUS_INVALID {
+            return Err((out.invalid, out.bad));
+        }
+    }
+    Ok(())
+}
+
+pub fn mirror(m: &Mesh, s: &Settings) -> Output {
+    let (why, bad) = check_mesh(m);
+    if why != INVALID_NONE {
+        return invalid(why, bad);
+    }
+    if !matrix_ok(&s.frame) || !(s.merge_distance >= 0.0 && s.merge_distance <= MAX_COORD) || !(s.bisect_distance >= 0.0 && s.bisect_distance <= MAX_COORD)
+        || !finite_within(s.uv_offset[0], MAX_COORD) || !finite_within(s.uv_offset[1], MAX_COORD) || !finite_within(s.uv_offset_copy[0], MAX_COORD) || !finite_within(s.uv_offset_copy[1], MAX_COORD)
+    {
+        return invalid(INVALID_SETTINGS, NONE);
+    }
+    let inv = match inverse(&s.frame) {
+        Some(i) => i,
+        None => return invalid(INVALID_SETTINGS, NONE),
+    };
+    let mut out = Output { status: STATUS_DONE, invalid: INVALID_NONE, bad: NONE, mesh: copy_mesh(m), vertex_source: (0..m.positions.len()).collect(), face_source: (0..m.face_starts.len() - 1).collect(), report: empty_report() };
+    for a in 0..3 {
+        if s.axes[a] {
+            if let Err((why, bad)) = one_axis(&mut out, a, s, &inv) {
+                return invalid(why, bad);
+            }
+        }
+    }
+    finish_from(&mut out, m);
+    out
+}

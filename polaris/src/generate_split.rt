@@ -1,0 +1,181 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: edge split (Issue #62), as Blender's Edge Split modifier.
+//
+// Edges are split (their faces stop sharing the edge's vertices) when they
+// are marked sharp (`by_sharp`) or, for an edge between exactly two faces,
+// when the faces meet at more than `angle` (radians, Blender's default 30
+// degrees: the cosine of the angle between the face normals is below
+// cos(angle)). Each vertex then gets one copy per fan of faces still joined
+// across unsplit edges. Positions do not move; faces keep their corners'
+// order and UVs. The technique guide's groove (edge split on the marked
+// path, then solidify with the rim filled, then bevel) builds on this.
+//
+// Reported: boundary edges (the split edges appear as pairs of them) and
+// whether the result is closed.
+
+use crate::generate::*;
+use crate::numeric::cosine;
+
+pub struct Settings {
+    pub by_angle: bool,
+    pub angle: f64,
+    pub by_sharp: bool,
+}
+
+pub fn settings() -> Settings {
+    Settings { by_angle: true, angle: 0.5235987755982988, by_sharp: true }
+}
+
+fn find(p: &mut Vec<usize>, mut x: usize) -> usize {
+    while p[x] != x {
+        p[x] = p[p[x]];
+        x = p[x];
+    }
+    x
+}
+
+pub fn split(m: &Mesh, s: &Settings) -> Output {
+    let (why, bad) = check_mesh(m);
+    if why != INVALID_NONE {
+        return invalid(why, bad);
+    }
+    if !(s.angle >= 0.0 && s.angle <= 3.141592653589793) {
+        return invalid(INVALID_SETTINGS, NONE);
+    }
+    let nc = m.corners.len();
+    let nf = m.face_starts.len() - 1;
+    let mut fnorm = Vec::new();
+    if s.by_angle {
+        fnorm.reserve(nf);
+    }
+    for f in 0..if s.by_angle { nf } else { 0 } {
+        let n = face_vector(&m.positions, &m.corners, m.face_starts[f], m.face_starts[f + 1]);
+        if n == [0.0; 3] {
+            return invalid(INVALID_FACE, f);
+        }
+        fnorm.push(unit(n));
+    }
+    let mut corner_face = vec![0usize; nc];
+    let mut next = vec![0usize; nc];
+    for f in 0..nf {
+        let (a, b) = (m.face_starts[f], m.face_starts[f + 1]);
+        for k in a..b {
+            corner_face[k] = f;
+            next[k] = if k + 1 == b { a } else { k + 1 };
+        }
+    }
+    let edge_key = |x: usize, y: usize| -> u64 {
+        let (x, y) = (x as u64, y as u64);
+        if x < y { (x << 32) | y } else { (y << 32) | x }
+    };
+    // Sharp marks as keys, ordered for lookup.
+    let mut sharp_keys: Vec<u64> = Vec::with_capacity(m.sharp.len());
+    for e in 0..m.sharp.len() {
+        sharp_keys.push(edge_key(m.sharp[e][0], m.sharp[e][1]));
+    }
+    let sharp_order = crate::generate_order::order_of(&sharp_keys);
+    let is_sharp = |key: u64| -> bool {
+        let (mut lo, mut hi) = (0, sharp_order.len());
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if sharp_keys[sharp_order[mid]] < key {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo < sharp_order.len() && sharp_keys[sharp_order[lo]] == key
+    };
+    let mut keys: Vec<u64> = Vec::with_capacity(nc);
+    for k in 0..nc {
+        keys.push(edge_key(m.corners[k], m.corners[next[k]]));
+    }
+    let order = crate::generate_order::order_of(&keys);
+    let threshold = cosine(s.angle);
+    // Join corners at the same vertex across unsplit edges.
+    let mut parent: Vec<usize> = (0..nc).collect();
+    let mut i = 0;
+    while i < order.len() {
+        let mut j = i + 1;
+        while j < order.len() && keys[order[j]] == keys[order[i]] {
+            j += 1;
+        }
+        let key = keys[order[i]];
+        let mut cut = s.by_sharp && is_sharp(key);
+        if !cut && s.by_angle && j - i == 2 {
+            let (f1, f2) = (corner_face[order[i]], corner_face[order[i + 1]]);
+            if dot(fnorm[f1], fnorm[f2]) < threshold {
+                cut = true;
+            }
+        }
+        if !cut {
+            // A star makes the same connected fans as joining every pair.
+            let ka = order[i];
+            let va = m.corners[ka];
+            for b in i + 1..j {
+                let kb = order[b];
+                let (kb0, kb1) = if m.corners[kb] == va { (kb, next[kb]) } else { (next[kb], kb) };
+                let (x, y) = (find(&mut parent, ka), find(&mut parent, kb0));
+                parent[y] = x;
+                let (x, y) = (find(&mut parent, next[ka]), find(&mut parent, kb1));
+                parent[y] = x;
+            }
+        }
+        i = j;
+    }
+    // One vertex per (vertex, corner group); the first corner's group keeps
+    // the vertex's index, others are added after, in corner order.
+    let nv = m.positions.len();
+    let mut added_sources = Vec::new();
+    let mut owner = vec![NONE; nv]; // the group root that kept the index
+    let mut group_vertex = vec![NONE; nc];
+    let mut corners = Vec::with_capacity(nc);
+    let mut sharp_count = 0;
+    for k in 0..nc {
+        let r = find(&mut parent, k);
+        let v = m.corners[k];
+        if group_vertex[r] == NONE {
+            if owner[v] == NONE {
+                owner[v] = r;
+                group_vertex[r] = v;
+            } else {
+                group_vertex[r] = nv + added_sources.len();
+                if !fits(group_vertex[r] + 1, nc, nf, m.sharp.len(), m.uvs.len()) {
+                    return invalid(INVALID_TOO_BIG, NONE);
+                }
+                added_sources.push(v);
+            }
+        }
+        corners.push(group_vertex[r]);
+        if is_sharp(keys[k]) {
+            sharp_count += 1;
+        }
+    }
+    if !fits(nv + added_sources.len(), nc, nf, sharp_count, m.uvs.len()) {
+        return invalid(INVALID_TOO_BIG, NONE);
+    }
+    let mut positions = m.positions.clone();
+    let mut vsrc: Vec<usize> = (0..nv).collect();
+    for v in added_sources {
+        positions.push(m.positions[v]);
+        vsrc.push(v);
+    }
+    let mut sharp = Vec::with_capacity(sharp_count);
+    for k in 0..nc {
+        if is_sharp(keys[k]) {
+            sharp.push([corners[k], corners[next[k]]]);
+        }
+    }
+    let mut out = Output {
+        status: STATUS_DONE,
+        invalid: INVALID_NONE,
+        bad: NONE,
+        mesh: Mesh { positions: positions, face_starts: m.face_starts.clone(), corners: corners, uvs: m.uvs.clone(), sharp: sharp, face_sources: Vec::new() },
+        vertex_source: vsrc,
+        face_source: (0..nf).collect(),
+        report: empty_report(),
+    };
+    finish_from(&mut out, m);
+    out
+}

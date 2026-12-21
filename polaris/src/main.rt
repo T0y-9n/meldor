@@ -43,6 +43,13 @@ mod emission;
 mod emit;
 mod fillet_io;
 mod fit;
+mod generate;
+mod generate_array;
+mod generate_io;
+mod generate_mirror;
+mod generate_order;
+mod generate_solidify;
+mod generate_split;
 mod glb_check;
 mod glb_check_io;
 mod glb_check_json;
@@ -189,7 +196,7 @@ fn main() -> std::process::ExitCode {
 }
 
 fn evaluate(src: &str) -> std::process::ExitCode {
-    if batch_io::dispatch(src) || bake_io::dispatch(src) {
+    if batch_io::dispatch(src) || bake_io::dispatch(src) || generate_io::dispatch(src) {
         println!("end");
         return std::process::ExitCode::SUCCESS;
     }
