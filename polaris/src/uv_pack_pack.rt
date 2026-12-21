@@ -1,0 +1,728 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: packing island shapes into the texture (uv_pack.rt).
+//
+// The texture is a grid of cells (one per pixel, or coarser for large
+// textures). Each island is drawn into a bitmap conservatively (every
+// cell its triangles touch). The grid holds the placed islands grown by
+// the margin (Chebyshev distance, in cells) and a border band of half the
+// margin, so an island placed on free cells keeps at least the margin
+// from every other island and half of it from the edge. Islands go in
+// order of decreasing area, each at the lowest, then leftmost, free spot
+// over its allowed quarter turns. The common scale is the largest one at
+// which every island fits (bisection); with a fixed scale, islands that
+// do not fit are left out and named.
+
+use crate::uv_pack_islands::WorkBudget;
+
+pub const NONE: usize = usize::MAX;
+
+fn charge(work: &mut WorkBudget, units: usize) -> Option<()> {
+    work.take(units).then_some(())
+}
+
+fn row_words(a: usize, b: usize) -> usize {
+    b / 64 - a / 64 + 1
+}
+
+pub struct Shape {
+    pub tris: Vec<[[f64; 2]; 3]>, // in island units (1 = 1 m at density 1)
+    pub turns: Vec<usize>,        // allowed quarter turns (0..4)
+    pub area: f64,
+}
+
+pub struct Placement {
+    pub placed: bool,
+    pub turn: usize,
+    pub offset: [f64; 2], // grid cells added after turning and scaling
+}
+
+pub struct Packed {
+    pub scale: f64, // grid cells per island unit
+    pub places: Vec<Placement>,
+    pub all_placed: bool,
+}
+
+struct Bitmap {
+    w: usize,
+    h: usize,
+    words: usize,
+    bits: Vec<u64>,
+    origin: [f64; 2], // grid coordinates of cell (0, 0) before placing
+}
+
+fn quarter(p: [f64; 2], t: usize) -> [f64; 2] {
+    if t == 0 {
+        p
+    } else if t == 1 {
+        [-p[1], p[0]]
+    } else if t == 2 {
+        [-p[0], -p[1]]
+    } else {
+        [p[1], -p[0]]
+    }
+}
+
+fn floor(x: f64) -> f64 {
+    // Floor for |x| < 2^52 without casts to integers.
+    let big = 4503599627370496.0;
+    if x.abs() >= big {
+        return x;
+    }
+    let r = if x >= 0.0 { (x + big) - big } else { -((-x + big) - big) };
+    if r > x {
+        r - 1.0
+    } else {
+        r
+    }
+}
+
+fn to_index(x: f64) -> usize {
+    // x is a whole number >= 0 below 2^52.
+    let bits = (x + 4503599627370496.0).to_bits();
+    (bits - 0x4330000000000000u64) as usize
+}
+
+// Convert only after clipping to the (bounded) raster index range.
+fn clipped_range(a: f64, b: f64, limit: usize) -> Option<(usize, usize)> {
+    if limit == 0 || !a.is_finite() || !b.is_finite() {
+        return None;
+    }
+    let last = (limit - 1) as f64;
+    let lo = floor(a).max(0.0);
+    let hi = floor(b).min(last);
+    if lo > hi {
+        return None;
+    }
+    Some((to_index(lo), to_index(hi)))
+}
+
+// The triangle's x span in the closed horizontal band [ya, yb].
+fn band_span(q: &[[f64; 2]; 3], ya: f64, yb: f64) -> Option<(f64, f64)> {
+    let mut lo = f64::MAX;
+    let mut hi = -f64::MAX;
+    for j in 0..3 {
+        let p = q[j];
+        let r = q[(j + 1) % 3];
+        if p[1] >= ya && p[1] <= yb {
+            lo = lo.min(p[0]);
+            hi = hi.max(p[0]);
+        }
+        for line in [ya, yb] {
+            if (p[1] < line && line < r[1]) || (r[1] < line && line < p[1]) {
+                let t = (line - p[1]) / (r[1] - p[1]);
+                let x = p[0] + t * (r[0] - p[0]);
+                lo = lo.min(x);
+                hi = hi.max(x);
+            }
+        }
+    }
+    if lo <= hi { Some((lo, hi)) } else { None }
+}
+
+fn bitmap_words(len: usize) -> Option<Vec<u64>> {
+    let mut bits = Vec::new();
+    bits.try_reserve_exact(len).ok()?;
+    bits.resize(len, 0);
+    Some(bits)
+}
+
+fn draw(tris: &Vec<[[f64; 2]; 3]>, turn: usize, scale: f64, grid: &Grid,
+        work: &mut WorkBudget) -> Option<Bitmap> {
+    if tris.is_empty() || !(scale > 0.0) || !scale.is_finite() {
+        return None;
+    }
+    charge(work, tris.len())?;
+    let mut lo = [f64::MAX; 2];
+    let mut hi = [-f64::MAX; 2];
+    for tri in tris {
+        for p in tri {
+            let p = quarter(*p, turn);
+            for k in 0..2 {
+                let v = p[k] * scale;
+                // A raster origin must have a representable cell next to it.
+                if !v.is_finite() || v.abs() >= 4503599627370496.0 {
+                    return None;
+                }
+                lo[k] = lo[k].min(v);
+                hi[k] = hi[k].max(v);
+            }
+        }
+    }
+    let origin = [floor(lo[0]), floor(lo[1])];
+    let extent = [hi[0] - origin[0], hi[1] - origin[1]];
+    if extent[0] >= grid.w as f64 || extent[1] >= grid.h as f64 {
+        return None;
+    }
+    let w = to_index(floor(extent[0])) + 1;
+    let h = to_index(floor(extent[1])) + 1;
+    let words = (w + 63) / 64;
+    let len = words.checked_mul(h)?;
+    charge(work, len.saturating_add(tris.len()))?;
+    let bits = bitmap_words(len)?;
+    let mut bm = Bitmap { w, h, words, bits, origin };
+    const EPS: f64 = 1e-7;
+    for tri in tris {
+        let mut q = [[0.0; 2]; 3];
+        for j in 0..3 {
+            let p = quarter(tri[j], turn);
+            q[j] = [p[0] * scale - origin[0], p[1] * scale - origin[1]];
+        }
+        let ymin = q[0][1].min(q[1][1]).min(q[2][1]);
+        let ymax = q[0][1].max(q[1][1]).max(q[2][1]);
+        if let Some((y0, y1)) = clipped_range(ymin - EPS, ymax + EPS, h) {
+            charge(work, y1 - y0 + 1)?;
+            for y in y0..=y1 {
+                if let Some((lo, hi)) = band_span(&q, y as f64 - EPS, y as f64 + 1.0 + EPS) {
+                    if let Some((x0, x1)) = clipped_range(lo - EPS, hi + EPS, w) {
+                        charge(work, row_words(x0, x1))?;
+                        set_row(&mut bm.bits, y * words, x0, x1);
+                    }
+                }
+            }
+        }
+    }
+    Some(bm)
+}
+
+pub struct Grid {
+    pub w: usize,
+    pub h: usize,
+    words: usize,
+    bits: Vec<u64>,
+}
+
+fn set(g: &mut Grid, x: usize, y: usize) {
+    g.bits[y * g.words + x / 64] |= 1u64 << (x % 64);
+}
+
+fn valid_grid(g: &Grid) -> bool {
+    g.w <= crate::uv_pack::MAX_GRID && g.h <= crate::uv_pack::MAX_GRID
+        && g.words == (g.w + 63) / 64 && g.bits.len() == g.words * g.h
+}
+
+fn empty_grid() -> Grid {
+    Grid { w: 0, h: 0, words: 0, bits: Vec::new() }
+}
+
+pub fn new_grid(w: usize, h: usize, border: usize) -> Grid {
+    new_grid_budgeted(w, h, border, &mut WorkBudget::new()).unwrap_or_else(empty_grid)
+}
+
+pub fn new_grid_budgeted(w: usize, h: usize, border: usize, work: &mut WorkBudget) -> Option<Grid> {
+    charge(work, 0)?;
+    if w > crate::uv_pack::MAX_GRID || h > crate::uv_pack::MAX_GRID {
+        return Some(empty_grid());
+    }
+    let words = (w + 63) / 64;
+    let scanned = if border > 0 { w * h } else { 0 };
+    charge(work, words * h + scanned)?;
+    let Some(bits) = bitmap_words(words * h) else { return Some(empty_grid()); };
+    let mut g = Grid { w, h, words, bits };
+    if border > 0 {
+        for y in 0..h {
+            for x in 0..w {
+                if x < border || y < border || w - x <= border || h - y <= border {
+                    set(&mut g, x, y);
+                }
+            }
+        }
+    }
+    Some(g)
+}
+
+// Set cells a..=b in a bounded bitmap or grid row.
+fn set_row(bits: &mut Vec<u64>, row: usize, a: usize, b: usize) {
+    let mut x = a;
+    while x <= b {
+        let w = x / 64;
+        let lo = x % 64;
+        let end = if b - x >= 63 - lo { 63 } else { lo + (b - x) };
+        let span = end - lo + 1;
+        let mask = if span == 64 { u64::MAX } else { ((1u64 << span) - 1) << lo };
+        bits[row + w] |= mask;
+        x += span;
+    }
+}
+
+// Mark the island's cells grown by `m` (Chebyshev) at (px, py), run by run.
+fn stamp(g: &mut Grid, bm: &Bitmap, px: usize, py: usize, m: usize,
+         work: &mut WorkBudget) -> Option<()> {
+    let rs = runs(bm, work)?;
+    for i in 0..rs.len() {
+        let (y, start, len) = rs[i];
+        let gy = py + y;
+        let gx0 = px + start;
+        let gx1 = gx0 + len - 1;
+        let xa = if gx0 >= m { gx0 - m } else { 0 };
+        let xb = gx1.saturating_add(m).min(g.w - 1);
+        let ya = if gy >= m { gy - m } else { 0 };
+        let yb = gy.saturating_add(m).min(g.h - 1);
+        charge(work, (yb - ya + 1) * row_words(xa, xb))?;
+        for yy in ya..=yb {
+            set_row(&mut g.bits, yy * g.words, xa, xb);
+        }
+    }
+    Some(())
+}
+
+// Rasterize directly into the tile. Expanding the row band first keeps
+// the margin from obstacles just outside the tile without an off-tile bitmap.
+pub fn stamp_triangles(g: &mut Grid, tris: &Vec<[[f64; 2]; 3]>, m: usize) {
+    let _ = stamp_triangles_budgeted(g, tris, m, &mut WorkBudget::new());
+}
+
+// Publish obstacles only after the whole batch fits the work budget.
+pub fn stamp_triangles_budgeted(g: &mut Grid, tris: &Vec<[[f64; 2]; 3]>, m: usize,
+                                work: &mut WorkBudget) -> Option<()> {
+    charge(work, 0)?;
+    if !valid_grid(g) || g.w == 0 || g.h == 0 || tris.is_empty() {
+        return Some(());
+    }
+    charge(work, tris.len().saturating_add(g.bits.len()))?;
+    let mut bits = g.bits.clone();
+    const EPS: f64 = 1e-7;
+    let grow = m as f64 + EPS;
+    for q in tris {
+        if q.iter().flatten().any(|x| !x.is_finite()) {
+            continue;
+        }
+        let ymin = q[0][1].min(q[1][1]).min(q[2][1]);
+        let ymax = q[0][1].max(q[1][1]).max(q[2][1]);
+        if let Some((y0, y1)) = clipped_range(ymin - grow, ymax + grow, g.h) {
+            charge(work, y1 - y0 + 1)?;
+            for y in y0..=y1 {
+                let row = y as f64;
+                if let Some((lo, hi)) = band_span(q, row - grow, row + 1.0 + grow) {
+                    if let Some((x0, x1)) = clipped_range(lo - grow, hi + grow, g.w) {
+                        charge(work, row_words(x0, x1))?;
+                        set_row(&mut bits, y * g.words, x0, x1);
+                    }
+                }
+            }
+        }
+    }
+    g.bits = bits;
+    Some(())
+}
+
+// Bits of `src` moved k places toward lower indices into `out`.
+fn shift_down(src: &Vec<u64>, k: usize, out: &mut Vec<u64>) {
+    let q = k / 64;
+    let r = k % 64;
+    let n = src.len();
+    for i in 0..n {
+        let a = if i + q < n { src[i + q] } else { 0 };
+        let b = if i + q + 1 < n { src[i + q + 1] } else { 0 };
+        out[i] = if r == 0 { a } else { (a >> r) | (b << (64 - r)) };
+    }
+}
+
+// Number of set bits.
+fn ones(x: u64) -> usize {
+    let a = x - ((x >> 1) & 0x5555555555555555);
+    let b = (a & 0x3333333333333333) + ((a >> 2) & 0x3333333333333333);
+    let c = (b + (b >> 4)) & 0x0f0f0f0f0f0f0f0f;
+    let mut sum = 0u64;
+    for k in 0..8 {
+        sum += (c >> (8 * k)) & 0xff;
+    }
+    sum as usize
+}
+
+// Positions x where `len` cells from x on are all free in `free`.
+fn erode(free: &Vec<u64>, len: usize, tmp: &mut Vec<u64>, out: &mut Vec<u64>) {
+    for i in 0..free.len() {
+        out[i] = free[i];
+    }
+    let mut l = 1;
+    while l * 2 <= len {
+        shift_down(out, l, tmp);
+        for i in 0..out.len() {
+            out[i] &= tmp[i];
+        }
+        l *= 2;
+    }
+    if l < len {
+        shift_down(out, len - l, tmp);
+        for i in 0..out.len() {
+            out[i] &= tmp[i];
+        }
+    }
+}
+
+// Runs of set cells per row: (row, first cell, length).
+fn runs(bm: &Bitmap, work: &mut WorkBudget) -> Option<Vec<(usize, usize, usize)>> {
+    charge(work, bm.w * bm.h)?;
+    let mut out = Vec::new();
+    for y in 0..bm.h {
+        let mut x = 0;
+        while x < bm.w {
+            if bm.bits[y * bm.words + x / 64] & (1u64 << (x % 64)) != 0 {
+                let start = x;
+                while x < bm.w && bm.bits[y * bm.words + x / 64] & (1u64 << (x % 64)) != 0 {
+                    x += 1;
+                }
+                out.push((y, start, x - start));
+            } else {
+                x += 1;
+            }
+        }
+    }
+    Some(out)
+}
+
+// Lowest, then leftmost spot where the bitmap fits; None if nowhere.
+// For each row py, the allowed x are found 64 at a time: for every run
+// of the bitmap, the grid row's free cells eroded by the run's length and
+// moved back by its start.
+fn first_fit(g: &Grid, bm: &Bitmap, work: &mut WorkBudget) -> Option<(usize, usize)> {
+    if bm.w > g.w || bm.h > g.h {
+        return None;
+    }
+    let mut rs = runs(bm, work)?;
+    charge(work, 2 * rs.len() + 2 * bm.h + g.words * g.h * 2 + g.h)?;
+    // Longest runs first: they rule out most places soonest.
+    let mut i = 1;
+    while i < rs.len() {
+        let mut j = i;
+        while j > 0 && rs[j - 1].2 < rs[j].2 {
+            charge(work, 1)?;
+            rs.swap(j - 1, j);
+            j -= 1;
+        }
+        i += 1;
+    }
+    let n = g.words;
+    let last = g.w - bm.w; // largest allowed x
+    // Free cells of every grid row, once.
+    let mut free_rows = vec![0u64; n * g.h];
+    for y in 0..g.h {
+        for i in 0..n {
+            let lo = i * 64;
+            let mut f = !g.bits[y * n + i];
+            if lo + 64 > g.w {
+                let keep = g.w - lo;
+                f &= if keep >= 64 { u64::MAX } else { (1u64 << keep) - 1 };
+            }
+            free_rows[y * n + i] = f;
+        }
+    }
+    // Free cells per grid row and set cells per bitmap row: a row of the
+    // bitmap cannot go on a grid row with fewer free cells.
+    let mut free_count = vec![0usize; g.h];
+    for y in 0..g.h {
+        let mut c = 0;
+        for i in 0..n {
+            c += ones(free_rows[y * n + i]);
+        }
+        free_count[y] = c;
+    }
+    let mut need = vec![0usize; bm.h];
+    for ri in 0..rs.len() {
+        need[rs[ri].0] += rs[ri].2;
+    }
+    let mut by_need: Vec<usize> = Vec::with_capacity(bm.h);
+    for y in 0..bm.h {
+        by_need.push(y);
+    }
+    let mut i = 1;
+    while i < by_need.len() {
+        let mut j = i;
+        while j > 0 && need[by_need[j - 1]] < need[by_need[j]] {
+            charge(work, 1)?;
+            by_need.swap(j - 1, j);
+            j -= 1;
+        }
+        i += 1;
+    }
+    let mut free = vec![0u64; n];
+    let mut tmp = vec![0u64; n];
+    let mut er = vec![0u64; n];
+    let mut moved = vec![0u64; n];
+    let mut valid = vec![0u64; n];
+    for py in 0..=(g.h - bm.h) {
+        charge(work, 1)?;
+        let mut room = true;
+        for k in 0..by_need.len() {
+            charge(work, 1)?;
+            let y = by_need[k];
+            if need[y] > free_count[py + y] {
+                room = false;
+                break;
+            }
+            if need[y] == 0 {
+                break;
+            }
+        }
+        if !room {
+            continue;
+        }
+        charge(work, n)?;
+        for i in 0..n {
+            let lo = i * 64;
+            valid[i] = if lo > last {
+                0
+            } else if last - lo >= 63 {
+                u64::MAX
+            } else {
+                (1u64 << (last - lo + 1)) - 1
+            };
+        }
+        let mut any = true;
+        for ri in 0..rs.len() {
+            let (y, start, len) = rs[ri];
+            // One read, initial copy, shift and intersection per word,
+            // plus a shift and intersection for each erosion step.
+            let erosion_steps = len.ilog2() as usize + usize::from(!len.is_power_of_two());
+            charge(work, n * (4 + 2 * erosion_steps))?;
+            let row = (py + y) * n;
+            for i in 0..n {
+                free[i] = free_rows[row + i];
+            }
+            erode(&free, len, &mut tmp, &mut er);
+            shift_down(&er, start, &mut moved);
+            any = false;
+            for i in 0..n {
+                valid[i] &= moved[i];
+                any = any || valid[i] != 0;
+            }
+            if !any {
+                break;
+            }
+        }
+        if any {
+            charge(work, n)?;
+            for i in 0..n {
+                if valid[i] != 0 {
+                    let b = valid[i].trailing_zeros() as usize;
+                    return Some((i * 64 + b, py));
+                }
+            }
+        }
+    }
+    None
+}
+
+// Place every shape at `scale` on a copy of `base`. Returns the
+// placements and whether all were placed.
+fn place_all(base: &Grid, shapes: &Vec<Shape>, order: &Vec<usize>, scale: f64, m: usize,
+             stop_on_miss: bool, work: &mut WorkBudget) -> Option<(Vec<Placement>, bool)> {
+    charge(work, base.bits.len().saturating_add(shapes.len()))?;
+    let mut g = Grid { w: base.w, h: base.h, words: base.words, bits: base.bits.clone() };
+    let mut places = unplaced(shapes.len());
+    let mut all = true;
+    for oi in 0..order.len() {
+        charge(work, 1)?;
+        let i = order[oi];
+        let mut best: Option<(usize, usize, usize, Bitmap)> = None;
+        for ti in 0..shapes[i].turns.len() {
+            charge(work, 1)?;
+            let t = shapes[i].turns[ti];
+            let bitmap = draw(&shapes[i].tris, t, scale, &g, work);
+            charge(work, 0)?;
+            let Some(bm) = bitmap else { continue; };
+            let position = first_fit(&g, &bm, work);
+            charge(work, 0)?;
+            if let Some((px, py)) = position {
+                let better = match &best {
+                    None => true,
+                    Some((bx, by, _, bb)) => py + bm.h < by + bb.h || (py + bm.h == by + bb.h && px < *bx),
+                };
+                if better {
+                    best = Some((px, py, t, bm));
+                }
+            }
+        }
+        match best {
+            Some((px, py, t, bm)) => {
+                stamp(&mut g, &bm, px, py, m, work)?;
+                places[i] = Placement {
+                    placed: true,
+                    turn: t,
+                    offset: [crate::numeric::real(px) - bm.origin[0], crate::numeric::real(py) - bm.origin[1]],
+                };
+            }
+            None => {
+                all = false;
+                if stop_on_miss {
+                    return Some((places, false));
+                }
+            }
+        }
+    }
+    Some((places, all))
+}
+
+// A coarser copy of the grid: a cell is taken when any of the c x c
+// cells under it is (so a fit on it is a fit underneath).
+fn coarse(g: &Grid, c: usize, work: &mut WorkBudget) -> Option<Grid> {
+    charge(work, g.w * g.h)?;
+    let mut out = new_grid_budgeted(g.w / c, g.h / c, 0, work)?;
+    for y in 0..out.h {
+        for x in 0..out.w {
+            let mut taken = false;
+            for yy in (y * c)..(y * c + c) {
+                for xx in (x * c)..(x * c + c) {
+                    if g.bits[yy * g.words + xx / 64] & (1u64 << (xx % 64)) != 0 {
+                        taken = true;
+                    }
+                }
+            }
+            if taken {
+                set(&mut out, x, y);
+            }
+        }
+    }
+    Some(out)
+}
+
+fn search(base: &Grid, shapes: &Vec<Shape>, order: &Vec<usize>, m: usize, from: f64, to: f64,
+          rel: f64, work: &mut WorkBudget) -> Option<(f64, Vec<Placement>)> {
+    // Largest scale in (from, to] that fits, assuming `from` fits or is 0.
+    let mut lo = from;
+    let mut hi = to;
+    let mut best: Option<(f64, Vec<Placement>)> = None;
+    if lo == 0.0 {
+        let mut s = hi;
+        for _ in 0..30 {
+            let (places, all) = place_all(base, shapes, order, s, m, true, work)?;
+            if all {
+                lo = s;
+                best = Some((s, places));
+                break;
+            }
+            hi = s;
+            s *= 0.5;
+        }
+        if best.is_none() {
+            return None;
+        }
+    }
+    for _ in 0..64 {
+        if hi - lo <= rel * lo {
+            break;
+        }
+        let mid = lo + 0.5 * (hi - lo);
+        if !(lo < mid && mid < hi) {
+            break;
+        }
+        let (places, all) = place_all(base, shapes, order, mid, m, true, work)?;
+        if all {
+            lo = mid;
+            best = Some((mid, places));
+        } else {
+            hi = mid;
+        }
+    }
+    best
+}
+
+// Pack. `base` already holds the border and any locked islands; `m` is
+// the margin in cells. With `fixed` the scale is that value; otherwise
+// the largest scale (to 0.5 %) at which everything fits: searched on a
+// coarse copy of the grid first (at most 256 cells a side, margin rounded
+// up), then refined on the full grid.
+fn unplaced(n: usize) -> Vec<Placement> {
+    let mut places = Vec::with_capacity(n);
+    for _ in 0..n {
+        places.push(Placement { placed: false, turn: 0, offset: [0.0, 0.0] });
+    }
+    places
+}
+
+pub fn pack(base: &Grid, shapes: &Vec<Shape>, m: usize, fixed: Option<f64>) -> Packed {
+    pack_budgeted(base, shapes, m, fixed, &mut WorkBudget::new()).unwrap_or_else(|| Packed {
+        scale: fixed.unwrap_or(0.0), places: unplaced(shapes.len()), all_placed: false,
+    })
+}
+
+// A budget failure is distinct from a completed search with unplaced shapes.
+pub fn pack_budgeted(base: &Grid, shapes: &Vec<Shape>, m: usize, fixed: Option<f64>,
+                     work: &mut WorkBudget) -> Option<Packed> {
+    let n = shapes.len();
+    charge(work, n.saturating_mul(3))?;
+    if !valid_grid(base) || base.w == 0 || base.h == 0 {
+        return Some(Packed { scale: fixed.unwrap_or(0.0), places: unplaced(n), all_placed: n == 0 });
+    }
+    // Larger islands first (stable).
+    let mut order: Vec<usize> = Vec::with_capacity(n);
+    for i in 0..n {
+        order.push(i);
+    }
+    let mut i = 1;
+    while i < n {
+        let mut j = i;
+        while j > 0 && shapes[order[j - 1]].area < shapes[order[j]].area {
+            charge(work, 1)?;
+            order.swap(j - 1, j);
+            j -= 1;
+        }
+        i += 1;
+    }
+    if let Some(s) = fixed {
+        let (places, all) = place_all(base, shapes, &order, s, m, false, work)?;
+        return Some(Packed { scale: s, places, all_placed: all });
+    }
+    charge(work, base.w * base.h)?;
+    let mut free = 0usize;
+    for y in 0..base.h {
+        for x in 0..base.w {
+            if base.bits[y * base.words + x / 64] & (1u64 << (x % 64)) == 0 {
+                free += 1;
+            }
+        }
+    }
+    let mut total = 0.0;
+    for i in 0..n {
+        total += shapes[i].area;
+    }
+    if n == 0 || !(total > 0.0) {
+        return Some(Packed { scale: 0.0, places: unplaced(n), all_placed: n == 0 });
+    }
+    let ratio = crate::numeric::real(free) / total;
+    if !ratio.is_finite() || !(ratio > 0.0) {
+        return Some(Packed { scale: 0.0, places: unplaced(n), all_placed: false });
+    }
+    let top = crate::numeric::root(ratio);
+    let mut c = 1;
+    while base.w / c > 256 || base.h / c > 256 {
+        c *= 2;
+    }
+    let mut start = 0.0;
+    if c > 1 {
+        let cg = coarse(base, c, work)?;
+        let mc = m.div_ceil(c);
+        let cr = crate::numeric::real(c);
+        let coarse_fit = search(&cg, shapes, &order, mc, 0.0, top / cr, 0.02, work);
+        charge(work, 0)?;
+        if let Some((sc, _)) = coarse_fit {
+            // A fit on the coarse grid is a fit on the full one at the
+            // same size, but the greedy order can differ: step down if
+            // needed.
+            let mut s = sc * cr;
+            for _ in 0..20 {
+                let (_, all) = place_all(base, shapes, &order, s, m, true, work)?;
+                if all {
+                    start = s;
+                    break;
+                }
+                s *= 0.98;
+            }
+        }
+    }
+    let upper = if start > 0.0 { start * 1.1 } else { top };
+    let found = search(base, shapes, &order, m, start, upper, 0.005, work);
+    charge(work, 0)?;
+    if let Some((scale, places)) = found {
+        return Some(Packed { scale, places, all_placed: true });
+    }
+    let scale = if start > 0.0 { start } else { top / 1073741824.0 };
+    let (places, _) = place_all(base, shapes, &order, scale, m, false, work)?;
+    Some(Packed { scale, places, all_placed: start > 0.0 })
+}
+
+pub fn transform(p: [f64; 2], pl: &Placement, scale: f64) -> [f64; 2] {
+    let q = quarter(p, pl.turn);
+    [q[0] * scale + pl.offset[0], q[1] * scale + pl.offset[1]]
+}

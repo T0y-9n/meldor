@@ -1,0 +1,800 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: seams that the unwrap needs and the user did not draw
+// (uv_pack.rt, SEAMS_COMPLETE and SEAMS_AUTO).
+//
+// Each chart (island of faces) gets the fewest, cheapest cuts that let it
+// lie flat with little stretch:
+// 1. with SEAMS_AUTO, edges sharper than the hard angle are cut first;
+// 2. a closed shell is split at narrowings into parts, or opened along
+//    a path between two vertices far apart if no part cut is found;
+// 3. a chart that is still not a disk (several boundary loops, or
+//    handles) gets a cut graph: the greedy system of shortest loops
+//    (Erickson and Whittlesey 2005), so the boundaries are joined and the
+//    handles opened along short, cheap loops;
+// 4. the chart is flattened; while its stretch or angle distortion is
+//    above the limit, a cut is added from the boundary to the vertex where
+//    the area is most distorted (a few times at most). Within the limits,
+//    a cut is still made when it runs only along folds (90 degrees or
+//    more), where it costs nothing: a closed box opens to a flat net;
+// 5. a chart whose flat layout overlaps itself, or whose cuts ran out, is
+//    split in two by its face normals (front and back of a figure).
+// Charts that passed are not flattened again.
+// Cuts follow cheap edges: an edge costs its length, more on the front of
+// the model (faces looking along -y, as Blender's front view sees it), so
+// seams go to the back and the sides, where artists hide them.
+
+use crate::numeric::root;
+use crate::uv_pack::{flatten_island_budgeted, Mesh, Settings};
+use crate::uv_pack_check::has_overlap;
+use crate::uv_pack_parts::{parts, Shell};
+use crate::uv_pack_islands::{binary_has, build_budgeted, order_of, seam_keys, Islands, WorkBudget, MAX_CORNERS, NONE};
+
+pub const REASON_HARD: usize = 0;
+pub const REASON_CLOSED: usize = 1;
+pub const REASON_NOT_DISK: usize = 2;
+pub const REASON_STRETCH: usize = 3;
+pub const REASON_SPLIT: usize = 4;
+pub const REASON_PART: usize = 5;
+
+// Keep successful, unpinned layouts alive only for this request. A later
+// seam can change island numbering, so compare face and corner mappings.
+pub struct ResolvedChart {
+    faces: Vec<usize>,
+    vertices: Vec<usize>,
+    local: Vec<usize>,
+    flat: crate::uv_pack::IslandFlat,
+}
+
+impl ResolvedChart {
+    fn new(isl: &Islands, i: usize, flat: crate::uv_pack::IslandFlat) -> Self {
+        let island = &isl.islands[i];
+        Self {
+            faces: island.faces.clone(),
+            vertices: island.vertex.clone(),
+            local: island.corners.iter().map(|&c| isl.local_of_corner[c]).collect(),
+            flat,
+        }
+    }
+
+    pub fn reuse(self, isl: &Islands, i: usize) -> Option<crate::uv_pack::IslandFlat> {
+        let island = &isl.islands[i];
+        if self.faces == island.faces && self.vertices == island.vertex
+            && self.local.iter().copied().eq(island.corners.iter().map(|&c| isl.local_of_corner[c])) {
+            Some(self.flat)
+        } else { None }
+    }
+}
+
+pub struct Added {
+    pub charts: Vec<Option<ResolvedChart>>,
+    pub seams: Vec<[usize; 2]>,
+    pub reasons: Vec<usize>, // one per added seam edge
+}
+
+fn key(a: usize, b: usize, nv: usize) -> u64 {
+    let lo = if a < b { a } else { b };
+    let hi = if a < b { b } else { a };
+    (lo as u64) * (nv as u64) + (hi as u64)
+}
+
+fn normal(mesh: &Mesh, f: usize) -> [f64; 3] {
+    let a = mesh.face_starts[f];
+    let b = mesh.face_starts[f + 1];
+    let mut n = [0.0; 3];
+    for k in a..b {
+        let p = mesh.positions[mesh.corners[k]];
+        let q = mesh.positions[mesh.corners[if k + 1 == b { a } else { k + 1 }]];
+        n[0] += (p[1] - q[1]) * (p[2] + q[2]);
+        n[1] += (p[2] - q[2]) * (p[0] + q[0]);
+        n[2] += (p[0] - q[0]) * (p[1] + q[1]);
+    }
+    let l = root(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+    if l > 0.0 {
+        [n[0] / l, n[1] / l, n[2] / l]
+    } else {
+        [0.0, 0.0, 0.0]
+    }
+}
+
+// Chart-local graph: island vertices, their unique edges (with the faces
+// on each side and its cost), and which edges are on the boundary.
+struct Chart {
+    n: usize,
+    ends: Vec<[usize; 2]>,
+    faces: Vec<[usize; 2]>, // NONE for a missing side; face slots within the chart
+    cost: Vec<f64>,
+    sharp: Vec<bool>, // faces meet at 90 degrees or more
+    adj_start: Vec<usize>,
+    adj: Vec<usize>, // edge ids
+    face_count: usize,
+}
+
+fn chart(mesh: &Mesh, isl: &Islands, ci: usize, normals: &Vec<[f64; 3]>, front: f64) -> Chart {
+    let island = &isl.islands[ci];
+    let n = island.vertex.len();
+    let big = (n as u64) + 1;
+    let mut keys: Vec<u64> = Vec::new();
+    let mut slot: Vec<usize> = Vec::new();
+    for i in 0..island.faces.len() {
+        let f = island.faces[i];
+        let a = mesh.face_starts[f];
+        let b = mesh.face_starts[f + 1];
+        for k in a..b {
+            let u = isl.local_of_corner[k];
+            let v = isl.local_of_corner[if k + 1 == b { a } else { k + 1 }];
+            let lo = if u < v { u } else { v } as u64;
+            let hi = if u < v { v } else { u } as u64;
+            keys.push(lo * big + hi);
+            slot.push(i);
+        }
+    }
+    let order = order_of(&keys);
+    let mut c = Chart { n: n, ends: Vec::new(), faces: Vec::new(), cost: Vec::new(), sharp: Vec::new(), adj_start: Vec::new(), adj: Vec::new(), face_count: island.faces.len() };
+    let mut i = 0;
+    while i < order.len() {
+        let mut j = i + 1;
+        while j < order.len() && keys[order[j]] == keys[order[i]] {
+            j += 1;
+        }
+        let k = keys[order[i]];
+        let a = (k / big) as usize;
+        let b = (k % big) as usize;
+        let f0 = slot[order[i]];
+        let f1 = if j - i >= 2 { slot[order[i + 1]] } else { NONE };
+        let pa = mesh.positions[island.vertex[a]];
+        let pb = mesh.positions[island.vertex[b]];
+        let d = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
+        let len = root(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        // Facing the front: normals pointing along -y.
+        let mut facing = 0.0;
+        let n0 = normals[island.faces[f0]];
+        facing += if -n0[1] > 0.0 { -n0[1] } else { 0.0 };
+        if f1 != NONE {
+            let n1 = normals[island.faces[f1]];
+            facing += if -n1[1] > 0.0 { -n1[1] } else { 0.0 };
+            facing *= 0.5;
+        }
+        // Folds are cheap to cut: a seam on a sharp edge hides on the model
+        // and splits along a line the texture already breaks.
+        let mut fold = 1.0;
+        if f1 != NONE {
+            let n1 = normals[island.faces[f1]];
+            let h = 0.5 * (1.0 + n0[0] * n1[0] + n0[1] * n1[1] + n0[2] * n1[2]);
+            fold = 0.1 + 0.9 * h * h;
+        }
+        c.ends.push([a, b]);
+        c.faces.push([f0, f1]);
+        c.sharp.push(fold < 0.33);
+        c.cost.push(len * fold * (1.0 + front * facing) + 1e-12);
+        i = j;
+    }
+    let ne = c.ends.len();
+    let mut count = vec![0usize; n + 1];
+    for e in 0..ne {
+        count[c.ends[e][0] + 1] += 1;
+        count[c.ends[e][1] + 1] += 1;
+    }
+    for v in 0..n {
+        count[v + 1] += count[v];
+    }
+    let mut at = count.clone();
+    c.adj = vec![0; 2 * ne];
+    for e in 0..ne {
+        for s in 0..2 {
+            let v = c.ends[e][s];
+            c.adj[at[v]] = e;
+            at[v] += 1;
+        }
+    }
+    c.adj_start = count;
+    c
+}
+
+fn other(c: &Chart, e: usize, v: usize) -> usize {
+    if c.ends[e][0] == v {
+        c.ends[e][1]
+    } else {
+        c.ends[e][0]
+    }
+}
+
+// Dijkstra over the chart's edges from `sources` (distance 0). Returns
+// distances and the edge each vertex was reached by. A binary heap of
+// (distance, vertex) kept by hand.
+fn dijkstra(c: &Chart, sources: &Vec<usize>) -> (Vec<f64>, Vec<usize>) {
+    let mut dist = vec![f64::MAX; c.n];
+    let mut via = vec![NONE; c.n];
+    let mut heap: Vec<(f64, usize)> = Vec::new();
+    for i in 0..sources.len() {
+        dist[sources[i]] = 0.0;
+        heap_push(&mut heap, (0.0, sources[i]));
+    }
+    while let Some((d, v)) = heap_pop(&mut heap) {
+        if d > dist[v] {
+            continue;
+        }
+        for x in c.adj_start[v]..c.adj_start[v + 1] {
+            let e = c.adj[x];
+            let w = other(c, e, v);
+            let nd = d + c.cost[e];
+            if nd < dist[w] {
+                dist[w] = nd;
+                via[w] = e;
+                heap_push(&mut heap, (nd, w));
+            }
+        }
+    }
+    (dist, via)
+}
+
+fn heap_push(h: &mut Vec<(f64, usize)>, x: (f64, usize)) {
+    h.push(x);
+    let mut i = h.len() - 1;
+    while i > 0 {
+        let p = (i - 1) / 2;
+        if h[p].0 <= h[i].0 {
+            break;
+        }
+        h.swap(p, i);
+        i = p;
+    }
+}
+
+fn heap_pop(h: &mut Vec<(f64, usize)>) -> Option<(f64, usize)> {
+    if h.is_empty() {
+        return None;
+    }
+    let last = h.len() - 1;
+    h.swap(0, last);
+    let top = h.pop();
+    let n = h.len();
+    let mut i = 0;
+    loop {
+        let l = 2 * i + 1;
+        let r = l + 1;
+        let mut m = i;
+        if l < n && h[l].0 < h[m].0 {
+            m = l;
+        }
+        if r < n && h[r].0 < h[m].0 {
+            m = r;
+        }
+        if m == i {
+            break;
+        }
+        h.swap(i, m);
+        i = m;
+    }
+    top
+}
+
+fn path_edges(c: &Chart, via: &Vec<usize>, target: usize, work: &mut WorkBudget) -> Option<Vec<usize>> {
+    let mut out = Vec::new();
+    let mut v = target;
+    let mut guard = 0;
+    while via[v] != NONE && guard <= c.n {
+        if !work.take(1) { return None; }
+        out.push(via[v]);
+        v = other(c, via[v], v);
+        guard += 1;
+    }
+    Some(out)
+}
+
+fn find(p: &mut Vec<usize>, x: usize) -> usize {
+    let mut r = x;
+    while p[r] != r {
+        r = p[r];
+    }
+    let mut y = x;
+    while p[y] != r {
+        let n = p[y];
+        p[y] = r;
+        y = n;
+    }
+    r
+}
+
+// Tree-cotree cut graph of a chart with at least one boundary: the
+// interior edges to cut so it becomes a disk.
+fn cut_graph(c: &Chart, root: usize, work: &mut WorkBudget) -> Option<Vec<usize>> {
+    // Greedy system of loops (Erickson and Whittlesey 2005): a shortest
+    // path tree from the boundary (or from `root` on a closed chart), a
+    // dual spanning tree keeping the edges whose loops are longest uncut,
+    // and for each edge left over the loop through it back to the tree's
+    // roots. The loops are as short as the edge costs allow, so a torus
+    // opens on one meridian and one parallel, not on a wandering cut.
+    let ne = c.ends.len();
+    let mut roots = boundary_vertices(c);
+    let closed = roots.is_empty();
+    if closed {
+        roots.push(root);
+    }
+    let (dist, via) = dijkstra(c, &roots);
+    let mut in_tree = vec![false; ne];
+    for v in 0..c.n {
+        if via[v] != NONE {
+            in_tree[via[v]] = true;
+        }
+    }
+    // Dual nodes: the faces, and one outside node behind the boundary.
+    let outside = c.face_count;
+    let mut keys: Vec<u64> = Vec::new();
+    let mut ids: Vec<usize> = Vec::new();
+    for e in 0..ne {
+        if in_tree[e] || dist[c.ends[e][0]] == f64::MAX || dist[c.ends[e][1]] == f64::MAX {
+            continue;
+        }
+        let sigma = dist[c.ends[e][0]] + dist[c.ends[e][1]] + c.cost[e];
+        // Longest loop first: the bit pattern of a positive number orders
+        // like the number.
+        keys.push(u64::MAX - sigma.to_bits());
+        ids.push(e);
+    }
+    let order = order_of(&keys);
+    let mut parent: Vec<usize> = Vec::with_capacity(c.face_count + 1);
+    for f in 0..=c.face_count {
+        parent.push(f);
+    }
+    let mut cut = Vec::new();
+    let mut taken = vec![false; ne];
+    for i in 0..order.len() {
+        let e = ids[order[i]];
+        let f0 = c.faces[e][0];
+        let f1 = if c.faces[e][1] == NONE { outside } else { c.faces[e][1] };
+        let a = find(&mut parent, f0);
+        let b = find(&mut parent, f1);
+        if a != b {
+            parent[a] = b;
+            continue;
+        }
+        if c.faces[e][1] == NONE {
+            continue; // already open
+        }
+        // A generator: the edge and both tree paths back to the roots.
+        let mut loop_edges = path_edges(c, &via, c.ends[e][0], work)?;
+        let more = path_edges(c, &via, c.ends[e][1], work)?;
+        for k in 0..more.len() {
+            loop_edges.push(more[k]);
+        }
+        loop_edges.push(e);
+        for k in 0..loop_edges.len() {
+            let x = loop_edges[k];
+            if !taken[x] && c.faces[x][1] != NONE {
+                taken[x] = true;
+                cut.push(x);
+            }
+        }
+    }
+    Some(cut)
+}
+
+fn pass(passed: &mut Vec<bool>, island: &crate::uv_pack_islands::Island) {
+    for i in 0..island.faces.len() {
+        passed[island.faces[i]] = true;
+    }
+}
+
+fn boundary_vertices(c: &Chart) -> Vec<usize> {
+    let mut on = vec![false; c.n];
+    for e in 0..c.ends.len() {
+        if c.faces[e][1] == NONE {
+            on[c.ends[e][0]] = true;
+            on[c.ends[e][1]] = true;
+        }
+    }
+    let mut out = Vec::new();
+    for v in 0..c.n {
+        if on[v] {
+            out.push(v);
+        }
+    }
+    out
+}
+
+fn boundary_loops(c: &Chart) -> usize {
+    // Components of the boundary edges.
+    let mut parent: Vec<usize> = Vec::with_capacity(c.n);
+    for v in 0..c.n {
+        parent.push(v);
+    }
+    for e in 0..c.ends.len() {
+        if c.faces[e][1] == NONE {
+            let a = find(&mut parent, c.ends[e][0]);
+            let b = find(&mut parent, c.ends[e][1]);
+            if a != b {
+                parent[a] = b;
+            }
+        }
+    }
+    let mut roots = vec![false; c.n];
+    let mut count = 0;
+    for e in 0..c.ends.len() {
+        if c.faces[e][1] == NONE {
+            let r = find(&mut parent, c.ends[e][0]);
+            if !roots[r] {
+                roots[r] = true;
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+fn add(out: &mut Added, keys: &mut Vec<u64>, nv: usize, a: usize, b: usize, why: usize, work: &mut WorkBudget) -> Option<bool> {
+    if !work.take(20) { return None; }
+    let k = key(a, b, nv);
+    if binary_has(keys, k) {
+        return Some(false);
+    }
+    if keys.len() >= MAX_CORNERS { return None; }
+    // Keep `keys` sorted (insertion).
+    let mut i = keys.len();
+    keys.push(k);
+    while i > 0 && keys[i - 1] > keys[i] {
+        if !work.take(1) { return None; }
+        keys.swap(i - 1, i);
+        i -= 1;
+    }
+    out.seams.push(if a < b { [a, b] } else { [b, a] });
+    out.reasons.push(why);
+    Some(true)
+}
+
+// Seams to add to mesh.seams. `hard_cos`: cut edges whose faces' normals
+// meet at more than the hard angle (cosine below it; use -2 for none).
+// None means incomplete work and must abort the public pack request.
+pub fn complete(mesh: &Mesh, s: &Settings, hard_cos: f64, stretch_limit: f64,
+                max_cuts: usize, work: &mut WorkBudget) -> Option<Added> {
+    if mesh.face_starts.len() < 2 || mesh.face_starts.len() > MAX_CORNERS + 1
+        || mesh.corners.len() > MAX_CORNERS || mesh.positions.len() > MAX_CORNERS
+        || mesh.seams.len() > MAX_CORNERS || max_cuts > 64
+        || !work.take(8 * mesh.corners.len()) {
+        return None;
+    }
+    let nv = mesh.positions.len();
+    let nf = mesh.face_starts.len() - 1;
+    let mut normals: Vec<[f64; 3]> = Vec::with_capacity(nf);
+    for f in 0..nf {
+        normals.push(normal(mesh, f));
+    }
+    let mut out = Added { seams: Vec::new(), reasons: Vec::new(), charts: Vec::new() };
+    out.charts.resize_with(nf, || None);
+    let mut keys = seam_keys(&mesh.seams, nv);
+    let none: Vec<[f64; 2]> = Vec::new();
+    // 1. Hard edges.
+    if hard_cos > -1.5 {
+        let isl = build_budgeted(&mesh.positions, &mesh.face_starts, &mesh.corners, &keys, &none, false, work)?;
+        if !isl.bad_faces.is_empty() { return None; }
+        for ci in 0..isl.islands.len() {
+            let island = &isl.islands[ci];
+            if !work.take(48 * island.corners.len()) { return None; }
+            let c = chart(mesh, &isl, ci, &normals, 0.0);
+            for e in 0..c.ends.len() {
+                if c.faces[e][1] == NONE {
+                    continue;
+                }
+                let n0 = normals[island.faces[c.faces[e][0]]];
+                let n1 = normals[island.faces[c.faces[e][1]]];
+                if n0[0] * n1[0] + n0[1] * n1[1] + n0[2] * n1[2] < hard_cos {
+                    add(&mut out, &mut keys, nv, island.vertex[c.ends[e][0]], island.vertex[c.ends[e][1]], 0, work)?;
+                }
+            }
+        }
+    }
+    // 2-5, until every chart is a disk that flattens well (bounded rounds).
+    let mut cuts_left = max_cuts * (1 + nf / 64);
+    // Faces of charts that already passed: cuts only touch charts that
+    // failed, so a passed chart stays as it was.
+    if !work.take(2 * nf) { return None; }
+    let mut passed = vec![false; nf];
+    let mut tries = vec![0usize; nf];
+    for _round in 0..64 {
+        let isl = build_budgeted(&mesh.positions, &mesh.face_starts, &mesh.corners, &keys, &none, false, work)?;
+        if !isl.bad_faces.is_empty() { return None; }
+        let mut changed = false;
+        for ci in 0..isl.islands.len() {
+            let island = &isl.islands[ci];
+            if passed[island.faces[0]] {
+                continue;
+            }
+            if !work.take(128 * island.corners.len()) { return None; }
+            let c = chart(mesh, &isl, ci, &normals, 2.0);
+            let loops = boundary_loops(&c);
+            let chi = c.n + c.face_count;
+            if loops == 0 && chi == c.ends.len() + 2 && island.faces.len() >= 48 {
+                // Closed, no handles: first look for parts that stick out
+                // (head, limbs) and cut them off at their narrowing.
+                if !work.take(8 * (island.corners.len() + c.ends.len() + c.n)) { return None; }
+                let mut faces: Vec<Vec<usize>> = Vec::with_capacity(island.faces.len());
+                for i in 0..island.faces.len() {
+                    let f = island.faces[i];
+                    let mut fv = Vec::new();
+                    for k in mesh.face_starts[f]..mesh.face_starts[f + 1] {
+                        fv.push(isl.local_of_corner[k]);
+                    }
+                    faces.push(fv);
+                }
+                let mut face_edges: Vec<Vec<usize>> = vec![Vec::new(); island.faces.len()];
+                for e in 0..c.ends.len() {
+                    face_edges[c.faces[e][0]].push(e);
+                    if c.faces[e][1] != NONE {
+                        face_edges[c.faces[e][1]].push(e);
+                    }
+                }
+                let mut pos = Vec::with_capacity(c.n);
+                for v in 0..c.n {
+                    pos.push(mesh.positions[island.vertex[v]]);
+                }
+                let shell = Shell { pos: pos, ends: c.ends.clone(), sides: c.faces.clone(), faces: faces, face_edges: face_edges };
+                let found = parts(&shell, work)?;
+                if !found.cut.is_empty() {
+                    let before = out.seams.len();
+                    for i in 0..found.cut.len() {
+                        let e = c.ends[found.cut[i]];
+                        add(&mut out, &mut keys, nv, island.vertex[e[0]], island.vertex[e[1]], REASON_PART, work)?;
+                    }
+                    if out.seams.len() == before { return None; }
+                    changed = true;
+                    continue;
+                }
+            }
+            if loops == 0 && chi == c.ends.len() + 2 {
+                // Closed, no handles: a path between two far vertices (two
+                // sweeps).
+                let (d0, _) = dijkstra(&c, &vec![0]);
+                let mut a = 0;
+                for v in 0..c.n {
+                    if d0[v] != f64::MAX && d0[v] > d0[a] {
+                        a = v;
+                    }
+                }
+                let (d1, via) = dijkstra(&c, &vec![a]);
+                let mut b = a;
+                for v in 0..c.n {
+                    if d1[v] != f64::MAX && d1[v] > d1[b] {
+                        b = v;
+                    }
+                }
+                let p = path_edges(&c, &via, b, work)?;
+                let before = out.seams.len();
+                for i in 0..p.len() {
+                    let e = c.ends[p[i]];
+                    add(&mut out, &mut keys, nv, island.vertex[e[0]], island.vertex[e[1]], 1, work)?;
+                }
+                if out.seams.len() == before { return None; }
+                changed = true;
+                continue;
+            }
+            // Disk test: V - E + F = 1 with one boundary loop.
+            if loops != 1 || chi != c.ends.len() + 1 {
+                // Root on a closed chart: the vertex furthest back (+y),
+                // where the loops meet.
+                let mut root = 0;
+                for v in 0..c.n {
+                    if mesh.positions[island.vertex[v]][1] > mesh.positions[island.vertex[root]][1] {
+                        root = v;
+                    }
+                }
+                let cut = cut_graph(&c, root, work)?;
+                let before = out.seams.len();
+                for i in 0..cut.len() {
+                    let e = c.ends[cut[i]];
+                    add(&mut out, &mut keys, nv, island.vertex[e[0]], island.vertex[e[1]], 2, work)?;
+                }
+                if out.seams.len() == before { return None; }
+                changed = true;
+                continue;
+            }
+            if stretch_limit <= 0.0 {
+                pass(&mut passed, island);
+                continue;
+            }
+            // Flatten and look at the stretch and overlaps.
+            let flat = flatten_island_budgeted(mesh, &isl, ci, &Vec::new(), s, work)?;
+            if !flat.stretch.is_finite() || !flat.conformal.is_finite() { return None; }
+            let mut tris: Vec<[[f64; 2]; 3]> = Vec::with_capacity(island.tris.len());
+            for t in 0..island.tris.len() {
+                let k = island.tris[t];
+                tris.push([flat.uv[isl.local_of_corner[k[0]]], flat.uv[isl.local_of_corner[k[1]]], flat.uv[isl.local_of_corner[k[2]]]]);
+            }
+            let overlaps = has_overlap(&tris, work)?;
+            // Angles count too: a stretch near the limit can hide sheared
+            // squares (a cube cut on one path: stretch 1.13, conformal 1.84).
+            let conformal_limit = 1.0 + 2.0 * (stretch_limit - 1.0);
+            let within = flat.flips == 0 && !overlaps && flat.stretch <= stretch_limit && flat.conformal <= conformal_limit;
+            if within && (cuts_left == 0 || (flat.stretch <= 1.001 && flat.conformal <= 1.001)) {
+                pass(&mut passed, island);
+                out.charts[island.faces[0]] = Some(ResolvedChart::new(&isl, ci, flat));
+                continue;
+            }
+            if cuts_left == 0 { return None; }
+            // Worst vertex: largest stretch of its triangles.
+            let mut score = vec![0.0; c.n];
+            for t in 0..island.tris.len() {
+                let k = island.tris[t];
+                let l = [isl.local_of_corner[k[0]], isl.local_of_corner[k[1]], isl.local_of_corner[k[2]]];
+                let p = [mesh.positions[mesh.corners[k[0]]], mesh.positions[mesh.corners[k[1]]], mesh.positions[mesh.corners[k[2]]]];
+                let e1 = [p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]];
+                let e2 = [p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]];
+                let n = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
+                let a3 = 0.5 * root(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+                let u = [flat.uv[l[0]], flat.uv[l[1]], flat.uv[l[2]]];
+                let au = 0.5 * ((u[1][0] - u[0][0]) * (u[2][1] - u[0][1]) - (u[1][1] - u[0][1]) * (u[2][0] - u[0][0]));
+                // Area ratio away from 1 either way (the island is at 1 UV
+                // unit per metre), and folded triangles worst of all.
+                let r = if au > 0.0 && a3 > 0.0 { if au > a3 { au / a3 } else { a3 / au } } else { 1e9 };
+                for j in 0..3 {
+                    if r > score[l[j]] {
+                        score[l[j]] = r;
+                    }
+                }
+            }
+            let bverts = boundary_vertices(&c);
+            let mut on = vec![false; c.n];
+            for i in 0..bverts.len() {
+                on[bverts[i]] = true;
+            }
+            let mut worst = NONE;
+            for v in 0..c.n {
+                if !on[v] && (worst == NONE || score[v] > score[worst]) {
+                    worst = v;
+                }
+            }
+            let mut cut_made = false;
+            if worst != NONE && score[worst] > 1.0 {
+                let (_, via) = dijkstra(&c, &bverts);
+                let p = path_edges(&c, &via, worst, work)?;
+                // Within the limits, cut on only along folds, where a seam
+                // costs nothing (a closed box opens to a flat net).
+                let mut free = !p.is_empty();
+                for i in 0..p.len() {
+                    if !c.sharp[p[i]] {
+                        free = false;
+                    }
+                }
+                if within && !free {
+                    pass(&mut passed, island);
+                    out.charts[island.faces[0]] = Some(ResolvedChart::new(&isl, ci, flat));
+                    continue;
+                }
+                // After three such cuts the measured stretch is a soft target.
+                let stretch_only = !free && flat.flips == 0 && !overlaps;
+                if stretch_only && tries[island.faces[0]] >= 3 {
+                    pass(&mut passed, island);
+                    out.charts[island.faces[0]] = Some(ResolvedChart::new(&isl, ci, flat));
+                    continue;
+                }
+                // A layout that overlaps itself is fine piece by piece; a
+                // cut to one vertex rarely unfolds it, a split does.
+                if !(overlaps && flat.flips == 0 && flat.stretch <= stretch_limit) {
+                    for i in 0..p.len() {
+                        let e = c.ends[p[i]];
+                        cut_made |= add(&mut out, &mut keys, nv, island.vertex[e[0]], island.vertex[e[1]], 3, work)?;
+                    }
+                    if stretch_only && cut_made {
+                        tries[island.faces[0]] += 1;
+                    }
+                }
+            }
+            if cut_made {
+                cuts_left -= 1;
+                changed = true;
+            } else if !within && island.faces.len() > 1 {
+                // 5. Split front from back: across the island's thinnest
+                // extent, by which way each face looks, so the cut runs
+                // along the silhouette, where artists put side seams.
+                let nfc = island.faces.len();
+                let mut lo = [f64::MAX; 3];
+                let mut hi = [-f64::MAX; 3];
+                for v in 0..c.n {
+                    let p = mesh.positions[island.vertex[v]];
+                    for k in 0..3 {
+                        if p[k] < lo[k] {
+                            lo[k] = p[k];
+                        }
+                        if p[k] > hi[k] {
+                            hi[k] = p[k];
+                        }
+                    }
+                }
+                let mut axis = 0;
+                for k in 1..3 {
+                    if hi[k] - lo[k] < hi[axis] - lo[axis] {
+                        axis = k;
+                    }
+                }
+                let mut group = vec![0usize; nfc];
+                let mut ones = 0;
+                for i in 0..nfc {
+                    group[i] = if normals[island.faces[i]][axis] >= 0.0 { 1 } else { 0 };
+                    ones += group[i];
+                }
+                if ones == 0 || ones == nfc {
+                    // Facing one way along that axis: halve by position
+                    // along the longest extent instead.
+                    let mut long = 0;
+                    for k in 1..3 {
+                        if hi[k] - lo[k] > hi[long] - lo[long] {
+                            long = k;
+                        }
+                    }
+                    let mid = 0.5 * (lo[long] + hi[long]);
+                    for i in 0..nfc {
+                        let f = island.faces[i];
+                        let mut centre = 0.0;
+                        let fs = mesh.face_starts[f];
+                        let fe = mesh.face_starts[f + 1];
+                        for k in fs..fe {
+                            centre += mesh.positions[mesh.corners[k]][long];
+                        }
+                        group[i] = if centre >= mid * crate::numeric::real(fe - fs) { 1 } else { 0 };
+                    }
+                }
+                // Smooth the border: a face goes with most of its
+                // neighbours (two passes).
+                for _pass in 0..2 {
+                    let mut votes = vec![[0usize; 2]; nfc];
+                    for e in 0..c.ends.len() {
+                        if c.faces[e][1] != NONE {
+                            let a = c.faces[e][0];
+                            let b = c.faces[e][1];
+                            votes[a][group[b]] += 1;
+                            votes[b][group[a]] += 1;
+                        }
+                    }
+                    for i in 0..nfc {
+                        let g = group[i];
+                        if votes[i][1 - g] > votes[i][g] {
+                            group[i] = 1 - g;
+                        }
+                    }
+                }
+                // Pieces under a twentieth of the chart go with their
+                // neighbours: slivers cost a seam and pack badly.
+                let mut part: Vec<usize> = Vec::with_capacity(nfc);
+                for i in 0..nfc {
+                    part.push(i);
+                }
+                for e in 0..c.ends.len() {
+                    if c.faces[e][1] != NONE && group[c.faces[e][0]] == group[c.faces[e][1]] {
+                        let a = find(&mut part, c.faces[e][0]);
+                        let b = find(&mut part, c.faces[e][1]);
+                        if a != b {
+                            part[a] = b;
+                        }
+                    }
+                }
+                let mut size = vec![0usize; nfc];
+                for i in 0..nfc {
+                    let r = find(&mut part, i);
+                    size[r] += 1;
+                }
+                for i in 0..nfc {
+                    let r = find(&mut part, i);
+                    if size[r] * 20 < nfc {
+                        group[i] = 1 - group[i];
+                    }
+                }
+                let before = out.seams.len();
+                for e in 0..c.ends.len() {
+                    if c.faces[e][1] != NONE && group[c.faces[e][0]] != group[c.faces[e][1]] {
+                        changed |= add(&mut out, &mut keys, nv, island.vertex[c.ends[e][0]], island.vertex[c.ends[e][1]], 4, work)?;
+                    }
+                }
+                if out.seams.len() == before { return None; }
+                cuts_left -= 1;
+            } else if within {
+                pass(&mut passed, island);
+                out.charts[island.faces[0]] = Some(ResolvedChart::new(&isl, ci, flat));
+            } else {
+                return None;
+            }
+        }
+        if !changed {
+            return Some(out);
+        }
+    }
+    None
+}

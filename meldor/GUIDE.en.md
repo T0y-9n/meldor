@@ -158,3 +158,24 @@ for key in ("medium", "far"):
 The original’s longer projected side spans 360 pixels for medium views and 120 for far views. Each candidate must stay within the triangle budget, retain the number of visible holes and connected regions, and match the outer contour within one pixel for medium views or two for far views. All six views count. Candidates that miss the limits remain available for inspection. Read `passed` and `views` to check the verdict and the measurements.
 
 Use a static mesh with at most 65,536 triangles and one UV map. Apply modifiers on a copy first. Rigged meshes and shape keys are unsupported. Set up distance switching in the game engine.
+
+## Unwrap, pack and inspect UVs
+
+In Object Mode, select a mesh and open **Meldor UV Unwrap and Pack**. Keep existing seams, fill in missing cuts or let Meldor choose the seams. Set the texture dimensions to control spacing in pixels. The original mesh stays intact.
+
+```python
+from pathlib import Path
+import bpy
+import meldor as m
+
+copy, result = m.uv_object(bpy.context.active_object, seam_mode="auto",
+                           texture=(1024, 1024), margin_px=8)
+print(result["status"], result["report"], result["warnings"])
+if result["status"] == "done":
+    images = m.uv_review(copy, Path.home() / "uv-review")
+    print(images["uv_layout"], images["uv_grid"])
+```
+
+To rearrange existing islands, pass `mode="pack"`. Use `m.pack_uv(vertices, faces)` to work directly with mesh data. If `status` is `partial`, check `islands`, `warnings` and `report` for unplaced islands, stretching or overlap before using the copy.
+
+Choose a new folder in **Meldor UV Review** to save the layout and a view of the model with a grid. Supply a baked tangent-space normal map to add a matching view. In a script, pass `normal_image` to `uv_review`. Use a +Y RGB or RGBA PNG or a loaded Non-Color image. The normal preview requires UVs in the 0 to 1 range. Existing folders are never overwritten.

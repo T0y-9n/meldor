@@ -1,0 +1,184 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: turning islands before packing (uv_pack.rt).
+//
+// - upright: turn the island so that "up" on the model (+z) points up in
+//   the texture (+v). The direction is the area-weighted mean of the
+//   gradient of z over the island's triangles in UV space. An island that
+//   lies flat (its z barely changes) has no up and gets the box below.
+// - box: turn the island so that its smallest enclosing rectangle is
+//   axis-aligned (project the convex hull along each edge), longer side
+//   along v.
+// Turns are given as (cos, sin), found without angles.
+
+use crate::loft_exact::orient2;
+use crate::numeric::root;
+use crate::uv_pack_islands::WorkBudget;
+
+pub fn turn(p: [f64; 2], c: f64, s: f64) -> [f64; 2] {
+    [c * p[0] - s * p[1], s * p[0] + c * p[1]]
+}
+
+// Convex hull (monotone chain), counter-clockwise, no repeated points.
+fn hull(points: &Vec<[f64; 2]>, work: &mut WorkBudget) -> Result<Vec<[f64; 2]>, ()> {
+    let n = points.len();
+    // Index setup and two hull passes, including the orientation predicates.
+    if !work.take(64usize.saturating_mul(n)) {
+        return Err(());
+    }
+    let mut idx: Vec<usize> = Vec::with_capacity(n);
+    for i in 0..n {
+        idx.push(i);
+    }
+    // Merge sort by (x, y).
+    let mut width = 1;
+    let mut tmp = vec![0usize; n];
+    while width < n {
+        if !work.take(n) {
+            return Err(());
+        }
+        let mut lo = 0;
+        while lo < n {
+            let mid = if lo + width < n { lo + width } else { n };
+            let hi = if lo + 2 * width < n { lo + 2 * width } else { n };
+            let mut i = lo;
+            let mut j = mid;
+            let mut k = lo;
+            while k < hi {
+                let take_i = if i < mid && j < hi {
+                    let a = points[idx[i]];
+                    let b = points[idx[j]];
+                    a[0] < b[0] || (a[0] == b[0] && a[1] <= b[1])
+                } else {
+                    i < mid
+                };
+                if take_i {
+                    tmp[k] = idx[i];
+                    i += 1;
+                } else {
+                    tmp[k] = idx[j];
+                    j += 1;
+                }
+                k += 1;
+            }
+            lo = hi;
+        }
+        std::mem::swap(&mut idx, &mut tmp);
+        width *= 2;
+    }
+    let mut out: Vec<[f64; 2]> = Vec::with_capacity(n + 1);
+    for pass in 0..2 {
+        let start = out.len();
+        for t in 0..n {
+            let p = if pass == 0 { points[idx[t]] } else { points[idx[n - 1 - t]] };
+            while out.len() >= start + 2 && orient2(out[out.len() - 2], out[out.len() - 1], p) <= 0.0 {
+                out.pop();
+            }
+            out.push(p);
+        }
+        out.pop();
+    }
+    Ok(out)
+}
+
+// Turn (cos, sin) that makes the smallest enclosing rectangle of the
+// points axis-aligned with its longer side along v.
+pub fn box_turn(points: &Vec<[f64; 2]>, work: &mut WorkBudget) -> Result<(f64, f64), ()> {
+    let h = hull(points, work)?;
+    let m = h.len();
+    if m < 3 {
+        return Ok((1.0, 0.0));
+    }
+    // Reserve all edge setup and projections before evaluating any candidate.
+    // A saturated estimate exceeds the remaining request budget as well.
+    let projections = m.saturating_mul(m);
+    let cost = projections.saturating_add(m).saturating_mul(16);
+    if !work.take(cost) {
+        return Err(());
+    }
+    let mut best = f64::MAX;
+    let mut best_cs = (1.0, 0.0);
+    for i in 0..m {
+        let a = h[i];
+        let b = h[(i + 1) % m];
+        let d = [b[0] - a[0], b[1] - a[1]];
+        let l = root(d[0] * d[0] + d[1] * d[1]);
+        if !(l > 0.0) {
+            continue;
+        }
+        // Turn that puts this edge on +u: angle -theta.
+        let c = d[0] / l;
+        let s = -d[1] / l;
+        let mut lo = [f64::MAX; 2];
+        let mut hi = [-f64::MAX; 2];
+        for j in 0..m {
+            let p = turn(h[j], c, s);
+            for k in 0..2 {
+                if p[k] < lo[k] {
+                    lo[k] = p[k];
+                }
+                if p[k] > hi[k] {
+                    hi[k] = p[k];
+                }
+            }
+        }
+        let w = hi[0] - lo[0];
+        let ht = hi[1] - lo[1];
+        let area = w * ht;
+        if area < best * (1.0 - 1e-12) {
+            best = area;
+            // Longer side along v: add a quarter turn when wider than tall.
+            best_cs = if w > ht { (-s, c) } else { (c, s) };
+        }
+    }
+    Ok(best_cs)
+}
+
+// Upright turn from the 3D z over the island's triangles (corner UVs and
+// positions per triangle). Ok(None) when the island has no clear up.
+pub fn upright_turn(
+    tri_uv: &Vec<[[f64; 2]; 3]>, tri_z: &Vec<[f64; 3]>, tri_area: &Vec<f64>,
+    work: &mut WorkBudget,
+) -> Result<Option<(f64, f64)>, ()> {
+    if !work.take(32usize.saturating_mul(tri_uv.len())) {
+        return Err(());
+    }
+    let mut g = [0.0, 0.0];
+    let mut weight = 0.0;
+    let mut zspan = 0.0;
+    for t in 0..tri_uv.len() {
+        let q = tri_uv[t];
+        let z = tri_z[t];
+        let e1 = [q[1][0] - q[0][0], q[1][1] - q[0][1]];
+        let e2 = [q[2][0] - q[0][0], q[2][1] - q[0][1]];
+        let det = e1[0] * e2[1] - e1[1] * e2[0];
+        if !(det.abs() > 0.0) {
+            continue;
+        }
+        let dz1 = z[1] - z[0];
+        let dz2 = z[2] - z[0];
+        // grad . e1 = dz1, grad . e2 = dz2
+        let gx = (dz1 * e2[1] - dz2 * e1[1]) / det;
+        let gy = (dz2 * e1[0] - dz1 * e2[0]) / det;
+        // Unit-free direction: weight by 3D area, normalise per triangle.
+        let l = root(gx * gx + gy * gy);
+        if l > 0.0 {
+            g[0] += tri_area[t] * gx / l;
+            g[1] += tri_area[t] * gy / l;
+        }
+        weight += tri_area[t];
+        for k in 0..3 {
+            let d = (z[k] - z[0]).abs();
+            if d > zspan {
+                zspan = d;
+            }
+        }
+    }
+    let l = root(g[0] * g[0] + g[1] * g[1]);
+    // Needs a clear common direction: at least a third of the area agrees.
+    if !(weight > 0.0) || !(l > weight / 3.0) || !(zspan > 0.0) {
+        return Ok(None);
+    }
+    // Turn g onto +v.
+    Ok(Some((g[1] / l, g[0] / l)))
+}

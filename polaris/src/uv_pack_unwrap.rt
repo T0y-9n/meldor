@@ -1,0 +1,970 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: flattening one island (uv_pack.rt).
+//
+// - lscm: least squares conformal maps (Lévy et al. 2002). Each triangle
+//   asks its flat image to be a rotated, scaled copy of itself; with two
+//   or more pinned vertices the least-squares answer is unique. The pins
+//   are the user's pinned corners, or else the two island vertices
+//   farthest apart along the island's longest axis.
+// - arap: as-rigid-as-possible refinement (Liu et al. 2008) from the LSCM
+//   result: each triangle's best rotation (local step), then a cotangent
+//   Laplacian solve (global step), repeated. It evens out the area
+//   stretch LSCM leaves on curved islands. Pins stay where they are.
+// - rectify: for an island made only of quads that form a grid (every
+//   quad's edges can be labelled ±u / ±v consistently across the island),
+//   lays the grid out straight: edges labelled u keep v constant and get
+//   their 3D length along u, and the other way round (least squares).
+// Every system is solved by uv_pack_solve.rt.
+
+use crate::numeric::root;
+use crate::uv_pack_islands::WorkBudget;
+
+pub const MAX_CHART_VERTICES: usize = 8192;
+pub const MAX_CHART_TRIANGLES: usize = 8192;
+
+pub fn allow_chart(vertices: usize, triangles: usize, work: &mut WorkBudget) -> bool {
+    if vertices > MAX_CHART_VERTICES || triangles > MAX_CHART_TRIANGLES {
+        work.exhausted = true;
+        return false;
+    }
+    work.take(16 * vertices + 64 * triangles)
+}
+use crate::uv_pack_solve::{assemble, factor, gather, put, solve, Solved};
+
+pub const NONE: usize = usize::MAX;
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+// The triangle laid flat in its own plane: q0 = (0, 0), q1 on +x, q2
+// above. Returns None for a degenerate triangle.
+pub fn flat(p0: [f64; 3], p1: [f64; 3], p2: [f64; 3]) -> Option<[[f64; 2]; 3]> {
+    let mut e1 = sub(p1, p0);
+    let mut e2 = sub(p2, p0);
+    let mut scale: f64 = 0.0;
+    for k in 0..3 {
+        if !e1[k].is_finite() || !e2[k].is_finite() { return None; }
+        if e1[k].abs() > scale { scale = e1[k].abs(); }
+        if e2[k].abs() > scale { scale = e2[k].abs(); }
+    }
+    // Normalize before taking squared norms. Reject scales whose area or
+    // reciprocal area cannot be used safely by the unwrap and measurement.
+    if !(scale >= 1e-140 && scale <= 2e6) { return None; }
+    for k in 0..3 {
+        e1[k] /= scale;
+        e2[k] /= scale;
+    }
+    let n = cross(e1, e2);
+    let area2 = root(dot3(n, n));
+    let length = root(dot3(e1, e1));
+    if !(area2 > 1e-12 && length > 0.0) { return None; }
+    let x = scale * (dot3(e1, e2) / length);
+    let y = scale * (area2 / length);
+    let axis = scale * length;
+    let det = axis * y;
+    if !(det >= 1e-280 && det.is_finite()) { return None; }
+    Some([[0.0, 0.0], [axis, 0.0], [x, y]])
+}
+
+pub fn signed_area2(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+pub struct Flattened {
+    pub uv: Vec<[f64; 2]>,
+    pub converged: bool,
+    pub steps: usize,
+}
+
+fn unfinished(uv: Vec<[f64; 2]>, steps: usize) -> Flattened {
+    Flattened { uv, converged: false, steps }
+}
+
+// Two automatic pins: the extremes along the longest axis of the 3D box.
+pub fn auto_pins(pos: &Vec<[f64; 3]>) -> (usize, usize) {
+    let mut lo = [f64::MAX; 3];
+    let mut hi = [-f64::MAX; 3];
+    for p in 0..pos.len() {
+        for c in 0..3 {
+            if pos[p][c] < lo[c] {
+                lo[c] = pos[p][c];
+            }
+            if pos[p][c] > hi[c] {
+                hi[c] = pos[p][c];
+            }
+        }
+    }
+    let mut axis = 0;
+    for c in 1..3 {
+        if hi[c] - lo[c] > hi[axis] - lo[axis] {
+            axis = c;
+        }
+    }
+    let mut a = 0;
+    let mut b = 0;
+    for p in 0..pos.len() {
+        if pos[p][axis] < pos[a][axis] {
+            a = p;
+        }
+        if pos[p][axis] > pos[b][axis] {
+            b = p;
+        }
+    }
+    (a, b)
+}
+
+fn free_index(n: usize, pinned: &Vec<bool>) -> (Vec<usize>, usize) {
+    let mut idx = vec![NONE; n];
+    let mut m = 0;
+    for i in 0..n {
+        if !pinned[i] {
+            idx[i] = m;
+            m += 1;
+        }
+    }
+    (idx, m)
+}
+
+// LSCM. `pins` are (island vertex, uv); with fewer than two, two
+// automatic pins are used and the result is moved so that a single user
+// pin lands on its UV.
+pub fn lscm(pos: &Vec<[f64; 3]>, tris: &Vec<[usize; 3]>, pins: &Vec<(usize, [f64; 2])>, tolerance: f64, work: &mut WorkBudget) -> Flattened {
+    let n = pos.len();
+    if !allow_chart(n, tris.len(), work) { return unfinished(vec![[0.0; 2]; n], 0); }
+    let mut fixed: Vec<(usize, [f64; 2])> = Vec::new();
+    if pins.len() >= 2 {
+        for i in 0..pins.len() {
+            fixed.push(pins[i]);
+        }
+    } else {
+        let (a, b) = auto_pins(pos);
+        let d = sub(pos[b], pos[a]);
+        let len = root(dot3(d, d));
+        fixed.push((a, [0.0, 0.0]));
+        if b != a {
+            fixed.push((b, [if len > 0.0 { len } else { 1.0 }, 0.0]));
+        }
+    }
+    let mut pinned = vec![false; n];
+    let mut pin_uv = vec![[0.0, 0.0]; n];
+    for i in 0..fixed.len() {
+        pinned[fixed[i].0] = true;
+        pin_uv[fixed[i].0] = fixed[i].1;
+    }
+    let (idx, m) = free_index(n, &pinned);
+    let mut g = gather(2 * m);
+    let mut rhs = vec![0.0; 2 * m];
+    for t in 0..tris.len() {
+        let tri = tris[t];
+        let q = match flat(pos[tri[0]], pos[tri[1]], pos[tri[2]]) {
+            Some(q) => q,
+            None => return unfinished(vec![[0.0; 2]; n], 0),
+        };
+        let d = signed_area2(q[0], q[1], q[2]);
+        let s = root(d);
+        // W for each corner (Lévy's notation): the opposite edge.
+        let w = [
+            [(q[2][0] - q[1][0]) / s, (q[2][1] - q[1][1]) / s],
+            [(q[0][0] - q[2][0]) / s, (q[0][1] - q[2][1]) / s],
+            [(q[1][0] - q[0][0]) / s, (q[1][1] - q[0][1]) / s],
+        ];
+        // Two real rows: Re(W U) and Im(W U), U = u + iv.
+        for part in 0..2 {
+            // coefficients on (u_j, v_j)
+            let mut cu = [0.0; 3];
+            let mut cv = [0.0; 3];
+            for j in 0..3 {
+                if part == 0 {
+                    cu[j] = w[j][0];
+                    cv[j] = -w[j][1];
+                } else {
+                    cu[j] = w[j][1];
+                    cv[j] = w[j][0];
+                }
+            }
+            let mut known = 0.0;
+            for j in 0..3 {
+                let vtx = tri[j];
+                if pinned[vtx] {
+                    known += cu[j] * pin_uv[vtx][0] + cv[j] * pin_uv[vtx][1];
+                }
+            }
+            for j in 0..3 {
+                let vj = tri[j];
+                if pinned[vj] {
+                    continue;
+                }
+                let rj = [2 * idx[vj], 2 * idx[vj] + 1];
+                let cj = [cu[j], cv[j]];
+                for a in 0..2 {
+                    rhs[rj[a]] -= cj[a] * known;
+                    for k in 0..3 {
+                        let vk = tri[k];
+                        if pinned[vk] {
+                            continue;
+                        }
+                        let ck = [cu[k], cv[k]];
+                        for b in 0..2 {
+                            put(&mut g, rj[a], 2 * idx[vk] + b, cj[a] * ck[b]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // A vertex with no usable triangle gets a weak pull to the origin so
+    // the system stays solvable; such a vertex is reported by the checks.
+    for i in 0..2 * m {
+        put(&mut g, i, i, 1e-14);
+    }
+    let a = match assemble(&g, work) {
+        Some(a) => a, None => return unfinished(vec![[0.0; 2]; n], 0),
+    };
+    let fa = match factor(&a, work) {
+        Some(fa) => fa, None => return unfinished(vec![[0.0; 2]; n], 0),
+    };
+    let mut x = vec![0.0; 2 * m];
+    let solved: Solved = solve(&a, &fa, &rhs, &mut x, tolerance, 20 * (2 * m) + 100, work);
+    let mut uv = vec![[0.0, 0.0]; n];
+    for i in 0..n {
+        if pinned[i] {
+            uv[i] = pin_uv[i];
+        } else {
+            uv[i] = [x[2 * idx[i]], x[2 * idx[i] + 1]];
+        }
+    }
+    if pins.len() == 1 {
+        let off = [pins[0].1[0] - uv[pins[0].0][0], pins[0].1[1] - uv[pins[0].0][1]];
+        for i in 0..n {
+            uv[i] = [uv[i][0] + off[0], uv[i][1] + off[1]];
+        }
+    }
+    Flattened { uv: uv, converged: solved.converged, steps: solved.steps }
+}
+
+fn cot(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    // Cotangent of the angle at a.
+    let u = [b[0] - a[0], b[1] - a[1]];
+    let v = [c[0] - a[0], c[1] - a[1]];
+    let cr = u[0] * v[1] - u[1] * v[0];
+    if !(cr.abs() > 0.0) {
+        return 0.0;
+    }
+    (u[0] * v[0] + u[1] * v[1]) / cr.abs()
+}
+
+// ARAP refinement of `start`. Pinned vertices (or, with none, vertex
+// `anchor`) stay put.
+pub fn arap(pos: &Vec<[f64; 3]>, tris: &Vec<[usize; 3]>, start: &Vec<[f64; 2]>, pinned: &Vec<bool>, iterations: usize, tolerance: f64, work: &mut WorkBudget) -> Flattened {
+    let n = pos.len();
+    if !allow_chart(n, tris.len(), work) { return unfinished(start.clone(), 0); }
+    let mut fix = pinned.clone();
+    let mut any = false;
+    for i in 0..n {
+        any = any || fix[i];
+    }
+    if !any && n > 0 {
+        fix[0] = true;
+    }
+    let (idx, m) = free_index(n, &fix);
+    let mut flats: Vec<[[f64; 2]; 3]> = Vec::with_capacity(tris.len());
+    let mut ok: Vec<bool> = Vec::with_capacity(tris.len());
+    let mut weights: Vec<[f64; 3]> = Vec::with_capacity(tris.len());
+    let mut g = gather(m);
+    for t in 0..tris.len() {
+        let tri = tris[t];
+        match flat(pos[tri[0]], pos[tri[1]], pos[tri[2]]) {
+            Some(q) => {
+                // Weight of edge (j, j+1): half the cotangent at the third corner, kept positive.
+                let mut w = [0.0; 3];
+                for j in 0..3 {
+                    let c = cot(q[(j + 2) % 3], q[j], q[(j + 1) % 3]) * 0.5;
+                    w[j] = if c > 1e-6 { c } else { 1e-6 };
+                }
+                for j in 0..3 {
+                    let a = tri[j];
+                    let b = tri[(j + 1) % 3];
+                    let ends = [[a, b], [b, a]];
+                    for k in 0..2 {
+                        let s = ends[k][0];
+                        let o = ends[k][1];
+                        if fix[s] {
+                            continue;
+                        }
+                        put(&mut g, idx[s], idx[s], w[j]);
+                        if !fix[o] {
+                            put(&mut g, idx[s], idx[o], -w[j]);
+                        }
+                    }
+                }
+                flats.push(q);
+                ok.push(true);
+                weights.push(w);
+            }
+            None => {
+                flats.push([[0.0; 2]; 3]);
+                ok.push(false);
+                weights.push([0.0; 3]);
+            }
+        }
+    }
+    for i in 0..m {
+        put(&mut g, i, i, 1e-14);
+    }
+    let lap = match assemble(&g, work) {
+        Some(lap) => lap, None => return unfinished(start.clone(), 0),
+    };
+    let fl = match factor(&lap, work) {
+        Some(fl) => fl, None => return unfinished(start.clone(), 0),
+    };
+    let mut uv = start.clone();
+    let mut xu = vec![0.0; m];
+    let mut xv = vec![0.0; m];
+    for i in 0..n {
+        if !fix[i] {
+            xu[idx[i]] = uv[i][0];
+            xv[idx[i]] = uv[i][1];
+        }
+    }
+    let mut converged = true;
+    let mut steps = 0;
+    for _ in 0..iterations {
+        if !work.take(32 * (n + tris.len())) { return unfinished(uv, steps); }
+        let mut bu = vec![0.0; m];
+        let mut bv = vec![0.0; m];
+        for t in 0..tris.len() {
+            if !ok[t] {
+                continue;
+            }
+            let tri = tris[t];
+            let q = flats[t];
+            // Jacobian from the flat triangle to the current UVs.
+            let e1 = [q[1][0] - q[0][0], q[1][1] - q[0][1]];
+            let e2 = [q[2][0] - q[0][0], q[2][1] - q[0][1]];
+            let f1 = [uv[tri[1]][0] - uv[tri[0]][0], uv[tri[1]][1] - uv[tri[0]][1]];
+            let f2 = [uv[tri[2]][0] - uv[tri[0]][0], uv[tri[2]][1] - uv[tri[0]][1]];
+            let det = e1[0] * e2[1] - e1[1] * e2[0];
+            // J = F E^-1
+            let inv = [[e2[1] / det, -e2[0] / det], [-e1[1] / det, e1[0] / det]];
+            let j00 = f1[0] * inv[0][0] + f2[0] * inv[1][0];
+            let j01 = f1[0] * inv[0][1] + f2[0] * inv[1][1];
+            let j10 = f1[1] * inv[0][0] + f2[1] * inv[1][0];
+            let j11 = f1[1] * inv[0][1] + f2[1] * inv[1][1];
+            let ca = j00 + j11;
+            let sa = j10 - j01;
+            let norm = ca * ca + sa * sa;
+            if !norm.is_finite() { return unfinished(uv, steps); }
+            let r = root(norm);
+            let (c, s) = if r > 0.0 { (ca / r, sa / r) } else { (1.0, 0.0) };
+            let w = weights[t];
+            for j in 0..3 {
+                let a = tri[j];
+                let b = tri[(j + 1) % 3];
+                let d = [q[j][0] - q[(j + 1) % 3][0], q[j][1] - q[(j + 1) % 3][1]];
+                let rd = [c * d[0] - s * d[1], s * d[0] + c * d[1]];
+                // Equation of a: sum w (u_a - u_b) = sum w R (x_a - x_b)
+                if !fix[a] {
+                    bu[idx[a]] += w[j] * rd[0];
+                    bv[idx[a]] += w[j] * rd[1];
+                    if fix[b] {
+                        bu[idx[a]] += w[j] * uv[b][0];
+                        bv[idx[a]] += w[j] * uv[b][1];
+                    }
+                }
+                if !fix[b] {
+                    bu[idx[b]] -= w[j] * rd[0];
+                    bv[idx[b]] -= w[j] * rd[1];
+                    if fix[a] {
+                        bu[idx[b]] += w[j] * uv[a][0];
+                        bv[idx[b]] += w[j] * uv[a][1];
+                    }
+                }
+            }
+        }
+        let s1 = solve(&lap, &fl, &bu, &mut xu, tolerance, 10 * m + 100, work);
+        let s2 = solve(&lap, &fl, &bv, &mut xv, tolerance, 10 * m + 100, work);
+        steps += s1.steps + s2.steps;
+        if s1.residual == f64::MAX || s2.residual == f64::MAX { return unfinished(uv, steps); }
+        converged = converged && s1.converged && s2.converged;
+        for i in 0..n {
+            if !fix[i] {
+                uv[i] = [xu[idx[i]], xv[idx[i]]];
+            }
+        }
+    }
+    Flattened { uv: uv, converged: converged, steps: steps }
+}
+
+// Quad-grid labels: for each face of the island (all quads), the
+// direction (0 +u, 1 +v, 2 -u, 3 -v) of its first edge; None when the
+// faces are not all quads or the labels clash (a pole inside the island).
+pub fn grid_labels(faces: &Vec<usize>, starts: &Vec<usize>, local: &Vec<usize>) -> Option<Vec<usize>> {
+    let nf = faces.len();
+    for i in 0..nf {
+        let f = faces[i];
+        if starts[f + 1] - starts[f] != 4 {
+            return None;
+        }
+    }
+    // Directed island edge (a, b) -> (face slot, edge index), sorted.
+    let mut keys: Vec<u64> = Vec::with_capacity(4 * nf);
+    let mut owner: Vec<(usize, usize)> = Vec::with_capacity(4 * nf);
+    let big = (local.len() as u64) + 1;
+    for i in 0..nf {
+        let f = faces[i];
+        for e in 0..4 {
+            let a = local[starts[f] + e] as u64;
+            let b = local[starts[f] + (e + 1) % 4] as u64;
+            keys.push(a * big + b);
+            owner.push((i, e));
+        }
+    }
+    let order = crate::uv_pack_islands::order_of(&keys);
+    let mut sorted: Vec<u64> = Vec::with_capacity(keys.len());
+    for i in 0..order.len() {
+        sorted.push(keys[order[i]]);
+    }
+    let mut label = vec![NONE; nf];
+    let mut queue: Vec<usize> = Vec::new();
+    for seed in 0..nf {
+        if label[seed] != NONE {
+            continue;
+        }
+        label[seed] = 0;
+        queue.push(seed);
+        while let Some(i) = queue.pop() {
+            let f = faces[i];
+            for e in 0..4 {
+                let dir = (label[i] + e) % 4;
+                let a = local[starts[f] + e] as u64;
+                let b = local[starts[f] + (e + 1) % 4] as u64;
+                // The neighbour runs b -> a, in the opposite direction.
+                let want = b * big + a;
+                let mut lo = 0;
+                let mut hi = sorted.len();
+                while lo < hi {
+                    let mid = (lo + hi) / 2;
+                    if sorted[mid] < want {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                if lo < sorted.len() && sorted[lo] == want {
+                    let (j, ej) = owner[order[lo]];
+                    let first = (dir + 2 + 4 - ej) % 4;
+                    if label[j] == NONE {
+                        label[j] = first;
+                        queue.push(j);
+                    } else if label[j] != first {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    Some(label)
+}
+
+// Straight grid layout from the labels. `nverts` island vertices;
+// `pinned` with their UVs stay (else vertex 0 is held at the origin).
+pub fn rectify(
+    pos: &Vec<[f64; 3]>,
+    faces: &Vec<usize>,
+    starts: &Vec<usize>,
+    local: &Vec<usize>,
+    labels: &Vec<usize>,
+    pins: &Vec<(usize, [f64; 2])>,
+    tolerance: f64,
+    work: &mut WorkBudget,
+) -> Flattened {
+    let n = pos.len();
+    if !allow_chart(n, faces.len(), work) { return unfinished(vec![[0.0; 2]; n], 0); }
+    let mut fixed = vec![false; n];
+    let mut fuv = vec![[0.0, 0.0]; n];
+    for i in 0..pins.len() {
+        fixed[pins[i].0] = true;
+        fuv[pins[i].0] = pins[i].1;
+    }
+    if pins.is_empty() && n > 0 {
+        fixed[0] = true;
+    }
+    let (idx, m) = free_index(n, &fixed);
+    let mut g = gather(m);
+    let mut bu = vec![0.0; m];
+    let mut bv = vec![0.0; m];
+    for i in 0..faces.len() {
+        let f = faces[i];
+        for e in 0..4 {
+            let a = local[starts[f] + e];
+            let b = local[starts[f] + (e + 1) % 4];
+            let d = sub(pos[b], pos[a]);
+            let len = root(dot3(d, d));
+            let dir = (labels[i] + e) % 4;
+            let target = if dir == 0 {
+                [len, 0.0]
+            } else if dir == 1 {
+                [0.0, len]
+            } else if dir == 2 {
+                [-len, 0.0]
+            } else {
+                [0.0, -len]
+            };
+            // Equation x_b - x_a = target (each edge appears from both faces; half weight).
+            let w = 0.5;
+            let ends = [[b, a], [a, b]];
+            let signs = [1.0, -1.0];
+            for k in 0..2 {
+                let s = ends[k][0];
+                let o = ends[k][1];
+                let sign = signs[k];
+                if fixed[s] {
+                    continue;
+                }
+                put(&mut g, idx[s], idx[s], w);
+                if fixed[o] {
+                    bu[idx[s]] += w * fuv[o][0];
+                    bv[idx[s]] += w * fuv[o][1];
+                } else {
+                    put(&mut g, idx[s], idx[o], -w);
+                }
+                bu[idx[s]] += w * sign * target[0];
+                bv[idx[s]] += w * sign * target[1];
+            }
+        }
+    }
+    for i in 0..m {
+        put(&mut g, i, i, 1e-14);
+    }
+    let lap = match assemble(&g, work) {
+        Some(lap) => lap, None => return unfinished(vec![[0.0; 2]; n], 0),
+    };
+    let fl = match factor(&lap, work) {
+        Some(fl) => fl, None => return unfinished(vec![[0.0; 2]; n], 0),
+    };
+    let mut xu = vec![0.0; m];
+    let mut xv = vec![0.0; m];
+    let s1 = solve(&lap, &fl, &bu, &mut xu, tolerance, 20 * m + 100, work);
+    let s2 = solve(&lap, &fl, &bv, &mut xv, tolerance, 20 * m + 100, work);
+    let mut uv = vec![[0.0, 0.0]; n];
+    for i in 0..n {
+        uv[i] = if fixed[i] { fuv[i] } else { [xu[idx[i]], xv[idx[i]]] };
+    }
+    Flattened { uv: uv, converged: s1.converged && s2.converged, steps: s1.steps + s2.steps }
+}
+
+// Tutte's embedding: the longest boundary loop goes round a circle (by
+// arc length, keeping its 3D lengths in proportion) and every other vertex
+// sits at the average of its neighbours. With one boundary loop the
+// result never folds, which makes it a safe start for ARAP where LSCM
+// breaks down (long, thin or nearly closed islands). Returns None when
+// the island has no boundary loop.
+pub fn tutte(pos: &Vec<[f64; 3]>, tris: &Vec<[usize; 3]>, tolerance: f64, work: &mut WorkBudget) -> Option<Flattened> {
+    let n = pos.len();
+    if !allow_chart(n, tris.len(), work) { return None; }
+    // Directed edges; a boundary edge has no reverse.
+    let big = (n as u64) + 1;
+    let mut keys: Vec<u64> = Vec::with_capacity(3 * tris.len());
+    for t in 0..tris.len() {
+        for j in 0..3 {
+            let a = tris[t][j] as u64;
+            let b = tris[t][(j + 1) % 3] as u64;
+            keys.push(a * big + b);
+        }
+    }
+    let order = crate::uv_pack_islands::order_of(&keys);
+    let mut sorted: Vec<u64> = Vec::with_capacity(keys.len());
+    for i in 0..order.len() {
+        sorted.push(keys[order[i]]);
+    }
+    let mut next = vec![NONE; n];
+    let mut on_boundary = vec![false; n];
+    for i in 0..sorted.len() {
+        let a = sorted[i] / big;
+        let b = sorted[i] % big;
+        if !crate::uv_pack_islands::binary_has(&sorted, b * big + a) {
+            let ai = a as usize;
+            next[ai] = b as usize;
+            on_boundary[ai] = true;
+        }
+    }
+    // Longest loop by 3D length.
+    let mut seen = vec![false; n];
+    let mut best: Vec<usize> = Vec::new();
+    let mut best_len = 0.0;
+    for s in 0..n {
+        if !on_boundary[s] || seen[s] {
+            continue;
+        }
+        let mut lp: Vec<usize> = Vec::new();
+        let mut v = s;
+        let mut len = 0.0;
+        while !seen[v] && next[v] != NONE {
+            seen[v] = true;
+            lp.push(v);
+            let d = sub(pos[next[v]], pos[v]);
+            len += root(dot3(d, d));
+            v = next[v];
+        }
+        if v == s && len > best_len {
+            best_len = len;
+            best = lp;
+        }
+    }
+    if best.len() < 3 || !(best_len > 0.0) {
+        return None;
+    }
+    let mut fixed = vec![false; n];
+    let mut fuv = vec![[0.0, 0.0]; n];
+    // Circle whose circumference is the loop's length.
+    let radius = best_len / crate::numeric::TAU;
+    let mut run = 0.0;
+    for i in 0..best.len() {
+        let v = best[i];
+        let t = crate::numeric::TAU * run / best_len;
+        fixed[v] = true;
+        fuv[v] = [radius * crate::numeric::cosine(t), radius * crate::numeric::sine(t)];
+        let d = sub(pos[best[(i + 1) % best.len()]], pos[v]);
+        run += root(dot3(d, d));
+    }
+    let (idx, m) = free_index(n, &fixed);
+    let mut g = gather(m);
+    let mut bu = vec![0.0; m];
+    let mut bv = vec![0.0; m];
+    for t in 0..tris.len() {
+        for j in 0..3 {
+            let a = tris[t][j];
+            let b = tris[t][(j + 1) % 3];
+            // Each undirected edge is seen from both sides (once on the
+            // boundary): weight 1 per side.
+            for side in 0..2 {
+                let s = if side == 0 { a } else { b };
+                let o = if side == 0 { b } else { a };
+                if fixed[s] {
+                    continue;
+                }
+                put(&mut g, idx[s], idx[s], 1.0);
+                if fixed[o] {
+                    bu[idx[s]] += fuv[o][0];
+                    bv[idx[s]] += fuv[o][1];
+                } else {
+                    put(&mut g, idx[s], idx[o], -1.0);
+                }
+            }
+        }
+    }
+    for i in 0..m {
+        put(&mut g, i, i, 1e-14);
+    }
+    let lap = assemble(&g, work)?;
+    let fl = factor(&lap, work)?;
+    let mut xu = vec![0.0; m];
+    let mut xv = vec![0.0; m];
+    let s1 = solve(&lap, &fl, &bu, &mut xu, tolerance, 20 * m + 100, work);
+    let s2 = solve(&lap, &fl, &bv, &mut xv, tolerance, 20 * m + 100, work);
+    let mut uv = vec![[0.0, 0.0]; n];
+    for i in 0..n {
+        uv[i] = if fixed[i] { fuv[i] } else { [xu[idx[i]], xv[idx[i]]] };
+    }
+    Some(Flattened { uv: uv, converged: s1.converged && s2.converged, steps: s1.steps + s2.steps })
+}
+
+fn jacobian_coefficients(q: &[[f64; 2]; 3]) -> [[f64; 2]; 3] {
+    // J (2 x 2, row k = gradient of coordinate k) = sum_j x_j^k c_j, with
+    // c_j the gradient of the j-th hat function on the flat triangle.
+    let e1 = [q[1][0] - q[0][0], q[1][1] - q[0][1]];
+    let e2 = [q[2][0] - q[0][0], q[2][1] - q[0][1]];
+    let det = e1[0] * e2[1] - e1[1] * e2[0];
+    let i0 = [e2[1] / det, -e2[0] / det];
+    let i1 = [-e1[1] / det, e1[0] / det];
+    [[-(i0[0] + i1[0]), -(i0[1] + i1[1])], i0, i1]
+}
+
+fn jacobian(c: &[[f64; 2]; 3], u: [[f64; 2]; 3]) -> [[f64; 2]; 2] {
+    let mut j = [[0.0; 2]; 2];
+    for k in 0..2 {
+        for m in 0..2 {
+            j[k][m] = u[0][k] * c[0][m] + u[1][k] * c[1][m] + u[2][k] * c[2][m];
+        }
+    }
+    j
+}
+
+// Singular values of a 2 x 2 matrix and its left singular vectors:
+// (U, s1, s2) with J = U diag(s1, s2) V^T, s1 >= s2 (s2 < 0 when det J <
+// 0). U is found up to sign, which is all W = U diag U^T needs. Also the
+// rotation closest to J (the polar factor's rotation).
+fn svd2(j: [[f64; 2]; 2]) -> ([[f64; 2]; 2], f64, f64, [[f64; 2]; 2]) {
+    let a = j[0][0];
+    let b = j[0][1];
+    let c = j[1][0];
+    let d = j[1][1];
+    let e = 0.5 * (a + d);
+    let f = 0.5 * (a - d);
+    let g = 0.5 * (c + b);
+    let h = 0.5 * (c - b);
+    let q = root(e * e + h * h);
+    let r = root(f * f + g * g);
+    let s1 = q + r;
+    let s2 = q - r;
+    let (c1, n1) = if q > 0.0 { (e / q, h / q) } else { (1.0, 0.0) }; // beta
+    let (c2, n2) = if r > 0.0 { (f / r, g / r) } else { (1.0, 0.0) }; // gamma
+    // U turns by (beta + gamma) / 2 (up to a half turn).
+    let cs = c1 * c2 - n1 * n2;
+    let ss = n1 * c2 + c1 * n2;
+    let (cu, su) = half(cs, ss);
+    ([[cu, -su], [su, cu]], s1, s2, [[c1, -n1], [n1, c1]])
+}
+
+fn half(c: f64, s: f64) -> (f64, f64) {
+    // cos and sin of half the angle whose cos, sin are given.
+    let ch = root(0.5 * (1.0 + c).abs());
+    let sh = root(0.5 * (1.0 - c).abs());
+    if s >= 0.0 {
+        (ch, sh)
+    } else {
+        (ch, -sh)
+    }
+}
+
+fn mat_mul(a: [[f64; 2]; 2], b: [[f64; 2]; 2]) -> [[f64; 2]; 2] {
+    [[a[0][0] * b[0][0] + a[0][1] * b[1][0], a[0][0] * b[0][1] + a[0][1] * b[1][1]], [a[1][0] * b[0][0] + a[1][1] * b[1][0], a[1][0] * b[0][1] + a[1][1] * b[1][1]]]
+}
+
+fn transpose(a: [[f64; 2]; 2]) -> [[f64; 2]; 2] {
+    [[a[0][0], a[1][0]], [a[0][1], a[1][1]]]
+}
+
+// Symmetric Dirichlet energy of a layout; f64::MAX when a triangle is
+// folded or flat.
+fn sym_dirichlet(flats: &Vec<[[f64; 2]; 3]>, coef: &Vec<[[f64; 2]; 3]>, ok: &Vec<bool>, areas: &Vec<f64>, tris: &Vec<[usize; 3]>, uv: &Vec<[f64; 2]>) -> f64 {
+    let mut e = 0.0;
+    for t in 0..tris.len() {
+        if !ok[t] {
+            continue;
+        }
+        let tri = tris[t];
+        let j = jacobian(&coef[t], [uv[tri[0]], uv[tri[1]], uv[tri[2]]]);
+        let det = j[0][0] * j[1][1] - j[0][1] * j[1][0];
+        if !(det > 0.0 && det.is_finite()) {
+            return f64::MAX;
+        }
+        let fro = j[0][0] * j[0][0] + j[0][1] * j[0][1] + j[1][0] * j[1][0] + j[1][1] * j[1][1];
+        // sum s^2 + sum s^-2 = |J|^2 + |J|^2 / det^2
+        e += areas[t] * (fro + fro / (det * det));
+        if !e.is_finite() { return f64::MAX; }
+        let _ = flats[t];
+    }
+    e
+}
+
+// Largest step a in (0, 1] along d before a triangle of `uv` folds, times
+// 0.8 (SLIM's safeguard), from det J(uv + a d) = 0 per triangle.
+fn safe_step(coef: &Vec<[[f64; 2]; 3]>, ok: &Vec<bool>, tris: &Vec<[usize; 3]>, uv: &Vec<[f64; 2]>, d: &Vec<[f64; 2]>) -> f64 {
+    let mut best: f64 = 1.0;
+    for t in 0..tris.len() {
+        if !ok[t] {
+            continue;
+        }
+        let tri = tris[t];
+        let j = jacobian(&coef[t], [uv[tri[0]], uv[tri[1]], uv[tri[2]]]);
+        let k = jacobian(&coef[t], [d[tri[0]], d[tri[1]], d[tri[2]]]);
+        // det(J + a K) = c0 + c1 a + c2 a^2
+        let c0 = j[0][0] * j[1][1] - j[0][1] * j[1][0];
+        let c1 = j[0][0] * k[1][1] + k[0][0] * j[1][1] - j[0][1] * k[1][0] - k[0][1] * j[1][0];
+        let c2 = k[0][0] * k[1][1] - k[0][1] * k[1][0];
+        if !c0.is_finite() || !c1.is_finite() || !c2.is_finite() { return 0.0; }
+        let mut root_min = f64::MAX;
+        if c2.abs() < 1e-300 {
+            if c1 < 0.0 {
+                root_min = -c0 / c1;
+            }
+        } else {
+            let disc = c1 * c1 - 4.0 * c2 * c0;
+            if !disc.is_finite() { return 0.0; }
+            if disc >= 0.0 {
+                let sq = root(disc);
+                let r1 = (-c1 - sq) / (2.0 * c2);
+                let r2 = (-c1 + sq) / (2.0 * c2);
+                if r1 > 0.0 && r1 < root_min {
+                    root_min = r1;
+                }
+                if r2 > 0.0 && r2 < root_min {
+                    root_min = r2;
+                }
+            }
+        }
+        if root_min * 0.8 < best {
+            best = root_min * 0.8;
+        }
+    }
+    best
+}
+
+// Scalable Locally Injective Maps (Rabinovich et al. 2017) for the
+// symmetric Dirichlet energy, from a layout that does not fold. Each
+// round fits a weighted ARAP-like proxy, then steps towards its solution
+// no further than keeps every triangle unfolded, halving the step until
+// the energy goes down. Pinned vertices stay.
+// SLIM's weight for a singular value s of the symmetric Dirichlet energy:
+// sqrt(|(s - s^-3) / (s - 1)|), 2 at s = 1.
+fn slim_weight(s: f64) -> f64 {
+    if (s - 1.0).abs() < 1e-8 {
+        2.0
+    } else {
+        root(((s - 1.0 / (s * s * s)) / (s - 1.0)).abs())
+    }
+}
+
+pub fn slim(pos: &Vec<[f64; 3]>, tris: &Vec<[usize; 3]>, start: &Vec<[f64; 2]>, pinned: &Vec<bool>, iterations: usize, tolerance: f64, work: &mut WorkBudget) -> Flattened {
+    let n = pos.len();
+    if !allow_chart(n, tris.len(), work) { return unfinished(start.clone(), 0); }
+    let mut fix = pinned.clone();
+    let mut any = false;
+    for i in 0..n {
+        any = any || fix[i];
+    }
+    if !any && n > 0 {
+        fix[0] = true;
+    }
+    let (idx, m) = free_index(n, &fix);
+    let mut flats: Vec<[[f64; 2]; 3]> = Vec::with_capacity(tris.len());
+    let mut coef: Vec<[[f64; 2]; 3]> = Vec::with_capacity(tris.len());
+    let mut ok: Vec<bool> = Vec::with_capacity(tris.len());
+    let mut areas: Vec<f64> = Vec::with_capacity(tris.len());
+    for t in 0..tris.len() {
+        let tri = tris[t];
+        match flat(pos[tri[0]], pos[tri[1]], pos[tri[2]]) {
+            Some(q) => {
+                coef.push(jacobian_coefficients(&q));
+                areas.push(0.5 * signed_area2(q[0], q[1], q[2]));
+                flats.push(q);
+                ok.push(true);
+            }
+            None => {
+                coef.push([[0.0; 2]; 3]);
+                areas.push(0.0);
+                flats.push([[0.0; 2]; 3]);
+                ok.push(false);
+            }
+        }
+    }
+    let mut uv = start.clone();
+    let mut energy = sym_dirichlet(&flats, &coef, &ok, &areas, tris, &uv);
+    if !energy.is_finite() || energy == f64::MAX {
+        return Flattened { uv: uv, converged: false, steps: 0 };
+    }
+    let mut steps = 0;
+    let mut converged = true;
+    for _ in 0..iterations {
+        if !work.take(160 * tris.len() + 16 * n) { return unfinished(uv, steps); }
+        let mut g = gather(2 * m);
+        let mut rhs = vec![0.0; 2 * m];
+        for t in 0..tris.len() {
+            if !ok[t] {
+                continue;
+            }
+            let tri = tris[t];
+            let j = jacobian(&coef[t], [uv[tri[0]], uv[tri[1]], uv[tri[2]]]);
+            let (u, s1, s2, rot) = svd2(j);
+            if !(s2 >= 1e-90 && s1.is_finite()) { return unfinished(uv, steps); }
+            let wd = [[slim_weight(s1), 0.0], [0.0, slim_weight(s2)]];
+            let wm = mat_mul(mat_mul(u, wd), transpose(u));
+            let target = mat_mul(wm, rot);
+            // Rows (r, col) of W J = W R: sum_k sum_j W[r][k] c_j[col] x_j^k.
+            for r in 0..2 {
+                for col in 0..2 {
+                    let mut known = 0.0;
+                    let mut vars: [(usize, f64); 6] = [(NONE, 0.0); 6];
+                    let mut nvar = 0;
+                    for jj in 0..3 {
+                        let vtx = tri[jj];
+                        for k in 0..2 {
+                            let cf = wm[r][k] * coef[t][jj][col];
+                            if fix[vtx] {
+                                known += cf * uv[vtx][k];
+                            } else {
+                                vars[nvar] = (2 * idx[vtx] + k, cf);
+                                nvar += 1;
+                            }
+                        }
+                    }
+                    let b = target[r][col] - known;
+                    let a = areas[t];
+                    for p in 0..nvar {
+                        rhs[vars[p].0] += a * vars[p].1 * b;
+                        for q in 0..nvar {
+                            put(&mut g, vars[p].0, vars[q].0, a * vars[p].1 * vars[q].1);
+                        }
+                    }
+                }
+            }
+        }
+        for i in 0..2 * m {
+            put(&mut g, i, i, 1e-14);
+        }
+        let mat = match assemble(&g, work) {
+            Some(mat) => mat, None => return unfinished(uv, steps),
+        };
+        let mut x = vec![0.0; 2 * m];
+        for i in 0..n {
+            if !fix[i] {
+                x[2 * idx[i]] = uv[i][0];
+                x[2 * idx[i] + 1] = uv[i][1];
+            }
+        }
+        // The line search corrects an inexact step, so the proxy needs
+        // only a loose solve.
+        let inner = if tolerance > 1e-6 { tolerance } else { 1e-6 };
+        let fm = match factor(&mat, work) {
+            Some(fm) => fm, None => return unfinished(uv, steps),
+        };
+        let sv = solve(&mat, &fm, &rhs, &mut x, inner, 20 * (2 * m) + 100, work);
+        steps += sv.steps;
+        if sv.residual == f64::MAX { return unfinished(uv, steps); }
+        converged = converged && sv.converged;
+        let mut d = vec![[0.0, 0.0]; n];
+        for i in 0..n {
+            if !fix[i] {
+                d[i] = [x[2 * idx[i]] - uv[i][0], x[2 * idx[i] + 1] - uv[i][1]];
+            }
+        }
+        let mut a = safe_step(&coef, &ok, tris, &uv, &d);
+        if !(a > 0.0) { return unfinished(uv, steps); }
+        let mut moved = false;
+        for _ in 0..30 {
+            if !work.take(8 * (n + tris.len())) { return unfinished(uv, steps); }
+            let mut trial = uv.clone();
+            for i in 0..n {
+                trial[i] = [uv[i][0] + a * d[i][0], uv[i][1] + a * d[i][1]];
+            }
+            let e = sym_dirichlet(&flats, &coef, &ok, &areas, tris, &trial);
+            if e < energy {
+                if energy - e < 1e-7 * energy {
+                    // Settled: stop after this step.
+                    uv = trial;
+                    return Flattened { uv: uv, converged: converged, steps: steps };
+                }
+                energy = e;
+                uv = trial;
+                moved = true;
+                break;
+            }
+            a *= 0.5;
+        }
+        if !moved {
+            break;
+        }
+    }
+    Flattened { uv: uv, converged: converged, steps: steps }
+}

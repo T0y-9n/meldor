@@ -1,0 +1,271 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: sparse symmetric systems for the UV unwrap (uv_pack_unwrap.rt).
+//
+// A matrix is gathered as (row, column, value) entries, merged into rows
+// with sorted columns, and solved by conjugate gradients with a diagonal
+// (Jacobi) preconditioner. The systems here are symmetric and positive
+// definite once at least one unknown of each connected part is fixed.
+// The solver stops when the residual is below `tolerance` times the
+// right-hand side, or after `max_steps` steps, and says which.
+
+use crate::numeric::root;
+use crate::uv_pack_islands::{order_of, WorkBudget};
+
+pub struct Sparse {
+    pub n: usize,
+    pub starts: Vec<usize>, // row r: columns[starts[r]..starts[r + 1]]
+    pub columns: Vec<usize>,
+    pub values: Vec<f64>,
+}
+
+pub struct Gather {
+    pub n: usize,
+    pub rows: Vec<usize>,
+    pub cols: Vec<usize>,
+    pub vals: Vec<f64>,
+}
+
+pub fn gather(n: usize) -> Gather {
+    Gather { n: n, rows: Vec::new(), cols: Vec::new(), vals: Vec::new() }
+}
+
+pub fn put(g: &mut Gather, r: usize, c: usize, v: f64) {
+    g.rows.push(r);
+    g.cols.push(c);
+    g.vals.push(v);
+}
+
+// Merge in stable row/column order. In particular a high-valence row
+// does not have quadratic insertion cost.
+pub fn assemble(g: &Gather, work: &mut WorkBudget) -> Option<Sparse> {
+    let n = g.n;
+    let len = g.rows.len();
+    if !work.take(24 * len + n) {
+        return None;
+    }
+    let mut keys: Vec<u64> = Vec::with_capacity(len);
+    for i in 0..len {
+        if !g.vals[i].is_finite() {
+            return None;
+        }
+        keys.push(g.rows[i] as u64 * n as u64 + g.cols[i] as u64);
+    }
+    let order = order_of(&keys);
+    let mut s = Sparse { n, starts: Vec::with_capacity(n + 1), columns: Vec::new(), values: Vec::new() };
+    let mut k = 0;
+    for r in 0..n {
+        s.starts.push(s.columns.len());
+        while k < len && g.rows[order[k]] == r {
+            let c = g.cols[order[k]];
+            let mut value = 0.0;
+            while k < len && g.rows[order[k]] == r && g.cols[order[k]] == c {
+                value += g.vals[order[k]];
+                k += 1;
+            }
+            if !value.is_finite() {
+                return None;
+            }
+            s.columns.push(c);
+            s.values.push(value);
+        }
+    }
+    s.starts.push(s.columns.len());
+    Some(s)
+}
+
+pub fn multiply(s: &Sparse, x: &Vec<f64>, out: &mut Vec<f64>) {
+    for r in 0..s.n {
+        let mut sum = 0.0;
+        for k in s.starts[r]..s.starts[r + 1] {
+            sum += s.values[k] * x[s.columns[k]];
+        }
+        out[r] = sum;
+    }
+}
+
+fn dot(a: &Vec<f64>, b: &Vec<f64>) -> f64 {
+    let mut s = 0.0;
+    for i in 0..a.len() {
+        s += a[i] * b[i];
+    }
+    s
+}
+
+pub struct Solved {
+    pub converged: bool,
+    pub steps: usize,
+    pub residual: f64, // final residual relative to the right-hand side
+}
+
+// Incomplete Cholesky factor L (lower triangle, rows with sorted
+// columns, diagonal last) with L L^T close to s.
+pub struct Factor {
+    starts: Vec<usize>,
+    columns: Vec<usize>,
+    values: Vec<f64>,
+}
+
+pub fn factor(s: &Sparse, work: &mut WorkBudget) -> Option<Factor> {
+    if !work.take(4 * s.values.len() + s.n) {
+        return None;
+    }
+    let n = s.n;
+    let mut f = Factor { starts: Vec::with_capacity(n + 1), columns: Vec::new(), values: Vec::new() };
+    f.starts.push(0);
+    for r in 0..n {
+        let row_start = f.columns.len();
+        let mut diag = 0.0;
+        for k in s.starts[r]..s.starts[r + 1] {
+            let c = s.columns[k];
+            if c < r {
+                // L[r][c] = (A[r][c] - sum_{j<c} L[r][j] L[c][j]) / L[c][c]
+                let mut sum = s.values[k];
+                let mut a = row_start;
+                let mut b = f.starts[c];
+                let bend = f.starts[c + 1] - 1; // without the diagonal
+                while a < f.columns.len() && b < bend {
+                    if !work.take(1) { return None; }
+                    let ca = f.columns[a];
+                    let cb = f.columns[b];
+                    if ca == cb {
+                        sum -= f.values[a] * f.values[b];
+                        a += 1;
+                        b += 1;
+                    } else if ca < cb {
+                        a += 1;
+                    } else {
+                        b += 1;
+                    }
+                }
+                let lcc = f.values[f.starts[c + 1] - 1];
+                f.columns.push(c);
+                f.values.push(sum / lcc);
+            } else if c == r {
+                diag = s.values[k];
+            }
+        }
+        let mut d = diag;
+        for k in row_start..f.columns.len() {
+            d -= f.values[k] * f.values[k];
+        }
+        if !d.is_finite() { return None; }
+        if !(d > 1e-12 * diag.abs()) {
+            // Breakdown: drop this row's off-diagonal part.
+            f.columns.truncate(row_start);
+            f.values.truncate(row_start);
+            d = if diag > 0.0 { diag } else { 1.0 };
+        }
+        f.columns.push(r);
+        f.values.push(root(d));
+        f.starts.push(f.columns.len());
+    }
+    Some(f)
+}
+
+// z = (L L^T)^-1 r
+fn apply(f: &Factor, r: &Vec<f64>, z: &mut Vec<f64>) {
+    let n = r.len();
+    // L y = r
+    for i in 0..n {
+        let mut v = r[i];
+        let end = f.starts[i + 1] - 1;
+        for k in f.starts[i]..end {
+            v -= f.values[k] * z[f.columns[k]];
+        }
+        z[i] = v / f.values[end];
+    }
+    // L^T x = y
+    let mut i = n;
+    while i > 0 {
+        i -= 1;
+        let end = f.starts[i + 1] - 1;
+        z[i] /= f.values[end];
+        let zi = z[i];
+        for k in f.starts[i]..end {
+            z[f.columns[k]] -= f.values[k] * zi;
+        }
+    }
+}
+
+// Solve s x = b, starting from x (used as the first guess), with the
+// factor of s made by `factor`.
+fn failed(steps: usize) -> Solved {
+    Solved { converged: false, steps, residual: f64::MAX }
+}
+
+pub fn solve(
+    s: &Sparse, fac: &Factor, b: &Vec<f64>, x: &mut Vec<f64>, tolerance: f64,
+    max_steps: usize, work: &mut WorkBudget,
+) -> Solved {
+    let n = s.n;
+    let cost = 12 * n + 4 * s.values.len();
+    if !work.take(cost) {
+        return failed(0);
+    }
+    let b2 = dot(b, b);
+    if !b2.is_finite() {
+        return failed(0);
+    }
+    let norm_b = root(b2);
+    if norm_b == 0.0 {
+        // Underflow of the squared norm is not a zero right-hand side.
+        for i in 0..n {
+            if b[i] != 0.0 { return failed(0); }
+        }
+        for i in 0..n { x[i] = 0.0; }
+        return Solved { converged: true, steps: 0, residual: 0.0 };
+    }
+    // Do not publish non-finite or budget-interrupted intermediate iterates.
+    let mut candidate = x.clone();
+    let mut ax = vec![0.0; n];
+    multiply(s, &candidate, &mut ax);
+    let mut r = vec![0.0; n];
+    for i in 0..n { r[i] = b[i] - ax[i]; }
+    let mut r2 = dot(&r, &r);
+    if !r2.is_finite() { return failed(0); }
+    let mut rel = root(r2) / norm_b;
+    if !rel.is_finite() { return failed(0); }
+    let mut z = vec![0.0; n];
+    apply(fac, &r, &mut z);
+    let mut p = z.clone();
+    let mut rz = dot(&r, &z);
+    let mut q = vec![0.0; n];
+    let mut steps = 0;
+    while rel > tolerance && steps < max_steps {
+        if !work.take(cost) { return failed(steps); }
+        multiply(s, &p, &mut q);
+        let pq = dot(&p, &q);
+        if !(pq > 0.0 && pq.is_finite() && rz > 0.0 && rz.is_finite()) {
+            return failed(steps);
+        }
+        let alpha = rz / pq;
+        for i in 0..n {
+            candidate[i] += alpha * p[i];
+            r[i] -= alpha * q[i];
+            if !candidate[i].is_finite() { return failed(steps); }
+        }
+        steps += 1;
+        r2 = dot(&r, &r);
+        if !r2.is_finite() { return failed(steps); }
+        rel = root(r2) / norm_b;
+        if !rel.is_finite() { return failed(steps); }
+        if rel <= tolerance { break; }
+        apply(fac, &r, &mut z);
+        let rz_new = dot(&r, &z);
+        let beta = rz_new / rz;
+        if !beta.is_finite() { return failed(steps); }
+        for i in 0..n { p[i] = z[i] + beta * p[i]; }
+        rz = rz_new;
+    }
+    // Recompute the residual of the actual candidate before reporting convergence.
+    if !work.take(cost) { return failed(steps); }
+    multiply(s, &candidate, &mut ax);
+    for i in 0..n { r[i] = b[i] - ax[i]; }
+    r2 = dot(&r, &r);
+    if !r2.is_finite() { return failed(steps); }
+    rel = root(r2) / norm_b;
+    if !rel.is_finite() { return failed(steps); }
+    *x = candidate;
+    Solved { converged: rel <= tolerance, steps, residual: rel }
+}

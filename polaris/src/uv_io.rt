@@ -1,0 +1,260 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use crate::uv_pack::{self as uv, Mesh, Output, Settings};
+use crate::uv_pack_islands::{self, seam_keys, NONE};
+
+const MAX_CORNERS: usize = if uv::MAX_CORNERS < uv_pack_islands::MAX_CORNERS {
+    uv::MAX_CORNERS
+} else {
+    uv_pack_islands::MAX_CORNERS
+};
+const MAX_ITERATIONS: usize = 1_000;
+const MAX_REQUEST_BYTES: usize = 40 * 1024 * 1024;
+const HEADER: usize = 23;
+
+fn index(word: &str) -> Result<usize, &'static str> {
+    if word.is_empty() || word.len() > 7 || !word.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("integer");
+    }
+    word.parse::<usize>().map_err(|_| "integer")
+}
+
+fn scalar(word: &str, low: f64, high: f64) -> Result<f64, &'static str> {
+    if word.len() > 21 {
+        return Err("number");
+    }
+    let value = if let Some(bits) = word.strip_prefix("~") {
+        f64::from_bits(bits.parse::<u64>().map_err(|_| "number")?)
+    } else {
+        let n = word.parse::<i64>().map_err(|_| "number")?;
+        if n < -1_000_000_000 || n > 1_000_000_000 {
+            return Err("number");
+        }
+        let magnitude = if n < 0 { (-n) as u64 } else { n as u64 };
+        let value = f64::from_bits(0x4330000000000000u64 + magnitude) - 4503599627370496.0;
+        if n < 0 { -value } else { value }
+    };
+    if value >= low && value <= high {
+        Ok(value)
+    } else {
+        Err("number")
+    }
+}
+
+fn flag(word: &str) -> Result<bool, &'static str> {
+    match word {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        _ => Err("flag"),
+    }
+}
+
+fn point(word: &str) -> Result<f64, &'static str> {
+    scalar(word, -uv::MAX_COORD, uv::MAX_COORD)
+}
+
+fn settings(a: &[&str]) -> Result<Settings, &'static str> {
+    let width = index(a[12])?;
+    let height = index(a[13])?;
+    let short = if width < height { width } else { height };
+    let s = Settings {
+        mode: index(a[0])?,
+        method: index(a[1])?,
+        iterations: index(a[2])?,
+        straighten: index(a[3])?,
+        seams: index(a[4])?,
+        hard_angle: scalar(a[5], 0.0, 180.0)?,
+        stretch_limit: scalar(a[6], 0.0, 1e6)?,
+        free_stretch_limit: scalar(a[22], 0.0, 1e6)?,
+        orient: index(a[7])?,
+        rotate: index(a[8])?,
+        average_scale: flag(a[9])?,
+        fit: index(a[10])?,
+        density: scalar(a[11], 0.0, 1e9)?,
+        texture: [width, height],
+        margin_px: scalar(a[14], 0.0, 1e6)?,
+        lock_pinned: flag(a[15])?,
+        tolerance: scalar(a[16], 0.0, 1.0)?,
+    };
+    if s.mode > uv::MODE_BOTH || s.method > uv::METHOD_MIN_STRETCH
+        || s.iterations > MAX_ITERATIONS || s.straighten > uv::STRAIGHTEN_ALWAYS
+        || s.seams > uv::SEAMS_AUTO || s.orient > uv::ORIENT_BOX
+        || s.rotate > uv::ROTATE_QUARTERS || s.fit > uv::FIT_FIXED
+        || short == 0 || width > uv::MAX_TEXTURE || height > uv::MAX_TEXTURE
+        || (s.stretch_limit != 0.0 && s.stretch_limit < 1.0)
+        || (s.free_stretch_limit != 0.0 && s.free_stretch_limit < 1.0)
+        || (s.fit == uv::FIT_FIXED && s.density == 0.0)
+        || s.tolerance == 0.0 || s.tolerance == 1.0
+    {
+        return Err("settings");
+    }
+    Ok(s)
+}
+
+fn request(a: &[&str]) -> Result<(Mesh, Settings), &'static str> {
+    if a.len() < HEADER {
+        return Err("layout");
+    }
+    let s = settings(a)?;
+    let nv = index(a[17])?;
+    let nf = index(a[18])?;
+    let nc = index(a[19])?;
+    let ns = index(a[20])?;
+    let np = index(a[21])?;
+    if nv < 3 || nv > uv::MAX_POSITIONS || nf == 0 || nf > uv::MAX_FACES || nc > MAX_CORNERS
+        || nc < 3 * nf || ns > nc || np > nc || nc - 2 * nf > uv::MAX_TRIANGLES
+    {
+        return Err("counts");
+    }
+    let face_end = HEADER + 3 * nv + nf + nc;
+    let tail_end = face_end + 2 * ns + np;
+    let has_uv = if a.len() == tail_end + 2 * nc {
+        true
+    } else if a.len() == tail_end {
+        false
+    } else {
+        return Err("layout");
+    };
+    if !has_uv && (s.mode == uv::MODE_PACK || np > 0) {
+        return Err("missing_uv");
+    }
+    // The dispatcher supplies split tokens. Count the normalized command, including its separators.
+    let mut bytes = "uvpack".len();
+    for word in a {
+        if word.len() >= MAX_REQUEST_BYTES - bytes {
+            return Err("request_size");
+        }
+        bytes += word.len() + 1;
+    }
+
+    let mut mesh = uv::empty_mesh();
+    let mut k = HEADER;
+    for _ in 0..nv {
+        mesh.positions.push([point(a[k])?, point(a[k + 1])?, point(a[k + 2])?]);
+        k += 3;
+    }
+    let mut seen = vec![NONE; nv];
+    for face in 0..nf {
+        if k == face_end {
+            return Err("face_layout");
+        }
+        let size = index(a[k])?;
+        k += 1;
+        if size < 3 || size > uv_pack_islands::MAX_FACE_CORNERS || size > face_end - k {
+            return Err("face_layout");
+        }
+        for _ in 0..size {
+            let v = index(a[k])?;
+            if v >= nv || seen[v] == face {
+                return Err("face_index");
+            }
+            seen[v] = face;
+            mesh.corners.push(v);
+            k += 1;
+        }
+        mesh.face_starts.push(mesh.corners.len());
+    }
+    if k != face_end || mesh.corners.len() != nc {
+        return Err("face_layout");
+    }
+    if has_uv {
+        for _ in 0..nc {
+            mesh.uvs.push([point(a[k])?, point(a[k + 1])?]);
+            k += 2;
+        }
+    }
+    for _ in 0..ns {
+        let i = index(a[k])?;
+        let j = index(a[k + 1])?;
+        if i >= nv || j >= nv || i == j {
+            return Err("seam_index");
+        }
+        mesh.seams.push([i, j]);
+        k += 2;
+    }
+    let seam_order = seam_keys(&mesh.seams, nv);
+    if seam_order.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err("seam_duplicate");
+    }
+    let mut pinned = vec![false; nc];
+    for _ in 0..np {
+        let c = index(a[k])?;
+        if c >= nc || pinned[c] {
+            return Err("pin_index");
+        }
+        pinned[c] = true;
+        mesh.pins.push(c);
+        k += 1;
+    }
+    Ok((mesh, s))
+}
+
+fn distance(value: f64) -> String {
+    if value == f64::MAX {
+        "-".to_string()
+    } else {
+        format!("~{}", value.to_bits())
+    }
+}
+
+fn print_result(out: &Output, mesh: &Mesh) {
+    if out.status == uv::STATUS_INVALID {
+        if out.bad == NONE {
+            println!("rejected engine {} -", out.invalid);
+        } else {
+            println!("rejected engine {} {}", out.invalid, out.bad);
+        }
+        return;
+    }
+    let r = &out.report;
+    let faces = mesh.face_starts.len() - 1;
+    if out.status > uv::STATUS_PARTIAL || out.uvs.len() != mesh.corners.len()
+        || out.island_of_face.len() != faces || out.islands.len() > faces
+        || r.islands.len() != out.islands.len() || out.added_seams.len() > mesh.corners.len()
+        || out.added_reasons.len() != out.added_seams.len()
+        || out.warnings.len() > uv::WARN_LOCKED_BORDER + 1
+    {
+        println!("rejected response_layout");
+        return;
+    }
+    println!("result {} {} {} {} {} {} ~{} ~{}", out.status, out.uvs.len(),
+        out.island_of_face.len(), out.islands.len(), out.added_seams.len(), out.warnings.len(),
+        out.scale.to_bits(), out.recommended_margin_px.to_bits());
+    println!("report {} {} {} {} {} {} {} {} ~{} ~{} ~{} ~{} ~{} ~{} {}",
+        r.triangles, r.flips, r.degenerate_3d, r.overlaps, r.overlap_islands,
+        distance(r.min_margin_px), distance(r.min_border_px), r.outside, r.coverage.to_bits(),
+        r.density_min.to_bits(), r.density_max.to_bits(), r.stretch_max.to_bits(),
+        r.conformal_max.to_bits(), r.pin_error.to_bits(), r.finite as usize);
+    for id in &out.island_of_face {
+        println!("f {}", id);
+    }
+    for u in &out.uvs {
+        println!("uv ~{} ~{}", u[0].to_bits(), u[1].to_bits());
+    }
+    for i in 0..out.islands.len() {
+        let a = &out.islands[i];
+        let m = &r.islands[i];
+        println!("island {} {} {} {} {} {} {} {} ~{} ~{} ~{} ~{} ~{} ~{} {} {}",
+            a.faces, a.status, a.layout, a.upright as usize, a.turns, a.mirrored as usize,
+            a.locked as usize, a.placed as usize, a.area_3d.to_bits(), m.area_3d.to_bits(), m.area_uv.to_bits(),
+            a.density.to_bits(), a.stretch.to_bits(), a.conformal.to_bits(), a.flips, a.self_overlaps);
+    }
+    for i in 0..out.added_seams.len() {
+        println!("seam {} {} {}", out.added_seams[i][0], out.added_seams[i][1], out.added_reasons[i]);
+    }
+    for w in &out.warnings {
+        println!("warning {}", w);
+    }
+}
+
+pub fn run(items: &[&str]) {
+    let (mesh, s) = match request(items) {
+        Ok(input) => input,
+        Err(reason) => {
+            println!("rejected {}", reason);
+            return;
+        }
+    };
+    print_result(&uv::uv_pack(&mesh, &s), &mesh);
+}

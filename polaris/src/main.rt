@@ -71,6 +71,16 @@ mod swell;
 mod tangent_frame;
 mod taper;
 mod twist;
+mod uv_io;
+mod uv_pack;
+mod uv_pack_check;
+mod uv_pack_islands;
+mod uv_pack_orient;
+mod uv_pack_pack;
+mod uv_pack_parts;
+mod uv_pack_seams;
+mod uv_pack_solve;
+mod uv_pack_unwrap;
 mod uv_winding;
 use emit::{contact, emit, place, ring, row};
 use mesh::{bezier, Mesh, TAU, V};
@@ -287,6 +297,7 @@ fn evaluate(src: &str) -> std::process::ExitCode {
             "subdivide" => subdivide_io::run(&a[1..]),
             "shading" => shading_io::run(&a[1..]),
             "measure" => measures::run(&a[1..]),
+            "uvpack" => uv_io::run(&a[1..]),
             "modify" | "reduce" | "fillet" | "triangulate" => {
                 assert!(!solid.is_empty());
                 if !tools.is_empty() {

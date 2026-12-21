@@ -1,14 +1,14 @@
-# Meldor 0.9.1
+# Meldor 0.10.0
 
-[日本語の使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.9.1/meldor/GUIDE.ja.md) · [English guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.9.1/meldor/GUIDE.en.md)
+[日本語の使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.10.0/meldor/GUIDE.ja.md) · [English guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.10.0/meldor/GUIDE.en.md)
 
 Meldor はゲーム向けの 3D モデルを設計し、寸法を変えながら部品の収まりを確かめるためのソフトです。Blender 5.3.1 から派生し、形状の計算に Rattle を使います。
 
-船体や配管、小物などのメッシュを選ぶと、近景の原型を残して中景と遠景のモデルを作れます。輪郭のずれが大きいときは、該当する辺を保護して減面し直します。
+メッシュのコピーに切れ目を入れ、UVを展開して画像の中に収めます。格子を貼った姿と法線マップを適用した姿を、同じ構図と照明で見比べられます。
 
 Meldor is a 3D modeling application for game assets. Change dimensions, inspect how the parts fit, and keep the result editable. Meldor is based on Blender 5.3.1 and uses Rattle for geometry calculations.
 
-Use Reduce Mesh to generate medium and far versions of a hull, pipe or prop. Keep the original for close views. If the silhouette drifts, the tool protects edges near the affected areas and tries again.
+Unwrap a copy of a mesh, pack its UV islands and check the result on a grid. Compare the grid with a normal map applied under the same lighting and camera angle.
 
 Windows x64 向けのソース版です。組み立てた本体でそのまま使えます。  
 This is a source release for Windows x64. The tools are built into the application.

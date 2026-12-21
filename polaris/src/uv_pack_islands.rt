@@ -1,0 +1,411 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: UV islands for the unwrap and the packing (uv_pack.rt).
+//
+// For unwrapping, faces join across every edge that two faces share
+// (running opposite ways) unless the edge is a seam; for packing alone,
+// across every such edge whose two corners at each end already carry the
+// same UV. An island vertex is a set of corners of one mesh vertex joined
+// across such edges, so a seam that ends inside the mesh still splits the
+// vertex only where it runs. Faces are cut into triangles by ear clipping
+// in their own plane; triangles keep their corners, so UVs go back to the
+// corners they came from.
+
+use crate::loft_exact::orient2;
+
+pub const NONE: usize = usize::MAX;
+pub const MAX_CORNERS: usize = 262_144;
+pub const MAX_FACE_CORNERS: usize = 96;
+
+// Shared by topology, seam completion, unwrap reservation and final checking.
+// Charge whole passes up front and data-dependent inner loops as they run.
+pub struct WorkBudget {
+    left: usize,
+    pub exhausted: bool,
+}
+
+impl WorkBudget {
+    pub fn new() -> WorkBudget {
+        // Shared ceiling across seam finding, solvers, placement and verification.
+        WorkBudget { left: 1_500_000_000, exhausted: false }
+    }
+
+    pub fn take(&mut self, work: usize) -> bool {
+        if self.exhausted || work > self.left {
+            self.exhausted = true;
+            return false;
+        }
+        self.left -= work;
+        true
+    }
+}
+
+pub struct Island {
+    pub faces: Vec<usize>,
+    pub vertex: Vec<usize>,      // mesh vertex of each island vertex
+    pub corners: Vec<usize>,     // every corner of the island
+    pub tris: Vec<[usize; 3]>,   // triangles as corners (in face winding)
+    pub tri_face: Vec<usize>,
+    pub boundary_edges: usize,   // island edges used by one face only
+}
+
+pub struct Islands {
+    pub islands: Vec<Island>,
+    pub island_of_face: Vec<usize>,
+    pub local_of_corner: Vec<usize>, // island vertex of each corner
+    pub non_manifold_edges: usize,   // shared by 3+ faces or the same way: cut
+    pub bad_faces: Vec<usize>,       // faces that could not be triangulated
+}
+
+fn next_in(starts: &Vec<usize>, f: usize, k: usize) -> usize {
+    if k + 1 == starts[f + 1] {
+        starts[f]
+    } else {
+        k + 1
+    }
+}
+
+fn find(parent: &mut Vec<usize>, x: usize) -> usize {
+    let mut r = x;
+    while parent[r] != r {
+        r = parent[r];
+    }
+    let mut y = x;
+    while parent[y] != r {
+        let n = parent[y];
+        parent[y] = r;
+        y = n;
+    }
+    r
+}
+
+fn unite(parent: &mut Vec<usize>, a: usize, b: usize) {
+    let ra = find(parent, a);
+    let rb = find(parent, b);
+    if ra < rb {
+        parent[rb] = ra;
+    } else if rb < ra {
+        parent[ra] = rb;
+    }
+}
+
+// Stable order of u64 keys (bottom-up merge sort).
+pub fn order_of(keys: &Vec<u64>) -> Vec<usize> {
+    let n = keys.len();
+    let mut a: Vec<usize> = Vec::with_capacity(n);
+    for i in 0..n {
+        a.push(i);
+    }
+    let mut b = vec![0usize; n];
+    let mut width = 1;
+    while width < n {
+        let mut lo = 0;
+        while lo < n {
+            let mid = if lo + width < n { lo + width } else { n };
+            let hi = if lo + 2 * width < n { lo + 2 * width } else { n };
+            let mut i = lo;
+            let mut j = mid;
+            let mut k = lo;
+            while k < hi {
+                if i < mid && (j >= hi || keys[a[i]] <= keys[a[j]]) {
+                    b[k] = a[i];
+                    i += 1;
+                } else {
+                    b[k] = a[j];
+                    j += 1;
+                }
+                k += 1;
+            }
+            lo = hi;
+        }
+        std::mem::swap(&mut a, &mut b);
+        width *= 2;
+    }
+    a
+}
+
+fn key(a: usize, b: usize, nv: usize) -> u64 {
+    let lo = if a < b { a } else { b };
+    let hi = if a < b { b } else { a };
+    (lo as u64) * (nv as u64) + (hi as u64)
+}
+
+// Build the islands. `cut(a, b)` edges are seams (sorted keys from
+// seam_keys); with `by_uv`, an edge also cuts where the UVs on its two
+// sides differ.
+pub fn build(
+    positions: &Vec<[f64; 3]>,
+    starts: &Vec<usize>,
+    corners: &Vec<usize>,
+    seam_keys: &Vec<u64>,
+    uvs: &Vec<[f64; 2]>,
+    by_uv: bool,
+) -> Islands {
+    build_budgeted(positions, starts, corners, seam_keys, uvs, by_uv, &mut WorkBudget::new())
+        .unwrap_or(Islands {
+            islands: Vec::new(), island_of_face: Vec::new(), local_of_corner: Vec::new(),
+            non_manifold_edges: 0, bad_faces: vec![NONE],
+        })
+}
+
+pub fn build_budgeted(
+    positions: &Vec<[f64; 3]>,
+    starts: &Vec<usize>,
+    corners: &Vec<usize>,
+    seam_keys: &Vec<u64>,
+    uvs: &Vec<[f64; 2]>,
+    by_uv: bool,
+    work: &mut WorkBudget,
+) -> Option<Islands> {
+    let nv = positions.len();
+    let nc = corners.len();
+    // Bounds both the working arrays and the three-component boundary key.
+    if starts.len() < 2 || starts.len() > MAX_CORNERS + 1 || nv > MAX_CORNERS
+        || nc > MAX_CORNERS || seam_keys.len() > MAX_CORNERS
+        || !work.take(48 * nc + 4 * starts.len()) {
+        return None;
+    }
+    let nf = starts.len() - 1;
+    let mut corner_face = vec![0usize; nc];
+    for f in 0..nf {
+        for k in starts[f]..starts[f + 1] {
+            corner_face[k] = f;
+        }
+    }
+    let mut keys: Vec<u64> = Vec::with_capacity(nc);
+    for k in 0..nc {
+        let f = corner_face[k];
+        keys.push(key(corners[k], corners[next_in(starts, f, k)], nv));
+    }
+    let order = order_of(&keys);
+    let mut corner_parent: Vec<usize> = Vec::with_capacity(nc);
+    for k in 0..nc {
+        corner_parent.push(k);
+    }
+    let mut face_parent: Vec<usize> = Vec::with_capacity(nf);
+    for f in 0..nf {
+        face_parent.push(f);
+    }
+    let mut non_manifold = 0;
+    let mut i = 0;
+    while i < nc {
+        let mut j = i + 1;
+        while j < nc && keys[order[j]] == keys[order[i]] {
+            j += 1;
+        }
+        if j - i == 2 {
+            let k0 = order[i];
+            let k1 = order[i + 1];
+            let a0 = k0;
+            let b0 = next_in(starts, corner_face[k0], k0);
+            let a1 = next_in(starts, corner_face[k1], k1);
+            let b1 = k1;
+            let opposite = corners[a0] == corners[a1] && corners[b0] == corners[b1];
+            let seam = binary_has(seam_keys, keys[k0]);
+            let mut join = opposite && !seam;
+            if join && by_uv {
+                join = uvs[a0][0] == uvs[a1][0] && uvs[a0][1] == uvs[a1][1] && uvs[b0][0] == uvs[b1][0] && uvs[b0][1] == uvs[b1][1];
+            }
+            if !opposite {
+                non_manifold += 1;
+            }
+            if join {
+                unite(&mut corner_parent, a0, a1);
+                unite(&mut corner_parent, b0, b1);
+                unite(&mut face_parent, corner_face[k0], corner_face[k1]);
+            }
+        } else if j - i > 2 {
+            non_manifold += 1;
+        }
+        i = j;
+    }
+    // Number the islands and the island vertices.
+    let mut island_id = vec![NONE; nf];
+    let mut island_of_face = vec![0usize; nf];
+    let mut islands: Vec<Island> = Vec::new();
+    for f in 0..nf {
+        let r = find(&mut face_parent, f);
+        if island_id[r] == NONE {
+            island_id[r] = islands.len();
+            islands.push(Island { faces: Vec::new(), vertex: Vec::new(), corners: Vec::new(), tris: Vec::new(), tri_face: Vec::new(), boundary_edges: 0 });
+        }
+        island_of_face[f] = island_id[r];
+        islands[island_id[r]].faces.push(f);
+    }
+    let mut local_of_root = vec![NONE; nc];
+    let mut local_of_corner = vec![0usize; nc];
+    for f in 0..nf {
+        let isl = island_of_face[f];
+        for k in starts[f]..starts[f + 1] {
+            let r = find(&mut corner_parent, k);
+            if local_of_root[r] == NONE {
+                local_of_root[r] = islands[isl].vertex.len();
+                islands[isl].vertex.push(corners[k]);
+            }
+            local_of_corner[k] = local_of_root[r];
+            islands[isl].corners.push(k);
+        }
+    }
+    // Boundary edges: island edges (between island vertices) used once.
+    let mut ekeys: Vec<u64> = Vec::with_capacity(nc);
+    for k in 0..nc {
+        let f = corner_face[k];
+        let a = local_of_corner[k];
+        let b = local_of_corner[next_in(starts, f, k)];
+        let isl = island_of_face[f] as u64;
+        let n = (nc as u64) + 1;
+        let lo = if a < b { a } else { b } as u64;
+        let hi = if a < b { b } else { a } as u64;
+        ekeys.push((isl * n + lo) * n + hi);
+    }
+    let eorder = order_of(&ekeys);
+    let mut i = 0;
+    while i < nc {
+        let mut j = i + 1;
+        while j < nc && ekeys[eorder[j]] == ekeys[eorder[i]] {
+            j += 1;
+        }
+        if j - i == 1 {
+            let isl = island_of_face[corner_face[eorder[i]]];
+            islands[isl].boundary_edges += 1;
+        }
+        i = j;
+    }
+    // Triangles.
+    let mut bad_faces = Vec::new();
+    for f in 0..nf {
+        let tris = triangulate_budgeted(positions, starts, corners, f, work)?;
+        if tris.len() + 2 != starts[f + 1] - starts[f] {
+            bad_faces.push(f);
+        }
+        let isl = island_of_face[f];
+        for t in 0..tris.len() {
+            islands[isl].tris.push(tris[t]);
+            islands[isl].tri_face.push(f);
+        }
+    }
+    Some(Islands { islands: islands, island_of_face: island_of_face, local_of_corner: local_of_corner, non_manifold_edges: non_manifold, bad_faces: bad_faces })
+}
+
+pub fn binary_has(sorted: &Vec<u64>, k: u64) -> bool {
+    let mut lo = 0;
+    let mut hi = sorted.len();
+    while lo < hi {
+        let m = (lo + hi) / 2;
+        if sorted[m] == k {
+            return true;
+        }
+        if sorted[m] < k {
+            lo = m + 1;
+        } else {
+            hi = m;
+        }
+    }
+    false
+}
+
+// Sorted edge keys of the seams.
+pub fn seam_keys(seams: &Vec<[usize; 2]>, nv: usize) -> Vec<u64> {
+    let mut keys: Vec<u64> = Vec::with_capacity(seams.len());
+    for i in 0..seams.len() {
+        keys.push(key(seams[i][0], seams[i][1], nv));
+    }
+    let order = order_of(&keys);
+    let mut out = Vec::with_capacity(keys.len());
+    for i in 0..order.len() {
+        out.push(keys[order[i]]);
+    }
+    out
+}
+
+// Ear clipping of face f in its own plane (projected along the largest
+// component of its Newell normal). Triangles keep the face's winding.
+pub fn triangulate(positions: &Vec<[f64; 3]>, starts: &Vec<usize>, corners: &Vec<usize>, f: usize) -> Vec<[usize; 3]> {
+    triangulate_budgeted(positions, starts, corners, f, &mut WorkBudget::new())
+        .unwrap_or(Vec::new())
+}
+
+pub fn triangulate_budgeted(
+    positions: &Vec<[f64; 3]>, starts: &Vec<usize>, corners: &Vec<usize>, f: usize,
+    work: &mut WorkBudget,
+) -> Option<Vec<[usize; 3]>> {
+    let a = starts[f];
+    let end = starts[f + 1];
+    if end > corners.len() || end < a || end - a < 3 || end - a > MAX_FACE_CORNERS {
+        return Some(Vec::new());
+    }
+    let n = end - a;
+    if !work.take(n) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(n - 2);
+    if n == 3 {
+        out.push([a, a + 1, a + 2]);
+        return Some(out);
+    }
+    let mut nrm = [0.0; 3];
+    for i in 0..n {
+        let p = positions[corners[a + i]];
+        let q = positions[corners[a + (i + 1) % n]];
+        nrm[0] += (p[1] - q[1]) * (p[2] + q[2]);
+        nrm[1] += (p[2] - q[2]) * (p[0] + q[0]);
+        nrm[2] += (p[0] - q[0]) * (p[1] + q[1]);
+    }
+    let ax = [nrm[0].abs(), nrm[1].abs(), nrm[2].abs()];
+    let drop = if ax[0] >= ax[1] && ax[0] >= ax[2] { 0 } else if ax[1] >= ax[2] { 1 } else { 2 };
+    let flip = nrm[drop] < 0.0;
+    let mut pts: Vec<[f64; 2]> = Vec::with_capacity(n);
+    for i in 0..n {
+        let p = positions[corners[a + i]];
+        let q = if drop == 0 { [p[1], p[2]] } else if drop == 1 { [p[2], p[0]] } else { [p[0], p[1]] };
+        pts.push(if flip { [q[1], q[0]] } else { q });
+    }
+    let mut ring: Vec<usize> = Vec::with_capacity(n);
+    for i in 0..n {
+        ring.push(i);
+    }
+    let mut guard = 0;
+    while ring.len() > 3 && guard < 4 * n {
+        guard += 1;
+        let m = ring.len();
+        let mut cut = NONE;
+        if !work.take(m) { return None; }
+        for i in 0..m {
+            let p = ring[(i + m - 1) % m];
+            let c = ring[i];
+            let nx = ring[(i + 1) % m];
+            if orient2(pts[p], pts[c], pts[nx]) <= 0.0 {
+                continue;
+            }
+            let mut empty = true;
+            // Reserve a full ear test even when a vertex rejects it early.
+            if !work.take(m) {
+                return None;
+            }
+            for j in 0..m {
+                let o = ring[j];
+                if o == p || o == c || o == nx {
+                    continue;
+                }
+                if orient2(pts[p], pts[c], pts[o]) >= 0.0 && orient2(pts[c], pts[nx], pts[o]) >= 0.0 && orient2(pts[nx], pts[p], pts[o]) >= 0.0 {
+                    empty = false;
+                    break;
+                }
+            }
+            if empty {
+                cut = i;
+                break;
+            }
+        }
+        if cut == NONE {
+            break;
+        }
+        let m = ring.len();
+        out.push([a + ring[(cut + m - 1) % m], a + ring[cut], a + ring[(cut + 1) % m]]);
+        ring.remove(cut);
+    }
+    if ring.len() == 3 && orient2(pts[ring[0]], pts[ring[1]], pts[ring[2]]) > 0.0 {
+        out.push([a + ring[0], a + ring[1], a + ring[2]]);
+    }
+    Some(out)
+}

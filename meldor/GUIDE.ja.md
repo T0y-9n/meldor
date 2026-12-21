@@ -158,3 +158,24 @@ for key in ("medium", "far"):
 六方向それぞれで元の形の長辺を中景で360画素、遠景で120画素に合わせます。輪郭のずれが中景で1画素、遠景で2画素以内に収まり、見える穴と独立した領域の数が変わらず、三角形の上限を守れた候補を合格とします。未達の候補も確認用に残ります。`passed` と `views` で判定と各方向の実測値を確認できます。
 
 対象は三角形換算で65,536枚までの静的なメッシュです。UVマップは一つまでです。リグやシェイプキーのあるメッシュには使えません。モディファイアーはコピーに適用してから使います。距離に応じて表示を切り替える処理はゲーム側で設定してください。
+
+## UV展開と配置を確認する
+
+オブジェクトモードでメッシュを選び、「Meldor UV展開・配置」を開きます。元の切れ目を使うか、足りない切れ目を補うか、自動で決めるかを選べます。画像の幅と高さを指定すると、島の間隔を画素単位で調整できます。元のメッシュはそのまま残ります。
+
+```python
+from pathlib import Path
+import bpy
+import meldor as m
+
+copy, result = m.uv_object(bpy.context.active_object, seam_mode="auto",
+                           texture=(1024, 1024), margin_px=8)
+print(result["status"], result["report"], result["warnings"])
+if result["status"] == "done":
+    images = m.uv_review(copy, Path.home() / "uv-review")
+    print(images["uv_layout"], images["uv_grid"])
+```
+
+配置だけを変える場合は `mode="pack"` を指定します。頂点と面の配列から直接計算するには `m.pack_uv(vertices, faces)` を使います。`status` が `partial` のときは、未配置の島や伸び、重なりなどを `islands`、`warnings`、`report` で確認してから使ってください。
+
+「Meldor UV検品」で新しい保存先を指定すると、UVの配置図と、格子を貼ったモデルの画像ができます。焼き付けた接空間法線を指定すると、同じ角度からの比較画像も加わります。スクリプトでは `uv_review` に `normal_image` を渡します。Y成分が上向きのRGBまたはRGBAのPNGか、非カラーに設定した読み込み済み画像を使います。法線の確認には、UVを0から1の範囲に収めてください。保存済みのフォルダーは上書きしません。

@@ -1,0 +1,1128 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: UV unwrapping and packing.
+//
+// uv_pack(mesh, settings) works in one of three modes:
+// - MODE_UNWRAP: cut the mesh into islands along the seams and flatten
+//   each one (uv_pack_unwrap.rt); islands are scaled to 1 UV unit per
+//   metre, turned (settings.orient) and laid side by side, except islands
+//   with pinned corners, which stay where their pins put them.
+// - MODE_PACK: take the islands of the UVs the mesh already has (faces
+//   joined where their UVs agree) and place them in the 0..1 tile.
+// - MODE_BOTH: unwrap, then pack.
+// Packing (uv_pack_pack.rt) gives every island the same texel density
+// (unless average_scale is off), turns it upright (+z on the model to +v)
+// or to its smallest box, keeps a margin in pixels between islands and
+// half of it to the tile's edge, and finds the largest common scale that
+// fits; with FIT_FIXED the scale is given and islands that do not fit
+// are put to the right of the tile and named. Islands with pins stay put
+// (lock_pinned) and the others go round them.
+//
+// Corrections it makes on its own, and says so per island: a mirrored
+// island (all its UVs wound backwards) is mirrored back before packing; an
+// ARAP or grid result that would flip triangles is not used (the LSCM
+// result stays). With SEAMS_COMPLETE (the default) or SEAMS_AUTO, cuts the
+// unwrap needs are added to a copy of the seams (uv_pack_seams.rt): a
+// closed shell is opened, handles and extra boundary loops are cut on
+// short loops, and an island that stretches beyond stretch_limit, or
+// overlaps itself, is cut further or split front from back; the added
+// seams come back with their reasons. What it will not do: flatten a
+// closed island with SEAMS_GIVEN (it needs a seam), or pack into a tile
+// that is too small; those islands are named and the result is
+// STATUS_PARTIAL.
+//
+// The result is measured by uv_pack_check.rt before it is returned:
+// STATUS_DONE only when no triangle is flipped or overlaps another, the
+// margins hold and every packed island is inside the tile. A locked
+// island with a border violation keeps its UVs and is marked partial.
+// The input is unchanged; UVs come back per corner, with each face's island.
+
+use crate::numeric::{real, root};
+use crate::uv_pack_check::{measure_budgeted, Report};
+use crate::uv_pack_islands::{build_budgeted, seam_keys, Island, Islands, WorkBudget, MAX_FACE_CORNERS, NONE};
+use crate::uv_pack_orient::{box_turn, turn, upright_turn};
+use crate::uv_pack_pack::{new_grid_budgeted, pack_budgeted, stamp_triangles_budgeted, transform, Shape};
+use crate::uv_pack_unwrap::{arap, grid_labels, lscm, rectify, signed_area2, slim, tutte, Flattened};
+
+pub const STATUS_DONE: usize = 0;
+pub const STATUS_PARTIAL: usize = 1;
+pub const STATUS_INVALID: usize = 2;
+
+pub const INVALID_NONE: usize = 0;
+pub const INVALID_SETTINGS: usize = 1;
+pub const INVALID_COUNT: usize = 2;
+pub const INVALID_COORDINATE: usize = 3;
+pub const INVALID_FACE: usize = 4;
+pub const INVALID_UV: usize = 5;   // UVs missing for packing, or not finite
+pub const INVALID_SEAM: usize = 6; // a seam that is not an edge of the mesh
+pub const INVALID_PIN: usize = 7;  // a pin out of range, or one vertex pinned to two places
+pub const INVALID_CHECK: usize = 8; // the result failed its own check (should not happen)
+
+pub const MODE_UNWRAP: usize = 0;
+pub const MODE_PACK: usize = 1;
+pub const MODE_BOTH: usize = 2;
+
+pub const METHOD_CONFORMAL: usize = 0;   // LSCM
+pub const METHOD_MIN_STRETCH: usize = 1; // LSCM, then ARAP
+
+pub const ORIENT_KEEP: usize = 0;
+pub const ORIENT_UPRIGHT: usize = 1;
+pub const ORIENT_BOX: usize = 2;
+
+pub const ROTATE_NONE: usize = 0;
+pub const ROTATE_QUARTERS: usize = 1;
+
+pub const STRAIGHTEN_OFF: usize = 0;
+pub const STRAIGHTEN_WHEN_FREE: usize = 1; // only when it adds under 1 % distortion
+pub const STRAIGHTEN_ALWAYS: usize = 2;    // every quad-grid island that does not fold
+
+pub const SEAMS_GIVEN: usize = 0;    // exactly the seams given
+pub const SEAMS_COMPLETE: usize = 1; // add the cuts needed to lie flat with little stretch
+pub const SEAMS_AUTO: usize = 2;     // also cut edges sharper than hard_angle
+
+pub const FIT_SCALE: usize = 0;
+pub const FIT_FIXED: usize = 1;
+
+pub const ISLAND_OK: usize = 0;
+pub const ISLAND_CLOSED: usize = 1;    // no boundary: needs a seam
+pub const ISLAND_FLIPPED: usize = 2;   // the flat result folds over itself
+pub const ISLAND_UNPLACED: usize = 3;  // did not fit (FIT_FIXED, or no room at all)
+pub const ISLAND_LOCKED: usize = 4;    // pinned and kept where it was
+pub const ISLAND_LOCKED_OUTSIDE: usize = 5;
+pub const ISLAND_LOCKED_BORDER: usize = 6;
+
+pub const LAYOUT_LSCM: usize = 0;
+pub const LAYOUT_ARAP: usize = 1;
+pub const LAYOUT_GRID: usize = 2;
+pub const LAYOUT_KEPT: usize = 3; // packing only: the input's own UVs
+
+pub const WARN_MARGIN_BELOW_RECOMMENDED: usize = 0; // under 1/128 of the texture size
+pub const WARN_NOT_CONVERGED: usize = 1;            // a solve stopped at its step limit
+pub const WARN_EDGES_CUT: usize = 2;                // non-manifold edges were cut
+pub const WARN_LOCKED_OUTSIDE: usize = 3;           // a pinned island lies outside the tile
+pub const WARN_LOW_COVERAGE: usize = 4;             // under 50 % of the tile used
+pub const WARN_LOCKED_BORDER: usize = 5;            // inside the tile but too close to its edge
+
+pub const MAX_COORD: f64 = 1_000_000.0;
+pub const MAX_TEXTURE: usize = 65536;
+pub const MAX_GRID: usize = 1024;
+pub const MAX_POSITIONS: usize = 250_000;
+pub const MAX_CORNERS: usize = crate::uv_pack_islands::MAX_CORNERS;
+pub const MAX_FACES: usize = 100_000;
+pub const MAX_TRIANGLES: usize = 100_000;
+
+// Leave room for pixel conversion and for the squares in the UV metrics.
+const MAX_WORK_UV: f64 = 1e18;
+
+pub struct Mesh {
+    pub positions: Vec<[f64; 3]>,
+    pub face_starts: Vec<usize>,
+    pub corners: Vec<usize>,
+    pub uvs: Vec<[f64; 2]>,        // per corner; needed for packing alone and for pins
+    pub seams: Vec<[usize; 2]>,    // edges to cut, either order
+    pub pins: Vec<usize>,          // pinned corners (their uvs stay)
+}
+
+pub struct Settings {
+    pub mode: usize,
+    pub method: usize,
+    pub iterations: usize,   // ARAP rounds
+    pub straighten: usize,   // STRAIGHTEN_*: lay quad grids out straight
+    pub seams: usize,        // SEAMS_*
+    pub hard_angle: f64,     // degrees, SEAMS_AUTO
+    pub free_stretch_limit: f64, // automatic cuts when no seam is provided
+    pub stretch_limit: f64,  // SEAMS_COMPLETE / AUTO: cut more while an island stretches more
+    pub orient: usize,
+    pub rotate: usize,       // quarter turns allowed while packing
+    pub average_scale: bool, // same texel density for every island
+    pub fit: usize,
+    pub density: f64,        // FIT_FIXED: pixels per metre (per UV unit when average_scale is off)
+    pub texture: [usize; 2], // pixels
+    pub margin_px: f64,
+    pub lock_pinned: bool,
+    pub tolerance: f64,      // relative residual of the solves
+}
+
+pub struct IslandReport {
+    pub faces: usize,
+    pub status: usize,
+    pub layout: usize,
+    pub upright: bool,    // turned by the model's up direction
+    pub turns: usize,     // quarter turns added by the packing
+    pub mirrored: bool,   // was wound backwards and mirrored back
+    pub locked: bool,
+    pub placed: bool,
+    pub area_3d: f64,
+    pub density: f64,     // pixels per metre
+    pub stretch: f64,
+    pub conformal: f64,
+    pub flips: usize,
+    pub self_overlaps: usize,
+}
+
+pub struct Output {
+    pub status: usize,
+    pub invalid: usize,
+    pub bad: usize, // the face, seam, pin or setting behind INVALID_*, else NONE
+    pub uvs: Vec<[f64; 2]>,
+    pub island_of_face: Vec<usize>,
+    pub islands: Vec<IslandReport>,
+    pub scale: f64, // pixels per metre (or per input UV unit) used for packing
+    pub recommended_margin_px: f64,
+    pub warnings: Vec<usize>,
+    pub added_seams: Vec<[usize; 2]>, // seams this call added (SEAMS_COMPLETE / AUTO)
+    pub added_reasons: Vec<usize>,    // uv_pack_seams::REASON_* per added seam
+    pub report: Report,
+}
+
+pub fn empty_mesh() -> Mesh {
+    Mesh { positions: Vec::new(), face_starts: vec![0], corners: Vec::new(), uvs: Vec::new(), seams: Vec::new(), pins: Vec::new() }
+}
+
+// Defaults: unwrap and pack, minimum stretch, quad grids straight when
+// that costs no distortion, upright
+// islands, quarter turns, even texel density, 1024 x 1024 with an 8 px
+// margin (1/128 of the size, the usual advice for mipmaps), pins locked.
+pub fn settings() -> Settings {
+    Settings {
+        mode: MODE_BOTH,
+        method: METHOD_MIN_STRETCH,
+        iterations: 20,
+        straighten: STRAIGHTEN_WHEN_FREE,
+        seams: SEAMS_COMPLETE,
+        hard_angle: 66.0,
+        stretch_limit: 1.25,
+        free_stretch_limit: 1.05,
+        orient: ORIENT_UPRIGHT,
+        rotate: ROTATE_QUARTERS,
+        average_scale: true,
+        fit: FIT_SCALE,
+        density: 0.0,
+        texture: [1024, 1024],
+        margin_px: 8.0,
+        lock_pinned: true,
+        tolerance: 1e-10,
+    }
+}
+
+pub fn recommended_margin(texture: [usize; 2]) -> f64 {
+    let t = if texture[0] > texture[1] { texture[0] } else { texture[1] };
+    real(t) / 128.0
+}
+
+fn empty_report() -> Report {
+    Report {
+        triangles: 0,
+        flips: 0,
+        degenerate_3d: 0,
+        overlaps: 0,
+        overlap_islands: 0,
+        min_margin_px: f64::MAX,
+        min_border_px: f64::MAX,
+        outside: 0,
+        coverage: 0.0,
+        density_min: 0.0,
+        density_max: 0.0,
+        stretch_max: 0.0,
+        conformal_max: 0.0,
+        pin_error: 0.0,
+        finite: true,
+        islands: Vec::new(),
+    }
+}
+
+fn invalid(why: usize, bad: usize) -> Output {
+    Output {
+        status: STATUS_INVALID,
+        invalid: why,
+        bad: bad,
+        uvs: Vec::new(),
+        island_of_face: Vec::new(),
+        islands: Vec::new(),
+        scale: 0.0,
+        recommended_margin_px: 0.0,
+        warnings: Vec::new(),
+        added_seams: Vec::new(),
+        added_reasons: Vec::new(),
+        report: empty_report(),
+    }
+}
+
+fn finite_within(x: f64, limit: f64) -> bool {
+    x.is_finite() && x.abs() <= limit
+}
+
+fn check_input(mesh: &Mesh, s: &Settings) -> (usize, usize) {
+    if s.mode > MODE_BOTH || s.method > METHOD_MIN_STRETCH || s.orient > ORIENT_BOX || s.rotate > ROTATE_QUARTERS || s.fit > FIT_FIXED {
+        return (INVALID_SETTINGS, NONE);
+    }
+    if s.texture[0] == 0 || s.texture[1] == 0 || s.texture[0] > MAX_TEXTURE || s.texture[1] > MAX_TEXTURE {
+        return (INVALID_SETTINGS, NONE);
+    }
+    if s.straighten > STRAIGHTEN_ALWAYS || s.seams > SEAMS_AUTO {
+        return (INVALID_SETTINGS, NONE);
+    }
+    if !finite_within(s.hard_angle, 180.0) || s.hard_angle < 0.0 || !finite_within(s.stretch_limit, 1e6) || (s.stretch_limit != 0.0 && s.stretch_limit < 1.0) {
+        return (INVALID_SETTINGS, NONE);
+    }
+    if !finite_within(s.free_stretch_limit, 1e6) || (s.free_stretch_limit != 0.0 && s.free_stretch_limit < 1.0) {
+        return (INVALID_SETTINGS, NONE);
+    }
+    if !finite_within(s.margin_px, 1e6) || s.margin_px < 0.0 || s.iterations > 1000 {
+        return (INVALID_SETTINGS, NONE);
+    }
+    if !(s.tolerance > 0.0) || !(s.tolerance < 1.0) {
+        return (INVALID_SETTINGS, NONE);
+    }
+    if s.fit == FIT_FIXED && (!finite_within(s.density, 1e9) || !(s.density > 0.0)) {
+        return (INVALID_SETTINGS, NONE);
+    }
+    let nv = mesh.positions.len();
+    let nc = mesh.corners.len();
+    let st = &mesh.face_starts;
+    if st.len() < 2 || nv > MAX_POSITIONS || nc > MAX_CORNERS || st.len() > MAX_FACES + 1
+        || mesh.uvs.len() > MAX_CORNERS || mesh.seams.len() > MAX_CORNERS
+        || mesh.pins.len() > MAX_CORNERS
+        || st.is_empty() || st[0] != 0 || st[st.len() - 1] != nc
+    {
+        return (INVALID_COUNT, NONE);
+    }
+    let mut triangles = 0;
+    for f in 0..st.len() - 1 {
+        let a = st[f];
+        let b = st[f + 1];
+        if b > nc || a > b || b - a < 3 {
+            return (INVALID_FACE, f);
+        }
+        triangles += b - a - 2;
+        if triangles > MAX_TRIANGLES {
+            return (INVALID_COUNT, f);
+        }
+        if b - a > MAX_FACE_CORNERS {
+            return (INVALID_FACE, f);
+        }
+    }
+    for f in 0..st.len() - 1 {
+        for k in st[f]..st[f + 1] {
+            if mesh.corners[k] >= nv {
+                return (INVALID_FACE, f);
+            }
+            for j in (k + 1)..st[f + 1] {
+                if mesh.corners[j] == mesh.corners[k] {
+                    return (INVALID_FACE, f);
+                }
+            }
+        }
+    }
+    for v in 0..nv {
+        for c in 0..3 {
+            if !finite_within(mesh.positions[v][c], MAX_COORD) {
+                return (INVALID_COORDINATE, v);
+            }
+        }
+    }
+    let need_uv = s.mode == MODE_PACK || !mesh.pins.is_empty();
+    if need_uv && mesh.uvs.len() != mesh.corners.len() {
+        return (INVALID_UV, NONE);
+    }
+    if !mesh.uvs.is_empty() && mesh.uvs.len() != mesh.corners.len() {
+        return (INVALID_COUNT, NONE);
+    }
+    for k in 0..mesh.uvs.len() {
+        if !finite_within(mesh.uvs[k][0], MAX_COORD) || !finite_within(mesh.uvs[k][1], MAX_COORD) {
+            return (INVALID_UV, k);
+        }
+    }
+    for i in 0..mesh.pins.len() {
+        if mesh.pins[i] >= mesh.corners.len() {
+            return (INVALID_PIN, i);
+        }
+    }
+    for i in 0..mesh.seams.len() {
+        let e = mesh.seams[i];
+        if e[0] >= nv || e[1] >= nv || e[0] == e[1] {
+            return (INVALID_SEAM, i);
+        }
+    }
+    (INVALID_NONE, NONE)
+}
+
+// Seams must be edges of the mesh.
+fn seams_on_edges(mesh: &Mesh, keys: &Vec<u64>) -> usize {
+    let nv = mesh.positions.len();
+    let mut edge_keys: Vec<u64> = Vec::with_capacity(mesh.corners.len());
+    for f in 0..mesh.face_starts.len() - 1 {
+        let a = mesh.face_starts[f];
+        let b = mesh.face_starts[f + 1];
+        for k in a..b {
+            let u = mesh.corners[k];
+            let v = mesh.corners[if k + 1 == b { a } else { k + 1 }];
+            let lo = if u < v { u } else { v };
+            let hi = if u < v { v } else { u };
+            edge_keys.push((lo as u64) * (nv as u64) + (hi as u64));
+        }
+    }
+    let order = crate::uv_pack_islands::order_of(&edge_keys);
+    let mut sorted: Vec<u64> = Vec::with_capacity(order.len());
+    for i in 0..order.len() {
+        sorted.push(edge_keys[order[i]]);
+    }
+    for i in 0..mesh.seams.len() {
+        let e = mesh.seams[i];
+        let lo = if e[0] < e[1] { e[0] } else { e[1] };
+        let hi = if e[0] < e[1] { e[1] } else { e[0] };
+        if !crate::uv_pack_islands::binary_has(&sorted, (lo as u64) * (nv as u64) + (hi as u64)) {
+            return i;
+        }
+    }
+    let _ = keys;
+    NONE
+}
+
+fn norm_squared(v: [f64; 3]) -> f64 {
+    v[0] * v[0] + v[1] * v[1] + v[2] * v[2]
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+// A nonzero-area triangle must have a representable local basis for
+// the divisions in the final measurement. Exact degeneracy is still
+// counted by the measurement. The determinant floor also keeps the
+// inverse basis well below the overflow range at MAX_WORK_UV.
+fn stable_frame(p0: [f64; 3], p1: [f64; 3], p2: [f64; 3]) -> bool {
+    let a = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+    let b = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+    let n = cross(a, b);
+    if norm_squared(a) == 0.0 || norm_squared(n) == 0.0 {
+        return true;
+    }
+    let y = cross(n, a);
+    let ly2 = norm_squared(y);
+    if ly2 < 1e-96 {
+        return false;
+    }
+    let ly = root(ly2);
+    let height = b[0] * (y[0] / ly) + b[1] * (y[1] / ly) + b[2] * (y[2] / ly);
+    let det = root(norm_squared(a)) * height;
+    det.is_finite() && det.abs() >= 1e-48
+}
+
+fn stable_faces(mesh: &Mesh, isl: &Islands) -> usize {
+    for island in &isl.islands {
+        for t in 0..island.tris.len() {
+            let [a, b, c] = island.tris[t];
+            if !stable_frame(mesh.positions[mesh.corners[a]], mesh.positions[mesh.corners[b]],
+                             mesh.positions[mesh.corners[c]]) {
+                return island.tri_face[t];
+            }
+        }
+    }
+    NONE
+}
+
+fn bounded_uvs(uv: &Vec<[f64; 2]>) -> bool {
+    uv.iter().all(|p| finite_within(p[0], MAX_WORK_UV) && finite_within(p[1], MAX_WORK_UV))
+}
+
+fn area_scale(area_3d: f64, area_uv: f64) -> Option<f64> {
+    let ratio = area_3d / area_uv;
+    if ratio.is_finite() && ratio > 0.0 { Some(root(ratio)) } else { None }
+}
+
+fn border_issue(island: &Island, uvs: &Vec<[f64; 2]>, tw: f64, th: f64, margin: f64) -> usize {
+    let mut too_close = false;
+    for &c in &island.corners {
+        let [u, v] = uvs[c];
+        if u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0 {
+            return ISLAND_LOCKED_OUTSIDE;
+        }
+        let px = (u * tw).min(tw - u * tw);
+        let py = (v * th).min(th - v * th);
+        too_close = too_close || px.min(py) < margin;
+    }
+    if too_close { ISLAND_LOCKED_BORDER } else { ISLAND_OK }
+}
+
+fn tri_area3(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
+    let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    let n = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
+    0.5 * root(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])
+}
+
+// Flipped triangles, Sander's L2 stretch (island scale taken out) and the
+// mean ratio of singular values of a flat layout.
+fn quality(pos: &Vec<[f64; 3]>, tris: &Vec<[usize; 3]>, uv: &Vec<[f64; 2]>) -> (usize, f64, f64) {
+    let mut flips = 0;
+    let mut a3 = 0.0;
+    let mut auv = 0.0;
+    let mut inv = 0.0;
+    let mut conf = 0.0;
+    for t in 0..tris.len() {
+        let tri = tris[t];
+        let q = match crate::uv_pack_unwrap::flat(pos[tri[0]], pos[tri[1]], pos[tri[2]]) {
+            Some(q) => q,
+            None => continue,
+        };
+        let u = [uv[tri[0]], uv[tri[1]], uv[tri[2]]];
+        let su = signed_area2(u[0], u[1], u[2]);
+        if !(su > 0.0) {
+            flips += 1;
+            continue;
+        }
+        let det = signed_area2(q[0], q[1], q[2]);
+        let e1 = [q[1][0] - q[0][0], q[1][1] - q[0][1]];
+        let e2 = [q[2][0] - q[0][0], q[2][1] - q[0][1]];
+        let f1 = [u[1][0] - u[0][0], u[1][1] - u[0][1]];
+        let f2 = [u[2][0] - u[0][0], u[2][1] - u[0][1]];
+        let a = (f1[0] * e2[1] - f2[0] * e1[1]) / det;
+        let b = (f2[0] * e1[0] - f1[0] * e2[0]) / det;
+        let c = (f1[1] * e2[1] - f2[1] * e1[1]) / det;
+        let d = (f2[1] * e1[0] - f1[1] * e2[0]) / det;
+        let sp = root((a + d) * (a + d) + (c - b) * (c - b));
+        let sm = root((a - d) * (a - d) + (c + b) * (c + b));
+        let s1 = 0.5 * (sp + sm);
+        let s2 = (0.5 * (sp - sm)).abs();
+        if !(s2 > 0.0) {
+            flips += 1;
+            continue;
+        }
+        let area = 0.5 * det;
+        a3 += area;
+        auv += 0.5 * su;
+        inv += area * 0.5 * (1.0 / (s1 * s1) + 1.0 / (s2 * s2));
+        conf += area * s1 / s2;
+    }
+    if !(a3 > 0.0) {
+        return (flips, 0.0, 0.0);
+    }
+    let k = root(auv / a3);
+    (flips, root(inv / a3) * k, conf / a3)
+}
+
+fn island_area(positions: &Vec<[f64; 3]>, corners: &Vec<usize>, tris: &Vec<[usize; 3]>) -> f64 {
+    let mut a = 0.0;
+    for t in 0..tris.len() {
+        let c = tris[t];
+        a += tri_area3(positions[corners[c[0]]], positions[corners[c[1]]], positions[corners[c[2]]]);
+    }
+    a
+}
+
+fn uv_area(uvs: &Vec<[f64; 2]>, tris: &Vec<[usize; 3]>) -> f64 {
+    let mut a = 0.0;
+    for t in 0..tris.len() {
+        let c = tris[t];
+        a += 0.5 * signed_area2(uvs[c[0]], uvs[c[1]], uvs[c[2]]);
+    }
+    a
+}
+
+fn add_warning(w: &mut Vec<usize>, code: usize) {
+    for i in 0..w.len() {
+        if w[i] == code {
+            return;
+        }
+    }
+    w.push(code);
+}
+
+pub struct IslandFlat {
+    pub uv: Vec<[f64; 2]>, // per island vertex, 1 UV unit per metre (unless pinned)
+    pub layout: usize,
+    pub flips: usize,
+    pub stretch: f64,
+    pub conformal: f64,
+    pub converged: bool,
+}
+
+// Flatten island i: LSCM (with the island's pins), then for minimum
+// stretch ARAP and SLIM from LSCM and from Tutte's embedding, and the
+// straight grid when it qualifies; the least stretched result that
+// folds nothing (or folds least) wins. Scaled to 1 UV unit per metre
+// unless two or more pins fix the scale.
+pub fn flatten_island_budgeted(
+    mesh: &Mesh, isl: &Islands, i: usize, pins: &Vec<(usize, [f64; 2])>,
+    s: &Settings, work: &mut WorkBudget,
+) -> Option<IslandFlat> {
+    if !crate::uv_pack_unwrap::allow_chart(isl.islands[i].vertex.len(), isl.islands[i].tris.len(), work) {
+        return None;
+    }
+    let island = &isl.islands[i];
+    let mut pos: Vec<[f64; 3]> = Vec::with_capacity(island.vertex.len());
+    for v in 0..island.vertex.len() {
+        pos.push(mesh.positions[island.vertex[v]]);
+    }
+    let mut tris: Vec<[usize; 3]> = Vec::with_capacity(island.tris.len());
+    for t in 0..island.tris.len() {
+        let c = island.tris[t];
+        tris.push([isl.local_of_corner[c[0]], isl.local_of_corner[c[1]], isl.local_of_corner[c[2]]]);
+    }
+    let first: Flattened = lscm(&pos, &tris, pins, s.tolerance, work);
+    if work.exhausted { return None; }
+    if !bounded_uvs(&first.uv) {
+        return None;
+    }
+    let mut converged = first.converged;
+    let mut best = first.uv;
+    let mut layout = LAYOUT_LSCM;
+    let (mut best_flips, mut best_stretch, mut best_conf) = quality(&pos, &tris, &best);
+    if best_flips * 2 > tris.len() && pins.len() < 2 {
+        // Came out mirrored: mirror back (no pins to keep).
+        for v in 0..best.len() {
+            best[v][0] = -best[v][0];
+        }
+        let q = quality(&pos, &tris, &best);
+        best_flips = q.0;
+        best_stretch = q.1;
+        best_conf = q.2;
+    }
+    if s.method == METHOD_MIN_STRETCH && s.iterations > 0 {
+        let mut pinned = vec![false; pos.len()];
+        for p in 0..pins.len() {
+            pinned[pins[p].0] = true;
+        }
+        // ARAP from LSCM, and (without pins) from Tutte's embedding,
+        // which never folds where LSCM can break down.
+        let mut starts: Vec<(Vec<[f64; 2]>, bool)> = vec![(best.clone(), converged)];
+        if pins.is_empty() {
+            if let Some(t) = tutte(&pos, &tris, s.tolerance, work) {
+                if bounded_uvs(&t.uv) {
+                    starts.push((t.uv, t.converged));
+                }
+            }
+        }
+        // The better ARAP result, then SLIM from it.
+        if work.exhausted { return None; }
+        let mut chosen: Option<(Vec<[f64; 2]>, usize, f64, bool)> = None;
+        for si in 0..starts.len() {
+            let a = arap(&pos, &tris, &starts[si].0, &pinned, s.iterations, s.tolerance, work);
+            if work.exhausted { return None; }
+            let seed_ok = starts[si].1 && a.converged;
+            if !bounded_uvs(&a.uv) {
+                continue;
+            }
+            let (f, st, _) = quality(&pos, &tris, &a.uv);
+            let better = match &chosen {
+                None => true,
+                Some((_, cf, cs, _)) => f < *cf || (f == *cf && st < *cs),
+            };
+            if better {
+                chosen = Some((a.uv, f, st, seed_ok));
+            }
+        }
+        if let Some((uv, fa, _, seed_ok)) = chosen {
+            // The symmetric Dirichlet energy (as Blender's Minimum
+            // Stretch) never folds a triangle more than it starts with.
+            let (r, adopted_ok) = if fa == 0 {
+                let result = slim(&pos, &tris, &uv, &pinned, s.iterations, s.tolerance, work);
+                if work.exhausted { return None; }
+                if bounded_uvs(&result.uv) {
+                    (result.uv, seed_ok && result.converged)
+                } else { (uv, seed_ok) }
+            } else { (uv, seed_ok) };
+            let (f, st, cf) = quality(&pos, &tris, &r);
+            // Keep it only when it folds nothing more and stretches less.
+            if f <= best_flips && (f < best_flips || st < best_stretch) {
+                best = r;
+                best_flips = f;
+                best_stretch = st;
+                best_conf = cf;
+                layout = LAYOUT_ARAP;
+                converged = adopted_ok;
+            }
+        }
+    }
+    if s.straighten != STRAIGHTEN_OFF {
+        if let Some(labels) = grid_labels(&island.faces, &mesh.face_starts, &isl.local_of_corner) {
+            let r = rectify(&pos, &island.faces, &mesh.face_starts, &isl.local_of_corner, &labels, pins, s.tolerance, work);
+            if work.exhausted { return None; }
+            let (f, st, cf) = if bounded_uvs(&r.uv) {
+                quality(&pos, &tris, &r.uv)
+            } else {
+                (usize::MAX, 0.0, 0.0)
+            };
+            // Straight only when it folds nothing and adds almost no
+            // stretch or angle distortion (1 %), unless asked always.
+            let free = st <= best_stretch * 1.01 + 1e-9 && cf <= best_conf * 1.01 + 1e-9;
+            if f == 0 && (free || s.straighten == STRAIGHTEN_ALWAYS) {
+                best = r.uv;
+                best_flips = f;
+                best_stretch = st;
+                best_conf = cf;
+                layout = LAYOUT_GRID;
+                converged = r.converged;
+            }
+        }
+    }
+    if pins.len() < 2 {
+        let mut a3 = 0.0;
+        let mut au = 0.0;
+        for t in 0..tris.len() {
+            let tri = tris[t];
+            a3 += tri_area3(pos[tri[0]], pos[tri[1]], pos[tri[2]]);
+            au += 0.5 * signed_area2(best[tri[0]], best[tri[1]], best[tri[2]]).abs();
+        }
+        if a3 > 0.0 && au > 0.0 {
+            let Some(k) = area_scale(a3, au) else { return None; };
+            let centre = if pins.len() == 1 { pins[0].1 } else { [0.0, 0.0] };
+            for v in 0..best.len() {
+                best[v] = [centre[0] + (best[v][0] - centre[0]) * k, centre[1] + (best[v][1] - centre[1]) * k];
+            }
+        }
+    }
+    if !bounded_uvs(&best) {
+        return None;
+    }
+    if work.exhausted || !best_stretch.is_finite() || !best_conf.is_finite() { return None; }
+    Some(IslandFlat { uv: best, layout, flips: best_flips, stretch: best_stretch, conformal: best_conf, converged })
+}
+
+pub fn uv_pack(mesh: &Mesh, s: &Settings) -> Output {
+    let (why, bad) = check_input(mesh, s);
+    if why != INVALID_NONE {
+        return invalid(why, bad);
+    }
+    let nv = mesh.positions.len();
+    let mut work = WorkBudget::new();
+    let keys = seam_keys(&mesh.seams, nv);
+    let missing = seams_on_edges(mesh, &keys);
+    if missing != NONE {
+        return invalid(INVALID_SEAM, missing);
+    }
+    let by_uv = s.mode == MODE_PACK;
+    let mut isl = match build_budgeted(&mesh.positions, &mesh.face_starts, &mesh.corners, &keys, &mesh.uvs, by_uv, &mut work) {
+        Some(value) => value,
+        None => return invalid(INVALID_CHECK, NONE),
+    };
+    if !isl.bad_faces.is_empty() {
+        return invalid(INVALID_FACE, isl.bad_faces[0]);
+    }
+    let bad_frame = stable_faces(mesh, &isl);
+    if bad_frame != NONE {
+        return invalid(INVALID_FACE, bad_frame);
+    }
+    // Seams the unwrap needs (cut graph, closed shells, stretch), added to
+    // a copy; the input keeps its own.
+    let mut added = crate::uv_pack_seams::Added { seams: Vec::new(), reasons: Vec::new(), charts: Vec::new() };
+    if !by_uv && s.seams != SEAMS_GIVEN {
+        let hard_cos = if s.seams == SEAMS_AUTO { crate::numeric::cosine(s.hard_angle * crate::numeric::TAU / 360.0) } else { -2.0 };
+        let limit = if mesh.seams.is_empty() { s.free_stretch_limit } else { s.stretch_limit };
+        added = match crate::uv_pack_seams::complete(mesh, s, hard_cos, limit, 8, &mut work) {
+            Some(value) => value,
+            None => return invalid(INVALID_CHECK, NONE),
+        };
+        if !added.seams.is_empty() {
+            let mut all = mesh.seams.clone();
+            for i in 0..added.seams.len() {
+                all.push(added.seams[i]);
+            }
+            let keys = seam_keys(&all, nv);
+            drop(isl);
+            isl = match build_budgeted(&mesh.positions, &mesh.face_starts, &mesh.corners, &keys, &mesh.uvs, by_uv, &mut work) {
+                Some(value) => value,
+                None => return invalid(INVALID_CHECK, NONE),
+            };
+            if let Some(&f) = isl.bad_faces.first() { return invalid(INVALID_FACE, f); }
+        }
+    }
+    let ni = isl.islands.len();
+    let mut warnings: Vec<usize> = Vec::new();
+    if isl.non_manifold_edges > 0 {
+        add_warning(&mut warnings, WARN_EDGES_CUT);
+    }
+    // Pins per island vertex; two different UVs on one vertex is refused.
+    let mut pin_of_local: Vec<Vec<(usize, [f64; 2])>> = Vec::with_capacity(ni);
+    for _ in 0..ni {
+        pin_of_local.push(Vec::new());
+    }
+    let mut corner_face = vec![0usize; mesh.corners.len()];
+    for f in 0..mesh.face_starts.len() - 1 {
+        for k in mesh.face_starts[f]..mesh.face_starts[f + 1] {
+            corner_face[k] = f;
+        }
+    }
+    let mut pinned_uv: Vec<Vec<Option<[f64; 2]>>> = isl.islands.iter()
+        .map(|island| vec![None; island.vertex.len()]).collect();
+    for i in 0..mesh.pins.len() {
+        let c = mesh.pins[i];
+        let island = isl.island_of_face[corner_face[c]];
+        let lv = isl.local_of_corner[c];
+        let uv = mesh.uvs[c];
+        if let Some(first) = pinned_uv[island][lv] {
+            if first != uv { return invalid(INVALID_PIN, i); }
+        } else {
+            pinned_uv[island][lv] = Some(uv);
+            pin_of_local[island].push((lv, uv));
+        }
+    }
+
+    let mut uvs: Vec<[f64; 2]> = if mesh.uvs.is_empty() { vec![[0.0, 0.0]; mesh.corners.len()] } else { mesh.uvs.clone() };
+    let mut reports: Vec<IslandReport> = Vec::with_capacity(ni);
+    for i in 0..ni {
+        reports.push(IslandReport {
+            faces: isl.islands[i].faces.len(),
+            status: ISLAND_OK,
+            layout: LAYOUT_KEPT,
+            upright: false,
+            turns: 0,
+            mirrored: false,
+            locked: false,
+            placed: false,
+            area_3d: island_area(&mesh.positions, &mesh.corners, &isl.islands[i].tris),
+            density: 0.0,
+            stretch: 0.0,
+            conformal: 0.0,
+            flips: 0,
+            self_overlaps: 0,
+        });
+    }
+
+    // Unwrap.
+    if s.mode != MODE_PACK {
+        for i in 0..ni {
+            let island = &isl.islands[i];
+            if island.boundary_edges == 0 {
+                reports[i].status = ISLAND_CLOSED;
+                for x in 0..island.corners.len() {
+                    uvs[island.corners[x]] = [0.0, 0.0];
+                }
+                continue;
+            }
+            let cached = if pin_of_local[i].is_empty() {
+                added.charts.get_mut(island.faces[0])
+                    .and_then(Option::take).and_then(|entry| entry.reuse(&isl, i))
+            } else { None };
+            let flat = match cached.or_else(|| {
+                flatten_island_budgeted(mesh, &isl, i, &pin_of_local[i], s, &mut work)
+            }) {
+                Some(value) => value,
+                None => return invalid(INVALID_CHECK, island.faces[0]),
+            };
+            if !flat.converged {
+                add_warning(&mut warnings, WARN_NOT_CONVERGED);
+            }
+            if flat.flips > 0 {
+                reports[i].status = ISLAND_FLIPPED;
+            }
+            reports[i].layout = flat.layout;
+            let best = flat.uv;
+            for x in 0..island.corners.len() {
+                let c = island.corners[x];
+                uvs[c] = best[isl.local_of_corner[c]];
+            }
+        }
+    }
+
+    // Shapes for laying out or packing.
+    let tw = real(s.texture[0]);
+    let th = real(s.texture[1]);
+    let mut shapes: Vec<Shape> = Vec::new();
+    let mut shape_island: Vec<usize> = Vec::new();
+    let mut shape_frame: Vec<(f64, f64, f64)> = Vec::new(); // (cos, sin, scale) applied before packing
+    let mut obstacles: Vec<[[f64; 2]; 3]> = Vec::new();
+    let mut scale_used = 0.0;
+    for i in 0..ni {
+        let island = &isl.islands[i];
+        if reports[i].status == ISLAND_CLOSED {
+            continue;
+        }
+        let pinned = !pin_of_local[i].is_empty();
+        if pinned && (s.lock_pinned || s.mode == MODE_UNWRAP) {
+            reports[i].locked = true;
+            reports[i].status = if reports[i].status == ISLAND_OK { ISLAND_LOCKED } else { reports[i].status };
+            for t in 0..island.tris.len() {
+                let c = island.tris[t];
+                obstacles.push([uvs[c[0]], uvs[c[1]], uvs[c[2]]]);
+            }
+            continue;
+        }
+        // Mirrored island (packing alone): mirror back.
+        let a = uv_area(&uvs, &island.tris);
+        if a < 0.0 {
+            for x in 0..island.corners.len() {
+                let c = island.corners[x];
+                uvs[c][0] = -uvs[c][0];
+            }
+            reports[i].mirrored = true;
+        }
+        let au = uv_area(&uvs, &island.tris).abs();
+        let a3 = reports[i].area_3d;
+        let k = if s.average_scale && au > 0.0 && a3 > 0.0 {
+            let Some(k) = area_scale(a3, au) else { return invalid(INVALID_CHECK, island.faces[0]); };
+            k
+        } else {
+            1.0
+        };
+        let mut tris: Vec<[[f64; 2]; 3]> = Vec::with_capacity(island.tris.len());
+        let mut tz: Vec<[f64; 3]> = Vec::with_capacity(island.tris.len());
+        let mut ta: Vec<f64> = Vec::with_capacity(island.tris.len());
+        let mut pts: Vec<[f64; 2]> = Vec::with_capacity(island.corners.len());
+        for t in 0..island.tris.len() {
+            let c = island.tris[t];
+            tris.push([uvs[c[0]], uvs[c[1]], uvs[c[2]]]);
+            tz.push([mesh.positions[mesh.corners[c[0]]][2], mesh.positions[mesh.corners[c[1]]][2], mesh.positions[mesh.corners[c[2]]][2]]);
+            ta.push(tri_area3(mesh.positions[mesh.corners[c[0]]], mesh.positions[mesh.corners[c[1]]], mesh.positions[mesh.corners[c[2]]]));
+            for j in 0..3 {
+                pts.push(uvs[c[j]]);
+            }
+        }
+        let upright = if s.orient == ORIENT_UPRIGHT {
+            match upright_turn(&tris, &tz, &ta, &mut work) {
+                Ok(value) => value,
+                Err(()) => return invalid(INVALID_CHECK, island.faces[0]),
+            }
+        } else { None };
+        let cs = if let Some(rotation) = upright {
+            reports[i].upright = true;
+            rotation
+        } else if s.orient == ORIENT_UPRIGHT || s.orient == ORIENT_BOX {
+            match box_turn(&pts, &mut work) {
+                Ok(rotation) => rotation,
+                Err(()) => return invalid(INVALID_CHECK, island.faces[0]),
+            }
+        } else { (1.0, 0.0) };
+        let mut area = 0.0;
+        for t in 0..tris.len() {
+            for j in 0..3 {
+                let p = turn(tris[t][j], cs.0, cs.1);
+                tris[t][j] = [p[0] * k, p[1] * k];
+            }
+            area += 0.5 * signed_area2(tris[t][0], tris[t][1], tris[t][2]).abs();
+        }
+        if !area.is_finite() || tris.iter().flatten().flatten().any(|&x| !finite_within(x, MAX_WORK_UV)) {
+            return invalid(INVALID_CHECK, island.faces[0]);
+        }
+        let turns = if s.rotate == ROTATE_NONE || upright.is_some() { vec![0] } else { vec![0, 1, 2, 3] };
+        shapes.push(Shape { tris: tris, turns: turns, area: area });
+        shape_island.push(i);
+        shape_frame.push((cs.0, cs.1, k));
+    }
+
+    let mut status = STATUS_DONE;
+    if s.mode == MODE_UNWRAP {
+        // Side by side along +u from the origin, 10 % of the tallest apart.
+        let mut x = 0.0;
+        let mut gap = 0.0;
+        for si in 0..shapes.len() {
+            let mut lo = [f64::MAX; 2];
+            let mut hi = [-f64::MAX; 2];
+            for t in 0..shapes[si].tris.len() {
+                for j in 0..3 {
+                    for c in 0..2 {
+                        let v = shapes[si].tris[t][j][c];
+                        if v < lo[c] {
+                            lo[c] = v;
+                        }
+                        if v > hi[c] {
+                            hi[c] = v;
+                        }
+                    }
+                }
+            }
+            if hi[1] - lo[1] > gap {
+                gap = hi[1] - lo[1];
+            }
+            let _ = lo;
+        }
+        gap *= 0.1;
+        for si in 0..shapes.len() {
+            let i = shape_island[si];
+            let (c, sn, k) = shape_frame[si];
+            let island = &isl.islands[i];
+            let mut lo = [f64::MAX; 2];
+            let mut hi = [-f64::MAX; 2];
+            for x2 in 0..island.corners.len() {
+                let cc = island.corners[x2];
+                let p = turn(uvs[cc], c, sn);
+                let p = [p[0] * k, p[1] * k];
+                uvs[cc] = p;
+                for d in 0..2 {
+                    if p[d] < lo[d] {
+                        lo[d] = p[d];
+                    }
+                    if p[d] > hi[d] {
+                        hi[d] = p[d];
+                    }
+                }
+            }
+            for x2 in 0..island.corners.len() {
+                let cc = island.corners[x2];
+                uvs[cc] = [uvs[cc][0] - lo[0] + x, uvs[cc][1] - lo[1]];
+            }
+            x += hi[0] - lo[0] + gap;
+            reports[i].placed = true;
+        }
+    } else {
+        // Pack in a grid of whole-pixel cells, at most MAX_GRID a side.
+        let mut cell = 1usize;
+        while s.texture[0] / cell > MAX_GRID || s.texture[1] / cell > MAX_GRID {
+            cell *= 2;
+        }
+        let gw = s.texture[0] / cell;
+        let gh = s.texture[1] / cell;
+        let cpx = real(cell);
+        let m = ceil_cells(s.margin_px / cpx);
+        let border = ceil_cells(0.5 * s.margin_px / cpx);
+        let Some(mut grid) = new_grid_budgeted(gw, gh, border, &mut work) else {
+            return invalid(INVALID_CHECK, NONE);
+        };
+        if grid.w != gw || grid.h != gh {
+            return invalid(INVALID_CHECK, NONE);
+        }
+        for tri in &mut obstacles {
+            for p in tri {
+                *p = [p[0] * tw / cpx, p[1] * th / cpx];
+            }
+        }
+        if stamp_triangles_budgeted(&mut grid, &obstacles, m, &mut work).is_none() {
+            return invalid(INVALID_CHECK, NONE);
+        }
+        let fixed = if s.fit == FIT_FIXED { Some(s.density / cpx) } else { None };
+        let Some(packed) = pack_budgeted(&grid, &shapes, m, fixed, &mut work) else {
+            return invalid(INVALID_CHECK, NONE);
+        };
+        scale_used = packed.scale * cpx;
+        // Islands that did not fit go to the right of the tile.
+        let mut x_out = 1.05;
+        for si in 0..shapes.len() {
+            let i = shape_island[si];
+            let island = &isl.islands[i];
+            let (c, sn, k) = shape_frame[si];
+            let pl = &packed.places[si];
+            if pl.placed {
+                for x2 in 0..island.corners.len() {
+                    let cc = island.corners[x2];
+                    let p = turn(uvs[cc], c, sn);
+                    let g = transform([p[0] * k, p[1] * k], pl, packed.scale);
+                    uvs[cc] = [g[0] * cpx / tw, g[1] * cpx / th];
+                }
+                reports[i].turns = pl.turn;
+                reports[i].placed = true;
+            } else {
+                let sc = if packed.scale > 0.0 { packed.scale * cpx } else { 1.0 };
+                let mut lo = [f64::MAX; 2];
+                let mut hi = [-f64::MAX; 2];
+                for x2 in 0..island.corners.len() {
+                    let cc = island.corners[x2];
+                    let p = turn(uvs[cc], c, sn);
+                    let p = [p[0] * k * sc / tw, p[1] * k * sc / th];
+                    uvs[cc] = p;
+                    for d in 0..2 {
+                        if p[d] < lo[d] {
+                            lo[d] = p[d];
+                        }
+                        if p[d] > hi[d] {
+                            hi[d] = p[d];
+                        }
+                    }
+                }
+                for x2 in 0..island.corners.len() {
+                    let cc = island.corners[x2];
+                    uvs[cc] = [uvs[cc][0] - lo[0] + x_out, uvs[cc][1] - lo[1]];
+                }
+                x_out += hi[0] - lo[0] + 0.05;
+                reports[i].status = ISLAND_UNPLACED;
+            }
+        }
+        if s.margin_px < recommended_margin(s.texture) {
+            add_warning(&mut warnings, WARN_MARGIN_BELOW_RECOMMENDED);
+        }
+    }
+
+    // Validate before entering the pixel-space metric and its numeric helpers.
+    if !bounded_uvs(&uvs) || !scale_used.is_finite() {
+        return invalid(INVALID_CHECK, NONE);
+    }
+    if s.mode != MODE_UNWRAP {
+        let border = 0.5 * s.margin_px - 1e-9;
+        for i in 0..ni {
+            if !reports[i].locked && !reports[i].placed {
+                continue;
+            }
+            let issue = border_issue(&isl.islands[i], &uvs, tw, th, border);
+            if issue == ISLAND_OK {
+                continue;
+            }
+            if !reports[i].locked {
+                return invalid(INVALID_CHECK, isl.islands[i].faces[0]);
+            }
+            reports[i].status = issue;
+            let warning = if issue == ISLAND_LOCKED_OUTSIDE { WARN_LOCKED_OUTSIDE } else { WARN_LOCKED_BORDER };
+            add_warning(&mut warnings, warning);
+        }
+    }
+
+    // Measure the result.
+    let mut pins: Vec<(usize, [f64; 2])> = Vec::new();
+    for i in 0..mesh.pins.len() {
+        let c = mesh.pins[i];
+        let island = isl.island_of_face[corner_face[c]];
+        if reports[island].locked {
+            pins.push((c, mesh.uvs[c]));
+        }
+    }
+    let reach = if s.margin_px * 2.0 > 4.0 { s.margin_px * 2.0 } else { 4.0 };
+    let report = measure_budgeted(&mesh.positions, &mesh.face_starts, &mesh.corners, &uvs, &isl.island_of_face, ni, &pins, s.texture, reach, &mut work);
+    if work.exhausted || !report.finite || report.islands.len() != ni || report.degenerate_3d != 0 {
+        return invalid(INVALID_CHECK, NONE);
+    }
+    for i in 0..ni {
+        if i < report.islands.len() {
+            let m = &report.islands[i];
+            reports[i].density = m.density;
+            reports[i].stretch = m.stretch;
+            reports[i].conformal = m.conformal;
+            reports[i].flips = m.flips;
+            reports[i].self_overlaps = m.self_overlaps;
+            if !reports[i].area_3d.is_finite() || !m.density.is_finite() || !m.stretch.is_finite() || !m.conformal.is_finite() {
+                return invalid(INVALID_CHECK, isl.islands[i].faces[0]);
+            }
+            if (reports[i].status == ISLAND_OK || reports[i].status == ISLAND_LOCKED) && (m.flips > 0 || m.self_overlaps > 0) {
+                reports[i].status = ISLAND_FLIPPED;
+            }
+        }
+        if reports[i].status != ISLAND_OK && reports[i].status != ISLAND_LOCKED {
+            status = STATUS_PARTIAL;
+        }
+    }
+    if report.pin_error > 0.0 {
+        return invalid(INVALID_CHECK, NONE);
+    }
+    // Islands that were placed must not overlap each other and keep the margin.
+    if s.mode != MODE_UNWRAP && status == STATUS_DONE {
+        if report.overlap_islands > 0 || report.min_margin_px < s.margin_px - 1e-9
+            || report.outside > 0 || report.min_border_px < 0.5 * s.margin_px - 1e-9
+        {
+            return invalid(INVALID_CHECK, NONE);
+        }
+        if report.coverage < 0.5 {
+            add_warning(&mut warnings, WARN_LOW_COVERAGE);
+        }
+    }
+    if s.mode == MODE_UNWRAP && status == STATUS_DONE && report.overlap_islands > 0 {
+        return invalid(INVALID_CHECK, NONE);
+    }
+    Output {
+        status: status,
+        invalid: INVALID_NONE,
+        bad: NONE,
+        uvs: uvs,
+        island_of_face: isl.island_of_face,
+        islands: reports,
+        scale: scale_used,
+        recommended_margin_px: recommended_margin(s.texture),
+        warnings: warnings,
+        added_seams: added.seams,
+        added_reasons: added.reasons,
+        report: report,
+    }
+}
+
+fn ceil_cells(x: f64) -> usize {
+    // x is nonnegative and bounded by the validated margin.
+    let n = x as usize;
+    if real(n) < x - 1e-12 { n + 1 } else { n }
+}

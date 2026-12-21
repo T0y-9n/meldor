@@ -42,6 +42,8 @@ _modules = [
     "meldor_lod",
     "meldor_shots",
     "meldor_mesh_lod",
+    "meldor_unwrap",
+    "meldor_uv",
     "presets",
     "render",
     "rigidbody",

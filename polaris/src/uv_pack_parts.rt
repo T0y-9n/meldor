@@ -1,0 +1,573 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: splitting a closed shell into parts before it is unwrapped
+// (uv_pack_seams.rt, SEAMS_COMPLETE and SEAMS_AUTO).
+//
+// A figure without seams should come apart the way an artist cuts it:
+// the head, each arm, each leg and the torso. The parts stick out of the
+// body and join it at a narrowing (neck, armpit, hip). So:
+// 1. the body's middle is the vertex nearest to everything (the middle
+//    of the longest path, by distance over the surface);
+// 2. the tips are the vertices furthest from the middle in their
+//    neighbourhood (hands, feet, the top of the head);
+// 3. from each tip the surface is grown in order of distance, face by
+//    face, measuring the length of the growing region's border (the
+//    girth of a slice of the limb). Going down an arm the girth stays
+//    about the same, and where the arm meets the body it grows. The
+//    girth is read from how fast the area grows with distance, over a
+//    short window, and smoothed, so the steps of a faceted surface do not
+//    count. Past the tip's cap, the first place where the part gets 1.45
+//    times wider within two girth radii is found, and the cut goes on
+//    from there while the girth stays within 10 % (to where it widens),
+//    so an arm is cut at the armpit and a head at the neck (or where the
+//    shoulders begin), not at the brow;
+// 4. a part may hold at most 45 % of the surface; parts may not overlap
+//    (smaller parts first, a part with a fifth of its faces already taken
+//    is dropped); a tip with no clear narrowing gets no cut.
+// The cut is a plane square to the part's direction at the narrowing,
+// so it runs straight round the limb instead of following the steps of
+// the distance; where no clean plane exists, it follows the grown region.
+
+use crate::numeric::{real, root};
+
+use crate::uv_pack_islands::{WorkBudget, MAX_CORNERS, MAX_FACE_CORNERS, NONE};
+
+pub struct Shell {
+    pub pos: Vec<[f64; 3]>,         // vertex positions (local numbering)
+    pub ends: Vec<[usize; 2]>,      // edges
+    pub sides: Vec<[usize; 2]>,     // faces on each side of an edge
+    pub faces: Vec<Vec<usize>>,     // vertices of each face
+    pub face_edges: Vec<Vec<usize>>, // edges of each face
+}
+
+struct Graph {
+    start: Vec<usize>,
+    to: Vec<usize>,
+    len: Vec<f64>,
+}
+
+fn dist3(a: [f64; 3], b: [f64; 3]) -> Option<f64> {
+    let d = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let squared = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+    if !squared.is_finite() { return None; }
+    Some(root(squared))
+}
+
+fn graph(s: &Shell) -> Option<Graph> {
+    let n = s.pos.len();
+    let mut deg = vec![0usize; n + 1];
+    for e in 0..s.ends.len() {
+        deg[s.ends[e][0] + 1] += 1;
+        deg[s.ends[e][1] + 1] += 1;
+    }
+    for v in 0..n {
+        deg[v + 1] += deg[v];
+    }
+    let mut fill = deg.clone();
+    let mut to = vec![0usize; deg[n]];
+    let mut len = vec![0.0; deg[n]];
+    for e in 0..s.ends.len() {
+        let a = s.ends[e][0];
+        let b = s.ends[e][1];
+        let l = dist3(s.pos[a], s.pos[b])?;
+        to[fill[a]] = b;
+        len[fill[a]] = l;
+        fill[a] += 1;
+        to[fill[b]] = a;
+        len[fill[b]] = l;
+        fill[b] += 1;
+    }
+    Some(Graph { start: deg, to: to, len: len })
+}
+
+fn push(h: &mut Vec<(f64, usize)>, x: (f64, usize)) {
+    h.push(x);
+    let mut i = h.len() - 1;
+    while i > 0 {
+        let p = (i - 1) / 2;
+        if h[p].0 <= h[i].0 {
+            break;
+        }
+        h.swap(p, i);
+        i = p;
+    }
+}
+
+fn pop(h: &mut Vec<(f64, usize)>) -> Option<(f64, usize)> {
+    if h.is_empty() {
+        return None;
+    }
+    let last = h.len() - 1;
+    h.swap(0, last);
+    let top = h.pop();
+    let n = h.len();
+    let mut i = 0;
+    loop {
+        let l = 2 * i + 1;
+        let r = l + 1;
+        let mut m = i;
+        if l < n && h[l].0 < h[m].0 {
+            m = l;
+        }
+        if r < n && h[r].0 < h[m].0 {
+            m = r;
+        }
+        if m == i {
+            break;
+        }
+        h.swap(i, m);
+        i = m;
+    }
+    top
+}
+
+fn distances(g: &Graph, from: usize, work: &mut WorkBudget) -> Option<Vec<f64>> {
+    let n = g.start.len() - 1;
+    let arcs = g.to.len();
+    // Every successful relaxation adds one heap entry, even if it goes stale.
+    let mut depth = 1;
+    let mut heap_limit = arcs + 1;
+    while heap_limit > 1 {
+        depth += 1;
+        heap_limit /= 2;
+    }
+    if !work.take(8 * n + 8 * arcs + 8 * (arcs + 1) * depth) { return None; }
+    let mut d = vec![f64::MAX; n];
+    let mut h: Vec<(f64, usize)> = Vec::new();
+    d[from] = 0.0;
+    push(&mut h, (0.0, from));
+    while let Some((x, v)) = pop(&mut h) {
+        if x > d[v] {
+            continue;
+        }
+        for k in g.start[v]..g.start[v + 1] {
+            let w = g.to[k];
+            let y = x + g.len[k];
+            if !y.is_finite() { return None; }
+            if y < d[w] {
+                d[w] = y;
+                push(&mut h, (y, w));
+            }
+        }
+    }
+    Some(d)
+}
+
+fn farthest(d: &Vec<f64>) -> usize {
+    let mut b = 0;
+    for v in 0..d.len() {
+        if d[v] != f64::MAX && d[v] > d[b] {
+            b = v;
+        }
+    }
+    b
+}
+
+fn face_area(s: &Shell, f: usize) -> Option<f64> {
+    let c = &s.faces[f];
+    let mut n = [0.0; 3];
+    for i in 0..c.len() {
+        let a = s.pos[c[i]];
+        let b = s.pos[c[(i + 1) % c.len()]];
+        n[0] += (a[1] - b[1]) * (a[2] + b[2]);
+        n[1] += (a[2] - b[2]) * (a[0] + b[0]);
+        n[2] += (a[0] - b[0]) * (a[1] + b[1]);
+    }
+    let squared = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
+    if !squared.is_finite() { return None; }
+    Some(0.5 * root(squared))
+}
+
+// Indices sorting `x` ascending (merge sort, stable).
+fn order(x: &Vec<f64>, work: &mut WorkBudget) -> Option<Vec<usize>> {
+    let n = x.len();
+    if !work.take(2 * n) { return None; }
+    let mut a: Vec<usize> = Vec::with_capacity(n);
+    for i in 0..n {
+        a.push(i);
+    }
+    let mut b = a.clone();
+    let mut width = 1;
+    while width < n {
+        if !work.take(4 * n) { return None; }
+        let mut lo = 0;
+        while lo < n {
+            let mid = if lo + width < n { lo + width } else { n };
+            let hi = if lo + 2 * width < n { lo + 2 * width } else { n };
+            let mut i = lo;
+            let mut j = mid;
+            let mut k = lo;
+            while k < hi {
+                if i < mid && (j >= hi || x[a[i]] <= x[a[j]]) {
+                    b[k] = a[i];
+                    i += 1;
+                } else {
+                    b[k] = a[j];
+                    j += 1;
+                }
+                k += 1;
+            }
+            lo = hi;
+        }
+        let t = a;
+        a = b;
+        b = t;
+        width *= 2;
+    }
+    Some(a)
+}
+
+pub struct Parts {
+    pub cut: Vec<usize>,      // edges to cut
+    pub parts: usize,         // parts found (not counting what is left)
+    pub part_of_face: Vec<usize>, // NONE for the rest
+}
+
+// An empty cut is a completed search. None means invalid or incomplete work.
+pub fn parts(s: &Shell, work: &mut WorkBudget) -> Option<Parts> {
+    let nf = s.faces.len();
+    let n = s.pos.len();
+    let ne = s.ends.len();
+    if n > MAX_CORNERS || nf > MAX_CORNERS || ne > MAX_CORNERS
+        || s.sides.len() != ne || s.face_edges.len() != nf
+        || !work.take(32 * (n + nf + ne)) {
+        return None;
+    }
+    let mut corners = 0;
+    let mut incidence = 0;
+    for f in 0..nf {
+        let nv = s.faces[f].len();
+        let nd = s.face_edges[f].len();
+        if nv < 3 || nv > MAX_FACE_CORNERS || nd > MAX_FACE_CORNERS
+            || nv > MAX_CORNERS - corners || nd > MAX_CORNERS - incidence
+            || !work.take(24 * nv + 4 * nd) {
+            return None;
+        }
+        corners += nv;
+        incidence += nd;
+        for i in 0..nv {
+            if s.faces[f][i] >= n { return None; }
+        }
+        for i in 0..nd {
+            let e = s.face_edges[f][i];
+            if e >= ne || (s.sides[e][0] != f && s.sides[e][1] != f) { return None; }
+        }
+    }
+    for e in 0..ne {
+        let v = s.ends[e];
+        let f = s.sides[e];
+        if v[0] >= n || v[1] >= n || f[0] >= nf || (f[1] != NONE && f[1] >= nf) { return None; }
+    }
+    let mut out = Parts { cut: Vec::new(), parts: 0, part_of_face: vec![NONE; nf] };
+    if nf < 48 || n < 8 {
+        return Some(out);
+    }
+    let g = graph(s)?;
+    // 1. The middle: on the longest path, the vertex as far from both ends.
+    let d0 = distances(&g, 0, work)?;
+    for v in 0..n {
+        if d0[v] == f64::MAX { return None; }
+    }
+    let a = farthest(&d0);
+    let da = distances(&g, a, work)?;
+    let b = farthest(&da);
+    let db = distances(&g, b, work)?;
+    let mut mid = a;
+    let mut best = f64::MAX;
+    for v in 0..n {
+        let m = if da[v] > db[v] { da[v] } else { db[v] };
+        if m < best {
+            best = m;
+            mid = v;
+        }
+    }
+    let dm = distances(&g, mid, work)?;
+    let reach = dm[farthest(&dm)];
+    if !(reach > 0.0) {
+        return Some(out);
+    }
+    let mut area = vec![0.0; nf];
+    let mut total = 0.0;
+    for f in 0..nf {
+        area[f] = face_area(s, f)?;
+        total += area[f];
+    }
+    if !total.is_finite() || !(total > 0.0) { return None; }
+    // 2. Tips: local maxima of the distance from the middle, far out, and
+    // apart from each other.
+    let mut cand: Vec<usize> = Vec::new();
+    let mut key: Vec<f64> = Vec::new();
+    for v in 0..n {
+        if dm[v] < 0.3 * reach {
+            continue;
+        }
+        let mut top = true;
+        for k in g.start[v]..g.start[v + 1] {
+            if dm[g.to[k]] > dm[v] {
+                top = false;
+            }
+        }
+        if top {
+            cand.push(v);
+            key.push(-dm[v]);
+        }
+    }
+    let by = order(&key, work)?;
+    const MAX_TIPS: usize = 8;
+    if !work.take((MAX_TIPS + 4) * by.len()) { return None; }
+    let mut tips: Vec<usize> = Vec::new();
+    let mut tip_d: Vec<Vec<f64>> = Vec::new();
+    for i in 0..by.len() {
+        if tips.len() >= MAX_TIPS {
+            break;
+        }
+        let v = cand[by[i]];
+        let mut near = false;
+        for t in 0..tip_d.len() {
+            if tip_d[t][v] < 0.35 * reach {
+                near = true;
+            }
+        }
+        if near {
+            continue;
+        }
+        tip_d.push(distances(&g, v, work)?);
+        tips.push(v);
+    }
+    // 3. Grow from each tip and cut at its narrowing.
+    let mut claims: Vec<Vec<usize>> = Vec::new(); // faces of each part, in growth order
+    let mut claim_area: Vec<f64> = Vec::new();
+    for t in 0..tips.len() {
+        // Linear passes for growth, smoothing, traversal and claims.
+        if !work.take(32 * n + 96 * nf + 4 * corners + 8 * incidence) {
+            return None;
+        }
+        let d = &tip_d[t];
+        let mut fd = vec![0.0; nf];
+        for f in 0..nf {
+            let c = &s.faces[f];
+            let mut sum = 0.0;
+            for i in 0..c.len() {
+                sum += d[c[i]];
+            }
+            fd[f] = sum / real(c.len());
+            if !fd[f].is_finite() { return None; }
+        }
+        let ord = order(&fd, work)?;
+        // Area grown up to each face, until 45 % of the surface.
+        let mut cum: Vec<f64> = Vec::new();
+        let mut at: Vec<f64> = Vec::new();
+        let mut acc = 0.0;
+        for k in 0..nf {
+            acc += area[ord[k]];
+            cum.push(acc);
+            at.push(fd[ord[k]]);
+            if acc > 0.45 * total {
+                break;
+            }
+        }
+        let m = cum.len();
+        // Girth from the area: the slope of area over distance (the
+        // co-area formula), taken over a window of a twentieth of the
+        // body's reach, which smooths the steps of a faceted surface.
+        let h = 0.05 * reach;
+        let mut girth = vec![0.0; m];
+        let mut lo = 0;
+        let mut hi = 0;
+        for k in 0..m {
+            while lo < k && at[lo] < at[k] - h {
+                lo += 1;
+            }
+            while hi + 1 < m && at[hi + 1] <= at[k] + h {
+                hi += 1;
+            }
+            let dt = at[hi] - at[lo];
+            girth[k] = if dt > 0.0 { (cum[hi] - cum[lo]) / dt } else { 0.0 };
+        }
+        // Smooth once more (the mean over the same window).
+        let mut smooth = vec![0.0; m];
+        let mut lo = 0;
+        let mut hi = 0;
+        let mut sum = 0.0;
+        for k in 0..m {
+            while hi < m && at[hi] <= at[k] + h {
+                sum += girth[hi];
+                hi += 1;
+            }
+            while lo < k && at[lo] < at[k] - h {
+                sum -= girth[lo];
+                lo += 1;
+            }
+            if hi <= lo { return None; }
+            smooth[k] = sum / real(hi - lo);
+            if !smooth[k].is_finite() { return None; }
+        }
+        // Going out from the tip, past its cap (two girth radii from the
+        // tip), the first place where the part is 1.45 times wider two
+        // radii further on is where it meets the body: an even arm there
+        // is just before the armpit, a head at its neck (or where the
+        // shoulders begin). The part must hold 1 % of the surface.
+        let tau = crate::numeric::TAU;
+        let mut cut_k = NONE;
+        let mut ahead = 0;
+        for k in 0..m {
+            let r = smooth[k] / tau;
+            if !(r > 0.0) || at[k] < 2.0 * r || cum[k] < 0.01 * total {
+                continue;
+            }
+            if ahead < k {
+                ahead = k;
+            }
+            while ahead + 1 < m && at[ahead + 1] <= at[k] + 2.0 * r {
+                ahead += 1;
+            }
+            if at[ahead] < at[k] + 1.5 * r {
+                break; // the growth stopped (45 % reached) before two radii
+            }
+            // Overlapping windows can cause quadratic scanning.
+            if !work.take(4 * (ahead - k + 1)) { return None; }
+            let mut wide = smooth[k];
+            for j in k..=ahead {
+                if smooth[j] > wide {
+                    wide = smooth[j];
+                }
+            }
+            if wide >= 1.45 * smooth[k] {
+                cut_k = k;
+                break;
+            }
+        }
+        if cut_k == NONE {
+            continue;
+        }
+        // That place is up to two radii short of the body; go on while the
+        // part stays within 10 % of its girth there, to where it starts
+        // to widen.
+        let base = smooth[cut_k];
+        let mut fwd = cut_k;
+        while fwd + 1 < m && smooth[fwd + 1] <= 1.1 * base {
+            fwd += 1;
+        }
+        let cut_k = fwd;
+        // A straight cut: the plane across the part at the cut, square to
+        // the part's direction there (from the middle of the slice one
+        // girth radius earlier to the middle of the slice at the cut).
+        // The part is what is reachable from the tip on the near side.
+        let radius = girth[cut_k] / tau;
+        let level = at[cut_k];
+        let mut here = [0.0; 3];
+        let mut back = [0.0; 3];
+        let mut nh = 0;
+        let mut nb = 0;
+        for v in 0..n {
+            if (d[v] - level).abs() <= 0.5 * h {
+                for c in 0..3 {
+                    here[c] += s.pos[v][c];
+                }
+                nh += 1;
+            }
+            if (d[v] - (level - radius)).abs() <= 0.5 * h {
+                for c in 0..3 {
+                    back[c] += s.pos[v][c];
+                }
+                nb += 1;
+            }
+        }
+        let mut faces: Vec<usize> = Vec::new();
+        let mut planar = false;
+        if nh > 0 && nb > 0 && level - radius > 0.0 {
+            for c in 0..3 {
+                here[c] /= real(nh);
+                back[c] /= real(nb);
+            }
+            let axis = [here[0] - back[0], here[1] - back[1], here[2] - back[2]];
+            let squared = axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2];
+            if !squared.is_finite() { return None; }
+            let al = root(squared);
+            if al > 0.0 {
+                planar = true;
+                let side = |f: usize| -> f64 {
+                    let c = &s.faces[f];
+                    let mut q = [0.0; 3];
+                    for i in 0..c.len() {
+                        for k in 0..3 {
+                            q[k] += s.pos[c[i]][k];
+                        }
+                    }
+                    let r = real(c.len());
+                    ((q[0] / r - here[0]) * axis[0] + (q[1] / r - here[1]) * axis[1] + (q[2] / r - here[2]) * axis[2]) / al
+                };
+                // Grow from the tip's first face over faces on the near
+                // side, never past twice the cut's distance.
+                let mut seen = vec![false; nf];
+                let mut stack = vec![ord[0]];
+                seen[ord[0]] = true;
+                while let Some(f) = stack.pop() {
+                    faces.push(f);
+                    for i in 0..s.face_edges[f].len() {
+                        let e = s.face_edges[f][i];
+                        let sd = s.sides[e];
+                        let g = if sd[0] == f { sd[1] } else { sd[0] };
+                        if g == NONE || seen[g] {
+                            continue;
+                        }
+                        if !work.take(12 * s.faces[g].len()) { return None; }
+                        let plane_side = side(g);
+                        if !plane_side.is_finite() { return None; }
+                        if plane_side < 0.0 && fd[g] < 2.0 * level {
+                            seen[g] = true;
+                            stack.push(g);
+                        }
+                    }
+                }
+            }
+        }
+        let mut grown = 0.0;
+        for i in 0..faces.len() {
+            grown += area[faces[i]];
+        }
+        if !planar || grown > 0.45 * total || grown < 0.5 * cum[cut_k] {
+            // No clean plane: keep the slice as grown.
+            faces.clear();
+            grown = cum[cut_k];
+            for k in 0..=cut_k {
+                faces.push(ord[k]);
+            }
+        }
+        claims.push(faces);
+        claim_area.push(grown);
+    }
+    // 4. Parts may not overlap: smaller parts first; a part that finds a
+    // fifth of its faces taken is dropped, otherwise it keeps the rest.
+    let by_area = order(&claim_area, work)?;
+    for i in 0..by_area.len() {
+        let faces = &claims[by_area[i]];
+        let mut taken = 0;
+        for k in 0..faces.len() {
+            if out.part_of_face[faces[k]] != NONE {
+                taken += 1;
+            }
+        }
+        if taken * 5 > faces.len() {
+            continue;
+        }
+        let part = out.parts;
+        out.parts += 1;
+        for k in 0..faces.len() {
+            if out.part_of_face[faces[k]] == NONE {
+                out.part_of_face[faces[k]] = part;
+            }
+        }
+    }
+    // The cut: edges between a part and anything else.
+    for e in 0..s.ends.len() {
+        let f = s.sides[e];
+        if f[0] == NONE || f[1] == NONE {
+            continue;
+        }
+        if out.part_of_face[f[0]] != out.part_of_face[f[1]] {
+            out.cut.push(e);
+        }
+    }
+    Some(out)
+}

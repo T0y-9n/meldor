@@ -1,0 +1,533 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: measuring a UV layout (uv_pack.rt), trusting nothing the
+// unwrap or the packing reported.
+//
+// Over the triangles of every face (ear clipping, as uv_pack_islands.rt):
+// - flips: triangles whose UV winding is reversed or zero (exact signs,
+//   loft_exact::orient2);
+// - overlaps: pairs of triangles whose UV interiors meet (exact: two
+//   triangles are apart exactly when one of their six edge lines has the
+//   other triangle on its closed outer side);
+// - margin: the smallest distance in pixels between triangles of
+//   different islands, and from any triangle to the tile's edge;
+// - outside: triangles reaching outside the 0..1 tile;
+// - coverage: UV area over the tile's area;
+// - distortion per island: Sander's L2 stretch (1 = lengths kept up to
+//   the island's own scale; it also grows when parts of the island get
+//   more or less texture than others) and the area-weighted mean ratio of
+//   the two singular values of the map (1 = angles kept);
+// - texel density per island in pixels per metre, and its spread;
+// - pins: the largest move of a pinned corner.
+
+use crate::loft_exact::orient2;
+use crate::numeric::root;
+use crate::uv_pack_islands::{order_of, triangulate_budgeted, WorkBudget, MAX_CORNERS};
+use crate::uv_pack_unwrap::flat;
+
+pub struct IslandMeasure {
+    pub area_3d: f64,
+    pub area_uv: f64,  // in tile units
+    pub density: f64,  // pixels per metre (geometric mean of both axes)
+    pub stretch: f64,  // L2 stretch, 1 is ideal
+    pub conformal: f64, // area-weighted mean of sigma_max / sigma_min
+    pub flips: usize,
+    pub self_overlaps: usize, // pairs of its own triangles that overlap
+}
+
+pub struct Report {
+    pub triangles: usize,
+    pub flips: usize,
+    pub degenerate_3d: usize,
+    pub overlaps: usize,         // pairs of triangles
+    pub overlap_islands: usize,  // pairs of different islands that overlap
+    pub min_margin_px: f64,      // between islands (f64::MAX with one island)
+    pub min_border_px: f64,      // to the tile's edge (negative when outside)
+    pub outside: usize,          // triangles reaching outside the tile
+    pub coverage: f64,           // UV area / tile area
+    pub density_min: f64,
+    pub density_max: f64,
+    pub stretch_max: f64,
+    pub conformal_max: f64,
+    pub pin_error: f64,
+    pub finite: bool, // false also means a required check could not finish
+    pub islands: Vec<IslandMeasure>,
+}
+
+// Interiors of two triangles (each wound counter-clockwise or not) meet.
+pub fn interiors_meet(a: &[[f64; 2]; 3], b: &[[f64; 2]; 3]) -> bool {
+    let sa = orient2(a[0], a[1], a[2]);
+    let sb = orient2(b[0], b[1], b[2]);
+    if sa == 0.0 || sb == 0.0 {
+        return false;
+    }
+    for pass in 0..2 {
+        let (t, o, s) = if pass == 0 { (a, b, sa) } else { (b, a, sb) };
+        for j in 0..3 {
+            let p = t[j];
+            let q = t[(j + 1) % 3];
+            let mut apart = true;
+            for k in 0..3 {
+                let v = orient2(p, q, o[k]);
+                if (s > 0.0 && v > 0.0) || (s < 0.0 && v < 0.0) {
+                    apart = false;
+                }
+            }
+            if apart {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn seg_dist(a: [f64; 2], b: [f64; 2], p: [f64; 2]) -> f64 {
+    let d = [b[0] - a[0], b[1] - a[1]];
+    let l2 = d[0] * d[0] + d[1] * d[1];
+    let mut t = if l2 > 0.0 { ((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1]) / l2 } else { 0.0 };
+    if t < 0.0 {
+        t = 0.0;
+    }
+    if t > 1.0 {
+        t = 1.0;
+    }
+    let q = [a[0] + t * d[0] - p[0], a[1] + t * d[1] - p[1]];
+    root(q[0] * q[0] + q[1] * q[1])
+}
+
+fn segments_cross(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
+    let o1 = orient2(a, b, c);
+    let o2 = orient2(a, b, d);
+    let o3 = orient2(c, d, a);
+    let o4 = orient2(c, d, b);
+    ((o1 > 0.0 && o2 < 0.0) || (o1 < 0.0 && o2 > 0.0)) && ((o3 > 0.0 && o4 < 0.0) || (o3 < 0.0 && o4 > 0.0))
+}
+
+fn inside_closed(t: &[[f64; 2]; 3], p: [f64; 2]) -> bool {
+    let s = orient2(t[0], t[1], t[2]);
+    if s == 0.0 {
+        return false;
+    }
+    for j in 0..3 {
+        let v = orient2(t[j], t[(j + 1) % 3], p);
+        if (s > 0.0 && v < 0.0) || (s < 0.0 && v > 0.0) {
+            return false;
+        }
+    }
+    true
+}
+
+// Distance between two triangles (0 when they touch or overlap).
+pub fn tri_distance(a: &[[f64; 2]; 3], b: &[[f64; 2]; 3]) -> f64 {
+    for j in 0..3 {
+        if inside_closed(a, b[j]) || inside_closed(b, a[j]) {
+            return 0.0;
+        }
+    }
+    let mut best = f64::MAX;
+    for i in 0..3 {
+        for j in 0..3 {
+            if segments_cross(a[i], a[(i + 1) % 3], b[j], b[(j + 1) % 3]) {
+                return 0.0;
+            }
+            let d1 = seg_dist(a[i], a[(i + 1) % 3], b[j]);
+            let d2 = seg_dist(b[j], b[(j + 1) % 3], a[i]);
+            if d1 < best {
+                best = d1;
+            }
+            if d2 < best {
+                best = d2;
+            }
+        }
+    }
+    best
+}
+
+// Measure. `island_of_face` gives each face's island (count `islands`);
+// `pins` are (corner, uv) that should not have moved; `texture` is the
+// image size in pixels.
+pub fn measure(
+    positions: &Vec<[f64; 3]>,
+    starts: &Vec<usize>,
+    corners: &Vec<usize>,
+    uvs: &Vec<[f64; 2]>,
+    island_of_face: &Vec<usize>,
+    islands: usize,
+    pins: &Vec<(usize, [f64; 2])>,
+    texture: [usize; 2],
+    reach_px: f64,
+) -> Report {
+    measure_budgeted(positions, starts, corners, uvs, island_of_face, islands, pins, texture,
+                     reach_px, &mut WorkBudget::new())
+}
+
+pub fn measure_budgeted(
+    positions: &Vec<[f64; 3]>, starts: &Vec<usize>, corners: &Vec<usize>, uvs: &Vec<[f64; 2]>,
+    island_of_face: &Vec<usize>, islands: usize, pins: &Vec<(usize, [f64; 2])>,
+    texture: [usize; 2], reach_px: f64, work: &mut WorkBudget,
+) -> Report {
+    let mut r = Report {
+        triangles: 0,
+        flips: 0,
+        degenerate_3d: 0,
+        overlaps: 0,
+        overlap_islands: 0,
+        min_margin_px: f64::MAX,
+        min_border_px: f64::MAX,
+        outside: 0,
+        coverage: 0.0,
+        density_min: f64::MAX,
+        density_max: 0.0,
+        stretch_max: 0.0,
+        conformal_max: 0.0,
+        pin_error: 0.0,
+        finite: true,
+        islands: Vec::new(),
+    };
+    if starts.len() < 2 || starts.len() > MAX_CORNERS + 1 || positions.len() > MAX_CORNERS
+        || uvs.len() != corners.len() || corners.len() > MAX_CORNERS || islands > MAX_CORNERS
+        || pins.len() > MAX_CORNERS || island_of_face.len() != starts.len() - 1
+        || texture[0] == 0 || texture[0] > 65536 || texture[1] == 0 || texture[1] > 65536
+        || !reach_px.is_finite() || reach_px < 0.0 || !work.take(32 * corners.len()) {
+        r.finite = false;
+        return r;
+    }
+    let nf = starts.len() - 1;
+    let tw = crate::numeric::real(texture[0]);
+    let th = crate::numeric::real(texture[1]);
+    for k in 0..uvs.len() {
+        if !(uvs[k][0].abs() <= 1e12 && uvs[k][1].abs() <= 1e12) {
+            r.finite = false;
+        }
+    }
+    if !r.finite {
+        return r;
+    }
+    let mut sums: Vec<[f64; 4]> = vec![[0.0; 4]; islands]; // area3d, areauv, sum A(s1^2+s2^2)/2, sum A*s1/s2
+    let mut flips_of: Vec<usize> = vec![0; islands];
+    let mut tri_px: Vec<[[f64; 2]; 3]> = Vec::new();
+    let mut tri_island: Vec<usize> = Vec::new();
+    for f in 0..nf {
+        let isl = island_of_face[f];
+        let tris = match triangulate_budgeted(positions, starts, corners, f, work) {
+            Some(tris) if !tris.is_empty() && tris.len() + 2 == starts[f + 1] - starts[f] => tris,
+            _ => {
+                r.finite = false;
+                return r;
+            }
+        };
+        for t in 0..tris.len() {
+            let c = tris[t];
+            r.triangles += 1;
+            let p = [positions[corners[c[0]]], positions[corners[c[1]]], positions[corners[c[2]]]];
+            let q = [uvs[c[0]], uvs[c[1]], uvs[c[2]]];
+            let o = orient2(q[0], q[1], q[2]);
+            if !(o > 0.0) {
+                r.flips += 1;
+                flips_of[isl] += 1;
+            }
+            let auv = 0.5 * ((q[1][0] - q[0][0]) * (q[2][1] - q[0][1])
+                            - (q[1][1] - q[0][1]) * (q[2][0] - q[0][0]));
+            sums[isl][1] += auv.abs();
+            r.coverage += auv.abs();
+            match flat(p[0], p[1], p[2]) {
+                None => {
+                    r.degenerate_3d += 1;
+                    r.finite = false;
+                }
+                Some(frame) if o != 0.0 => {
+                    let e = frame[1][0];
+                    let x = frame[2][0];
+                    let h = frame[2][1];
+                    let area = 0.5 * (e * h);
+                    let a = (q[1][0] - q[0][0]) * tw / e;
+                    let c2 = (q[1][1] - q[0][1]) * th / e;
+                    let b = ((q[2][0] - q[0][0]) * tw - a * x) / h;
+                    let d = ((q[2][1] - q[0][1]) * th - c2 * x) / h;
+                    let pp = (a + d) * (a + d) + (c2 - b) * (c2 - b);
+                    let mm = (a - d) * (a - d) + (c2 + b) * (c2 + b);
+                    let det = (auv * tw * th) / area;
+                    if !pp.is_finite() || !mm.is_finite() || !det.is_finite() || det == 0.0 {
+                        r.finite = false;
+                        continue;
+                    }
+                    let s1 = 0.5 * (root(pp) + root(mm));
+                    let s2 = det.abs() / s1;
+                    let ratio = s1 / s2;
+                    let l2 = 0.5 * ((1.0 / s1) * (1.0 / s1) + (1.0 / s2) * (1.0 / s2));
+                    if !(ratio > 0.0 && ratio.is_finite() && l2 > 0.0 && l2.is_finite()) {
+                        r.finite = false;
+                        continue;
+                    }
+                    sums[isl][0] += area;
+                    sums[isl][2] += area * l2;
+                    sums[isl][3] += area * ratio;
+                }
+                _ => {} // Zero-area UVs are counted as flips.
+            }
+            tri_px.push([[q[0][0] * tw, q[0][1] * th], [q[1][0] * tw, q[1][1] * th], [q[2][0] * tw, q[2][1] * th]]);
+            tri_island.push(isl);
+            for j in 0..3 {
+                let u = q[j];
+                if u[0] < 0.0 || u[0] > 1.0 || u[1] < 0.0 || u[1] > 1.0 {
+                    r.outside += 1;
+                    break;
+                }
+            }
+            for j in 0..3 {
+                let px = [q[j][0] * tw, q[j][1] * th];
+                let m = [px[0], tw - px[0], px[1], th - px[1]];
+                for k in 0..4 {
+                    if m[k] < r.min_border_px {
+                        r.min_border_px = m[k];
+                    }
+                }
+            }
+        }
+    }
+    if !r.finite || !r.coverage.is_finite() {
+        r.finite = false;
+        return r;
+    }
+    for i in 0..islands {
+        let s = sums[i];
+        if !s[0].is_finite() || !s[1].is_finite() || !s[2].is_finite() || !s[3].is_finite() {
+            r.finite = false;
+            return r;
+        }
+        let density2 = if s[0] > 0.0 { s[1] * tw * th / s[0] } else { 0.0 };
+        let stretch2 = if s[0] > 0.0 { s[2] / s[0] } else { 0.0 };
+        if !density2.is_finite() || !stretch2.is_finite()
+            || (s[0] > 0.0 && (!(density2 > 0.0) || !(stretch2 > 0.0))) {
+            r.finite = false;
+            return r;
+        }
+        let density = root(density2);
+        // Scaled so the island's UV area equals its 3D area: 1 when the
+        // map keeps lengths up to one scale, more when it stretches.
+        let stretch = root(stretch2) * density;
+        let conformal = if s[0] > 0.0 { s[3] / s[0] } else { 0.0 };
+        if !stretch.is_finite() || !conformal.is_finite() {
+            r.finite = false;
+            return r;
+        }
+        if s[0] > 0.0 {
+            if density < r.density_min {
+                r.density_min = density;
+            }
+            if density > r.density_max {
+                r.density_max = density;
+            }
+            if stretch > r.stretch_max {
+                r.stretch_max = stretch;
+            }
+            if conformal > r.conformal_max {
+                r.conformal_max = conformal;
+            }
+        }
+        r.islands.push(IslandMeasure { area_3d: s[0], area_uv: s[1], density: density, stretch: stretch, conformal: conformal, flips: flips_of[i], self_overlaps: 0 });
+    }
+    if r.density_min == f64::MAX {
+        r.density_min = 0.0;
+    }
+    let mut island_pairs: Vec<u64> = Vec::new();
+    let complete = visit_candidates(&tri_px, reach_px, work, |a, b| {
+        let ia = tri_island[a];
+        let ib = tri_island[b];
+        let overlaps = interiors_meet(&tri_px[a], &tri_px[b]);
+        if overlaps {
+            r.overlaps += 1;
+            if ia == ib {
+                r.islands[ia].self_overlaps += 1;
+            } else {
+                // Only actual inter-island intersections need a distinct-island tally.
+                let (x, y) = if ia < ib { (ia, ib) } else { (ib, ia) };
+                island_pairs.push((x as u64) * (islands as u64) + (y as u64));
+            }
+        }
+        if ia != ib {
+            let d = if overlaps { 0.0 } else { tri_distance(&tri_px[a], &tri_px[b]) };
+            if d < r.min_margin_px {
+                r.min_margin_px = d;
+            }
+        }
+        true
+    });
+    if complete != Some(true) || !work.take(16 * island_pairs.len()) {
+        r.finite = false;
+        return r;
+    }
+    let order = order_of(&island_pairs);
+    let mut last = u64::MAX;
+    for i in 0..order.len() {
+        let key = island_pairs[order[i]];
+        if key != last {
+            r.overlap_islands += 1;
+            last = key;
+        }
+    }
+    for i in 0..pins.len() {
+        let c = pins[i].0;
+        let d = [uvs[c][0] - pins[i].1[0], uvs[c][1] - pins[i].1[1]];
+        let squared = d[0] * d[0] + d[1] * d[1];
+        if !squared.is_finite() {
+            r.finite = false;
+            return r;
+        }
+        let e = root(squared);
+        if e > r.pin_error {
+            r.pin_error = e;
+        }
+    }
+    r
+}
+
+fn bucket_count(x: f64) -> usize {
+    // floor(x) + 1 for 0 <= x < 2^20, at least 1.
+    let n = 1usize;
+    let mut v = x;
+    if !(v >= 0.0) {
+        return 1;
+    }
+    if v > 1048575.0 {
+        v = 1048575.0;
+    }
+    let bits = (v + 4503599627370496.0).to_bits() - 0x4330000000000000u64;
+    let mut k = bits as usize;
+    // to_bits rounds to nearest; step back if it went over.
+    if crate::numeric::real(k) > v && k > 0 {
+        k -= 1;
+    }
+    n + k
+}
+
+fn span(t: &[[f64; 2]; 3], lo: [f64; 2], cell: f64, gw: usize, gh: usize, grow: f64) -> (usize, usize, usize, usize) {
+    let mut a = [f64::MAX; 2];
+    let mut b = [-f64::MAX; 2];
+    for j in 0..3 {
+        for k in 0..2 {
+            if t[j][k] < a[k] {
+                a[k] = t[j][k];
+            }
+            if t[j][k] > b[k] {
+                b[k] = t[j][k];
+            }
+        }
+    }
+    let x0 = bucket_count((a[0] - grow - lo[0]) / cell) - 1;
+    let y0 = bucket_count((a[1] - grow - lo[1]) / cell) - 1;
+    let x1 = bucket_count((b[0] + grow - lo[0]) / cell) - 1;
+    let y1 = bucket_count((b[1] + grow - lo[1]) / cell) - 1;
+    let xa = if x0 < gw { x0 } else { gw - 1 };
+    let ya = if y0 < gh { y0 } else { gh - 1 };
+    let xb = if x1 < gw { x1 } else { gw - 1 };
+    let yb = if y1 < gh { y1 } else { gh - 1 };
+    (xa, xb, ya, yb)
+}
+
+const MAX_REGISTRATIONS: usize = 524_288;
+const MAX_COMPARISONS: usize = 1_048_576;
+
+// Each pair belongs to the first bucket shared by its two boxes. Charge
+// even duplicate visits to cap time spent in crowded neighboring buckets.
+// Some(false) is a caller-requested early stop. None is an incomplete check.
+fn visit_candidates<F: FnMut(usize, usize) -> bool>(
+    tris: &Vec<[[f64; 2]; 3]>, reach: f64, work: &mut WorkBudget, mut visit: F,
+) -> Option<bool> {
+    let n = tris.len();
+    if n > MAX_CORNERS || !work.take(8 * n) {
+        return None;
+    }
+    let mut lo = [f64::MAX; 2];
+    let mut hi = [-f64::MAX; 2];
+    let mut size = 0.0;
+    for t in 0..n {
+        let mut tl = [f64::MAX; 2];
+        let mut th = [-f64::MAX; 2];
+        for j in 0..3 {
+            for k in 0..2 {
+                let v = tris[t][j][k];
+                if !(v.abs() <= 1e17) {
+                    return None;
+                }
+                if v < tl[k] { tl[k] = v; }
+                if v > th[k] { th[k] = v; }
+            }
+        }
+        for k in 0..2 {
+            if tl[k] < lo[k] { lo[k] = tl[k]; }
+            if th[k] > hi[k] { hi[k] = th[k]; }
+        }
+        size += (th[0] - tl[0]) + (th[1] - tl[1]);
+    }
+    if n < 2 || (size == 0.0 && reach == 0.0) {
+        return Some(true);
+    }
+    let mean = size / crate::numeric::real(2 * n);
+    let mut cell = if mean > reach { mean } else { reach };
+    if !(cell > 0.0 && cell.is_finite()) {
+        return None;
+    }
+    let mut gw = bucket_count((hi[0] - lo[0] + reach) / cell);
+    let mut gh = bucket_count((hi[1] - lo[1] + reach) / cell);
+    while gw > (4 * n + 16) / gh {
+        if !work.take(1) { return None; }
+        cell *= 2.0;
+        gw = bucket_count((hi[0] - lo[0] + reach) / cell);
+        gh = bucket_count((hi[1] - lo[1] + reach) / cell);
+    }
+    let mut keys: Vec<u64> = Vec::new();
+    let mut ids: Vec<usize> = Vec::new();
+    let mut first: Vec<[usize; 2]> = Vec::with_capacity(n);
+    for t in 0..n {
+        let (x0, x1, y0, y1) = span(&tris[t], lo, cell, gw, gh, 0.5 * reach);
+        let w = x1 - x0 + 1;
+        let h = y1 - y0 + 1;
+        if w > (MAX_REGISTRATIONS - keys.len()) / h || !work.take(20 * w * h) {
+            return None;
+        }
+        first.push([x0, y0]);
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                keys.push((y * gw + x) as u64);
+                ids.push(t);
+            }
+        }
+    }
+
+    let order = order_of(&keys);
+    let mut comparisons = 0;
+    let mut i = 0;
+    while i < order.len() {
+        let key = keys[order[i]];
+        let mut j = i + 1;
+        while j < order.len() && keys[order[j]] == key {
+            j += 1;
+        }
+        let bx = (key % gw as u64) as usize;
+        let by = (key / gw as u64) as usize;
+        for a in i..j {
+            for b in (a + 1)..j {
+                if comparisons == MAX_COMPARISONS || !work.take(16) {
+                    return None;
+                }
+                comparisons += 1;
+                let ta = ids[order[a]];
+                let tb = ids[order[b]];
+                if (first[ta][0] == bx || first[tb][0] == bx)
+                    && (first[ta][1] == by || first[tb][1] == by) && !visit(ta, tb) {
+                    return Some(false);
+                }
+            }
+        }
+        i = j;
+    }
+    Some(true)
+}
+
+pub fn has_overlap(tris: &Vec<[[f64; 2]; 3]>, work: &mut WorkBudget) -> Option<bool> {
+    match visit_candidates(tris, 0.0, work, |a, b| !interiors_meet(&tris[a], &tris[b])) {
+        Some(complete) => Some(!complete),
+        None => None,
+    }
+}
