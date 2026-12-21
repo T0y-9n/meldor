@@ -282,3 +282,24 @@ print(result["status"], result["report"]["seams"], result["undefined_corners"])
 ```
 
 A `partial` result keeps the old values at corners where a normal could not be calculated. Leave Edit Mode before using this tool on a mesh with shape keys. Coordinates are local to the mesh. For arrays, call `m.weighted_normals(vertices, faces, mode="angle")`. The limits are 250,000 vertices, 125,000 faces, 400,000 corners in total and 4,096 corners per face. The request also has a byte limit.
+
+## Apply a sequence of edits in one operation
+
+A scripted sequence creates one editable copy of the final mesh. Omit selection fields in the first step to use the current object or edit selection. Use `selection="previous"` for subsequent steps that should keep the last selection. Step numbers start at one. Zero indicates a problem with the request as a whole.
+
+```python
+import bpy
+import json
+import meldor as m
+
+steps = [
+    dict(operation="move", selected_faces=[1], offset=[0, 0, 0.25]),
+    dict(operation="move", selection="previous", offset=[0.1, 0, 0]),
+]
+copy, result = m.edit_object_batch(bpy.context.active_object, steps=steps)
+print(result["stats"], result["steps"])
+```
+
+The example needs at least two faces. For a single undo step in Object Mode, replace the last two lines with `bpy.ops.object.meldor_edit_batch('EXEC_DEFAULT', True, steps_json=json.dumps(steps))`. For arrays, call `m.edit_mesh_batch(positions, faces, steps=steps)`. Each form accepts up to 16 steps.
+
+After a loop cut or a mirror that changes face winding, Meldor rebuilds the connectivity table on demand. The table lasts only for the current request and stays out of saved files.

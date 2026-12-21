@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Expose the basic mesh edits in mesh menus and operator search."""
 
+import json
 import math
 
 import bpy
@@ -339,6 +340,7 @@ class MESH_OT_meldor_basic_edit(bpy.types.Operator):
     def register(cls):
         bpy.app.translations.register(__name__, {"ja_JP": {
             ("Operator", _TITLE[0]): _TITLE[1],
+            ("Operator", "Meldor Batch Edit"): "Meldor 一括編集",
             ("Operator", _DESCRIPTION[0]): _DESCRIPTION[1],
             **{(_CONTEXT, en): ja for en, ja in _COLLECT.items()},
         }})
@@ -359,4 +361,47 @@ def draw_menu(menu, context):
         row.operator(MESH_OT_meldor_basic_edit.bl_idname, text=_text(*_TITLE), translate=False)
 
 
-classes = (MESH_OT_meldor_basic_edit,)
+def _step_object(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError(_text("A step contains duplicate keys", "手順に同じ項目が複数あります"))
+    return fields
+
+
+class OBJECT_OT_meldor_edit_batch(bpy.types.Operator):
+    """Run scripted edits as one undoable object operation."""
+    bl_idname = "object.meldor_edit_batch"
+    bl_label = "Meldor Batch Edit"
+    bl_options = {'UNDO', 'INTERNAL'}
+
+    steps_json: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+
+    @classmethod
+    def poll(cls, context):
+        return m.available and context.mode == 'OBJECT' and _source(context) is not None
+
+    def execute(self, context):
+        try:
+            payload = self.steps_json
+            if len(payload) > 2_097_152:
+                raise ValueError(_text("The batch exceeds the text limit", "一括編集の文字数が上限を超えています"))
+            steps = json.loads(payload, object_pairs_hook=_step_object)
+            result, report = m.edit_object_batch(_source(context), steps=steps)
+        except (ValueError, TypeError, OverflowError, RecursionError, RuntimeError) as exc:
+            reason = _localized_error(exc, ("Check the input and selection.",
+                                            "入力と選択範囲を確認してください。"))
+            self.report({'ERROR'}, reason)
+            return {'CANCELLED'}
+        try:
+            _select_result(context, result)
+        except (ValueError, ReferenceError, RuntimeError):
+            self.report({'WARNING'}, _text("Select the new copy in the Outliner.",
+                                           "アウトライナーでコピーを選択してください。"))
+        stats = report["stats"]
+        self.report({'INFO'}, _text("Edits {count}, table reuses {reuse}",
+                                    "一括編集 {count}手、接続表の再利用 {reuse}回").format(
+                                        count=len(report["steps"]), reuse=stats["transforms_reused"]))
+        return {'FINISHED'}
+
+
+classes = (MESH_OT_meldor_basic_edit, OBJECT_OT_meldor_edit_batch)

@@ -340,11 +340,17 @@ pub struct Flags {
 }
 
 pub fn flags(w: &Work, s: &Selection) -> Flags {
-    let nv = w.pos.len();
     let table = w.edge_table();
+    let (v, e, f) = flags_from(w.pos.len(), &w.faces, &table, s);
+    Flags { v: v, e: e, f: f, table: table }
+}
+
+// The same with the edge table of these faces already built (an editing
+// session keeps it across transforms): vertex, edge and face flags.
+pub fn flags_from(nv: usize, faces: &Vec<Vec<usize>>, table: &Edges, s: &Selection) -> (Vec<bool>, Vec<bool>, Vec<bool>) {
     let mut given = vec![false; nv];
     let mut e = vec![false; table.count()];
-    let mut f = vec![false; w.faces.len()];
+    let mut f = vec![false; faces.len()];
     for i in 0..s.vertices.len() {
         given[s.vertices[i]] = true;
     }
@@ -363,8 +369,8 @@ pub fn flags(w: &Work, s: &Selection) -> Flags {
     // Faces closed by selected edges (only when vertices or edges were
     // given: selected faces select nothing more here).
     if !s.vertices.is_empty() || !s.edges.is_empty() {
-        for fi in 0..w.faces.len() {
-            let n = w.faces[fi].len();
+        for fi in 0..faces.len() {
+            let n = faces[fi].len();
             let mut all = true;
             for i in 0..n {
                 let x = table.edge_of(fi, i);
@@ -379,11 +385,11 @@ pub fn flags(w: &Work, s: &Selection) -> Flags {
         }
     }
     let mut v = given;
-    for fi in 0..w.faces.len() {
+    for fi in 0..faces.len() {
         if !f[fi] {
             continue;
         }
-        let n = w.faces[fi].len();
+        let n = faces[fi].len();
         for i in 0..n {
             let x = table.edge_of(fi, i);
             if x != NONE {
@@ -397,7 +403,7 @@ pub fn flags(w: &Work, s: &Selection) -> Flags {
             v[table.ends[x][1]] = true;
         }
     }
-    Flags { v: v, e: e, f: f, table: table }
+    (v, e, f)
 }
 
 fn finite_within(x: f64, limit: f64) -> bool {
@@ -467,23 +473,31 @@ pub fn check_mesh(m: &Mesh) -> (usize, usize) {
 
 fn check_selection(w: &Work, s: &Selection) -> (usize, usize) {
     let nv = w.pos.len();
-    for i in 0..s.vertices.len() {
-        if s.vertices[i] >= nv {
-            return (INVALID_SELECTION, s.vertices[i]);
+    let (why, bad) = selection_indices(nv, w.faces.len(), s);
+    if why != INVALID_NONE || s.edges.is_empty() {
+        return (why, bad);
+    }
+    selection_edges(nv, &w.edge_table(), s)
+}
+
+pub(crate) fn selection_indices(nv: usize, nf: usize, s: &Selection) -> (usize, usize) {
+    for &v in &s.vertices {
+        if v >= nv {
+            return (INVALID_SELECTION, v);
         }
     }
-    for i in 0..s.faces.len() {
-        if s.faces[i] >= w.faces.len() {
-            return (INVALID_SELECTION, s.faces[i]);
+    for &f in &s.faces {
+        if f >= nf {
+            return (INVALID_SELECTION, f);
         }
     }
-    if !s.edges.is_empty() {
-        let table = w.edge_table();
-        for i in 0..s.edges.len() {
-            let e = s.edges[i];
-            if e[0] >= nv || e[1] >= nv || e[0] == e[1] || table.find(e[0], e[1], nv) == NONE {
-                return (INVALID_SELECTION, if e[0] < nv { e[0] } else { NONE });
-            }
+    (INVALID_NONE, NONE)
+}
+
+pub(crate) fn selection_edges(nv: usize, table: &Edges, s: &Selection) -> (usize, usize) {
+    for &e in &s.edges {
+        if e[0] >= nv || e[1] >= nv || e[0] == e[1] || table.find(e[0], e[1], nv) == NONE {
+            return (INVALID_SELECTION, if e[0] < nv { e[0] } else { NONE });
         }
     }
     (INVALID_NONE, NONE)
@@ -536,12 +550,15 @@ pub fn invalid(why: usize, bad: usize) -> Output {
     }
 }
 
+pub(crate) fn selection_in_budget(sel: &Selection) -> bool {
+    sel.vertices.len() <= MAX_VERTICES && sel.faces.len() <= MAX_FACES
+        && sel.edges.len() <= MAX_CORNERS + MAX_LOOSE_EDGES
+}
+
 // Common start: check the mesh, settings and selection, and make the
 // working copy. Err is the refusal.
 pub fn begin(m: &Mesh, sel: &Selection, s: &Settings) -> Result<Work, Output> {
-    if sel.vertices.len() > MAX_VERTICES || sel.faces.len() > MAX_FACES
-        || sel.edges.len() > MAX_CORNERS + MAX_LOOSE_EDGES
-    {
+    if !selection_in_budget(sel) {
         return Err(invalid(INVALID_COUNT, NONE));
     }
     let (why, bad) = check_mesh(m);
@@ -804,6 +821,11 @@ pub fn face_lists(m: &Mesh) -> Vec<Vec<usize>> {
 
 // The pivot of the selected vertices.
 pub fn pivot(w: &Work, v: &Vec<bool>, s: &Settings) -> [f64; 3] {
+    pivot_at(&w.pos, v, s)
+}
+
+// The same from the positions alone.
+pub fn pivot_at(pos: &Vec<[f64; 3]>, v: &Vec<bool>, s: &Settings) -> [f64; 3] {
     if s.pivot == PIVOT_ORIGIN {
         return [0.0, 0.0, 0.0];
     }
@@ -818,7 +840,7 @@ pub fn pivot(w: &Work, v: &Vec<bool>, s: &Settings) -> [f64; 3] {
         if v[i] {
             n += 1;
             for k in 0..3 {
-                let x = w.pos[i][k];
+                let x = pos[i][k];
                 sum[k] += x;
                 if x < lo[k] {
                     lo[k] = x;
@@ -848,6 +870,23 @@ pub fn unit(a: [f64; 3]) -> Option<[f64; 3]> {
     }
 }
 
+fn transform_axis(a: [f64; 3]) -> Option<[f64; 3]> {
+    if !a[0].is_finite() || !a[1].is_finite() || !a[2].is_finite() {
+        return None;
+    }
+    let square = a[0] * a[0] + a[1] * a[1] + a[2] * a[2];
+    if square.is_finite() && square >= f64::MIN_POSITIVE {
+        return unit(a);
+    }
+
+    // Axis magnitude does not affect the transform. Rescale before taking a root.
+    let scale = a[0].abs().max(a[1].abs()).max(a[2].abs());
+    if scale == 0.0 {
+        return None;
+    }
+    unit([a[0] / scale, a[1] / scale, a[2] / scale])
+}
+
 // The 3 x 3 linear part of a transform (rows), or None for a zero axis.
 pub fn linear(s: &Settings) -> Option<[[f64; 3]; 3]> {
     if s.kind == MOVE {
@@ -856,7 +895,7 @@ pub fn linear(s: &Settings) -> Option<[[f64; 3]; 3]> {
     if s.kind == SCALE {
         return Some([[s.factors[0], 0.0, 0.0], [0.0, s.factors[1], 0.0], [0.0, 0.0, s.factors[2]]]);
     }
-    let a = match unit(s.axis) {
+    let a = match transform_axis(s.axis) {
         Some(x) => x,
         None => return None,
     };
@@ -881,7 +920,7 @@ pub fn linear(s: &Settings) -> Option<[[f64; 3]; 3]> {
     ])
 }
 
-fn det3(m: [[f64; 3]; 3]) -> f64 {
+pub(crate) fn det3(m: [[f64; 3]; 3]) -> f64 {
     m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
 }
 
@@ -900,6 +939,18 @@ pub fn guard(m: &Mesh, acts: &mut Vec<bool>, s: &Settings) -> Result<Vec<usize>,
         }
     }
     Ok(out)
+}
+
+pub(crate) fn moved_position(p: [f64; 3], ctr: [f64; 3], lin: [[f64; 3]; 3], s: &Settings) -> [f64; 3] {
+    if s.kind == MOVE {
+        return [p[0] + s.offset[0], p[1] + s.offset[1], p[2] + s.offset[2]];
+    }
+    let d = [p[0] - ctr[0], p[1] - ctr[1], p[2] - ctr[2]];
+    let mut q = [0.0; 3];
+    for r in 0..3 {
+        q[r] = ctr[r] + lin[r][0] * d[0] + lin[r][1] * d[1] + lin[r][2] * d[2];
+    }
+    q
 }
 
 pub fn transform(m: &Mesh, sel: &Selection, s: &Settings) -> Output {
@@ -932,23 +983,13 @@ pub fn transform(m: &Mesh, sel: &Selection, s: &Settings) -> Output {
         if !v[i] {
             continue;
         }
-        let p = w.pos[i];
-        if s.kind == MOVE {
-            w.pos[i] = [p[0] + s.offset[0], p[1] + s.offset[1], p[2] + s.offset[2]];
-        } else {
-            let d = [p[0] - c[0], p[1] - c[1], p[2] - c[2]];
-            let mut q = [0.0; 3];
-            for r in 0..3 {
-                q[r] = c[r] + lin[r][0] * d[0] + lin[r][1] * d[1] + lin[r][2] * d[2];
-            }
-            w.pos[i] = q;
-        }
+        w.pos[i] = moved_position(w.pos[i], c, lin, s);
     }
     // A mirroring scale turns whole closed parts inside out: turn their
     // faces back so they keep facing out.
     let mut flipped = 0;
     if s.keep_outward && s.kind != MOVE && s.kind != ROTATE && det3(lin) < 0.0 {
-        flipped = turn_whole_parts(&mut w, &v);
+        flipped = turn_whole_parts(&mut w, &v, &fl.table);
     }
     for i in 0..fl.v.len() {
         if fl.v[i] {
@@ -969,8 +1010,8 @@ pub fn transform(m: &Mesh, sel: &Selection, s: &Settings) -> Output {
     finish(m, w, &fl.table, true, s, false, skipped, why, flipped)
 }
 
-// Reverse the faces of every connected part whose vertices all moved.
-fn turn_whole_parts(w: &mut Work, moved: &Vec<bool>) -> usize {
+// Reverse consistently wound closed surface components whose vertices all moved.
+fn turn_whole_parts(w: &mut Work, moved: &Vec<bool>, table: &Edges) -> usize {
     let nv = w.pos.len();
     let mut p: Vec<usize> = Vec::with_capacity(nv);
     for i in 0..nv {
@@ -990,6 +1031,12 @@ fn turn_whole_parts(w: &mut Work, moved: &Vec<bool>) -> usize {
     for v in 0..nv {
         let r = crate::edit_topo::find(&mut p, v);
         if !moved[v] {
+            whole[r] = false;
+        }
+    }
+    for e in 0..table.count() {
+        if !table.loose[e] && !table.manifold(e) {
+            let r = crate::edit_topo::find(&mut p, table.ends[e][0]);
             whole[r] = false;
         }
     }

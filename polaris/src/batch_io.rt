@@ -1,0 +1,366 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use crate::edit::{self, Mesh, Output, Selection, Settings};
+use crate::edit_check::Measure;
+use crate::edit_io::{self, MeshCounts, ReadResult, Reader};
+use crate::edit_session::{self, Stats, OP_LOOP_CUT, OP_TRANSFORM};
+use crate::edit_topo::{self, NONE};
+
+const MAX_BYTES: usize = 32 * 1024 * 1024;
+const MAX_TOKENS: usize = 1_800_000;
+const MAX_STEPS: usize = 16;
+const MAX_VERTICES: usize = 100_000;
+const MAX_FACES: usize = 100_000;
+const MAX_CORNERS: usize = 400_000;
+const MAX_LOOSE: usize = 100_000;
+const MAX_WORK: usize = 32_000_000;
+const MAX_LOOKUPS: usize = 2_000_000;
+const MAX_CUTS: usize = 8;
+
+struct Rejection {
+    step: usize,
+    reason: &'static str,
+    invalid: usize,
+    damage: usize,
+    bad: usize,
+}
+
+impl Rejection {
+    fn new(step: usize, reason: &'static str) -> Self {
+        Self { step, reason, invalid: 0, damage: 0, bad: NONE }
+    }
+
+    fn engine(step: usize, out: &Output) -> Self {
+        let reason = if out.status == edit::STATUS_PARTIAL { "partial" } else { "engine" };
+        Self { step, reason, invalid: out.invalid, damage: out.damage, bad: out.bad }
+    }
+
+    fn emit(&self) {
+        println!("batch_rejected 1 {} {} {} {} {}", self.step, self.reason, self.invalid,
+                 self.damage, edit_io::source(self.bad));
+    }
+}
+
+struct Step {
+    operation: usize,
+    settings: Settings,
+    selection: Option<Selection>,
+}
+
+struct Summary {
+    flipped: usize,
+    warnings: Vec<usize>,
+}
+
+struct Lineage {
+    vertices: Vec<usize>,
+    vertex_new: Vec<bool>,
+    faces: Vec<usize>,
+    face_new: Vec<bool>,
+}
+
+struct Size {
+    nv: usize,
+    nf: usize,
+    nc: usize,
+    loose: usize,
+}
+
+impl Size {
+    fn mesh(mesh: &Mesh) -> Self {
+        Self {
+            nv: mesh.positions.len(),
+            nf: mesh.face_starts.len() - 1,
+            nc: mesh.corners.len(),
+            loose: mesh.loose_edges.len(),
+        }
+    }
+
+    fn fits(&self) -> bool {
+        self.nv <= MAX_VERTICES && self.nf <= MAX_FACES && self.nc <= MAX_CORNERS
+            && self.loose <= MAX_LOOSE
+    }
+
+    fn units(&self) -> usize {
+        self.nv + self.nf + self.nc + self.loose
+    }
+
+    fn after_cut_bound(&self, cuts: usize) -> Self {
+        // At most two ring edges per quad and one non-ring face on each
+        // such edge. Each cut adds four quad corners and at most two
+        // adjacent face corners per quad.
+        let slices = self.nf * cuts;
+        Self {
+            nv: self.nv + 2 * slices,
+            nf: self.nf + slices,
+            nc: self.nc + 6 * slices,
+            loose: self.loose,
+        }
+    }
+}
+
+struct Budget {
+    work: usize,
+    lookups: usize,
+}
+
+impl Budget {
+    fn take_step(&mut self, size: &Size, step: &Step, selection: &Selection) -> ReadResult<()> {
+        let mut work = 4 * size.units();
+        let mut lookups = 2 * selection.edges.len();
+        if step.operation == OP_LOOP_CUT {
+            let grown = size.after_cut_bound(step.settings.cuts);
+            if !grown.fits() {
+                return Err("growth");
+            }
+            work += 4 * grown.units();
+            lookups += selection.edges.len() + size.nc + 8 * size.nf;
+        }
+        if !edit::spend_work(&mut self.work, work)
+            || !edit::spend_work(&mut self.lookups, lookups)
+        {
+            return Err("work");
+        }
+        Ok(())
+    }
+}
+
+fn read_step(words: &[&str], index: usize) -> ReadResult<Step> {
+    let mut r = Reader::new(words);
+    let name = r.word()?;
+    let operation = match name {
+        "move" | "rotate" | "scale" | "scale_along" => OP_TRANSFORM,
+        "loop_cut" => OP_LOOP_CUT,
+        _ => return Err("operation"),
+    };
+    let (_, kind) = edit_io::operation(name)?;
+    let settings = edit_io::settings(&mut r, kind)?;
+    if settings.allow_damage || settings.skip_locked {
+        return Err("policy");
+    }
+    if operation == OP_LOOP_CUT && (settings.cuts == 0 || settings.cuts > MAX_CUTS) {
+        return Err("cuts");
+    }
+    let previous = r.count(1)? == 1;
+    let sv = r.count(MAX_VERTICES)?;
+    let se = r.count(MAX_CORNERS + MAX_LOOSE)?;
+    let sf = r.count(MAX_FACES)?;
+    if r.remaining() != sv + 2 * se + sf || (previous && (index == 1 || sv + se + sf != 0)) {
+        return Err("selection");
+    }
+    let selection = if previous {
+        None
+    } else {
+        let selection = edit_io::read_selection(&mut r, MAX_VERTICES, MAX_FACES, sv, se, sf)?;
+        if !unique_edges(&selection.edges, MAX_VERTICES) {
+            return Err("edge");
+        }
+        Some(selection)
+    };
+    Ok(Step { operation, settings, selection })
+}
+
+fn unique_edges(edges: &[[usize; 2]], nv: usize) -> bool {
+    if edges.len() < 2 {
+        return true;
+    }
+    let mut keys = Vec::with_capacity(edges.len());
+    for edge in edges {
+        keys.push(edit_topo::key(edge[0], edge[1], nv));
+    }
+    let order = edit_topo::order_of(&keys);
+    for i in 1..order.len() {
+        if keys[order[i - 1]] == keys[order[i]] {
+            return false;
+        }
+    }
+    true
+}
+
+fn read_mesh(r: &mut Reader) -> ReadResult<Mesh> {
+    let counts = MeshCounts::read(r)?;
+    let size = Size { nv: counts.nv, nf: counts.nf, nc: counts.nc, loose: counts.ne };
+    if !size.fits() {
+        return Err("counts");
+    }
+    let mut mesh_reader = Reader::new(r.take(counts.tokens())?);
+    edit_io::read_mesh(&mut mesh_reader, &counts)
+}
+
+fn request(words: &[&str]) -> Result<(Mesh, Vec<Step>), Rejection> {
+    let mut r = Reader::new(words);
+    if r.count(1) != Ok(1) {
+        return Err(Rejection::new(0, "version"));
+    }
+    let count = r.count(MAX_STEPS).map_err(|why| Rejection::new(0, why))?;
+    if count == 0 {
+        return Err(Rejection::new(0, "steps"));
+    }
+    let mesh = read_mesh(&mut r).map_err(|why| Rejection::new(0, why))?;
+    let mut steps = Vec::with_capacity(count);
+    for i in 1..=count {
+        let n = r.count(MAX_TOKENS).map_err(|why| Rejection::new(i, why))?;
+        let words = r.take(n).map_err(|why| Rejection::new(i, why))?;
+        steps.push(read_step(words, i).map_err(|why| Rejection::new(i, why))?);
+    }
+    if r.remaining() != 0 {
+        return Err(Rejection::new(0, "layout"));
+    }
+    Ok((mesh, steps))
+}
+
+fn compose(indices: &mut [usize], new: &mut [bool], past: &[usize], past_new: &[bool]) -> ReadResult<()> {
+    if indices.len() != new.len() {
+        return Err("response_layout");
+    }
+    for i in 0..indices.len() {
+        let index = indices[i];
+        if index == NONE {
+            continue;
+        }
+        if index >= past.len() {
+            return Err("response_layout");
+        }
+        indices[i] = past[index];
+        new[i] = new[i] || past_new[index];
+    }
+    Ok(())
+}
+
+fn compose_result(out: &mut Output, prior: &Lineage) -> ReadResult<()> {
+    compose(&mut out.vertex_source, &mut out.vertex_new, &prior.vertices, &prior.vertex_new)?;
+    compose(&mut out.face_source, &mut out.face_new, &prior.faces, &prior.face_new)
+}
+
+fn check_loose(mesh: &Mesh) -> ReadResult<()> {
+    if mesh.loose_edges.is_empty() {
+        return Ok(());
+    }
+    let faces = edit::face_lists(mesh);
+    let table = edit_topo::edges(mesh.positions.len(), &faces, &Vec::new(), &mesh.loose_edges);
+    let mut count = 0;
+    for loose in table.loose {
+        if loose {
+            count += 1;
+        }
+    }
+    if count != mesh.loose_edges.len() {
+        return Err("loose_edge");
+    }
+    Ok(())
+}
+
+fn emit(out: &Output, summaries: &[Summary], stats: &Stats) -> ReadResult<()> {
+    // Reserve for the batch and per-step headers as well as the final mesh.
+    let size = edit_io::result_bytes(out, false)?;
+    if size > MAX_BYTES - 4096 {
+        return Err("response_size");
+    }
+    println!("batch_result 1 {} {} {} {}", summaries.len(), stats.table_builds,
+             stats.transforms_reused, stats.last_dropped);
+    for i in 0..summaries.len() {
+        let s = &summaries[i];
+        let mut line = format!("step {} {} {}", i + 1, s.flipped, s.warnings.len());
+        for w in &s.warnings {
+            line.push_str(&format!(" {}", w));
+        }
+        println!("{}", line);
+    }
+    edit_io::write_result(out, false);
+    Ok(())
+}
+
+fn execute(mesh: &Mesh, steps: Vec<Step>) -> Result<(), Rejection> {
+    let mut session = edit_session::open(mesh).map_err(|out| Rejection::engine(0, &out))?;
+    let mut budget = Budget { work: MAX_WORK, lookups: MAX_LOOKUPS };
+    let base_work = if mesh.loose_edges.is_empty() { 2 } else { 6 };
+    if !edit::spend_work(&mut budget.work, base_work * Size::mesh(mesh).units()) {
+        return Err(Rejection::new(0, "work"));
+    }
+    check_loose(mesh).map_err(|why| Rejection::new(0, why))?;
+
+    let count = steps.len();
+    let mut summaries = Vec::with_capacity(count);
+    let mut before: Option<Measure> = None;
+    let mut last_selection = edit::empty_selection();
+    let mut lineage: Option<Lineage> = None;
+    for (i, step) in steps.into_iter().enumerate() {
+        let index = i + 1;
+        let selection = match &step.selection {
+            Some(sel) => sel,
+            None => &last_selection,
+        };
+        budget.take_step(&Size::mesh(session.mesh()), &step, selection)
+            .map_err(|why| Rejection::new(index, why))?;
+        let mut out = session.edit(step.operation, selection, &step.settings);
+        if out.status != edit::STATUS_DONE {
+            return Err(Rejection::engine(index, &out));
+        }
+        if !Size::mesh(&out.mesh).fits() {
+            return Err(Rejection::new(index, "growth"));
+        }
+        if out.warnings.len() > 6 || out.warnings.iter().any(|w| *w > 5) {
+            return Err(Rejection::new(index, "response_layout"));
+        }
+        if let Some(prior) = &lineage {
+            compose_result(&mut out, prior).map_err(|why| Rejection::new(index, why))?;
+        }
+        if before.is_none() {
+            before = Some(edit_session::copy_measure(&out.before));
+        }
+        summaries.push(Summary { flipped: out.flipped_faces, warnings: out.warnings.clone() });
+        if index == count {
+            out.before = before.take().ok_or(Rejection::new(0, "response_layout"))?;
+            return emit(&out, &summaries, session.stats()).map_err(|why| Rejection::new(index, why));
+        }
+        last_selection = out.selection;
+        lineage = Some(Lineage {
+            vertices: out.vertex_source,
+            vertex_new: out.vertex_new,
+            faces: out.face_source,
+            face_new: out.face_new,
+        });
+    }
+    Err(Rejection::new(0, "steps"))
+}
+
+fn run(line: &str) -> Result<(), Rejection> {
+    let count = line.split_whitespace().take(MAX_TOKENS + 1).count();
+    if count > MAX_TOKENS {
+        return Err(Rejection::new(0, "request_size"));
+    }
+    let words: Vec<&str> = line.split_whitespace().skip(1).collect();
+    let (mesh, steps) = request(&words)?;
+    execute(&mesh, steps)
+}
+
+// Call before the regular line dispatcher. Mixed streams are rejected
+// before any existing command runs or any response is written.
+pub fn dispatch(src: &str) -> bool {
+    let mut batch = None;
+    let mut count = 0;
+    for line in src.lines() {
+        if let Some(word) = line.split_whitespace().next() {
+            count += 1;
+            if word == "editbatch" {
+                batch = Some(line);
+            }
+        }
+    }
+    let line = match batch {
+        Some(line) => line,
+        None => return false,
+    };
+    let result = if src.len() > MAX_BYTES || !src.is_ascii() || src.as_bytes().contains(&0) {
+        Err(Rejection::new(0, "request_size"))
+    } else if count != 1 {
+        Err(Rejection::new(0, "layout"))
+    } else {
+        run(line)
+    };
+    if let Err(rejection) = result {
+        rejection.emit();
+    }
+    true
+}

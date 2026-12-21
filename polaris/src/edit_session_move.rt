@@ -1,0 +1,305 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: transforms inside an editing session (edit_session.rt).
+//
+// The same steps and checks as edit::transform, in the same order, with
+// the face lists, edge table and measure of the current mesh taken from
+// the session instead of being built again: the input is not re-checked
+// (the session checked it when it was opened or reloaded, and every edit
+// after that checked its own result), the selection and settings are,
+// and the result is measured and checked against the previous state in
+// full. A mirroring scale that may turn faces round goes through
+// edit::transform itself and tells the session whether the table still
+// holds.
+
+use crate::edit::{check_mesh, check_settings, det3, face_lists, flags_from, guard, invalid, linear,
+    moved_position, pivot_at, selection_edges, selection_in_budget, selection_indices, transform,
+    Mesh, Output, Selection, Settings, INVALID_COORDINATE, INVALID_COUNT, INVALID_EMPTY, INVALID_NONE,
+    INVALID_SETTINGS, MAX_COORD, MOVE, ROTATE, SCALE_ALONG,
+    SKIP_LOCKED, STATUS_DONE, STATUS_INVALID, STATUS_PARTIAL, WARN_DISTORTED, WARN_INSIDE_OUT};
+use crate::edit_check::{damage, damage_moved, measure_with, Measure};
+use crate::edit_session::copy_measure;
+use crate::edit_topo::{edges, Edges, NONE};
+
+pub struct Cache {
+    pub faces: Vec<Vec<usize>>,
+    pub table: Edges,
+    pub measure: Measure, // of the current mesh
+}
+
+impl Cache {
+    pub fn bytes(&self) -> usize {
+        let mut corners = 0;
+        for f in 0..self.faces.len() {
+            corners += self.faces[f].len();
+        }
+        let t = &self.table;
+        // Face lists (a vector header and its corners each), then the
+        // table's arrays.
+        24 * self.faces.len() + 8 * corners
+            + 8 * t.keys.len() + 16 * t.ends.len() + 8 * t.faces.len() + 16 * t.first.len()
+            + 8 * t.forward.len() + t.loose.len() + 8 * t.face_first.len() + 8 * t.corner_edge.len()
+    }
+}
+
+// Derive the measure from the checked geometry. An invalid input returns
+// an empty table with a non-finite report flag, since this helper has no Result.
+pub fn build(m: &Mesh, _known: Option<Measure>) -> Cache {
+    if check_mesh(m).0 != INVALID_NONE {
+        let mut c = build_owned(&crate::edit::empty_mesh(), None);
+        c.measure.finite = false;
+        return c;
+    }
+    build_owned(m, None)
+}
+
+// An owned session can prove that its stored measure belongs to this mesh.
+fn build_owned(m: &Mesh, known: Option<Measure>) -> Cache {
+    let faces = face_lists(m);
+    let table = edges(m.positions.len(), &faces, &Vec::new(), &m.loose_edges);
+    let measure = match known {
+        Some(x) => x,
+        None => measure_with(&m.positions, &faces, &m.loose_edges, &table),
+    };
+    Cache { faces: faces, table: table, measure: measure }
+}
+
+fn finite_within(x: f64, limit: f64) -> bool {
+    x.is_finite() && x.abs() <= limit
+}
+
+// External callers may supply a snapshot for different geometry. Validate
+// the mesh and replace the snapshot only on success. Session::edit has a
+// separate path because it owns the mesh and both parts of its cache.
+pub fn cached_transform(m: &Mesh, cache: &mut Option<Cache>, known: &mut Option<Measure>, sel: &Selection, s: &Settings) -> (Output, bool, bool, bool) {
+    if !selection_in_budget(sel) {
+        return (invalid(INVALID_COUNT, NONE), false, true, false);
+    }
+    let (why, bad) = check_mesh(m);
+    if why != INVALID_NONE {
+        return (invalid(why, bad), false, true, false);
+    }
+    let mut staged_cache = None;
+    let mut staged_known = None;
+    let (o, built, keep, used) = transform_owned(m, &mut staged_cache, &mut staged_known, sel, s);
+    if o.status == STATUS_INVALID {
+        return (o, false, true, used);
+    }
+    if !keep {
+        staged_cache = None;
+        staged_known = Some(copy_measure(&o.after));
+    }
+    *cache = staged_cache;
+    *known = staged_known;
+    (o, built, keep, used)
+}
+
+pub(crate) fn session_transform(m: &Mesh, cache: &mut Option<Cache>, known: &mut Option<Measure>, sel: &Selection, s: &Settings) -> (Output, bool, bool, bool) {
+    if cache.is_some() {
+        return transform_owned(m, cache, known, sel, s);
+    }
+    let mut staged_cache = None;
+    let mut staged_known = known.as_ref().map(copy_measure);
+    let (o, built, keep, used) = transform_owned(m, &mut staged_cache, &mut staged_known, sel, s);
+    if o.status == STATUS_INVALID {
+        return (o, false, true, used);
+    }
+    *cache = staged_cache;
+    *known = staged_known;
+    (o, built, keep, used)
+}
+
+fn transform_owned(m: &Mesh, cache: &mut Option<Cache>, known: &mut Option<Measure>, sel: &Selection, s: &Settings) -> (Output, bool, bool, bool) {
+    let nv = m.positions.len();
+    let nf = m.face_starts.len() - 1;
+    // edit::begin, without re-checking the mesh.
+    if !selection_in_budget(sel) {
+        return (invalid(INVALID_COUNT, NONE), false, true, false);
+    }
+    if !check_settings(s) {
+        return (invalid(INVALID_SETTINGS, NONE), false, true, false);
+    }
+    let (why, bad) = selection_indices(nv, nf, sel);
+    if why != INVALID_NONE {
+        return (invalid(why, bad), false, true, false);
+    }
+    let mut built = false;
+    if !sel.edges.is_empty() && cache.is_none() {
+        *cache = Some(build_owned(m, known.take()));
+        built = true;
+    }
+    if !sel.edges.is_empty() {
+        let table = &cache.as_ref().unwrap().table;
+        let (why, bad) = selection_edges(nv, table, sel);
+        if why != INVALID_NONE {
+            return (invalid(why, bad), built, true, false);
+        }
+    }
+    if s.kind > SCALE_ALONG {
+        return (invalid(INVALID_SETTINGS, NONE), built, true, false);
+    }
+    if sel.vertices.is_empty() && sel.edges.is_empty() && sel.faces.is_empty() {
+        return (invalid(INVALID_EMPTY, NONE), built, true, false);
+    }
+    // A mirroring scale may turn whole parts round: the single edit itself.
+    if s.keep_outward && s.kind != MOVE && s.kind != ROTATE {
+        let turns = match linear(s) {
+            Some(l) => det3(l) < 0.0,
+            None => false,
+        };
+        if turns {
+            let o = transform(m, sel, s);
+            let keep = o.status == STATUS_INVALID || o.flipped_faces == 0;
+            if o.status != STATUS_INVALID && keep {
+                match cache.as_mut() {
+                    Some(c) => c.measure = copy_measure(&o.after),
+                    None => *known = Some(copy_measure(&o.after)),
+                }
+            }
+            return (o, built, keep, false);
+        }
+    }
+    if cache.is_none() {
+        *cache = Some(build_owned(m, known.take()));
+        built = true;
+    }
+    let c = cache.as_mut().unwrap();
+    let (fv, fe, ff) = flags_from(nv, &c.faces, &c.table, sel);
+    let mut any = false;
+    for i in 0..fv.len() {
+        any = any || fv[i];
+    }
+    if !any {
+        return (invalid(INVALID_EMPTY, NONE), built, true, false);
+    }
+    let mut v = fv.clone();
+    let skipped = match guard(m, &mut v, s) {
+        Ok(x) => x,
+        Err(o) => return (o, built, true, true),
+    };
+    let lin = match linear(s) {
+        Some(x) => x,
+        None => return (invalid(INVALID_SETTINGS, NONE), built, true, false),
+    };
+    let ctr = pivot_at(&m.positions, &fv, s);
+    let mut pos = m.positions.clone();
+    for i in 0..nv {
+        if !v[i] {
+            continue;
+        }
+        pos[i] = moved_position(pos[i], ctr, lin, s);
+    }
+    // edit::finish for a transform: every vertex and face kept in place,
+    // so only the coordinates can fail the result's check.
+    for i in 0..nv {
+        for k in 0..3 {
+            if !finite_within(pos[i][k], MAX_COORD) {
+                return (invalid(INVALID_COORDINATE, i), built, true, false);
+            }
+        }
+    }
+    let t = &c.table;
+    let mut sv = vec![false; nv];
+    let mut se = vec![false; t.count()];
+    let mut sf = vec![false; nf];
+    for i in 0..nv {
+        if fv[i] {
+            sv[i] = true;
+        }
+    }
+    for x in 0..t.count() {
+        if fe[x] {
+            se[x] = true;
+            sv[t.ends[x][0]] = true;
+            sv[t.ends[x][1]] = true;
+        }
+    }
+    for f in 0..nf {
+        if !ff[f] {
+            continue;
+        }
+        sf[f] = true;
+        let st = m.face_starts[f];
+        let n = m.face_starts[f + 1] - st;
+        for k in 0..n {
+            sv[m.corners[st + k]] = true;
+            let x = t.edge_of(f, k);
+            if x != NONE {
+                se[x] = true;
+            }
+        }
+    }
+    let mut out = crate::edit::copy_mesh(m);
+    out.positions = pos;
+    let before = copy_measure(&c.measure);
+    let after = measure_with(&out.positions, &c.faces, &out.loose_edges, t);
+    let (mut d, mut at) = damage(&before, &after, false);
+    if d == crate::edit::DAMAGE_NONE && before.degenerate + before.short_edges > 0
+        && after.degenerate + after.short_edges > 0
+    {
+        (d, at) = damage_moved(&m.positions, &out.positions, &c.faces, t);
+    }
+    if d != crate::edit::DAMAGE_NONE && (!s.allow_damage || d == crate::edit::DAMAGE_NOT_FINITE) {
+        let mut o = invalid(crate::edit::INVALID_WOULD_DAMAGE, at);
+        o.damage = d;
+        o.before = before;
+        o.after = after;
+        return (o, built, true, true);
+    }
+    let mut sel_out = crate::edit::empty_selection();
+    for i in 0..nv {
+        if sv[i] {
+            sel_out.vertices.push(i);
+        }
+    }
+    for x in 0..se.len() {
+        if se[x] {
+            sel_out.edges.push(t.ends[x]);
+        }
+    }
+    for f in 0..nf {
+        if sf[f] {
+            sel_out.faces.push(f);
+        }
+    }
+    let status = if skipped.is_empty() && d == crate::edit::DAMAGE_NONE { STATUS_DONE } else { STATUS_PARTIAL };
+    let mut warnings = Vec::new();
+    if after.distorted > before.distorted {
+        warnings.push(WARN_DISTORTED);
+    }
+    if before.closed && after.closed && before.volume > 0.0 && after.volume < 0.0 {
+        warnings.push(WARN_INSIDE_OUT);
+    }
+    c.measure = copy_measure(&after);
+    let mut vsrc = Vec::with_capacity(nv);
+    for i in 0..nv {
+        vsrc.push(i);
+    }
+    let mut fsrc = Vec::with_capacity(nf);
+    for f in 0..nf {
+        fsrc.push(f);
+    }
+    let why = vec![SKIP_LOCKED; skipped.len()];
+    let o = Output {
+        status: status,
+        invalid: crate::edit::INVALID_NONE,
+        damage: d,
+        bad: NONE,
+        mesh: out,
+        vertex_source: vsrc,
+        vertex_new: vec![false; nv],
+        face_source: fsrc,
+        face_new: vec![false; nf],
+        selection: sel_out,
+        separated: crate::edit::empty_mesh(),
+        separated_vertex_source: Vec::new(),
+        separated_face_source: Vec::new(),
+        skipped: skipped,
+        skipped_why: why,
+        flipped_faces: 0,
+        warnings: warnings,
+        before: before,
+        after: after,
+    };
+    (o, built, true, true)
+}

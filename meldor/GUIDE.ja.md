@@ -282,3 +282,24 @@ print(result["status"], result["report"]["seams"], result["undefined_corners"])
 ```
 
 `partial` のとき、法線を求められない角には元の値を残します。シェイプキーのあるメッシュは編集モードを抜けてから実行してください。座標はメッシュのローカル座標です。配列には `m.weighted_normals(vertices, faces, mode="angle")` を使います。頂点25万、面12万5千、全体で40万角、1面4,096角までで、入力の通信量にも上限があります。
+
+## 複数の編集を一度に実行する
+
+スクリプトで一連の操作を渡すと、最後の形だけが編集可能なコピーになります。最初に選択範囲を指定しなければ現在の選択を使います。2手目からは `selection="previous"` で直前の選択を引き継げます。途中で失敗した場合、手順の番号は1から始まり、入力全体の不備は0になります。
+
+```python
+import bpy
+import json
+import meldor as m
+
+steps = [
+    dict(operation="move", selected_faces=[1], offset=[0, 0, 0.25]),
+    dict(operation="move", selection="previous", offset=[0.1, 0, 0]),
+]
+copy, result = m.edit_object_batch(bpy.context.active_object, steps=steps)
+print(result["stats"], result["steps"])
+```
+
+元メッシュに2枚以上の面が必要な例です。オブジェクトモードで一度に取り消せる形で実行するときは、上の最後の2行を `bpy.ops.object.meldor_edit_batch('EXEC_DEFAULT', True, steps_json=json.dumps(steps))` に置き換えます。配列の場合は `m.edit_mesh_batch(positions, faces, steps=steps)` を使います。いずれも一度に16手までです。
+
+ループカットや、鏡映で面の向きが変わったときは、次に必要になった段階でつながりを調べ直します。接続表は処理が終わると破棄され、保存ファイルには入りません。

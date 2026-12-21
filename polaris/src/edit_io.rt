@@ -16,22 +16,39 @@ const MAX_EDGES: usize = MAX_CORNERS + MAX_LOOSE;
 const MAX_PATH: usize = 100_000;
 const MAX_BYTES: usize = 40 * 1024 * 1024;
 
-type ReadResult<T> = Result<T, &'static str>;
+pub(crate) type ReadResult<T> = Result<T, &'static str>;
 
-struct Reader<'a, 'b> {
+pub(crate) struct Reader<'a, 'b> {
     words: &'a [&'b str],
     at: usize,
 }
 
 impl<'a, 'b> Reader<'a, 'b> {
-    fn word(&mut self) -> ReadResult<&'b str> {
+    pub(crate) fn new(words: &'a [&'b str]) -> Self {
+        Self { words, at: 0 }
+    }
+
+    pub(crate) fn remaining(&self) -> usize {
+        self.words.len() - self.at
+    }
+
+    pub(crate) fn take(&mut self, n: usize) -> ReadResult<&'a [&'b str]> {
+        if n > self.remaining() {
+            return Err("layout");
+        }
+        let start = self.at;
+        self.at += n;
+        Ok(&self.words[start..self.at])
+    }
+
+    pub(crate) fn word(&mut self) -> ReadResult<&'b str> {
         if self.at == self.words.len() { return Err("layout"); }
         let word = self.words[self.at];
         self.at += 1;
         Ok(word)
     }
 
-    fn count(&mut self, limit: usize) -> ReadResult<usize> {
+    pub(crate) fn count(&mut self, limit: usize) -> ReadResult<usize> {
         let w = self.word()?;
         if w.is_empty() || w.len() > 7 || !w.bytes().all(|b| b.is_ascii_digit()) {
             return Err("integer");
@@ -99,7 +116,7 @@ const LOOP: usize = 7;
 const KNIFE: usize = 8;
 const BRIDGE: usize = 9;
 
-fn operation(word: &str) -> ReadResult<(usize, usize)> {
+pub(crate) fn operation(word: &str) -> ReadResult<(usize, usize)> {
     use crate::edit::*;
     match word {
         "move" => Ok((TRANSFORM, MOVE)),
@@ -134,7 +151,7 @@ fn operation(word: &str) -> ReadResult<(usize, usize)> {
     }
 }
 
-fn settings(r: &mut Reader, kind: usize) -> ReadResult<Settings> {
+pub(crate) fn settings(r: &mut Reader, kind: usize) -> ReadResult<Settings> {
     let mut s = edit::settings(kind);
     s.offset = r.point()?;
     s.along_normal = r.coord()?;
@@ -160,34 +177,39 @@ fn settings(r: &mut Reader, kind: usize) -> ReadResult<Settings> {
     Ok(s)
 }
 
-fn request(words: &[&str]) -> ReadResult<(usize, Mesh, Selection, Settings)> {
-    let mut bytes = "editmesh".len();
-    for word in words {
-        if word.len() >= MAX_BYTES - bytes { return Err("request_size"); }
-        bytes += word.len() + 1;
+pub(crate) struct MeshCounts {
+    pub nv: usize,
+    pub nf: usize,
+    pub nc: usize,
+    pub nu: usize,
+    pub nm: usize,
+    pub ne: usize,
+    pub nl: usize,
+}
+
+impl MeshCounts {
+    pub(crate) fn read(r: &mut Reader) -> ReadResult<Self> {
+        let nv = r.count(MAX_VERTICES)?;
+        let nf = r.count(MAX_FACES)?;
+        let nc = r.count(MAX_CORNERS)?;
+        let nu = r.count(nc)?;
+        let nm = r.count(nf)?;
+        let ne = r.count(MAX_LOOSE)?;
+        let nl = r.count(nv)?;
+        if nv == 0 || nc < 3 * nf || (nu != 0 && nu != nc) || (nm != 0 && nm != nf) {
+            return Err("counts");
+        }
+        Ok(Self { nv, nf, nc, nu, nm, ne, nl })
     }
-    let mut r = Reader { words, at: 0 };
-    let (group, kind) = operation(r.word()?)?;
-    let mut s = settings(&mut r, kind)?;
-    let nv = r.count(MAX_VERTICES)?;
-    let nf = r.count(MAX_FACES)?;
-    let nc = r.count(MAX_CORNERS)?;
-    let nu = r.count(nc)?;
-    let nm = r.count(nf)?;
-    let ne = r.count(MAX_LOOSE)?;
-    let nl = r.count(nv)?;
-    let sv = r.count(nv)?;
-    let se = r.count((nc + ne).min(MAX_EDGES))?;
-    let sf = r.count(nf)?;
-    let np = r.count(MAX_PATH)?;
-    if nv == 0 || nc < 3 * nf || (nu != 0 && nu != nc) || (nm != 0 && nm != nf) {
-        return Err("counts");
+
+    pub(crate) fn tokens(&self) -> usize {
+        3 * self.nv + self.nf + self.nc + 2 * (self.nu + self.ne) + self.nm + self.nl
     }
-    if words.len() - r.at != 3 * (nv + np) + nf + nc + 2 * (nu + ne + se) + nm + nl + sv + sf {
-        return Err("layout");
-    }
+}
+
+pub(crate) fn read_mesh(r: &mut Reader, counts: &MeshCounts) -> ReadResult<Mesh> {
+    let MeshCounts { nv, nf, nc, nu, nm, ne, nl } = *counts;
     let mut m = edit::empty_mesh();
-    let mut sel = edit::empty_selection();
     for _ in 0..nv { m.positions.push(r.point()?); }
     let mut seen = vec![NONE; nv];
     for f in 0..nf {
@@ -206,14 +228,20 @@ fn request(words: &[&str]) -> ReadResult<(usize, Mesh, Selection, Settings)> {
     for _ in 0..nm { m.materials.push(r.count(MAX_CORNERS)?); }
     for _ in 0..ne { m.loose_edges.push(r.edge(nv)?); }
     let mut locks = vec![false; nv];
-    let mut selected_vertices = vec![false; nv];
-    let mut selected_faces = vec![false; nf];
     for _ in 0..nl {
         let i = r.index(nv)?;
         if locks[i] { return Err("index"); }
         locks[i] = true;
         m.locked.push(i);
     }
+    Ok(m)
+}
+
+pub(crate) fn read_selection(r: &mut Reader, nv: usize, nf: usize,
+                             sv: usize, se: usize, sf: usize) -> ReadResult<Selection> {
+    let mut sel = edit::empty_selection();
+    let mut selected_vertices = if sv == 0 { Vec::new() } else { vec![false; nv] };
+    let mut selected_faces = if sf == 0 { Vec::new() } else { vec![false; nf] };
     for _ in 0..sv {
         let i = r.index(nv)?;
         if selected_vertices[i] { return Err("index"); }
@@ -227,6 +255,28 @@ fn request(words: &[&str]) -> ReadResult<(usize, Mesh, Selection, Settings)> {
         selected_faces[i] = true;
         sel.faces.push(i);
     }
+    Ok(sel)
+}
+
+fn request(words: &[&str]) -> ReadResult<(usize, Mesh, Selection, Settings)> {
+    let mut bytes = "editmesh".len();
+    for word in words {
+        if word.len() >= MAX_BYTES - bytes { return Err("request_size"); }
+        bytes += word.len() + 1;
+    }
+    let mut r = Reader::new(words);
+    let (group, kind) = operation(r.word()?)?;
+    let mut s = settings(&mut r, kind)?;
+    let counts = MeshCounts::read(&mut r)?;
+    let sv = r.count(counts.nv)?;
+    let se = r.count((counts.nc + counts.ne).min(MAX_EDGES))?;
+    let sf = r.count(counts.nf)?;
+    let np = r.count(MAX_PATH)?;
+    if r.remaining() != counts.tokens() + sv + 2 * se + sf + 3 * np {
+        return Err("layout");
+    }
+    let m = read_mesh(&mut r, &counts)?;
+    let sel = read_selection(&mut r, counts.nv, counts.nf, sv, se, sf)?;
     for _ in 0..np { s.path.push(r.point()?); }
     Ok((group, m, sel, s))
 }
@@ -247,7 +297,7 @@ fn evaluate(group: usize, m: &Mesh, sel: &Selection, s: &Settings) -> Output {
     }
 }
 
-fn source(i: usize) -> String {
+pub(crate) fn source(i: usize) -> String {
     if i == NONE { "-".to_string() } else { i.to_string() }
 }
 
@@ -304,11 +354,7 @@ fn print_mesh(tag: &str, m: &Mesh, vs: &[usize], fs: &[usize], vn: &[bool], fnw:
     for v in &m.locked { println!("lock {}", v); }
 }
 
-fn print_result(out: &Output, separate: bool) -> ReadResult<()> {
-    if out.status == edit::STATUS_INVALID {
-        println!("rejected engine {} {} {}", out.invalid, out.damage, source(out.bad));
-        return Ok(());
-    }
+pub(crate) fn result_bytes(out: &Output, separate: bool) -> ReadResult<usize> {
     let sel = &out.selection;
     if out.status > edit::STATUS_PARTIAL || !out.before.finite || !out.after.finite
         || out.vertex_new.len() != out.vertex_source.len() || out.face_new.len() != out.face_source.len()
@@ -322,7 +368,11 @@ fn print_result(out: &Output, separate: bool) -> ReadResult<()> {
         size += mesh_bytes(&out.separated, out.separated_vertex_source.len(), out.separated_face_source.len())?;
     }
     size += 18 * out.skipped.len() + 12 * sel.vertices.len() + 22 * sel.edges.len() + 12 * sel.faces.len();
-    if size > MAX_BYTES { return Err("response_size"); }
+    Ok(size)
+}
+
+pub(crate) fn write_result(out: &Output, separate: bool) {
+    let sel = &out.selection;
     println!("result {} {} {} {} {} {} {} {} {} {} {}", out.status, out.invalid, out.damage,
         source(out.bad), out.flipped_faces, separate as usize, out.warnings.len(), out.skipped.len(),
         sel.vertices.len(), sel.edges.len(), sel.faces.len());
@@ -337,6 +387,15 @@ fn print_result(out: &Output, separate: bool) -> ReadResult<()> {
     for i in &sel.faces { println!("sf {}", i); }
     for w in &out.warnings { println!("warning {}", w); }
     for i in 0..out.skipped.len() { println!("skip {} {}", out.skipped[i], out.skipped_why[i]); }
+}
+
+fn print_result(out: &Output, separate: bool) -> ReadResult<()> {
+    if out.status == edit::STATUS_INVALID {
+        println!("rejected engine {} {} {}", out.invalid, out.damage, source(out.bad));
+        return Ok(());
+    }
+    if result_bytes(out, separate)? > MAX_BYTES { return Err("response_size"); }
+    write_result(out, separate);
     Ok(())
 }
 

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 mod apertures;
 mod bend;
+mod batch_io;
 mod bevel;
 mod bevel_build;
 mod bevel_check;
@@ -29,6 +30,8 @@ mod edit_check;
 mod edit_cut;
 mod edit_io;
 mod edit_ops;
+mod edit_session;
+mod edit_session_move;
 mod edit_topo;
 mod emission;
 mod emit;
@@ -175,6 +178,10 @@ fn main() -> std::process::ExitCode {
 }
 
 fn evaluate(src: &str) -> std::process::ExitCode {
+    if batch_io::dispatch(src) {
+        println!("end");
+        return std::process::ExitCode::SUCCESS;
+    }
     let mut levels = Vec::new();
     let mut bodies = Vec::new();
     let mut poses = Vec::new();

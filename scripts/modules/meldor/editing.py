@@ -161,55 +161,37 @@ def _setting_tokens(options):
     return fields, path
 
 
-def _request(positions, faces, operation, vertices, edges, selected_faces,
-             uvs, materials, loose_edges, locked, settings):
-    _require(isinstance(operation, str) and operation in _OPERATIONS,
-             "Unsupported editing operation", "未対応の編集操作です")
-    nv = _size(positions, "positions", _MAX_VERTICES, 1)
-    nf = _size(faces, "faces", _MAX_FACES)
-    ne = _size(loose_edges, "loose_edges", _MAX_LOOSE)
+def _mesh_fields(positions, faces, uvs, materials, loose_edges, locked, *,
+                 limits=(_MAX_VERTICES, _MAX_FACES, _MAX_CORNERS, _MAX_LOOSE)):
+    max_vertices, max_faces, max_corners, max_loose = limits
+    nv = _size(positions, "positions", max_vertices, 1)
+    nf = _size(faces, "faces", max_faces)
+    ne = _size(loose_edges, "loose_edges", max_loose)
     nl = _size(locked, "locked", nv)
-    sv = _size(vertices, "vertices", nv)
-    sf = _size(selected_faces, "selected_faces", nf)
-    fields, path = _setting_tokens(settings)
-
     mesh_edges = set()
     face_rows = []
     nc = 0
     for face in faces:
         n = _size(face, "face corners", _MAX_FACE, 3)
         nc += n
-        _require(nc <= _MAX_CORNERS, "Too many face corners", "面の角数が上限を超えています")
+        _require(nc <= max_corners, "Too many face corners", "面の角数が上限を超えています")
         row = _indices(face, "face vertex", nv)
         face_rows.append(row)
         mesh_edges.update(_edge(a, b) for a, b in zip(row, row[1:] + row[:1]))
 
-    se = _size(edges, "edges", nc + ne)
     nu = _size(uvs, "uvs", nc)
     nm = _size(materials, "materials", nf)
     _require(nu in (0, nc) and nm in (0, nf),
              "Provide one UV per corner and one material per face, or leave the arrays empty",
              "UV は角ごとに、材質は面ごとに指定するか、対応する列を空にしてください")
     loose_rows, loose_keys = _edge_list(loose_edges, "loose_edges", nv)
-    edge_rows, selected_edges = _edge_list(edges, "edges", nv)
     _require(not (loose_keys & mesh_edges), "Loose edges must not belong to any face",
              "独立辺は面に属さない辺を指定してください")
-    _require(selected_edges <= (mesh_edges | loose_keys), "A selected edge does not exist",
-             "選択にメッシュに存在しない辺があります")
     locked = _indices(locked, "locked", nv)
-    vertices = _indices(vertices, "vertices", nv)
-    selected_faces = _indices(selected_faces, "selected_faces", nf)
+    return (nv, nf, nc, nu, nm, ne, nl), face_rows, loose_rows, locked, mesh_edges | loose_keys
 
-    stream = io.StringIO()
-    stream.write(" ".join(("editmesh", operation, *fields,
-                           *map(str, (nv, nf, nc, nu, nm, ne, nl, sv, se, sf, len(path))))))
 
-    def add(words):
-        row = " " + " ".join(words)
-        _require(len(row) + stream.tell() <= _MAX_BYTES,
-                 "Editing request exceeds the size limit", "編集要求の大きさが上限を超えています")
-        stream.write(row)
-
+def _write_mesh(add, positions, face_rows, uvs, materials, loose_rows, locked):
     for point in positions:
         add(_coords(point, "position", 3))
     for row in face_rows:
@@ -222,6 +204,35 @@ def _request(positions, faces, operation, vertices, edges, selected_faces,
         add(map(str, row))
     for i in locked:
         add((str(i),))
+
+
+def _request(positions, faces, operation, vertices, edges, selected_faces,
+             uvs, materials, loose_edges, locked, settings):
+    _require(isinstance(operation, str) and operation in _OPERATIONS,
+             "Unsupported editing operation", "未対応の編集操作です")
+    fields, path = _setting_tokens(settings)
+    counts, face_rows, loose_rows, locked, mesh_edges = _mesh_fields(
+        positions, faces, uvs, materials, loose_edges, locked)
+    nv, nf, nc, _, _, ne, _ = counts
+    sv = _size(vertices, "vertices", nv)
+    se = _size(edges, "edges", nc + ne)
+    sf = _size(selected_faces, "selected_faces", nf)
+    edge_rows, selected_edges = _edge_list(edges, "edges", nv)
+    _require(selected_edges <= mesh_edges, "A selected edge does not exist",
+             "選択にメッシュに存在しない辺があります")
+    vertices = _indices(vertices, "vertices", nv)
+    selected_faces = _indices(selected_faces, "selected_faces", nf)
+    stream = io.StringIO()
+    stream.write(" ".join(("editmesh", operation, *fields,
+                           *map(str, (*counts, sv, se, sf, len(path))))))
+
+    def add(words):
+        row = " " + " ".join(words)
+        _require(len(row) + stream.tell() <= _MAX_BYTES,
+                 "Editing request exceeds the size limit", "編集要求の大きさが上限を超えています")
+        stream.write(row)
+
+    _write_mesh(add, positions, face_rows, uvs, materials, loose_rows, locked)
     for i in vertices:
         add((str(i),))
     for row in edge_rows:
@@ -289,9 +300,10 @@ def _measure(lines, name):
     return report
 
 
-def _read_mesh(lines, name, input_nv, input_nf):
-    caps = (_MAX_VERTICES, _MAX_FACES, _MAX_CORNERS, _MAX_CORNERS,
-            _MAX_FACES, _MAX_LOOSE, _MAX_VERTICES)
+def _read_mesh(lines, name, input_nv, input_nf, *,
+               limits=(_MAX_VERTICES, _MAX_FACES, _MAX_CORNERS, _MAX_LOOSE)):
+    nv_limit, nf_limit, nc_limit, ne_limit = limits
+    caps = (nv_limit, nf_limit, nc_limit, nc_limit, nf_limit, ne_limit, nv_limit)
     nv, nf, nc, nu, nm, ne, nl = (_count(v, cap) for v, cap in
                                    zip(_row(lines, name, 7), caps, strict=True))
     _check(3 * nf <= nc and nu in (0, nc) and nm in (0, nf) and nl <= nv, name)
@@ -347,7 +359,8 @@ def _uv_repair_faces(mesh, created):
     return result
 
 
-def _decode(text, positions, faces, loose_edges, locked, operation):
+def _decode(text, positions, faces, loose_edges, locked, operation, *,
+            mesh_limits=(_MAX_VERTICES, _MAX_FACES, _MAX_CORNERS, _MAX_LOOSE)):
     _check(isinstance(text, str) and len(text) <= _MAX_BYTES and text.isascii(), "size")
     lines = io.StringIO(text)
     line = lines.readline(1024)
@@ -366,7 +379,7 @@ def _decode(text, positions, faces, loose_edges, locked, operation):
     _check(status == "partial" or (not damage and not ns), "status")
     nv, nf = len(positions), len(faces)
     before, after = _measure(lines, "before"), _measure(lines, "after")
-    mesh, vs, vn, fs, fn, mesh_edges = _read_mesh(lines, "mesh", nv, nf)
+    mesh, vs, vn, fs, fn, mesh_edges = _read_mesh(lines, "mesh", nv, nf, limits=mesh_limits)
     _check((before["vertices"], before["faces"], before["loose_edges"]) ==
            (nv, nf, len(loose_edges)), "before")
     _check((after["vertices"], after["faces"], after["loose_edges"], after["edges"]) ==
@@ -375,7 +388,7 @@ def _decode(text, positions, faces, loose_edges, locked, operation):
     separated = None
     svs, sfs = [], []
     if separate:
-        separated, svs, _, sfs, _, _ = _read_mesh(lines, "separated", nv, nf)
+        separated, svs, _, sfs, _, _ = _read_mesh(lines, "separated", nv, nf, limits=mesh_limits)
     preserved = set()
     for i in mesh["locked"]:
         original = vs[i]

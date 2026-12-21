@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import bmesh
 import bpy
 
-from . import editing
+from . import batch_editing, editing
 
 
 _MESH_ATTRIBUTES = {
@@ -310,6 +310,39 @@ def edit_object(obj, operation, *, vertices=None, edges=None, selected_faces=Non
         edges=edge_selection, selected_faces=faces, uvs=source.uvs,
         materials=source.materials, loose_edges=source.loose, locked=locked, **settings,
     )
+    return _publish_edit(source, report)
+
+
+def edit_object_batch(obj, *, steps, locked=()):
+    """Apply a sequence to a snapshot and link only its final copy.
+
+    Read the live selection for the first operation if it has no selection
+    fields. Connectivity is private to one evaluation and never saved.
+    """
+    try:
+        count = editing._size(steps, "steps", batch_editing._MAX_STEPS, 1)
+    except ValueError as exc:
+        raise batch_editing._step_error(0, exc) from exc
+    actions = [steps[i] for i in range(count)]
+    first = actions[0]
+    use_current = type(first) is dict and not any(
+        field in first for field in ("vertices", "edges", "selected_faces", "selection"))
+    source = _source(obj, bpy.context, None if use_current else _NO_SELECTION)
+    if use_current:
+        vertices, edges, faces = source.selection
+        actions[0] = dict(first, vertices=vertices, edges=edges, selected_faces=faces)
+    report = batch_editing.edit_mesh_batch(
+        source.positions, source.faces, steps=actions, uvs=source.uvs,
+        materials=source.materials, loose_edges=source.loose, locked=locked,
+    )
+    if report.get("separated") is not None or report.get("status") != "done":
+        raise RuntimeError(_text("The batch did not return a single complete mesh",
+                                 "一括編集で単一の完成メッシュが得られませんでした"))
+    result, _, report = _publish_edit(source, report)
+    return result, report
+
+
+def _publish_edit(source, report):
     try:
         main, separated = _checked_report(report, source)
     except (KeyError, TypeError) as exc:

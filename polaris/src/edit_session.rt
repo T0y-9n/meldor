@@ -1,0 +1,201 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// An editing session that keeps connectivity across consecutive edits.
+//
+// A session owns one mesh. Each edit goes through the same functions as a
+// single edit (edit.rt, edit_ops.rt, edit_cut.rt) and returns the same
+// Output, bit for bit; the session only saves work between edits:
+//
+// - Transforms (move, rotate, scale) reuse the face lists, the edge table
+//   and the measure of the current mesh (edit_session_move.rt). Positions
+//   change, so normals, volume, degenerate faces and short edges are
+//   measured again on every transform and checked against the previous
+//   state exactly as a single transform checks them.
+// - Any edit that can change faces, their winding or the numbering
+//   (extrude, delete, dissolve, merge, separate, inset, loop cut, knife,
+//   bridge, and a mirroring scale that turns faces round) drops the table;
+//   it is built again from the new mesh the next time a transform needs
+//   it. So is reload(), for a restored state (undo or redo), a change made
+//   outside the session or another mesh to edit.
+// - A refused edit leaves the session as it was, table included.
+//
+// The session holds no history: the caller (the editor's undo) records
+// each edit and its Output, and gives a restored mesh back with reload().
+// No state is shared between sessions or kept anywhere else; closing a
+// session gives the mesh back and frees the table.
+
+use crate::edit::{check_mesh, copy_mesh, invalid, Mesh, Output, Selection, Settings, INVALID_NONE, INVALID_SETTINGS, STATUS_INVALID};
+use crate::edit_check::Measure;
+use crate::edit_session_move::{session_transform, Cache};
+use crate::edit_topo::NONE;
+
+pub const OP_TRANSFORM: usize = 0;
+pub const OP_EXTRUDE: usize = 1;
+pub const OP_DELETE: usize = 2;
+pub const OP_DISSOLVE: usize = 3;
+pub const OP_MERGE: usize = 4;
+pub const OP_SEPARATE: usize = 5;
+pub const OP_INSET: usize = 6;
+pub const OP_LOOP_CUT: usize = 7;
+pub const OP_KNIFE: usize = 8;
+pub const OP_BRIDGE: usize = 9;
+
+// Why the table was last dropped.
+pub const DROPPED_NONE: usize = 0;
+pub const DROPPED_TOPOLOGY: usize = 1; // an edit that changes faces or numbering
+pub const DROPPED_WINDING: usize = 2;  // a mirroring scale turned faces round
+pub const DROPPED_RELOAD: usize = 3;   // reload(): restore, outside change, another mesh
+
+pub struct Stats {
+    pub edits: usize,          // edits that succeeded
+    pub refused: usize,        // edits refused (the session kept its state)
+    pub transforms_reused: usize, // transforms that used the kept table
+    pub table_builds: usize,   // times the table was built
+    pub reloads: usize,
+    pub last_dropped: usize,   // DROPPED_*
+}
+
+pub struct Session {
+    mesh: Mesh,
+    cache: Option<Cache>,
+    known: Option<Measure>, // measure of the mesh when no table is held (from the last edit)
+    stats: Stats,
+}
+
+fn empty_stats() -> Stats {
+    Stats { edits: 0, refused: 0, transforms_reused: 0, table_builds: 0, reloads: 0, last_dropped: DROPPED_NONE }
+}
+
+// Open a session on a copy of `m`, checked as every edit checks its input.
+pub fn open(m: &Mesh) -> Result<Session, Output> {
+    let (why, bad) = check_mesh(m);
+    if why != INVALID_NONE {
+        return Err(invalid(why, bad));
+    }
+    Ok(Session { mesh: copy_mesh(m), cache: None, known: None, stats: empty_stats() })
+}
+
+impl Session {
+    // The current mesh (read only: changes go through edit() or reload()).
+    pub fn mesh(&self) -> &Mesh {
+        &self.mesh
+    }
+
+    pub fn stats(&self) -> &Stats {
+        &self.stats
+    }
+
+    // Whether the connectivity table is held now.
+    pub fn has_table(&self) -> bool {
+        self.cache.is_some()
+    }
+
+    // Bytes held by the table, face lists and measure (0 without a table).
+    pub fn table_bytes(&self) -> usize {
+        match &self.cache {
+            Some(c) => c.bytes(),
+            None => 0,
+        }
+    }
+
+    // Replace the mesh: a restored state (undo, redo), a change made
+    // outside the session, or another mesh. Checked like open(); on a
+    // refusal the session keeps its mesh and table.
+    pub fn reload(&mut self, m: &Mesh) -> Result<(), Output> {
+        let (why, bad) = check_mesh(m);
+        if why != INVALID_NONE {
+            return Err(invalid(why, bad));
+        }
+        self.mesh = copy_mesh(m);
+        self.cache = None;
+        self.known = None;
+        self.stats.reloads += 1;
+        self.stats.last_dropped = DROPPED_RELOAD;
+        Ok(())
+    }
+
+    // Drop the table now (to free memory while the editor is idle); it is
+    // built again by the next transform.
+    pub fn drop_table(&mut self) {
+        match self.cache.take() {
+            Some(c) => self.known = Some(c.measure),
+            None => {}
+        }
+    }
+
+    // One edit: the same Output as the single edit on the current mesh.
+    pub fn edit(&mut self, op: usize, sel: &Selection, s: &Settings) -> Output {
+        let o = if op == OP_TRANSFORM {
+            let (o, built, keep, used) = session_transform(&self.mesh, &mut self.cache, &mut self.known, sel, s);
+            if o.status != STATUS_INVALID {
+                if built {
+                    self.stats.table_builds += 1;
+                }
+                if used && !built {
+                    self.stats.transforms_reused += 1;
+                }
+                if !keep {
+                    self.cache = None;
+                    self.known = Some(copy_measure(&o.after));
+                    self.stats.last_dropped = DROPPED_WINDING;
+                }
+            }
+            o
+        } else {
+            let o = match op {
+                OP_EXTRUDE => crate::edit_ops::extrude(&self.mesh, sel, s),
+                OP_DELETE => crate::edit_ops::delete(&self.mesh, sel, s),
+                OP_DISSOLVE => crate::edit_ops::dissolve(&self.mesh, sel, s),
+                OP_MERGE => crate::edit_ops::merge(&self.mesh, sel, s),
+                OP_SEPARATE => crate::edit_ops::separate(&self.mesh, sel, s),
+                OP_INSET => crate::edit_cut::inset(&self.mesh, sel, s),
+                OP_LOOP_CUT => crate::edit_cut::loop_cut(&self.mesh, sel, s),
+                OP_KNIFE => crate::edit_cut::knife(&self.mesh, sel, s),
+                OP_BRIDGE => crate::edit_cut::bridge(&self.mesh, sel, s),
+                _ => invalid(INVALID_SETTINGS, NONE),
+            };
+            if o.status != STATUS_INVALID {
+                self.cache = None;
+                self.known = Some(copy_measure(&o.after));
+                self.stats.last_dropped = DROPPED_TOPOLOGY;
+            }
+            o
+        };
+        if o.status == STATUS_INVALID {
+            self.stats.refused += 1;
+            return o;
+        }
+        self.mesh = copy_mesh(&o.mesh);
+        self.stats.edits += 1;
+        o
+    }
+
+    // End the session: the current mesh; the table goes with the session.
+    pub fn close(self) -> Mesh {
+        self.mesh
+    }
+}
+
+// A field-by-field copy of a measure (Measure has no Clone).
+pub fn copy_measure(m: &Measure) -> Measure {
+    Measure {
+        vertices: m.vertices,
+        faces: m.faces,
+        loose_edges: m.loose_edges,
+        edges: m.edges,
+        open_edges: m.open_edges,
+        non_manifold: m.non_manifold,
+        winding_conflicts: m.winding_conflicts,
+        degenerate: m.degenerate,
+        short_edges: m.short_edges,
+        distorted: m.distorted,
+        finite: m.finite,
+        closed: m.closed,
+        volume: m.volume,
+        area: m.area,
+        first_open: m.first_open,
+        first_non_manifold: m.first_non_manifold,
+        first_conflict: m.first_conflict,
+        first_degenerate: m.first_degenerate,
+    }
+}

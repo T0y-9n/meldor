@@ -40,6 +40,8 @@ from .remeshing import remesh
 from .remesh_object import remesh_object
 from .weighting import weighted_normals
 from .weighted_object import weighted_object
+from .batch_editing import edit_mesh_batch
+from .edit_object import edit_object_batch
 __version__ = VERSION
 _MAX_INPUT = 4 * 1024 * 1024
 
