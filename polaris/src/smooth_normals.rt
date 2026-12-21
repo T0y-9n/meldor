@@ -1,0 +1,150 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: smooth vertex normals weighted by face area or corner angle.
+//
+// Each triangle (a, b, c) has the geometric normal of its input winding,
+// c = (b - a) x (c - a). The vector is divided by its largest component
+// magnitude m before its length is taken, so the scaled vector s has
+// length between 1 and sqrt(3) and cannot overflow or underflow:
+//   n = s / |s|,  area = 0.5 * m * |s|
+// Mode 0 adds area * n to each of the three vertices. Mode 1 adds
+// angle * n, where the interior angle at a corner with edges e1, e2 is
+//   crate::numeric::angle(|e1 x e2|, e1 . e2)
+// computed on e1 and e2 divided by their own largest component, which
+// leaves the angle unchanged. Each vertex sum is then scaled by its
+// largest component and normalized the same way.
+//
+// None for: mode other than 0 or 1; vertex count outside 1..=262,144;
+// triangle count outside 1..=524,288; a coordinate that is not finite or
+// beyond 1,000,000; an index out of range or repeated in a triangle; a
+// degenerate (zero-area) triangle; a vertex no triangle uses; a vertex
+// whose sum is zero or not finite. Input is never modified. Time is
+// O(vertices + triangles); the only allocations are the sums and result.
+
+use crate::numeric::{angle, root};
+
+const MAX_VERTICES: usize = 262_144;
+const MAX_TRIANGLES: usize = 524_288;
+const MAX_COORD: f64 = 1_000_000.0;
+
+pub fn compute(vertices: &[[f64; 3]], triangles: &[[usize; 3]], mode: usize) -> Option<Vec<[f64; 3]>> {
+    if mode > 1 {
+        return None;
+    }
+    let count = vertices.len();
+    if count == 0 || count > MAX_VERTICES {
+        return None;
+    }
+    if triangles.is_empty() || triangles.len() > MAX_TRIANGLES {
+        return None;
+    }
+    for index in 0..count {
+        let v = vertices[index];
+        if !valid(v[0]) || !valid(v[1]) || !valid(v[2]) {
+            return None;
+        }
+    }
+    let mut sum = vec![[0.0; 3]; count];
+    let mut used = vec![false; count];
+    for f in 0..triangles.len() {
+        let t = triangles[f];
+        if t[0] >= count || t[1] >= count || t[2] >= count {
+            return None;
+        }
+        if t[0] == t[1] || t[1] == t[2] || t[0] == t[2] {
+            return None;
+        }
+        let p = [vertices[t[0]], vertices[t[1]], vertices[t[2]]];
+        let c = cross(sub(p[1], p[0]), sub(p[2], p[0]));
+        let m = largest(c);
+        if !(m > 0.0) || !m.is_finite() {
+            return None;
+        }
+        let s = [c[0] / m, c[1] / m, c[2] / m];
+        let length = root(dot(s, s));
+        if !(length > 0.0) {
+            return None;
+        }
+        let n = [s[0] / length, s[1] / length, s[2] / length];
+        let area = 0.5 * m * length;
+        for k in 0..3 {
+            let weight = if mode == 0 {
+                area
+            } else {
+                corner(p[k], p[(k + 1) % 3], p[(k + 2) % 3])
+            };
+            if !(weight > 0.0) || !weight.is_finite() {
+                return None;
+            }
+            let i = t[k];
+            used[i] = true;
+            sum[i][0] += weight * n[0];
+            sum[i][1] += weight * n[1];
+            sum[i][2] += weight * n[2];
+        }
+    }
+    let mut result = vec![[0.0; 3]; count];
+    for i in 0..count {
+        if !used[i] {
+            return None;
+        }
+        let v = sum[i];
+        let m = largest(v);
+        if !(m > 0.0) || !m.is_finite() {
+            return None;
+        }
+        let s = [v[0] / m, v[1] / m, v[2] / m];
+        let length = root(dot(s, s));
+        if !(length > 0.0) {
+            return None;
+        }
+        result[i] = [s[0] / length, s[1] / length, s[2] / length];
+    }
+    Some(result)
+}
+
+// Interior angle at p between the edges to q and r.
+fn corner(p: [f64; 3], q: [f64; 3], r: [f64; 3]) -> f64 {
+    let e1 = sub(q, p);
+    let e2 = sub(r, p);
+    let m1 = largest(e1);
+    let m2 = largest(e2);
+    if !(m1 > 0.0) || !(m2 > 0.0) {
+        return 0.0;
+    }
+    let u = [e1[0] / m1, e1[1] / m1, e1[2] / m1];
+    let w = [e2[0] / m2, e2[1] / m2, e2[2] / m2];
+    let c = cross(u, w);
+    angle(root(dot(c, c)), dot(u, w))
+}
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn largest(v: [f64; 3]) -> f64 {
+    let mut m = v[0].abs();
+    if v[1].abs() > m {
+        m = v[1].abs();
+    }
+    if v[2].abs() > m {
+        m = v[2].abs();
+    }
+    m
+}
+
+fn valid(x: f64) -> bool {
+    x.is_finite() && x.abs() <= MAX_COORD
+}

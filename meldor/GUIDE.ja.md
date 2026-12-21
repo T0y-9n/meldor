@@ -71,3 +71,18 @@ print(m.mesh_report(out))
 ```
 
 `simple=True` で形を保ちます。配列から計算する場合は `m.refine(vertices, faces, levels=2)` を使います。辺の折り目は `creases=[(0, 1, 0.8)]`、頂点の折り目は `corners=[(0, 1.0)]` のように指定します。元の面は `face_source` でたどれます。上限を超える場合は、結果を作成する前に停止します。
+
+## 高精細モデルから法線を焼き付ける
+
+二つの物体を同じ場所に重ねます。高精細な物体を先に、UV のある軽い物体を最後に選択し、「Meldor 法線マップを焼く」を開きます。投影先の面から転写元までの距離に上限を設けると、離れた面の陰影を拾いにくくなります。上限を超えた画素がある場合は画像を作らずに止まります。
+
+```python
+from pathlib import Path
+import bpy, meldor as m
+low = bpy.context.active_object
+high, = [o for o in bpy.context.selected_objects if o != low]
+image = m.bake_object(high, low, width=512, height=512, margin=4)
+m.save_normal(image, Path.home() / "detail.png")
+```
+
+画像エディターで結果を選ぶと、元の材質を変えずに確認できます。転写先の三角形ごとの法線と UV から求めた接空間の +Y 形式です。平滑化した頂点法線を基準にする描画では陰影に差が出ることがあります。UV は 0 から 1 の範囲で重ならないようにします。上限は一辺 2,048 画素、全体で 1,048,576 画素です。配列を使う場合は `m.bake_normal_map`、`m.smooth_normals`、`m.tangent_frame`、`m.to_tangent` が使えます。

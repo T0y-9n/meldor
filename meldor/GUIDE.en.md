@@ -71,3 +71,18 @@ print(m.mesh_report(out))
 ```
 
 Set `simple=True` to keep the original shape. For arrays, use `m.refine(vertices, faces, levels=2)`. Specify edge weights with `creases=[(0, 1, 0.8)]` and vertex weights with `corners=[(0, 1.0)]`. The `face_source` list maps each new face to its parent. The operation stops before creating a result if it would exceed the face limit.
+
+## Bake surface normals
+
+Align the two meshes in world space. Select the detailed mesh first, then the low-poly mesh with a UV map. Choose Meldor Bake Normal Map. Set a distance limit to avoid sampling a distant surface. If a covered pixel exceeds the limit, the bake stops before creating an image.
+
+```python
+from pathlib import Path
+import bpy, meldor as m
+low = bpy.context.active_object
+high, = [o for o in bpy.context.selected_objects if o != low]
+image = m.bake_object(high, low, width=512, height=512, margin=4)
+m.save_normal(image, Path.home() / "detail.png")
+```
+
+Inspect the result in the Image Editor. The original materials stay intact. The map uses +Y tangent space based on each target triangle’s geometric normal and UVs. A renderer using smooth vertex normals as its reference can shade the result differently. Keep UVs inside one 0–1 tile without overlap. The limits are 2,048 pixels per side and 1,048,576 pixels in total. Array operations include `m.bake_normal_map`, `m.smooth_normals`, `m.tangent_frame` and `m.to_tangent`.

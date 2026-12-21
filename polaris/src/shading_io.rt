@@ -1,0 +1,493 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Command payloads (after "shading"). Mesh data is XYZ rows followed by
+// zero-based triangle triples. Corner UV data is three UV pairs per face.
+//   smooth mode nv nf <mesh>
+//   frame <3 XYZ rows> <3 UV pairs>
+//   sample <3 frame axes> <3 high normals> <3 barycentric weights>
+//   bake width height mode max_distance|none hv hf lv lf <high mesh> <low mesh> <UVs>
+// The caller supplies the final "end" marker. A rejected command emits only
+// its reason; successful maps emit a header and covered texels in index order.
+
+use crate::mesh::{add, cross, dot, real, scale, sub, V};
+use crate::{normal_bake, num, smooth_normals, tangent_frame};
+
+type Face = [usize; 3];
+type UV = [f64; 2];
+type Checked<T> = Result<T, &'static str>;
+
+const MAX_VALUE: f64 = 1_000_000.0;
+const MAX_VERTICES: usize = 262_144;
+const MAX_FACES: usize = 524_288;
+const MAX_SIDE: usize = 2_048;
+const MAX_PIXELS: usize = 1_048_576;
+const RASTER_BUDGET: usize = 16_777_216;
+const SEARCH_BUDGET: usize = 67_108_864;
+const NO_FACE: usize = usize::MAX;
+
+struct Input<'a> {
+    rest: &'a [&'a str],
+}
+
+impl Input<'_> {
+    fn token(&mut self) -> Checked<&str> {
+        if self.rest.is_empty() {
+            return Err("missing argument");
+        }
+        let s = self.rest[0];
+        self.rest = &self.rest[1..];
+        Ok(s)
+    }
+
+    fn count(&mut self, limit: usize) -> Checked<usize> {
+        let s = self.token()?;
+        if s.len() <= 20 {
+            if let Ok(n) = s.parse::<usize>() {
+                if n <= limit {
+                    return Ok(n);
+                }
+            }
+        }
+        Err("invalid integer or count limit exceeded")
+    }
+
+    fn scalar(&mut self) -> Checked<f64> {
+        scalar(self.token()?)
+    }
+
+    fn vector(&mut self) -> Checked<V> {
+        Ok([self.scalar()?, self.scalar()?, self.scalar()?])
+    }
+
+    fn triangle_uv(&mut self) -> Checked<[UV; 3]> {
+        let mut uv = [[0.0; 2]; 3];
+        for i in 0..3 {
+            uv[i] = [self.scalar()?, self.scalar()?];
+        }
+        Ok(uv)
+    }
+
+    fn mesh(&mut self, vertices: usize, faces: usize) -> Checked<(Vec<V>, Vec<Face>)> {
+        if vertices < 3 || faces == 0 || self.rest.len() < 3 * (vertices + faces) {
+            return Err("invalid mesh size or truncated mesh");
+        }
+        let mut points = Vec::with_capacity(vertices);
+        let mut triangles = Vec::with_capacity(faces);
+        for _ in 0..vertices {
+            points.push(self.vector()?);
+        }
+        for _ in 0..faces {
+            let a = self.count(vertices - 1)?;
+            let b = self.count(vertices - 1)?;
+            let c = self.count(vertices - 1)?;
+            if a == b || b == c || c == a {
+                return Err("repeated triangle index");
+            }
+            triangles.push([a, b, c]);
+        }
+        Ok((points, triangles))
+    }
+
+    fn finish(&self) -> Checked<()> {
+        if !self.rest.is_empty() {
+            return Err("unexpected trailing arguments");
+        }
+        Ok(())
+    }
+}
+
+// The shared parser expects trusted tokens. Check its integer conversion,
+// bit payload and narrower geometry range before calling it.
+fn scalar(s: &str) -> Checked<f64> {
+    if s.len() > 21 {
+        return Err("invalid real");
+    }
+    if let Some(bits) = s.strip_prefix("~") {
+        if let Ok(bits) = bits.parse::<u64>() {
+            let value = f64::from_bits(bits);
+            if value.is_finite() && value.abs() <= MAX_VALUE {
+                return Ok(num(s));
+            }
+        }
+    } else if let Ok(value) = s.parse::<i64>() {
+        if value >= -1_000_000 && value <= 1_000_000 {
+            return Ok(num(s));
+        }
+    }
+    Err("invalid real or magnitude exceeds 1000000")
+}
+
+fn points(vertices: &[V], face: Face) -> [V; 3] {
+    [vertices[face[0]], vertices[face[1]], vertices[face[2]]]
+}
+
+fn largest(v: V) -> f64 {
+    v[0].abs().max(v[1].abs()).max(v[2].abs())
+}
+
+fn divide(v: V, d: f64) -> V {
+    [v[0] / d, v[1] / d, v[2] / d]
+}
+
+fn interpolate(p: [V; 3], w: V) -> V {
+    add(add(scale(p[0], w[0]), scale(p[1], w[1])), scale(p[2], w[2]))
+}
+
+// Project onto the triangle plane. Outside the face the nearest point
+// lies on an edge. Keep barycentrics for the high-mesh normal bake.
+fn closest(p: V, t: [V; 3]) -> (f64, V) {
+    let ab = sub(t[1], t[0]);
+    let ac = sub(t[2], t[0]);
+    let offset = sub(p, t[0]);
+    let n = cross(ab, ac);
+    let extent = largest(n);
+    // Smooth normals has already verified every source face has area.
+    let axis = divide(n, extent);
+    let norm2 = dot(axis, axis);
+    let b = (dot(cross(offset, ac), axis) / norm2) / extent;
+    let c = (dot(cross(ab, offset), axis) / norm2) / extent;
+    if b >= 0.0 && c >= 0.0 && b + c <= 1.0 {
+        let residual = sub(offset, add(scale(ab, b), scale(ac, c)));
+        return (dot(residual, residual), [1.0 - (b + c), b, c]);
+    }
+
+    let mut best = f64::MAX;
+    let mut weights = [1.0, 0.0, 0.0];
+    for i in 0..3 {
+        let j = (i + 1) % 3;
+        let offset = sub(p, t[i]);
+        let edge = sub(t[j], t[i]);
+        let extent = largest(edge);
+        let axis = divide(edge, extent);
+        let w = ((dot(offset, axis) / dot(axis, axis)) / extent).max(0.0).min(1.0);
+        let residual = sub(offset, scale(edge, w));
+        let distance = dot(residual, residual);
+        if distance < best {
+            best = distance;
+            weights = [0.0; 3];
+            weights[i] = 1.0 - w;
+            weights[j] = w;
+        }
+    }
+    (best, weights)
+}
+
+struct Bounds {
+    lo: V,
+    hi: V,
+}
+
+impl Bounds {
+    fn distance2(&self, p: V) -> f64 {
+        let mut d = 0.0;
+        for k in 0..3 {
+            let gap = (self.lo[k] - p[k]).max(p[k] - self.hi[k]).max(0.0);
+            d += gap * gap;
+        }
+        d
+    }
+}
+
+struct Node {
+    bounds: Bounds,
+    start: usize,
+    end: usize,
+    right: usize,
+}
+
+struct Source<'a> {
+    vertices: &'a [V],
+    faces: &'a [Face],
+    ids: Vec<usize>,
+    nodes: Vec<Node>,
+}
+
+struct Hit {
+    face: usize,
+    distance: f64,
+    weights: V,
+}
+
+impl Source<'_> {
+    fn build(&mut self, start: usize, end: usize, depth: usize) {
+        let p = self.vertices[self.faces[self.ids[start]][0]];
+        let mut bounds = Bounds { lo: p, hi: p };
+        for i in start..end {
+            for p in points(self.vertices, self.faces[self.ids[i]]) {
+                for k in 0..3 {
+                    bounds.lo[k] = bounds.lo[k].min(p[k]);
+                    bounds.hi[k] = bounds.hi[k].max(p[k]);
+                }
+            }
+        }
+        let extent = sub(bounds.hi, bounds.lo);
+        let mut axis = 0;
+        for k in 1..3 {
+            if extent[k] > extent[axis] {
+                axis = k;
+            }
+        }
+        let cut = (bounds.lo[axis] + bounds.hi[axis]) * 1.5;
+        let node = self.nodes.len();
+        self.nodes.push(Node { bounds, start, end, right: 0 });
+        if end - start <= 8 {
+            return;
+        }
+        let mut mid = start;
+        if depth < 20 {
+            for i in start..end {
+                let t = points(self.vertices, self.faces[self.ids[i]]);
+                if t[0][axis] + t[1][axis] + t[2][axis] < cut {
+                    let id = self.ids[i];
+                    self.ids[i] = self.ids[mid];
+                    self.ids[mid] = id;
+                    mid += 1;
+                }
+            }
+        }
+        if mid == start || mid == end {
+            mid = start + (end - start) / 2;
+        }
+        self.build(start, mid, depth + 1);
+        let right = self.nodes.len();
+        self.nodes[node].right = right;
+        self.build(mid, end, depth + 1);
+    }
+
+    fn search(&self, i: usize, lower: f64, p: V, hit: &mut Hit, budget: &mut usize) -> Checked<()> {
+        spend(budget, 1, "surface search work limit exceeded")?;
+        if lower > hit.distance {
+            return Ok(());
+        }
+        let node = &self.nodes[i];
+        if node.right == 0 {
+            spend(budget, node.end - node.start, "surface search work limit exceeded")?;
+            for j in node.start..node.end {
+                let face = self.ids[j];
+                let (distance, weights) = closest(p, points(self.vertices, self.faces[face]));
+                if distance < hit.distance || (distance == hit.distance && face < hit.face) {
+                    *hit = Hit { face, distance, weights };
+                }
+            }
+            return Ok(());
+        }
+        let left = i + 1;
+        let right = node.right;
+        let a = self.nodes[left].bounds.distance2(p);
+        let b = self.nodes[right].bounds.distance2(p);
+        if a <= b {
+            self.search(left, a, p, hit, budget)?;
+            self.search(right, b, p, hit, budget)
+        } else {
+            self.search(right, b, p, hit, budget)?;
+            self.search(left, a, p, hit, budget)
+        }
+    }
+}
+
+fn spend(left: &mut usize, cost: usize, reason: &'static str) -> Checked<()> {
+    if cost > *left {
+        return Err(reason);
+    }
+    *left -= cost;
+    Ok(())
+}
+
+// Find the first pixel centre >= the bound (or > the upper bound). The
+// integer-to-real conversion is shared with the geometry kernel.
+fn pixel_bound(size: usize, bound: f64, upper: bool) -> usize {
+    let mut lo = 0;
+    let mut hi = size;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let centre = (real(mid) + 0.5) / real(size);
+        if centre < bound || (upper && centre == bound) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+fn pixel_range(size: usize, a: f64, b: f64, c: f64) -> (usize, usize) {
+    (pixel_bound(size, a.min(b).min(c), false), pixel_bound(size, a.max(b).max(c), true))
+}
+
+fn coverage(uv: [UV; 3], p: UV, orientation: f64) -> Option<V> {
+    let mut w = [0.0; 3];
+    for i in 0..3 {
+        let a = uv[(i + 1) % 3];
+        let b = uv[(i + 2) % 3];
+        // Opposite directions along a shared edge give opposite values.
+        let e = orientation * ((a[0] - p[0]) * (b[1] - p[1]) - (a[1] - p[1]) * (b[0] - p[0]));
+        let dx = orientation * (b[0] - a[0]);
+        let dy = orientation * (b[1] - a[1]);
+        if e < 0.0 || (e == 0.0 && !(dy > 0.0 || (dy == 0.0 && dx < 0.0))) {
+            return None;
+        }
+        w[i] = e;
+    }
+    let sum = w[0] + w[1] + w[2];
+    if sum > 0.0 {
+        Some(divide(w, sum))
+    } else {
+        None
+    }
+}
+
+struct TargetFace {
+    positions: [V; 3],
+    uv: [UV; 3],
+    frame: [V; 3],
+    orientation: f64,
+}
+
+fn bake(input: &mut Input) -> Checked<()> {
+    let width = input.count(MAX_SIDE)?;
+    let height = input.count(MAX_SIDE)?;
+    if width == 0 || height == 0 || width * height > MAX_PIXELS {
+        return Err("invalid texture size or pixel limit exceeded");
+    }
+    let mode = input.count(1)?;
+    let distance = input.token()?;
+    let max2 = if distance == "none" {
+        f64::MAX
+    } else {
+        let limit = scalar(distance)?;
+        if limit < 0.0 {
+            return Err("negative search distance");
+        }
+        limit * limit
+    };
+    let hv = input.count(MAX_VERTICES)?;
+    let hf = input.count(MAX_FACES)?;
+    let lv = input.count(MAX_VERTICES)?;
+    let lf = input.count(MAX_FACES)?;
+    if input.rest.len() != 3 * (hv + hf + lv + lf) + 6 * lf {
+        return Err("mesh or corner UV count mismatch");
+    }
+    let (high, high_faces) = input.mesh(hv, hf)?;
+    let (low, low_faces) = input.mesh(lv, lf)?;
+    let mut target = Vec::with_capacity(lf);
+    let mut raster_budget = RASTER_BUDGET;
+    for face in low_faces {
+        let positions = points(&low, face);
+        let uv = input.triangle_uv()?;
+        for corner in uv {
+            for value in corner {
+                if value < 0.0 || value > 1.0 {
+                    return Err("texture UV outside the 0 to 1 tile");
+                }
+            }
+        }
+        let (t, b, n, orientation) = tangent_frame::compute(&positions, &uv)
+            .ok_or("invalid target geometry or degenerate UV")?;
+        let (x0, x1) = pixel_range(width, uv[0][0], uv[1][0], uv[2][0]);
+        let (y0, y1) = pixel_range(height, uv[0][1], uv[1][1], uv[2][1]);
+        spend(&mut raster_budget, (x1 - x0) * (y1 - y0), "UV raster work limit exceeded")?;
+        target.push((
+            TargetFace { positions, uv, frame: [t, b, n], orientation },
+            [x0, x1, y0, y1],
+        ));
+    }
+    let normals = smooth_normals::compute(&high, &high_faces, mode)
+        .ok_or("invalid source mesh for smooth normals")?;
+    let mut source = Source {
+        vertices: &high,
+        faces: &high_faces,
+        ids: (0..hf).collect(),
+        nodes: Vec::new(),
+    };
+    source.build(0, hf, 0);
+    let mut texels = vec![None; width * height];
+    let mut written = 0;
+    let mut search_budget = SEARCH_BUDGET;
+
+    for (face, bounds) in target {
+        for y in bounds[2]..bounds[3] {
+            let v = (real(y) + 0.5) / real(height);
+            for x in bounds[0]..bounds[1] {
+                let u = (real(x) + 0.5) / real(width);
+                if let Some(w) = coverage(face.uv, [u, v], face.orientation) {
+                    let k = y * width + x;
+                    if texels[k].is_some() {
+                        return Err("overlapping target UV at a texel centre");
+                    }
+                    let p = interpolate(face.positions, w);
+                    let mut hit = Hit { face: NO_FACE, distance: max2, weights: [0.0; 3] };
+                    source.search(
+                        0, source.nodes[0].bounds.distance2(p), p, &mut hit, &mut search_budget,
+                    )?;
+                    if hit.face == NO_FACE {
+                        return Err("covered texel has no source within search distance");
+                    }
+                    let hi = points(&normals, high_faces[hit.face]);
+                    let n = normal_bake::to_tangent(face.frame, &hi, hit.weights)
+                        .ok_or("invalid interpolated normal")?;
+                    texels[k] = Some(n);
+                    written += 1;
+                }
+            }
+        }
+    }
+    if written == 0 {
+        return Err("target UV covers no texel centres");
+    }
+    println!("map {} {} {}", width, height, written);
+    for i in 0..texels.len() {
+        if let Some(n) = texels[i] {
+            println!("p {} {} {} {}", i, n[0], n[1], n[2]);
+        }
+    }
+    Ok(())
+}
+
+fn execute(items: &[&str]) -> Checked<()> {
+    if items.is_empty() {
+        return Err("missing shading operation");
+    }
+    let mut input = Input { rest: &items[1..] };
+    match items[0] {
+        "smooth" => {
+            let mode = input.count(1)?;
+            let nv = input.count(MAX_VERTICES)?;
+            let nf = input.count(MAX_FACES)?;
+            let (vertices, faces) = input.mesh(nv, nf)?;
+            input.finish()?;
+            let normals = smooth_normals::compute(&vertices, &faces, mode)
+                .ok_or("invalid mesh for smooth normals")?;
+            for n in normals {
+                println!("n {} {} {}", n[0], n[1], n[2]);
+            }
+        }
+        "frame" => {
+            let p = [input.vector()?, input.vector()?, input.vector()?];
+            let uv = input.triangle_uv()?;
+            input.finish()?;
+            let (t, b, n, h) = tangent_frame::compute(&p, &uv)
+                .ok_or("invalid geometry or degenerate UV")?;
+            println!("frame {} {} {} {} {} {} {} {} {} {}",
+                t[0], t[1], t[2], b[0], b[1], b[2], n[0], n[1], n[2], h);
+        }
+        "sample" => {
+            let frame = [input.vector()?, input.vector()?, input.vector()?];
+            let normals = [input.vector()?, input.vector()?, input.vector()?];
+            let w = input.vector()?;
+            input.finish()?;
+            let n = normal_bake::to_tangent(frame, &normals, w)
+                .ok_or("invalid frame, source normals or barycentric weights")?;
+            println!("n {} {} {}", n[0], n[1], n[2]);
+        }
+        "bake" => bake(&mut input)?,
+        _ => return Err("unknown shading operation"),
+    }
+    Ok(())
+}
+
+pub fn run(items: &[&str]) {
+    if let Err(reason) = execute(items) {
+        println!("rejected {}", reason);
+    }
+}

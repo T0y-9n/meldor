@@ -1,0 +1,127 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: tangent frame and UV orientation of one triangle.
+//
+// With e1 = p1 - p0, e2 = p2 - p0 and UV edges (du1, dv1), (du2, dv2):
+//   normal      = normalize(e1 x e2)
+//   det         = du1 dv2 - du2 dv1
+//   orientation = sign(det), +1 or -1
+//   tangent     = normalize((dv2 e1 - dv1 e2) / det)
+// The division by det only sets the direction, so the code multiplies by
+// orientation instead and never divides by a small determinant. The
+// tangent is made orthogonal to the normal (t - n (n . t)) and normalized;
+// the bitangent is normalize(normal x tangent) * orientation. A mirrored
+// UV island therefore gives orientation -1 and a tangent that points the
+// other way, while the bitangent still follows +v.
+//
+// Every normalization first divides by the largest component magnitude
+// so the length lies between 1 and sqrt(3), then uses crate::numeric::root.
+//
+// None for: a position or UV component that is not finite or beyond
+// 1,000,000; zero geometric area; |det| <= 1e-12; a tangent that vanishes
+// after orthogonalization. Results are returned as (tangent, bitangent,
+// normal, orientation). Input is never modified; no allocation.
+
+use crate::numeric::root;
+
+const MAX_COORD: f64 = 1_000_000.0;
+const MIN_DET: f64 = 1.0e-12;
+
+pub fn compute(positions: &[[f64; 3]; 3], uv: &[[f64; 2]; 3]) -> Option<([f64; 3], [f64; 3], [f64; 3], f64)> {
+    for k in 0..3 {
+        for c in 0..3 {
+            if !valid(positions[k][c]) {
+                return None;
+            }
+        }
+        for c in 0..2 {
+            if !valid(uv[k][c]) {
+                return None;
+            }
+        }
+    }
+    let e1 = sub(positions[1], positions[0]);
+    let e2 = sub(positions[2], positions[0]);
+    let du1 = uv[1][0] - uv[0][0];
+    let dv1 = uv[1][1] - uv[0][1];
+    let du2 = uv[2][0] - uv[0][0];
+    let dv2 = uv[2][1] - uv[0][1];
+    let det = du1 * dv2 - du2 * dv1;
+    if !det.is_finite() || !(det.abs() > MIN_DET) {
+        return None;
+    }
+    let orientation = if det > 0.0 { 1.0 } else { -1.0 };
+
+    let mut normal = [0.0; 3];
+    if !unit(cross(e1, e2), &mut normal) {
+        return None;
+    }
+    let raw = [
+        orientation * (dv2 * e1[0] - dv1 * e2[0]),
+        orientation * (dv2 * e1[1] - dv1 * e2[1]),
+        orientation * (dv2 * e1[2] - dv1 * e2[2]),
+    ];
+    let mut direction = [0.0; 3];
+    if !unit(raw, &mut direction) {
+        return None;
+    }
+    let along = dot(normal, direction);
+    let flat = [
+        direction[0] - normal[0] * along,
+        direction[1] - normal[1] * along,
+        direction[2] - normal[2] * along,
+    ];
+    let mut tangent = [0.0; 3];
+    if !unit(flat, &mut tangent) {
+        return None;
+    }
+    let mut side = [0.0; 3];
+    if !unit(cross(normal, tangent), &mut side) {
+        return None;
+    }
+    let bitangent = [side[0] * orientation, side[1] * orientation, side[2] * orientation];
+    Some((tangent, bitangent, normal, orientation))
+}
+
+// Writes v / |v| into out; false when v is zero or not finite.
+fn unit(v: [f64; 3], out: &mut [f64; 3]) -> bool {
+    let mut m = v[0].abs();
+    if v[1].abs() > m {
+        m = v[1].abs();
+    }
+    if v[2].abs() > m {
+        m = v[2].abs();
+    }
+    if !(m > 0.0) || !m.is_finite() {
+        return false;
+    }
+    let s = [v[0] / m, v[1] / m, v[2] / m];
+    let length = root(dot(s, s));
+    if !(length > 0.0) {
+        return false;
+    }
+    out[0] = s[0] / length;
+    out[1] = s[1] / length;
+    out[2] = s[2] / length;
+    true
+}
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn valid(x: f64) -> bool {
+    x.is_finite() && x.abs() <= MAX_COORD
+}

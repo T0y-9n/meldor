@@ -1,14 +1,14 @@
-# Meldor 0.5.0
+# Meldor 0.6.0
 
-[日本語の使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.5.0/meldor/GUIDE.ja.md) · [English guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.5.0/meldor/GUIDE.en.md)
+[日本語の使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.6.0/meldor/GUIDE.ja.md) · [English guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.6.0/meldor/GUIDE.en.md)
 
 Meldor はゲーム向けの 3D モデルを設計し、寸法を変えながら部品の収まりを確かめるためのソフトです。Blender 5.3.1 から派生し、形状の計算に Rattle を使います。
 
-元の形を保って面を増やす方法と、角を丸めて曲面にする方法を選べます。折り目の強さを反映し、分割した辺にもシームやシャープの指定を引き継ぎます。
+高精細な形状の陰影を、軽いモデルの法線マップに移せます。転写した画素数を確認し、画像を .blend に内蔵したり、PNG に書き出したりできます。
 
 Meldor is a 3D modeling application for game assets. Change dimensions, inspect how the parts fit, and keep the result editable. Meldor is based on Blender 5.3.1 and uses Rattle for geometry calculations.
 
-Split faces without changing the shape or round the surface with Catmull–Clark subdivision. Crease weights control how much the shape softens. Each child edge inherits its seam and sharp markings.
+Transfer shading from a detailed surface to a low-poly mesh. Check the number of covered pixels, keep the normal map inside the .blend file or export it as a PNG.
 
 Windows x64 向けのソース版です。組み立てた本体でそのまま使えます。  
 This is a source release for Windows x64. The tools are built into the application.
