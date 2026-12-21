@@ -61,6 +61,7 @@ pub struct Cut {
     pub contact: bool,              // the surfaces meet somewhere
     pub near_pairs: usize,
     pub min_gap: f64,
+    pub snapped: usize, // edge pairs merged within vertex-rounding error
     pub open: [usize; 2], // edges with one face, per mesh
 }
 
@@ -509,6 +510,7 @@ fn empty_cut() -> Cut {
         contact: false,
         near_pairs: 0,
         min_gap: -1.0,
+        snapped: 0,
         open: [0, 0],
     }
 }
@@ -593,6 +595,21 @@ pub fn face_triangles(pos: &Vec<[f64; 3]>, ids: &Vec<usize>) -> Option<Vec<[usiz
 }
 
 pub fn cut(ma: &Mesh, mb: &Mesh, s: &Settings) -> Cut {
+    cut_with(ma, mb, s, false)
+}
+
+fn record_gap(c: &mut Cut, gap: f64) {
+    c.near_pairs += 1;
+    if c.min_gap < 0.0 || gap < c.min_gap {
+        c.min_gap = gap;
+    }
+}
+
+pub fn cut_snapped(ma: &Mesh, mb: &Mesh, s: &Settings) -> Cut {
+    cut_with(ma, mb, s, true)
+}
+
+fn cut_with(ma: &Mesh, mb: &Mesh, s: &Settings, snap: bool) -> Cut {
     let meshes = [ma, mb];
     let na = ma.positions.len();
     let nb = mb.positions.len();
@@ -818,6 +835,7 @@ pub fn cut(ma: &Mesh, mb: &Mesh, s: &Settings) -> Cut {
         Some(pairs) => pairs,
         None => return failed(STATUS_REJECTED, ERROR_COUNT, NONE, NONE, NONE),
     };
+    let mut near: Vec<(usize, usize, f64)> = Vec::new();
     for x in 0..pairs.len() {
         let ta = pairs[x][0];
         let tb = pairs[x][1];
@@ -836,11 +854,29 @@ pub fn cut(ma: &Mesh, mb: &Mesh, s: &Settings) -> Cut {
         } else if s.near > 0.0 {
             let g = tri_gap(&c, ta, tb);
             if g > 0.0 && g <= s.near {
-                c.near_pairs += 1;
-                if c.min_gap < 0.0 || g < c.min_gap {
-                    c.min_gap = g;
+                if snap {
+                    near.push((ta, tb, g));
+                } else {
+                    record_gap(&mut c, g);
                 }
             }
+        }
+    }
+    let snapped = if snap { snap_near_crossings(&c, &mut acc) } else { Vec::new() };
+    c.snapped = snapped.len();
+    // Near pairs beside a snapped exact crossing are not separate gaps.
+    for x in 0..near.len() {
+        let (ta, tb, g) = near[x];
+        let mut beside = false;
+        for i in 0..3 {
+            for j in 0..3 {
+                if in_sorted(&snapped, ee_key(&c, c.tris[ta].e[i], c.tris[tb].e[j])) {
+                    beside = true;
+                }
+            }
+        }
+        if !beside {
+            record_gap(&mut c, g);
         }
     }
     // Name the crossing points.
@@ -1016,6 +1052,165 @@ pub fn cut(ma: &Mesh, mb: &Mesh, s: &Settings) -> Cut {
     }
     c.coplanar = acc.cop;
     c
+}
+
+// An edge of one mesh and an edge of the other that cross within the
+// rounding of their vertices are taken as crossing exactly. Two such
+// edges can miss each other by as little as 10^-17 m: each then goes through
+// the inside of a triangle next to the other, and the two EF points
+// round to the same place (a sphere and a cylinder on one axis, whose
+// side edges lie in the planes of the sphere's meridians, do this on
+// every meridian). A triangle cannot be split between two points at one
+// place, so the cut was refused. Here every EF point of edge e through
+// triangle t that lies within `tol` of the crossing of e with one edge e2
+// of t (and not near a corner of t) names that pair; then every EF point
+// of a named pair, from either side, becomes the one EE point of (e, e2),
+// so all triangles at e and e2 see the same point. Cut segments whose
+// two ends become that one point are dropped. Returns the pairs named
+// (EE keys, sorted).
+const SNAP_REL: f64 = 1e-12;
+
+fn crossing_params(c: &Cut, e1: usize, e2: usize) -> [f64; 2] {
+    let p1 = c.pos[c.edges[e1][0]];
+    let d1 = sub3(c.pos[c.edges[e1][1]], p1);
+    let p2 = c.pos[c.edges[e2][0]];
+    let d2 = sub3(c.pos[c.edges[e2][1]], p2);
+    let r = sub3(p1, p2);
+    let a = dot3(d1, d1);
+    let e = dot3(d2, d2);
+    let b = dot3(d1, d2);
+    let cc = dot3(d1, r);
+    let f = dot3(d2, r);
+    let den = a * e - b * b;
+    if !(den > 0.0) {
+        return [-1.0, -1.0];
+    }
+    [(b * f - cc * e) / den, (a * f - b * cc) / den]
+}
+
+fn snap_scale(c: &Cut, e1: usize, e2: usize, p: [f64; 3]) -> f64 {
+    let mut s = 0.0;
+    for k in 0..3 {
+        if p[k].abs() > s {
+            s = p[k].abs();
+        }
+    }
+    let pair = [e1, e2];
+    for j in 0..2 {
+        let e = pair[j];
+        let d = sub3(c.pos[c.edges[e][1]], c.pos[c.edges[e][0]]);
+        for k in 0..3 {
+            if d[k].abs() > s {
+                s = d[k].abs();
+            }
+        }
+    }
+    s
+}
+
+fn snap_target(c: &Cut, k: u64) -> u64 {
+    let e = key_a(k);
+    let t = key_b(k);
+    let p = position(c, k);
+    let mut found = NONE;
+    let mut count = 0;
+    for i in 0..3 {
+        let e2 = c.tris[t].e[i];
+        let st = crossing_params(c, e, e2);
+        let tol = SNAP_REL * snap_scale(c, e, e2, p);
+        let tol_s = SNAP_REL * 4.0;
+        if st[0] < -tol_s || st[0] > 1.0 + tol_s || st[1] < -tol_s || st[1] > 1.0 + tol_s {
+            continue;
+        }
+        let q = position(c, ee_key(c, e, e2));
+        if dist(p, q) <= tol {
+            found = e2;
+            count += 1;
+        }
+    }
+    if count != 1 {
+        return NONE as u64;
+    }
+    let p_tol = SNAP_REL * snap_scale(c, e, found, p);
+    for i in 0..3 {
+        if dist(p, c.pos[c.tris[t].v[i]]) <= p_tol * 4.0 {
+            return NONE as u64;
+        }
+    }
+    ee_key(c, e, found)
+}
+
+fn in_sorted(list: &Vec<u64>, k: u64) -> bool {
+    let mut l = 0;
+    let mut h = list.len();
+    while l < h {
+        let m = (l + h) / 2;
+        if list[m] < k {
+            l = m + 1;
+        } else {
+            h = m;
+        }
+    }
+    l < list.len() && list[l] == k
+}
+
+fn snap_near_crossings(c: &Cut, acc: &mut Acc) -> Vec<u64> {
+    let nt = acc.keys.len();
+    let mut named: Vec<u64> = Vec::new();
+    for t in 0..nt {
+        for i in 0..acc.keys[t].len() {
+            let k = acc.keys[t][i];
+            if key_kind(k) == K_EF {
+                let to = snap_target(c, k);
+                if to != NONE as u64 {
+                    named.push(to);
+                }
+            }
+        }
+    }
+    if named.is_empty() {
+        return named;
+    }
+    let order = sort_u64(&named);
+    let mut pairs: Vec<u64> = Vec::new();
+    for x in 0..order.len() {
+        let k = named[order[x]];
+        if pairs.is_empty() || pairs[pairs.len() - 1] != k {
+            pairs.push(k);
+        }
+    }
+    let has = |k: u64| -> bool { in_sorted(&pairs, k) };
+    let remap = |k: u64| -> u64 {
+        if key_kind(k) != K_EF {
+            return k;
+        }
+        let e = key_a(k);
+        let t = key_b(k);
+        for i in 0..3 {
+            let ek = ee_key(c, e, c.tris[t].e[i]);
+            if has(ek) {
+                return ek;
+            }
+        }
+        k
+    };
+    for t in 0..nt {
+        let mut keys: Vec<u64> = Vec::new();
+        for i in 0..acc.keys[t].len() {
+            push_key(&mut keys, remap(acc.keys[t][i]));
+        }
+        acc.keys[t] = keys;
+        let mut segs: Vec<[u64; 2]> = Vec::new();
+        for i in 0..acc.segs[t].len() {
+            let a = remap(acc.segs[t][i][0]);
+            let b = remap(acc.segs[t][i][1]);
+            if a != b {
+                segs.push([a, b]);
+            }
+        }
+        acc.segs[t] = segs;
+    }
+    pairs
 }
 
 // The point named k (names sorted, ids beside them).

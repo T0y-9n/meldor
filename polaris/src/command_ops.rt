@@ -299,6 +299,7 @@ pub fn boolean(a: &Object, b: &Object, op: usize) -> OpResult {
             (b"empty", if r.empty { 1.0 } else { 0.0 }),
             (b"cut_faces", crate::command_text::whole((r.cut_faces[0] + r.cut_faces[1]) as u64)),
             (b"near_pairs", crate::command_text::whole(r.near_pairs as u64)),
+            (b"snapped", crate::command_text::whole(r.snapped as u64)),
             (b"components", crate::command_text::whole(r.components as u64)),
             (b"uv_welded", crate::command_text::whole(welded as u64)),
         ],

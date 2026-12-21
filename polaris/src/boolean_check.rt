@@ -280,6 +280,7 @@ pub fn assemble(a: &Mesh, b: &Mesh, c: &Cut, k: &Class, s: &Settings) -> Output 
     out.relation = k.relation;
     out.near_pairs = c.near_pairs;
     out.min_gap = c.min_gap;
+    out.snapped = c.snapped;
     // B vertices at the place of an A vertex.
     let mut twin = vec![NONE; c.na + (c.canon.len() - c.na)];
     for u in c.na..c.canon.len() {

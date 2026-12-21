@@ -546,3 +546,18 @@ save bracket.obj plate
 ```
 
 From your Windows build directory, run `meldor-command.exe bracket.pol --out output`. Use paths relative to the output directory. The program refuses to overwrite existing files. Place any input OBJ or GLB assets in the script directory. When reading standard input, the program looks for assets in the working directory.
+
+## Drill through the center of a sphere
+
+To cut a hole through the center of a sphere, run this modeling script. Both parts share the same axis.
+
+```
+uv_sphere s segments=32 rings=16
+cylinder c vertices=32 radius=0.4 depth=3
+boolean s difference c
+check s
+```
+
+Replace `difference` with `union` to join the two solids or `intersect` to keep only their overlap.
+
+`snapped` counts edge pairs that shared a crossing point within rounding error. For this cut the count was 48. The separate `near_pairs` count flags faces that are close but still apart. If you see an unexpected gap, check the dimensions and positions of the parts. A failed check leaves your scene unchanged.

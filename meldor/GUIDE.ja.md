@@ -546,3 +546,18 @@ save bracket.obj plate
 ```
 
 Windows版をビルドしたフォルダーで `meldor-command.exe bracket.pol --out output` を実行します。保存するファイル名は出力先からの相対パスで指定します。既存のファイルは上書きしません。読み込むOBJやGLBは台本のあるフォルダーに置きます。標準入力の場合は作業フォルダーを使います。
+
+## 球の中心に穴を開ける
+
+球と円柱を同じ軸に置いたまま、造形台本で貫通穴を開ける例です。
+
+```
+uv_sphere s segments=32 rings=16
+cylinder c vertices=32 radius=0.4 depth=3
+boolean s difference c
+check s
+```
+
+円柱を含めて一つの形にするには `difference` を `union` に、重なった部分だけを残すには `intersect` に変えます。
+
+`snapped` は丸め誤差の範囲で同じ交点にそろえた辺の組数です。この例の切り抜きでは48組でした。`near_pairs` は接していない近い面の組数です。意図しない隙間がある場合は部品の寸法と位置を確かめてください。検査に通らなければ、編集中の形状はそのまま残ります。

@@ -59,7 +59,7 @@
 
 use crate::boolean_check::{assemble, verify};
 use crate::boolean_classify::classify;
-use crate::boolean_cut::{cut, Cut};
+use crate::boolean_cut::{cut, cut_snapped, Cut};
 
 pub const NONE: usize = 1_000_000_000_000;
 
@@ -159,6 +159,7 @@ pub struct Output {
     pub point_contacts: usize, // vertices where shells only touch (kept apart)
     pub near_pairs: usize,   // face pairs closer than `near` that do not touch
     pub min_gap: f64,        // smallest such distance, or -1
+    pub snapped: usize,      // exact crossings merged within vertex-rounding error
     pub cut_faces: [usize; 2], // input faces of A and B that were cut
     pub curve_edges: usize,  // result edges on the cut
     pub new_vertices: usize,
@@ -196,6 +197,7 @@ pub fn empty_output() -> Output {
         point_contacts: 0,
         near_pairs: 0,
         min_gap: -1.0,
+        snapped: 0,
         cut_faces: [0, 0],
         curve_edges: 0,
         new_vertices: 0,
@@ -226,7 +228,11 @@ pub fn boolean(a: &Mesh, b: &Mesh, s: &Settings) -> Output {
             return bad;
         }
     }
-    let c: Cut = cut(a, b, s);
+    let mut c: Cut = cut(a, b, s);
+    if c.error == ERROR_NUMERIC {
+        // Retry only cuts refused because rounded crossing points cannot be named consistently.
+        c = cut_snapped(a, b, s);
+    }
     if c.error != ERROR_NONE {
         return fail(c.status, c.error, c.error_mesh, c.error_face, c.error_vertex);
     }
