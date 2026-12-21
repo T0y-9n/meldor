@@ -226,3 +226,37 @@ print(result["passed"], result["triangles"], result["trials"])
 ```
 
 For a circular arc the minimum equal segment count can be found directly. At a diameter of 360 pixels, 30 sides give about 0.986 pixels of maximum deviation. With 29 sides the error reaches 1.055 pixels. Set `arc_deg` for a partial arc and `multiple` for a required segment multiple.
+
+### Spend less time tuning the reduction ratio
+
+When adjusting the Decimate ratio in Blender 5.3.1, you might lower it a little at a time and check whether the outline and openings still look right. In Meldor, set the error you can tolerate on screen. One run tries several reductions, checks the shape and picks a candidate.
+
+For a cargo container, we started each distance from the same 380 triangles. We tested seven candidates per distance and sampled up to 768 surface points in each direction.
+
+| Projected size | Tolerance | Triangles kept |
+| --- | --- | --- |
+| Close, 720 px | 1 px | 350 |
+| Medium, 360 px | 1 px | 332 |
+| Far, 120 px | 2 px | 178 |
+
+At medium range, a 326-triangle candidate failed the outline check. A separate ring went from 672 to 534 triangles at 360 px with a one-pixel tolerance. We used the same test gradient for the base color, roughness, metallic and ambient occlusion checks. Results depend on the mesh and settings. Each candidate takes time to generate and measure.
+
+## Remesh a closed surface into quads
+
+In Object Mode, select a closed mesh and choose Meldor Remesh from Mesh Tools. The voxel size is the width of a grid cell. Reduce it if thin details or openings disappear. Use Separate Parts to keep nearby pieces apart. To cut the triangle count, choose Meldor Reduce Mesh.
+
+The editable copy occupies the same space as the source. Hide the source temporarily to inspect it. The integer face attribute `source_face` identifies the original face. Check the material boundaries and unwrap the copy again. Remesh works on the base mesh. Modifiers, shape keys, vertex groups, color attributes and custom normals stay on the source.
+
+```python
+import bpy
+import meldor as m
+
+source = bpy.context.active_object
+copy, report = m.remesh_object(source, voxel=0.1, separate_parts=True)
+print(report["status"], report["volume_change"], report["lost_parts"])
+print(report["genus_before"], report["genus_after"])
+```
+
+Voxel size and distances are in meters. Use `m.remesh(vertices, faces, voxel=0.1)` for arrays. Shape preservation retries on finer grids as needed and stops if the limits prevent a satisfactory result. With preservation off, a `partial` result can lose openings, parts or even every face. The source stays selected when a result is partial or parts have merged.
+
+Allow up to 250,000 vertices, 250,000 faces, 128 corners per face and one million corners overall. The grid can use up to 64 million points with an estimated working budget of two billion bytes. Work and message limits can stop a request earlier. Surface distances are sampled. Check intersections between parts separately.

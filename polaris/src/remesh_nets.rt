@@ -1,0 +1,288 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Quad extraction from the voxel grid.
+//
+// Surface nets: every grid edge whose two ends differ (one inside, one
+// outside) is crossed by the surface, and becomes one quad joining the
+// four voxels round it. Each of those voxels holds one new vertex per
+// patch of surface through it, placed at the mean of the points where
+// its crossed edges are cut (found from the signed distances at their
+// ends).
+//
+// A voxel can hold two patches (two inside corners touching only across
+// a diagonal). Joining them into one vertex would pinch the surface into
+// a non-manifold point. So the patches are kept apart: the inside corners
+// of a voxel are grouped by the voxel's edges (never across a diagonal),
+// one vertex per group, and a crossed edge uses the group of its inside
+// end. Neighbouring voxels group the corners of their shared face the
+// on simple configurations. The caller checks the assembled surface,
+// including ambiguous cells that may still have non-manifold links.
+//
+// Quads are wound to face out: from inside to outside along the edge.
+
+use crate::remesh_grid::{Grid, Work, FAR, MAX_WORK};
+
+// The 8 corners of a voxel: bit 0 x, bit 1 y, bit 2 z.
+const EDGES: [[usize; 2]; 12] = [[0, 1], [2, 3], [4, 5], [6, 7], [0, 2], [1, 3], [4, 6], [5, 7], [0, 4], [1, 5], [2, 6], [3, 7]];
+
+// For each mask of inside corners, the group of each inside corner (0..)
+// and the number of groups.
+pub struct Groups {
+    pub of: Vec<[u8; 8]>,
+    pub count: Vec<u8>,
+}
+
+pub fn groups() -> Groups {
+    let mut g = Groups { of: Vec::with_capacity(256), count: Vec::with_capacity(256) };
+    for mask in 0..256usize {
+        let mut of = [255u8; 8];
+        let mut n = 0u8;
+        for c in 0..8 {
+            if (mask >> c) & 1 == 0 || of[c] != 255 {
+                continue;
+            }
+            // Flood over voxel edges between inside corners.
+            let mut stack = vec![c];
+            of[c] = n;
+            while let Some(x) = stack.pop() {
+                for e in 0..12 {
+                    let a = EDGES[e][0];
+                    let b = EDGES[e][1];
+                    let y = if a == x { b } else if b == x { a } else { 8 };
+                    if y < 8 && (mask >> y) & 1 == 1 && of[y] == 255 {
+                        of[y] = n;
+                        stack.push(y);
+                    }
+                }
+            }
+            n += 1;
+        }
+        g.of.push(of);
+        g.count.push(n);
+    }
+    g
+}
+
+pub struct Nets {
+    pub positions: Vec<[f64; 3]>,
+    pub quads: Vec<[usize; 4]>,
+    // Per new vertex: the edge cuts it was averaged from (cuts[cut_start[v]
+    // .. cut_start[v + 1]]) and the low corner of its voxel.
+    pub cut_start: Vec<usize>,
+    pub cuts: Vec<[f64; 3]>,
+    pub cut_ends: Vec<[[f64; 3]; 2]>, // the grid edge each cut lies on
+    pub cell: Vec<[f64; 3]>,
+}
+
+fn corner_index(g: &Grid, i: usize, j: usize, k: usize, c: usize) -> usize {
+    g.index(i + (c & 1), j + ((c >> 1) & 1), k + ((c >> 2) & 1))
+}
+
+fn mask_of(g: &Grid, i: usize, j: usize, k: usize) -> usize {
+    let mut m = 0;
+    for c in 0..8 {
+        if g.inside[corner_index(g, i, j, k, c)] {
+            m |= 1 << c;
+        }
+    }
+    m
+}
+
+// Where the surface cuts the edge between grid points a and b.
+fn cut(g: &Grid, a: usize, pa: [f64; 3], b: usize, pb: [f64; 3]) -> [f64; 3] {
+    let da = g.dist[a];
+    let db = g.dist[b];
+    let mut t = 0.5;
+    if da.is_finite() && db.is_finite() && da != FAR && db != FAR && da != db {
+        t = da / (da - db);
+        if !(t >= 0.0) {
+            t = 0.0;
+        }
+        if t > 1.0 {
+            t = 1.0;
+        }
+    }
+    [pa[0] + t * (pb[0] - pa[0]), pa[1] + t * (pb[1] - pa[1]), pa[2] + t * (pb[2] - pa[2])]
+}
+
+pub fn output_bytes(vertices: usize, quads: usize, cuts: usize) -> Option<usize> {
+    // Include vector growth, assembly, final edge/link and metric arrays,
+    // spatial-index triangle copies, and final face/vertex attributes.
+    vertices.checked_mul(256)?.checked_add(quads.checked_mul(1024)?)?.checked_add(cuts.checked_mul(160)?)
+}
+
+fn empty() -> Nets {
+    Nets { positions: Vec::new(), quads: Vec::new(), cut_start: vec![0], cuts: Vec::new(), cut_ends: Vec::new(), cell: Vec::new() }
+}
+
+pub fn extract(g: &Grid) -> Nets {
+    extract_limited(g, true, 2_000_000_000, &mut Work { remaining: MAX_WORK }).unwrap_or_else(empty)
+}
+
+pub fn extract_limited(g: &Grid, keep_cuts: bool, room: usize, work: &mut Work) -> Option<Nets> {
+    if g.inside.is_empty() || g.n[0] < 2 || g.n[1] < 2 || g.n[2] < 2 { return None; }
+    work.spend(g.inside.len().checked_mul(4)?)?;
+    let gr = groups();
+    let nx = g.n[0];
+    let ny = g.n[1];
+    let nz = g.n[2];
+    let vx = nx - 1;
+    let vy = ny - 1;
+    let vz = nz - 1;
+    let voxels = vx * vy * vz;
+    // First new vertex of each voxel (u32 would do; usize keeps it plain).
+    let mut base = vec![usize::MAX; voxels];
+    let mut out = empty();
+    let mut here_cut = [[0.0; 3]; 12];
+    let mut here_grp = [0usize; 12];
+    let mut here_end = [[[0.0; 3]; 2]; 12];
+    // Only voxels with a corner next to a change of side can be crossed.
+    let computed = if g.near.len() == g.inside.len() { Vec::new() } else { crate::remesh_grid::crossing_points(g) };
+    let near = if computed.is_empty() { &g.near } else { &computed };
+    let mut cand = vec![false; voxels];
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                if !near[g.index(i, j, k)] {
+                    continue;
+                }
+                for dk in 0..2 {
+                    for dj in 0..2 {
+                        for di in 0..2 {
+                            if i >= di && j >= dj && k >= dk && i - di < vx && j - dj < vy && k - dk < vz {
+                                cand[(i - di) + vx * ((j - dj) + vy * (k - dk))] = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for k in 0..vz {
+        for j in 0..vy {
+            for i in 0..vx {
+                if !cand[i + vx * (j + vy * k)] {
+                    continue;
+                }
+                let m = mask_of(g, i, j, k);
+                if m == 0 || m == 255 {
+                    continue;
+                }
+                let v = i + vx * (j + vy * k);
+                base[v] = out.positions.len();
+                let n = gr.count[m] as usize;
+                let mut sum = [[0.0; 3]; 8];
+                let mut cnt = [0usize; 8];
+                let mut used = 0;
+                for e in 0..12 {
+                    let a = EDGES[e][0];
+                    let b = EDGES[e][1];
+                    let ia = (m >> a) & 1 == 1;
+                    let ib = (m >> b) & 1 == 1;
+                    if ia == ib {
+                        continue;
+                    }
+                    let inner = if ia { a } else { b };
+                    let grp = gr.of[m][inner] as usize;
+                    let pa_i = corner_index(g, i, j, k, a);
+                    let pb_i = corner_index(g, i, j, k, b);
+                    let pa = g.point(i + (a & 1), j + ((a >> 1) & 1), k + ((a >> 2) & 1));
+                    let pb = g.point(i + (b & 1), j + ((b >> 1) & 1), k + ((b >> 2) & 1));
+                    let q = cut(g, pa_i, pa, pb_i, pb);
+                    for c in 0..3 {
+                        sum[grp][c] += q[c];
+                    }
+                    cnt[grp] += 1;
+                    here_cut[used] = q;
+                    here_grp[used] = grp;
+                    here_end[used] = [pa, pb];
+                    used += 1;
+                }
+                let nc = out.cuts.len() + if keep_cuts { used } else { 0 };
+                if out.positions.len() + n > 1_000_000 || output_bytes(out.positions.len() + n, out.quads.len(), nc)? > room {
+                    return None;
+                }
+                let corner = g.point(i, j, k);
+                for x in 0..n {
+                    let r = crate::numeric::real(cnt[x]);
+                    out.positions.push([sum[x][0] / r, sum[x][1] / r, sum[x][2] / r]);
+                    if keep_cuts {
+                        for u in 0..used {
+                            if here_grp[u] == x {
+                                out.cuts.push(here_cut[u]);
+                                out.cut_ends.push(here_end[u]);
+                            }
+                        }
+                        out.cut_start.push(out.cuts.len());
+                        out.cell.push(corner);
+                    }
+                }
+            }
+        }
+    }
+    // Quads: one per crossed grid edge, round its four voxels.
+    for k in 1..vz {
+        for j in 1..vy {
+            for i in 1..vx {
+                let p = g.index(i, j, k);
+                if !near[p] {
+                    continue;
+                }
+                let here = [i, j, k];
+                for ax in 0..3 {
+                    let mut q = here;
+                    q[ax] += 1;
+                    if q[ax] >= g.n[ax] {
+                        continue;
+                    }
+                    let qi = g.index(q[0], q[1], q[2]);
+                    let ip = g.inside[p];
+                    if ip == g.inside[qi] {
+                        continue;
+                    }
+                    let b = (ax + 1) % 3;
+                    let c = (ax + 2) % 3;
+                    // Voxels round the edge, counter-clockwise seen from +ax:
+                    // offsets (0,0), (-1,0), (-1,-1), (0,-1) in (b, c).
+                    let offs = [[0usize, 0usize], [1, 0], [1, 1], [0, 1]];
+                    let mut ids = [0usize; 4];
+                    let mut ok = true;
+                    for o in 0..4 {
+                        let mut cell = here;
+                        cell[b] -= offs[o][0];
+                        cell[c] -= offs[o][1];
+                        if cell[0] >= vx || cell[1] >= vy || cell[2] >= vz {
+                            ok = false;
+                            break;
+                        }
+                        let v = cell[0] + vx * (cell[1] + vy * cell[2]);
+                        let m = mask_of(g, cell[0], cell[1], cell[2]);
+                        // Corner of this voxel at the edge's inside end.
+                        let inner = if ip { here } else { q };
+                        let cx = inner[0] - cell[0];
+                        let cy = inner[1] - cell[1];
+                        let cz = inner[2] - cell[2];
+                        let corner = cx + 2 * cy + 4 * cz;
+                        if base[v] == usize::MAX {
+                            ok = false;
+                            break;
+                        }
+                        ids[o] = base[v] + gr.of[m][corner] as usize;
+                    }
+                    if !ok {
+                        continue;
+                    }
+                    if out.quads.len() >= 1_000_000 || output_bytes(out.positions.len(), out.quads.len() + 1, out.cuts.len())? > room {
+                        return None;
+                    }
+                    if ip {
+                        out.quads.push(ids);
+                    } else {
+                        out.quads.push([ids[3], ids[2], ids[1], ids[0]]);
+                    }
+                }
+            }
+        }
+    }
+    Some(out)
+}

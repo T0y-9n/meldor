@@ -1,0 +1,876 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Rebuild a closed outward-oriented mesh as bounded voxel quads.
+
+use crate::numeric::{cosine, real, root};
+use crate::remesh_check::{measure, measure_with_volumes, tetra, Measure, NONE};
+use crate::remesh_grid::{buckets_limited, fill_distance_limited, fill_inside_limited, layout,
+    nearest_exact, new_grid, polygon, Buckets, Tris, Work, MAX_WORK};
+use crate::remesh_nets::{extract_limited, output_bytes};
+use crate::remesh_sharp::{crossing_limited, place, sharp_segments, to_sharp_limited};
+
+pub const STATUS_DONE: usize = 0;
+pub const STATUS_PARTIAL: usize = 1;
+pub const STATUS_INVALID: usize = 2;
+
+pub const INVALID_NONE: usize = 0;
+pub const INVALID_SETTINGS: usize = 1;
+pub const INVALID_COUNT: usize = 2;
+pub const INVALID_COORDINATE: usize = 3;
+pub const INVALID_FACE: usize = 4;
+pub const INVALID_OPEN: usize = 5;        // not closed: `bad` is a vertex of the first open or bad edge
+pub const INVALID_TOO_BIG: usize = 6;     // the grid would pass max_points or max_bytes (see `estimate`)
+pub const INVALID_CANNOT_KEEP: usize = 7; // keep_shape: parts, holes or volume lost at the finest voxel allowed
+pub const INVALID_CHECK: usize = 8;       // the result failed its own check (should not happen)
+
+pub const WARN_PARTS_JOINED: usize = 0;   // input parts closer than a voxel fused
+pub const WARN_REFINED: usize = 1;        // keep_shape made the voxel finer
+pub const WARN_PROJECTION_KEPT_BACK: usize = 2; // some vertices were not moved onto the input (a quad would turn over)
+
+pub const MAX_COORD: f64 = 1_000_000.0;
+pub const MAX_VERTICES: usize = 262_144;
+pub const MAX_FACES: usize = 262_144;
+pub const MAX_CORNERS: usize = 1_048_576;
+pub const MAX_TRIANGLES: usize = 524_288;
+pub const MAX_FACE_CORNERS: usize = 128;
+const AXIS_LIMIT: usize = 1 << 20;
+const POINT_LIMIT: usize = 64_000_000;
+const BYTE_LIMIT: usize = 2_000_000_000;
+
+pub struct Mesh {
+    pub positions: Vec<[f64; 3]>,
+    pub face_starts: Vec<usize>,
+    pub corners: Vec<usize>,
+}
+
+pub struct Settings {
+    pub voxel: f64,           // metres
+    pub project: bool,
+    pub preserve_volume: bool,
+    pub keep_shape: bool,
+    pub separate_parts: bool,
+    pub keep_sharp: bool,     // sharp edges and corners stay sharp (remesh_sharp.rt)
+    pub sharp_angle: f64,     // radians between face normals that make an edge sharp
+    pub max_points: usize,    // grid points
+    pub max_bytes: usize,
+    pub max_refine: usize,    // keep_shape: times the voxel may be made finer (each 2/3)
+    pub max_volume_change: f64, // keep_shape: a larger change of volume (as a fraction) is a change of shape
+}
+
+pub struct Estimate {
+    pub grid: [usize; 3],
+    pub points: usize,
+    pub bytes: usize,
+}
+
+pub struct Output {
+    pub status: usize,
+    pub invalid: usize,
+    pub bad: usize,
+    pub mesh: Mesh,
+    pub face_source: Vec<usize>,   // nearest input face per new face
+    pub voxel_used: f64,
+    pub estimate: Estimate,        // for the voxel used (or the refused one)
+    pub suggested_voxel: f64,      // INVALID_TOO_BIG: the finest voxel within the limits (0 if none)
+    pub refinements: usize,
+    pub warnings: Vec<usize>,
+    pub sharp_vertices: usize,     // new vertices placed on sharp edges or corners
+    pub before: Measure,
+    pub after: Measure,
+    pub volume_change: f64,        // after / before - 1
+    pub bounds_change: f64,        // largest move of a side of the box round the shape
+    pub deviation_max: f64,        // largest distance of a new vertex from the input surface
+    pub deviation_mean: f64,
+    pub coverage_max: f64,         // largest distance of an input vertex from the new surface
+    pub lost_parts: Vec<usize>,    // input parts with nothing left (by part number in `before`)
+    pub genus_before: usize,       // through holes, all parts
+    pub genus_after: usize,
+    pub parts_joined: usize,       // input parts minus parts after (fused or lost)
+}
+
+pub fn empty_mesh() -> Mesh {
+    Mesh { positions: Vec::new(), face_starts: vec![0], corners: Vec::new() }
+}
+
+pub fn settings(voxel: f64) -> Settings {
+    Settings {
+        voxel: voxel,
+        project: true,
+        preserve_volume: true,
+        keep_shape: true,
+        separate_parts: false,
+        keep_sharp: true,
+        sharp_angle: 0.5235987755982988, // 30 degrees
+        max_points: 64_000_000,
+        max_bytes: 2_000_000_000,
+        max_refine: 4,
+        max_volume_change: 0.02,
+    }
+}
+
+fn empty_measure() -> Measure {
+    measure(&Vec::new(), &vec![0], &Vec::new())
+}
+
+fn invalid(why: usize, bad: usize) -> Output {
+    Output {
+        status: STATUS_INVALID,
+        invalid: why,
+        bad: bad,
+        mesh: empty_mesh(),
+        face_source: Vec::new(),
+        voxel_used: 0.0,
+        estimate: Estimate { grid: [0, 0, 0], points: 0, bytes: 0 },
+        suggested_voxel: 0.0,
+        refinements: 0,
+        warnings: Vec::new(),
+        sharp_vertices: 0,
+        before: empty_measure(),
+        after: empty_measure(),
+        volume_change: 0.0,
+        bounds_change: 0.0,
+        deviation_max: 0.0,
+        deviation_mean: 0.0,
+        coverage_max: 0.0,
+        lost_parts: Vec::new(),
+        genus_before: 0,
+        genus_after: 0,
+        parts_joined: 0,
+    }
+}
+
+fn finite_within(x: f64, limit: f64) -> bool {
+    x.is_finite() && x.abs() <= limit
+}
+
+fn check_input(m: &Mesh, s: &Settings) -> (usize, usize) {
+    if !finite_within(s.voxel, MAX_COORD) || s.voxel <= 0.0 || s.max_points == 0 || s.max_bytes == 0
+        || s.max_refine > 16 || !(s.sharp_angle > 0.0 && s.sharp_angle < 3.2)
+        || !(s.max_volume_change >= 0.0 && s.max_volume_change.is_finite()) {
+        return (INVALID_SETTINGS, NONE);
+    }
+    let st = &m.face_starts;
+    let nv = m.positions.len();
+    if nv == 0 || nv > MAX_VERTICES || st.len() < 2 || st.len() > MAX_FACES + 1
+        || m.corners.len() > MAX_CORNERS || st[0] != 0 || st[st.len() - 1] != m.corners.len() {
+        return (INVALID_COUNT, NONE);
+    }
+    let nf = st.len() - 1;
+    for f in 0..nf {
+        let start = st[f];
+        let end = st[f + 1];
+        if end > m.corners.len() || start > end || end - start < 3 {
+            return (INVALID_FACE, f);
+        }
+        if end - start > MAX_FACE_CORNERS {
+            return (INVALID_COUNT, f);
+        }
+        for k in start..end {
+            if m.corners[k] >= nv {
+                return (INVALID_FACE, f);
+            }
+            for j in (k + 1)..end {
+                if m.corners[j] == m.corners[k] {
+                    return (INVALID_FACE, f);
+                }
+            }
+        }
+    }
+    if m.corners.len() - 2 * nf > MAX_TRIANGLES {
+        return (INVALID_COUNT, NONE);
+    }
+    for v in 0..nv {
+        for c in 0..3 {
+            if !finite_within(m.positions[v][c], MAX_COORD) {
+                return (INVALID_COORDINATE, v);
+            }
+        }
+    }
+    (INVALID_NONE, NONE)
+}
+
+fn points_along(size: f64, voxel: f64, cap: usize) -> Option<usize> {
+    // Two spare voxels per side and one extra sample for the staggered origin.
+    let need = size / voxel + 4.0;
+    if cap < 6 || !need.is_finite() || need > real(cap - 2) {
+        return None;
+    }
+    let mut lo = 6;
+    let mut hi = cap;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if real(mid - 2) >= need {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    Some(lo)
+}
+
+pub fn estimate(lo: [f64; 3], hi: [f64; 3], voxel: f64, triangles: usize, cap: usize) -> Option<Estimate> {
+    if !(voxel >= 1e-12 && voxel <= MAX_COORD) || triangles > MAX_TRIANGLES {
+        return None;
+    }
+    let mut n = [0usize; 3];
+    for ax in 0..3 {
+        if !finite_within(lo[ax], MAX_COORD) || !finite_within(hi[ax], MAX_COORD) || hi[ax] < lo[ax]
+            || voxel < 4.0 * f64::EPSILON * hi[ax].abs().max(lo[ax].abs()) {
+            return None;
+        }
+        n[ax] = points_along(hi[ax] - lo[ax], voxel, cap.min(AXIS_LIMIT))?;
+    }
+    let points = n[0].checked_mul(n[1])?.checked_mul(n[2])?;
+    // Point arrays, cell lookup, fixed raster scratch, and prepared input
+    // topology. Crossing records, index entries and output are charged separately.
+    let bytes = points.checked_mul(32)?.checked_add(triangles.checked_mul(512)?)?;
+    Some(Estimate { grid: n, points: points, bytes: bytes })
+}
+
+pub struct Pass {
+    pub positions: Vec<[f64; 3]>,
+    pub quads: Vec<[usize; 4]>,
+    pub cut_start: Vec<usize>,
+    pub cuts: Vec<[f64; 3]>,
+    pub cut_ends: Vec<[[f64; 3]; 2]>,
+    pub cell: Vec<[f64; 3]>,
+}
+
+fn grid_origin(lo: [f64; 3], voxel: f64) -> [f64; 3] {
+    [lo[0] - 2.3183098 * voxel, lo[1] - 2.2718281 * voxel, lo[2] - 2.1414213 * voxel]
+}
+
+fn pass_over(t: &Tris, lo: [f64; 3], e: &Estimate, voxel: f64, keep_sharp: bool, room: usize,
+             peak: &mut usize, work: &mut Work) -> Option<Pass> {
+    let mut g = new_grid(grid_origin(lo, voxel), voxel, e.grid);
+    let raster = fill_inside_limited(&mut g, t, room, work)?;
+    *peak = (*peak).max(raster);
+    fill_distance_limited(&mut g, t, work)?;
+    let nets = extract_limited(&g, keep_sharp, room, work)?;
+    *peak = (*peak).max(output_bytes(nets.positions.len(), nets.quads.len(), nets.cuts.len())?);
+    Some(Pass { positions: nets.positions, quads: nets.quads, cut_start: nets.cut_start,
+        cuts: nets.cuts, cut_ends: nets.cut_ends, cell: nets.cell })
+}
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn tri_vector(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> [f64; 3] {
+    let u = sub(b, a);
+    let v = sub(c, a);
+    [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]
+}
+
+fn tri_normal(triangle: &[[f64; 3]; 3]) -> [f64; 3] {
+    let n = tri_vector(triangle[0], triangle[1], triangle[2]);
+    let len = root(dot(n, n));
+    if len > 0.0 { [n[0] / len, n[1] / len, n[2] / len] } else { [0.0; 3] }
+}
+
+fn quad_vectors(p: &Vec<[f64; 3]>, q: [usize; 4]) -> [[f64; 3]; 2] {
+    [tri_vector(p[q[0]], p[q[1]], p[q[2]]), tri_vector(p[q[0]], p[q[2]], p[q[3]])]
+}
+
+fn quad_normal(p: &Vec<[f64; 3]>, q: [usize; 4]) -> [f64; 3] {
+    let n = quad_vectors(p, q);
+    [n[0][0] + n[1][0], n[0][1] + n[1][1], n[0][2] + n[1][2]]
+}
+
+fn face_ok(old: [[f64; 3]; 2], new: [[f64; 3]; 2]) -> bool {
+    let d0 = dot(old[0], new[0]);
+    let d1 = dot(old[1], new[1]);
+    let area0 = dot(new[0], new[0]);
+    let area1 = dot(new[1], new[1]);
+    d0.is_finite() && d1.is_finite() && area0.is_finite() && area1.is_finite()
+        && d0 > 0.0 && d1 > 0.0 && area0 > 0.0 && area1 > 0.0
+}
+
+fn volume_area(p: &Vec<[f64; 3]>, quads: &Vec<[usize; 4]>) -> (f64, f64) {
+    let mut vol = 0.0;
+    let mut area = 0.0;
+    if p.is_empty() {
+        return (vol, area);
+    }
+    for qi in 0..quads.len() {
+        let q = quads[qi];
+        let n = quad_vectors(p, q);
+        for t in 0..2 {
+            vol += tetra(p[q[0]], p[q[t + 1]], p[q[t + 2]], p[0]);
+            area += 0.5 * root(dot(n[t], n[t]));
+        }
+    }
+    (vol, area)
+}
+
+// Keep the first diagonal for downstream access to the same quad surface.
+fn quad_triangles(m: &Mesh) -> Tris {
+    let mut t = Tris { p: Vec::with_capacity(2 * (m.face_starts.len() - 1)),
+        face: Vec::with_capacity(2 * (m.face_starts.len() - 1)) };
+    for f in 0..m.face_starts.len() - 1 {
+        let k = m.face_starts[f];
+        for d in 1..3 {
+            t.p.push([m.positions[m.corners[k]], m.positions[m.corners[k + d]], m.positions[m.corners[k + d + 1]]]);
+            t.face.push(f);
+        }
+    }
+    t
+}
+
+struct Attempt {
+    mesh: Mesh,
+    face_source: Vec<usize>,
+    kept_back: bool,
+    sharp_vertices: usize,
+    deviation_max: f64,
+    deviation_sum: f64,
+    lost_parts: Vec<usize>,
+    peak: usize,
+}
+
+fn empty_attempt() -> Attempt {
+    Attempt { mesh: empty_mesh(), face_source: Vec::new(), kept_back: false, sharp_vertices: 0,
+        deviation_max: 0.0, deviation_sum: 0.0, lost_parts: Vec::new(), peak: 0 }
+}
+
+fn bucket_bytes(b: &Buckets) -> usize {
+    8 * (b.start.len() + b.tri.len())
+}
+
+fn move_volume(p: &mut Vec<[f64; 3]>, quads: &Vec<[usize; 4]>, sharp: &Vec<bool>, want: f64,
+               voxel: f64, work: &mut Work) -> Option<()> {
+    for _ in 0..2 {
+        work.spend((p.len() + quads.len()).checked_mul(4)?)?;
+        let (vol, area) = volume_area(p, quads);
+        if !(area > 0.0 && area.is_finite() && vol.is_finite()) { break; }
+        let d = (want - vol) / area;
+        if !d.is_finite() || d.abs() > voxel { break; }
+        let mut normal = vec![[0.0; 3]; p.len()];
+        for qi in 0..quads.len() {
+            let q = quads[qi];
+            let n = quad_normal(p, q);
+            for c in 0..4 {
+                for k in 0..3 {
+                    normal[q[c]][k] += n[k];
+                }
+            }
+        }
+        let mut trial = p.clone();
+        for v in 0..p.len() {
+            let n = normal[v];
+            let l = root(dot(n, n));
+            if l > 0.0 && !sharp[v] {
+                for k in 0..3 {
+                    trial[v][k] += d * n[k] / l;
+                }
+            }
+        }
+        let mut valid = true;
+        for qi in 0..quads.len() {
+            let q = quads[qi];
+            if !face_ok(quad_vectors(p, q), quad_vectors(&trial, q)) {
+                valid = false;
+                break;
+            }
+        }
+        if !valid { break; }
+        *p = trial;
+    }
+    Some(())
+}
+
+fn attempt_part(tris: &Tris, segs: &Tris, lo: [f64; 3], volume: f64, s: &Settings, voxel: f64,
+                e: &Estimate, room: usize, work: &mut Work) -> Option<Attempt> {
+    let mut a = empty_attempt();
+    let mut pass = pass_over(tris, lo, e, voxel, s.keep_sharp, room, &mut a.peak, work)?;
+    if pass.quads.is_empty() {
+        return Some(a);
+    }
+    let shape_bytes = output_bytes(pass.positions.len(), pass.quads.len(), pass.cuts.len())?;
+    let bucket_room = room.checked_sub(shape_bytes)?;
+    let origin = grid_origin(lo, voxel);
+    let g = layout(origin, voxel, e.grid);
+    let gb = layout(origin, 2.0 * voxel, [e.grid[0] / 2 + 2, e.grid[1] / 2 + 2, e.grid[2] / 2 + 2]);
+    let b = buckets_limited(&gb, tris, gb.step, bucket_room, work)?;
+    a.peak = a.peak.max(shape_bytes + bucket_bytes(&b) + 8 * b.start.len());
+
+    let mut sharp = vec![false; pass.positions.len()];
+    if s.project || s.keep_sharp {
+        let mut moved = pass.positions.clone();
+        if s.project {
+            for v in 0..moved.len() {
+                let (hit, q, _) = nearest_exact(&gb, tris, &b, moved[v], 0, work)?;
+                if hit == NONE { return None; }
+                moved[v] = q;
+            }
+        }
+        if s.keep_sharp && !segs.p.is_empty() {
+            let sb = buckets_limited(&g, segs, voxel, bucket_room.checked_sub(bucket_bytes(&b))?, work)?;
+            a.peak = a.peak.max(shape_bytes + bucket_bytes(&b) + bucket_bytes(&sb) + 8 * sb.start.len());
+            let cos_sharp = cosine(s.sharp_angle);
+            let mut normals = Vec::with_capacity(12);
+            let mut exact = Vec::with_capacity(12);
+            for v in 0..pass.positions.len() {
+                if to_sharp_limited(&g, segs, &sb, pass.positions[v], work)? > voxel {
+                    continue;
+                }
+                normals.clear();
+                exact.clear();
+                for c in pass.cut_start[v]..pass.cut_start[v + 1] {
+                    let (ti, q) = crossing_limited(&gb, tris, &b, pass.cut_ends[c], pass.cuts[c], work)?;
+                    if ti != NONE {
+                        exact.push(q);
+                        normals.push(tri_normal(&tris.p[ti]));
+                    } else {
+                        let (tj, _, _) = nearest_exact(&gb, tris, &b, pass.cuts[c], 0, work)?;
+                        exact.push(pass.cuts[c]);
+                        normals.push(if tj == NONE { [0.0; 3] } else { tri_normal(&tris.p[tj]) });
+                    }
+                }
+                let pl = place(&exact, &normals, pass.cell[v], voxel, cos_sharp);
+                if pl.rank >= 2 && pl.point[0].is_finite() && pl.point[1].is_finite() && pl.point[2].is_finite() {
+                    moved[v] = pl.point;
+                    sharp[v] = true;
+                }
+            }
+        }
+        for _ in 0..3 {
+            work.spend(pass.quads.len())?;
+            let mut changed = false;
+            for qi in 0..pass.quads.len() {
+                let q = pass.quads[qi];
+                if !face_ok(quad_vectors(&pass.positions, q), quad_vectors(&moved, q)) {
+                    for c in 0..4 {
+                        let v = q[c];
+                        if moved[v] != pass.positions[v] {
+                            moved[v] = pass.positions[v];
+                            sharp[v] = false;
+                            changed = true;
+                            a.kept_back = true;
+                        }
+                    }
+                }
+            }
+            if !changed { break; }
+        }
+        work.spend(pass.quads.len())?;
+        let mut accepted = true;
+        for qi in 0..pass.quads.len() {
+            let q = pass.quads[qi];
+            if !face_ok(quad_vectors(&pass.positions, q), quad_vectors(&moved, q)) {
+                accepted = false;
+                break;
+            }
+        }
+        if accepted {
+            pass.positions = moved;
+        } else {
+            sharp = vec![false; sharp.len()];
+            a.kept_back = true;
+        }
+    }
+    if s.preserve_volume {
+        move_volume(&mut pass.positions, &pass.quads, &sharp, volume, voxel, work)?;
+    }
+    a.mesh.positions = pass.positions;
+    for qi in 0..pass.quads.len() {
+        let q = pass.quads[qi];
+        let mut center = [0.0; 3];
+        for c in 0..4 {
+            a.mesh.corners.push(q[c]);
+            for axis in 0..3 { center[axis] += a.mesh.positions[q[c]][axis] * 0.25; }
+        }
+        a.mesh.face_starts.push(a.mesh.corners.len());
+        let (ti, _, _) = nearest_exact(&gb, tris, &b, center, 0, work)?;
+        if ti == NONE { return None; }
+        a.face_source.push(tris.face[ti]);
+    }
+    for v in 0..a.mesh.positions.len() {
+        let (ti, _, d) = nearest_exact(&gb, tris, &b, a.mesh.positions[v], 0, work)?;
+        if ti == NONE || !d.is_finite() { return None; }
+        a.deviation_max = a.deviation_max.max(d);
+        a.deviation_sum += d;
+        if sharp[v] { a.sharp_vertices += 1; }
+    }
+    Some(a)
+}
+
+fn by_part(t: &Tris, before: &Measure) -> Vec<Tris> {
+    let mut parts = Vec::with_capacity(before.parts);
+    for _ in 0..before.parts {
+        parts.push(Tris { p: Vec::new(), face: Vec::new() });
+    }
+    for i in 0..t.p.len() {
+        let f = t.face[i];
+        let p = before.part_of_face[f];
+        parts[p].p.push(t.p[i]);
+        parts[p].face.push(f);
+    }
+    parts
+}
+
+fn attempt(before: &Measure, s: &Settings, voxel: f64, tris: &Tris, segs: &Tris, e: &Estimate,
+           room: usize, work: &mut Work) -> Option<Attempt> {
+    if !s.separate_parts || before.parts == 1 {
+        return attempt_part(tris, segs, before.lo, before.volume, s, voxel, e, room, work);
+    }
+    let grouped = by_part(tris, before);
+    let edges = by_part(segs, before);
+    let mut out = empty_attempt();
+    for i in 0..before.parts {
+        work.spend(1 + grouped[i].p.len())?;
+        let lo = before.part_lo[i];
+        let local = estimate(lo, before.part_hi[i], voxel, grouped[i].p.len(), AXIS_LIMIT)?;
+        let kept = output_bytes(out.mesh.positions.len(), out.face_source.len(), 0)?;
+        let mut volume = 0.0;
+        for j in 0..grouped[i].p.len() {
+            let t = grouped[i].p[j];
+            volume += tetra(t[0], t[1], t[2], lo);
+        }
+        let next = attempt_part(&grouped[i], &edges[i], lo, volume, s, voxel,
+                                &local, room.checked_sub(kept)?, work)?;
+        out.peak = out.peak.max(kept + next.peak);
+        if next.face_source.is_empty() {
+            out.lost_parts.push(i);
+            continue;
+        }
+        let base = out.mesh.positions.len();
+        let nv = base + next.mesh.positions.len();
+        let nf = out.face_source.len() + next.face_source.len();
+        if nv > 1_000_000 || nf > 1_000_000 || output_bytes(nv, nf, 0)? > room {
+            return None;
+        }
+        for j in 0..next.mesh.positions.len() { out.mesh.positions.push(next.mesh.positions[j]); }
+        for j in 0..next.face_source.len() {
+            for c in 0..4 { out.mesh.corners.push(base + next.mesh.corners[4 * j + c]); }
+            out.mesh.face_starts.push(out.mesh.corners.len());
+            out.face_source.push(next.face_source[j]);
+        }
+        out.kept_back = out.kept_back || next.kept_back;
+        out.sharp_vertices += next.sharp_vertices;
+        out.deviation_max = out.deviation_max.max(next.deviation_max);
+        out.deviation_sum += next.deviation_sum;
+    }
+    Some(out)
+}
+
+fn lost(before: &Measure, input_volume: &[f64], after: &Measure, output_volume: &[f64],
+        voxel: f64, work: &mut Work) -> Option<Vec<usize>> {
+    let mut out = Vec::new();
+    for p in 0..before.parts {
+        work.spend(1)?;
+        let mut found = false;
+        for q in 0..after.parts {
+            work.spend(1)?;
+            let mut fits = (input_volume[p] > 0.0) == (output_volume[q] > 0.0);
+            for c in 0..3 {
+                if after.part_hi[q][c] < before.part_lo[p][c] - voxel || after.part_lo[q][c] > before.part_hi[p][c] + voxel {
+                    fits = false;
+                }
+            }
+            if fits {
+                found = true;
+                break;
+            }
+        }
+        if !found { out.push(p); }
+    }
+    Some(out)
+}
+
+fn estimate_for(before: &Measure, voxel: f64, tris: usize) -> Option<Estimate> {
+    let mut e = estimate(before.lo, before.hi, voxel, tris, AXIS_LIMIT)?;
+    e.bytes = e.bytes.checked_add(before.vertices.checked_mul(32)?)?;
+    Some(e)
+}
+
+fn fits(e: &Estimate, s: &Settings) -> bool {
+    e.points <= s.max_points.min(POINT_LIMIT) && e.bytes <= s.max_bytes.min(BYTE_LIMIT)
+}
+
+fn suggest(before: &Measure, s: &Settings, triangles: usize, start: f64) -> f64 {
+    let fits_voxel = |v: f64| -> bool {
+        match estimate_for(before, v, triangles) {
+            Some(e) => fits(&e, s),
+            None => false,
+        }
+    };
+    let mut lo = start;
+    let mut hi = start.max(1e-12);
+    for _ in 0..65 {
+        if fits_voxel(hi) { break; }
+        if hi >= MAX_COORD { return 0.0; }
+        hi = (hi * 2.0).min(MAX_COORD);
+    }
+    if !fits_voxel(hi) { return 0.0; }
+    for _ in 0..50 {
+        let mid = 0.5 * (lo + hi);
+        if fits_voxel(mid) { hi = mid; } else { lo = mid; }
+    }
+    hi
+}
+
+fn box_change(a: &Measure, b: &Measure) -> f64 {
+    let mut d: f64 = 0.0;
+    for c in 0..3 {
+        if b.faces == 0 {
+            d = d.max(a.hi[c] - a.lo[c]);
+        } else {
+            d = d.max((a.lo[c] - b.lo[c]).abs()).max((a.hi[c] - b.hi[c]).abs());
+        }
+    }
+    d
+}
+
+fn total_genus(m: &Measure) -> usize {
+    let mut g = 0;
+    for p in 0..m.parts { g += m.part_genus[p]; }
+    g
+}
+
+fn coverage(m: &Mesh, before: &Measure, a: &Attempt, voxel: f64, e: &Estimate, room: usize,
+            work: &mut Work) -> Option<(f64, usize)> {
+    if a.face_source.is_empty() {
+        return Some((box_change(before, &empty_measure()), 0));
+    }
+    let held = output_bytes(a.mesh.positions.len(), a.face_source.len(), 0)?;
+    work.spend(a.face_source.len().checked_mul(2)?)?;
+    let t = quad_triangles(&a.mesh);
+    let g = layout(grid_origin(before.lo, voxel), 2.0 * voxel,
+                   [e.grid[0] / 2 + 2, e.grid[1] / 2 + 2, e.grid[2] / 2 + 2]);
+    let b = buckets_limited(&g, &t, 0.0, room.checked_sub(held)?, work)?;
+    let mut used = vec![false; m.positions.len()];
+    for k in 0..m.corners.len() { used[m.corners[k]] = true; }
+    let mut d: f64 = 0.0;
+    for v in 0..m.positions.len() {
+        if used[v] {
+            let (ti, _, value) = nearest_exact(&g, &t, &b, m.positions[v], 1, work)?;
+            if ti == NONE || !value.is_finite() { return None; }
+            d = d.max(value);
+        }
+    }
+    Some((d, held + bucket_bytes(&b) + 8 * b.start.len()))
+}
+
+fn rejected_budget(before: Measure, e: Estimate, voxel: f64, refinements: usize, suggested: f64) -> Output {
+    let mut out = invalid(if refinements == 0 { INVALID_TOO_BIG } else { INVALID_CANNOT_KEEP }, NONE);
+    out.before = before;
+    out.estimate = e;
+    out.voxel_used = voxel;
+    out.refinements = refinements;
+    out.suggested_voxel = suggested;
+    out
+}
+
+pub fn remesh(m: &Mesh, s: &Settings) -> Output {
+    let (why, bad) = check_input(m, s);
+    if why != INVALID_NONE { return invalid(why, bad); }
+    let nf = m.face_starts.len() - 1;
+    let nt = m.corners.len() - 2 * nf;
+    // The input preflight also bounds topology and triangulation before
+    // allocating temporary arrays. Its costs are part of the byte limit.
+    let byte_limit = s.max_bytes.min(BYTE_LIMIT);
+    let input_bytes = nt * 512 + m.positions.len() * 32;
+    if input_bytes > byte_limit {
+        let mut o = invalid(INVALID_TOO_BIG, NONE);
+        let mut lo = m.positions[m.corners[0]];
+        let mut hi = lo;
+        for &v in &m.corners {
+            for axis in 0..3 {
+                lo[axis] = lo[axis].min(m.positions[v][axis]);
+                hi[axis] = hi[axis].max(m.positions[v][axis]);
+            }
+        }
+        o.estimate = match estimate(lo, hi, s.voxel, nt, AXIS_LIMIT) {
+            Some(mut e) => {
+                e.bytes += m.positions.len() * 32;
+                e
+            }
+            None => Estimate { grid: [usize::MAX; 3], points: usize::MAX, bytes: usize::MAX },
+        };
+        o.voxel_used = s.voxel;
+        return o;
+    }
+    let mut work = Work { remaining: MAX_WORK };
+    let mut tris = Tris { p: Vec::with_capacity(nt), face: Vec::with_capacity(nt) };
+    for f in 0..nf {
+        let ids = &m.corners[m.face_starts[f]..m.face_starts[f + 1]];
+        match polygon(&mut tris, &m.positions, ids, f, &mut work) {
+            Ok(()) => (),
+            Err(true) => return invalid(INVALID_TOO_BIG, f),
+            Err(false) => return invalid(INVALID_FACE, f),
+        }
+    }
+    let (mut before, mut input_volume) = measure_with_volumes(&m.positions, &m.face_starts, &m.corners);
+    if !before.closed {
+        let mut o = invalid(INVALID_OPEN, before.first_bad);
+        o.before = before;
+        return o;
+    }
+    for p in 0..input_volume.len() { input_volume[p] = 0.0; }
+    for i in 0..tris.p.len() {
+        let t = tris.p[i];
+        let p = before.part_of_face[tris.face[i]];
+        input_volume[p] += tetra(t[0], t[1], t[2], before.part_lo[p]);
+    }
+    before.volume = 0.0;
+    for p in 0..input_volume.len() { before.volume += input_volume[p]; }
+    for f in 0..before.part_of_face.len() {
+        let volume = input_volume[before.part_of_face[f]];
+        if volume == 0.0 || !volume.is_finite() || (volume < 0.0 && s.separate_parts)
+            || !(before.volume > 0.0) || !before.volume.is_finite() {
+            let bad = m.corners[m.face_starts[f]];
+            before.closed = false;
+            before.conflicts += 1;
+            before.first_bad = bad;
+            let mut o = invalid(INVALID_OPEN, bad);
+            o.before = before;
+            return o;
+        }
+    }
+    let segs = if s.keep_sharp {
+        sharp_segments(&m.positions, &m.face_starts, &m.corners, cosine(s.sharp_angle))
+    } else {
+        Tris { p: Vec::new(), face: Vec::new() }
+    };
+    let mut voxel = s.voxel;
+    let mut refinements = 0;
+    loop {
+        let mut e = match estimate_for(&before, voxel, nt) {
+            Some(e) => e,
+            None => {
+                let suggested = suggest(&before, s, nt, voxel);
+                let e = Estimate { grid: [usize::MAX; 3], points: usize::MAX, bytes: usize::MAX };
+                return rejected_budget(before, e, voxel, refinements, suggested);
+            }
+        };
+        if !fits(&e, s) {
+            let suggested = suggest(&before, s, nt, voxel);
+            return rejected_budget(before, e, voxel, refinements, suggested);
+        }
+        let room = byte_limit - e.bytes;
+        let a = match attempt(&before, s, voxel, &tris, &segs, &e, room, &mut work) {
+            Some(a) => a,
+            None => {
+                if work.remaining > 0 { e.bytes = byte_limit + 1; }
+                return rejected_budget(before, e, voxel, refinements, 0.0);
+            }
+        };
+        if work.spend(a.face_source.len()).is_none() {
+            return rejected_budget(before, e, voxel, refinements, 0.0);
+        }
+        let (mut after, output_volume) =
+            measure_with_volumes(&a.mesh.positions, &a.mesh.face_starts, &a.mesh.corners);
+        if after.closed {
+            for f in 0..after.faces {
+                let k = a.mesh.face_starts[f];
+                let q = [a.mesh.corners[k], a.mesh.corners[k + 1], a.mesh.corners[k + 2], a.mesh.corners[k + 3]];
+                let vectors = quad_vectors(&a.mesh.positions, q);
+                if !face_ok(vectors, vectors) {
+                    after.closed = false;
+                    after.conflicts += 1;
+                    after.first_bad = q[0];
+                    break;
+                }
+            }
+        }
+        if after.faces > 0 && !after.closed {
+            if s.keep_shape && refinements < s.max_refine {
+                voxel *= 2.0 / 3.0;
+                refinements += 1;
+                continue;
+            }
+            let mut o = invalid(INVALID_CHECK, after.first_bad);
+            e.bytes += a.peak;
+            o.estimate = e;
+            o.voxel_used = voxel;
+            o.refinements = refinements;
+            o.before = before;
+            o.after = after;
+            return o;
+        }
+        let gone = if s.separate_parts && before.parts > 1 {
+            a.lost_parts
+        } else {
+            match lost(&before, &input_volume, &after, &output_volume, voxel, &mut work) {
+                Some(gone) => gone,
+                None => return rejected_budget(before, e, voxel, refinements, 0.0),
+            }
+        };
+        let gb = total_genus(&before);
+        let ga = total_genus(&after);
+        let vchange = after.volume / before.volume - 1.0;
+        let shape_kept = gone.is_empty() && gb == ga && (!s.separate_parts || after.parts == before.parts)
+            && vchange.is_finite() && vchange.abs() <= s.max_volume_change;
+        if !vchange.is_finite() {
+            let mut o = invalid(INVALID_CHECK, after.first_bad);
+            o.before = before;
+            o.after = after;
+            return o;
+        }
+        if !shape_kept && s.keep_shape {
+            if refinements < s.max_refine {
+                voxel *= 2.0 / 3.0;
+                refinements += 1;
+                continue;
+            }
+            let mut o = invalid(INVALID_CANNOT_KEEP, NONE);
+            o.volume_change = vchange;
+            e.bytes += a.peak;
+            o.estimate = e;
+            o.voxel_used = voxel;
+            o.refinements = refinements;
+            o.lost_parts = gone;
+            o.genus_before = gb;
+            o.genus_after = ga;
+            o.before = before;
+            o.after = after;
+            return o;
+        }
+        // Coverage borrows only the assembled mesh. Restore its independent
+        // loss list after moving it out for the topology check above.
+        let a = Attempt { lost_parts: Vec::new(), ..a };
+        let (cover, metric_peak) = match coverage(m, &before, &a, voxel, &e, room, &mut work) {
+            Some(x) => x,
+            None => {
+                if work.remaining > 0 { e.bytes = byte_limit + 1; }
+                return rejected_budget(before, e, voxel, refinements, 0.0);
+            }
+        };
+        e.bytes += a.peak.max(metric_peak);
+        let mut warnings = Vec::new();
+        let joined = before.parts.saturating_sub(after.parts + gone.len());
+        if joined > 0 { warnings.push(WARN_PARTS_JOINED); }
+        if refinements > 0 { warnings.push(WARN_REFINED); }
+        if a.kept_back { warnings.push(WARN_PROJECTION_KEPT_BACK); }
+        let nv = a.mesh.positions.len();
+        return Output {
+            status: if shape_kept { STATUS_DONE } else { STATUS_PARTIAL },
+            invalid: INVALID_NONE,
+            bad: NONE,
+            volume_change: vchange,
+            bounds_change: box_change(&before, &after),
+            mesh: a.mesh,
+            face_source: a.face_source,
+            voxel_used: voxel,
+            estimate: e,
+            suggested_voxel: 0.0,
+            refinements: refinements,
+            warnings: warnings,
+            sharp_vertices: a.sharp_vertices,
+            deviation_max: a.deviation_max,
+            deviation_mean: if nv == 0 { 0.0 } else { a.deviation_sum / real(nv) },
+            coverage_max: cover,
+            lost_parts: gone,
+            genus_before: gb,
+            genus_after: ga,
+            parts_joined: joined,
+            before: before,
+            after: after,
+        };
+    }
+}

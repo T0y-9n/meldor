@@ -1,0 +1,334 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Sharp edges and corners for voxel remeshing.
+//
+// Surface nets put each new vertex at the mean of the points where the
+// input surface cuts its voxel's edges. On a flat or gently curved patch
+// that point, moved onto the nearest input point, is all that is needed.
+// Near a sharp edge or corner of the input the nearest input point lies on
+// one face only, so the edge can round off at the grid scale.
+//
+// Here each voxel's cut points carry the normal of the input triangle
+// nearest to them. When two of those normals differ by more than the
+// sharp angle, the vertex is placed where the planes through the cut
+// points meet best (the least-squares point of dual contouring, Ju et al.
+// 2002): on the edge line for two directions, at the corner for three.
+// Directions too close to the others to settle the point (small
+// eigenvalues of the normals' matrix) are left to the mean point, and a
+// point more than half a voxel outside its voxel is not used.
+
+use crate::numeric::root;
+use crate::remesh_check::order_of;
+use crate::remesh_grid::{cell_of, Buckets, Grid, Tris, Work, MAX_WORK};
+
+// Only voxels within reach of a sharp edge of the input itself are
+// sharpened, so that a surface curving fast for the voxel size (a thin
+// tube at a coarse voxel) is not mistaken for a crease.
+
+fn newell(pos: &Vec<[f64; 3]>, starts: &Vec<usize>, corners: &Vec<usize>, f: usize) -> [f64; 3] {
+    let mut n = [0.0; 3];
+    let s = starts[f];
+    let e = starts[f + 1];
+    for k in s..e {
+        let a = pos[corners[k]];
+        let b = pos[corners[if k + 1 == e { s } else { k + 1 }]];
+        n[0] += (a[1] - b[1]) * (a[2] + b[2]);
+        n[1] += (a[2] - b[2]) * (a[0] + b[0]);
+        n[2] += (a[0] - b[0]) * (a[1] + b[1]);
+    }
+    let l = root(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+    if l > 0.0 {
+        [n[0] / l, n[1] / l, n[2] / l]
+    } else {
+        n
+    }
+}
+
+// The input's sharp edges (faces on the two sides part by more than the
+// sharp angle) as segments [a, b, b], for bucketing like triangles.
+pub fn sharp_segments(pos: &Vec<[f64; 3]>, starts: &Vec<usize>, corners: &Vec<usize>, cos_sharp: f64) -> Tris {
+    let nf = starts.len() - 1;
+    let mut normal = Vec::with_capacity(nf);
+    for f in 0..nf {
+        normal.push(newell(pos, starts, corners, f));
+    }
+    let mut keys: Vec<u64> = Vec::with_capacity(corners.len());
+    let mut owner: Vec<usize> = Vec::with_capacity(corners.len());
+    let mut ends: Vec<[usize; 2]> = Vec::with_capacity(corners.len());
+    for f in 0..nf {
+        let s = starts[f];
+        let e = starts[f + 1];
+        for k in s..e {
+            let a = corners[k];
+            let b = corners[if k + 1 == e { s } else { k + 1 }];
+            let lo = if a < b { a } else { b };
+            let hi = if a < b { b } else { a };
+            keys.push(((lo as u64) << 32) | (hi as u64));
+            owner.push(f);
+            ends.push([lo, hi]);
+        }
+    }
+    let order = order_of(&keys);
+    let mut out = Tris { p: Vec::new(), face: Vec::new() };
+    let mut i = 0;
+    while i < order.len() {
+        let mut j = i + 1;
+        while j < order.len() && keys[order[j]] == keys[order[i]] {
+            j += 1;
+        }
+        if j == i + 2 {
+            let a = normal[owner[order[i]]];
+            let b = normal[owner[order[i + 1]]];
+            if a[0] * b[0] + a[1] * b[1] + a[2] * b[2] < cos_sharp {
+                let e = ends[order[i]];
+                out.p.push([pos[e[0]], pos[e[1]], pos[e[1]]]);
+                out.face.push(owner[order[i]]);
+            }
+        }
+        i = j;
+    }
+    out
+}
+
+// Distance from p to the nearest bucketed sharp segment (f64::MAX if none).
+pub fn to_sharp(g: &Grid, segs: &Tris, b: &Buckets, p: [f64; 3]) -> f64 {
+    to_sharp_limited(g, segs, b, p, &mut Work { remaining: MAX_WORK }).unwrap_or(f64::MAX)
+}
+
+pub fn to_sharp_limited(g: &Grid, segs: &Tris, b: &Buckets, p: [f64; 3], work: &mut Work) -> Option<f64> {
+    if b.start.is_empty() { return None; }
+    let cell = cell_of(g, p);
+    work.spend(1 + b.start[cell + 1] - b.start[cell])?;
+    let mut best = f64::MAX;
+    for x in b.start[cell]..b.start[cell + 1] {
+        let s = segs.p[b.tri[x]];
+        let ab = [s[1][0] - s[0][0], s[1][1] - s[0][1], s[1][2] - s[0][2]];
+        let ap = [p[0] - s[0][0], p[1] - s[0][1], p[2] - s[0][2]];
+        let ll = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+        let mut t = if ll > 0.0 { (ab[0] * ap[0] + ab[1] * ap[1] + ab[2] * ap[2]) / ll } else { 0.0 };
+        if t < 0.0 {
+            t = 0.0;
+        }
+        if t > 1.0 {
+            t = 1.0;
+        }
+        let d = [ap[0] - t * ab[0], ap[1] - t * ab[1], ap[2] - t * ab[2]];
+        let dd = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+        if dd < best {
+            best = dd;
+        }
+    }
+    Some(if best == f64::MAX { best } else { root(best) })
+}
+
+// Where the segment e[0]..e[1] (a grid edge) crosses the bucketed input
+// triangles: the crossing nearest to `near`, and its triangle (NONE if
+// the segment crosses none). Triangles are found in the bucket of the
+// segment's middle, so the buckets must be grown by at least a voxel.
+pub fn crossing(g: &Grid, t: &Tris, b: &Buckets, e: [[f64; 3]; 2], near: [f64; 3]) -> (usize, [f64; 3]) {
+    crossing_limited(g, t, b, e, near, &mut Work { remaining: MAX_WORK }).unwrap_or((NONE_TRI, near))
+}
+
+pub fn crossing_limited(g: &Grid, t: &Tris, b: &Buckets, e: [[f64; 3]; 2], near: [f64; 3], work: &mut Work) -> Option<(usize, [f64; 3])> {
+    if b.start.is_empty() { return None; }
+    let mid = [(e[0][0] + e[1][0]) * 0.5, (e[0][1] + e[1][1]) * 0.5, (e[0][2] + e[1][2]) * 0.5];
+    let cell = cell_of(g, mid);
+    let d = [e[1][0] - e[0][0], e[1][1] - e[0][1], e[1][2] - e[0][2]];
+    let mut best = NONE_TRI;
+    let mut best_q = near;
+    let mut best_d = f64::MAX;
+    // The bucket of the middle and its neighbours (buckets may be made
+    // with no growth).
+    let ci = cell % g.n[0];
+    let cj = (cell / g.n[0]) % g.n[1];
+    let ck = cell / (g.n[0] * g.n[1]);
+    let mut cells = [0usize; 27];
+    let mut count = 0;
+    for dk in 0..3 {
+        for dj in 0..3 {
+            for di in 0..3 {
+                if ci + di >= 1 && cj + dj >= 1 && ck + dk >= 1 && ci + di - 1 < g.n[0] && cj + dj - 1 < g.n[1] && ck + dk - 1 < g.n[2] {
+                    cells[count] = g.index(ci + di - 1, cj + dj - 1, ck + dk - 1);
+                    count += 1;
+                }
+            }
+        }
+    }
+    for y in 0..count {
+        work.spend(1 + b.start[cells[y] + 1] - b.start[cells[y]])?;
+        for x in b.start[cells[y]]..b.start[cells[y] + 1] {
+        let ti = b.tri[x];
+        let tr = t.p[ti];
+        // Moller-Trumbore, both sides, 0 <= s <= 1 along the segment.
+        let e1 = [tr[1][0] - tr[0][0], tr[1][1] - tr[0][1], tr[1][2] - tr[0][2]];
+        let e2 = [tr[2][0] - tr[0][0], tr[2][1] - tr[0][1], tr[2][2] - tr[0][2]];
+        let h = [d[1] * e2[2] - d[2] * e2[1], d[2] * e2[0] - d[0] * e2[2], d[0] * e2[1] - d[1] * e2[0]];
+        let a = e1[0] * h[0] + e1[1] * h[1] + e1[2] * h[2];
+        if a == 0.0 || !a.is_finite() {
+            continue;
+        }
+        let f = 1.0 / a;
+        let sv = [e[0][0] - tr[0][0], e[0][1] - tr[0][1], e[0][2] - tr[0][2]];
+        let u = f * (sv[0] * h[0] + sv[1] * h[1] + sv[2] * h[2]);
+        if !(u >= 0.0 && u <= 1.0) {
+            continue;
+        }
+        let qv = [sv[1] * e1[2] - sv[2] * e1[1], sv[2] * e1[0] - sv[0] * e1[2], sv[0] * e1[1] - sv[1] * e1[0]];
+        let w = f * (d[0] * qv[0] + d[1] * qv[1] + d[2] * qv[2]);
+        if !(w >= 0.0 && u + w <= 1.0) {
+            continue;
+        }
+        let s = f * (e2[0] * qv[0] + e2[1] * qv[1] + e2[2] * qv[2]);
+        if !(s >= 0.0 && s <= 1.0) {
+            continue;
+        }
+        let q = [e[0][0] + s * d[0], e[0][1] + s * d[1], e[0][2] + s * d[2]];
+        let dn = (q[0] - near[0]) * (q[0] - near[0]) + (q[1] - near[1]) * (q[1] - near[1]) + (q[2] - near[2]) * (q[2] - near[2]);
+        if dn < best_d {
+            best_d = dn;
+            best = ti;
+            best_q = q;
+        }
+    }
+    }
+    Some((best, best_q))
+}
+
+const NONE_TRI: usize = usize::MAX;
+
+// Eigenvalues (largest first) and unit eigenvectors of a symmetric 3 x 3
+// matrix, by Jacobi rotations.
+pub fn eigen(m: [[f64; 3]; 3]) -> ([f64; 3], [[f64; 3]; 3]) {
+    let mut a = m;
+    let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    for _sweep in 0..32 {
+        let off = a[0][1] * a[0][1] + a[0][2] * a[0][2] + a[1][2] * a[1][2];
+        let scale = a[0][0] * a[0][0] + a[1][1] * a[1][1] + a[2][2] * a[2][2];
+        if off <= 1e-30 * scale || off == 0.0 {
+            break;
+        }
+        for pq in 0..3 {
+            let p = if pq == 2 { 1 } else { 0 };
+            let q = if pq == 0 { 1 } else { 2 };
+            if a[p][q] == 0.0 {
+                continue;
+            }
+            let theta = (a[q][q] - a[p][p]) / (2.0 * a[p][q]);
+            let sign = if theta >= 0.0 { 1.0 } else { -1.0 };
+            let t = sign / (theta.abs() + root(theta * theta + 1.0));
+            let c = 1.0 / root(t * t + 1.0);
+            let s = t * c;
+            // a <- J^T a J, rotating rows and columns p, q.
+            for k in 0..3 {
+                let akp = a[k][p];
+                let akq = a[k][q];
+                a[k][p] = c * akp - s * akq;
+                a[k][q] = s * akp + c * akq;
+            }
+            for k in 0..3 {
+                let apk = a[p][k];
+                let aqk = a[q][k];
+                a[p][k] = c * apk - s * aqk;
+                a[q][k] = s * apk + c * aqk;
+            }
+            for k in 0..3 {
+                let vkp = v[k][p];
+                let vkq = v[k][q];
+                v[k][p] = c * vkp - s * vkq;
+                v[k][q] = s * vkp + c * vkq;
+            }
+        }
+    }
+    let mut val = [a[0][0], a[1][1], a[2][2]];
+    let mut vec = [[v[0][0], v[1][0], v[2][0]], [v[0][1], v[1][1], v[2][1]], [v[0][2], v[1][2], v[2][2]]];
+    // Largest first.
+    for i in 0..3 {
+        for j in (i + 1)..3 {
+            if val[j] > val[i] {
+                let t = val[i];
+                val[i] = val[j];
+                val[j] = t;
+                let w = vec[i];
+                vec[i] = vec[j];
+                vec[j] = w;
+            }
+        }
+    }
+    (val, vec)
+}
+
+pub struct Placed {
+    pub point: [f64; 3],
+    pub rank: usize, // 2 on an edge, 3 at a corner; 0 when not sharp
+}
+
+// cuts and their unit normals; cell_lo the voxel's low corner; cos_sharp
+// the cosine of the sharp angle.
+pub fn place(cuts: &[[f64; 3]], normals: &[[f64; 3]], cell_lo: [f64; 3], step: f64, cos_sharp: f64) -> Placed {
+    let n = cuts.len();
+    let mut mean = [0.0; 3];
+    for i in 0..n {
+        for c in 0..3 {
+            mean[c] += cuts[i][c];
+        }
+    }
+    let none = Placed { point: mean, rank: 0 };
+    if n < 2 {
+        return none;
+    }
+    let r = crate::numeric::real(n);
+    for c in 0..3 {
+        mean[c] /= r;
+    }
+    // Sharp only if two normals part by more than the sharp angle.
+    let mut sharp = false;
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let d = normals[i][0] * normals[j][0] + normals[i][1] * normals[j][1] + normals[i][2] * normals[j][2];
+            if d < cos_sharp {
+                sharp = true;
+            }
+        }
+    }
+    if !sharp {
+        return Placed { point: mean, rank: 0 };
+    }
+    let mut a = [[0.0; 3]; 3];
+    let mut b = [0.0; 3];
+    for i in 0..n {
+        let nn = normals[i];
+        let d = nn[0] * (cuts[i][0] - mean[0]) + nn[1] * (cuts[i][1] - mean[1]) + nn[2] * (cuts[i][2] - mean[2]);
+        for x in 0..3 {
+            for y in 0..3 {
+                a[x][y] += nn[x] * nn[y];
+            }
+            b[x] += nn[x] * d;
+        }
+    }
+    let (val, vec) = eigen(a);
+    if !(val[0] > 0.0) {
+        return Placed { point: mean, rank: 0 };
+    }
+    // Directions whose eigenvalue is under a tenth of the largest are left
+    // at the mean (the classic truncation).
+    let mut p = mean;
+    let mut rank = 0;
+    for e in 0..3 {
+        if val[e] > 0.1 * val[0] {
+            let w = (vec[e][0] * b[0] + vec[e][1] * b[1] + vec[e][2] * b[2]) / val[e];
+            for c in 0..3 {
+                p[c] += w * vec[e][c];
+            }
+            rank += 1;
+        }
+    }
+    if rank < 2 {
+        return Placed { point: mean, rank: 0 };
+    }
+    for c in 0..3 {
+        if p[c] < cell_lo[c] - 0.5 * step || p[c] > cell_lo[c] + 1.5 * step || !p[c].is_finite() {
+            return Placed { point: mean, rank: 0 };
+        }
+    }
+    Placed { point: p, rank: rank }
+}

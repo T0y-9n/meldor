@@ -1,0 +1,293 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: measuring a mesh for remesh.rt, before and after.
+//
+// Volume and box; edges used once (open), three times or more
+// (non-manifold) or twice the same way (winding conflict); connected
+// parts (faces joined across edges) with each part's Euler characteristic
+// V - E + F, from which its genus (number of through holes) follows for a
+// closed part: g = (2 - chi) / 2.
+
+pub const NONE: usize = usize::MAX;
+
+pub struct Measure {
+    pub vertices: usize,
+    pub faces: usize,
+    pub open_edges: usize,
+    pub non_manifold: usize,
+    pub conflicts: usize,
+    pub closed: bool,       // no open, non-manifold or conflicting edge
+    pub volume: f64,
+    pub area: f64,
+    pub lo: [f64; 3],
+    pub hi: [f64; 3],
+    pub parts: usize,
+    pub part_of_face: Vec<usize>,
+    pub part_genus: Vec<usize>,  // per part (closed parts; 0 otherwise)
+    pub part_area: Vec<f64>,
+    pub part_lo: Vec<[f64; 3]>,
+    pub part_hi: Vec<[f64; 3]>,
+    pub first_bad: usize,   // a vertex of the first bad edge
+}
+
+// Indices sorting u64 keys (stable LSD radix sort, 11 bits a pass).
+pub fn order_of(keys: &Vec<u64>) -> Vec<usize> {
+    let n = keys.len();
+    let mut a: Vec<usize> = Vec::with_capacity(n);
+    for i in 0..n {
+        a.push(i);
+    }
+    let mut top = 0u64;
+    for i in 0..n {
+        if keys[i] > top {
+            top = keys[i];
+        }
+    }
+    let mut b = vec![0usize; n];
+    let mut shift = 0u32;
+    while shift < 64 && (shift == 0 || (top >> shift) > 0) {
+        let mut count = vec![0usize; 2049];
+        for i in 0..n {
+            count[(((keys[a[i]] >> shift) & 2047) as usize) + 1] += 1;
+        }
+        for d in 0..2048 {
+            count[d + 1] += count[d];
+        }
+        for i in 0..n {
+            let d = ((keys[a[i]] >> shift) & 2047) as usize;
+            b[count[d]] = a[i];
+            count[d] += 1;
+        }
+        let t = a;
+        a = b;
+        b = t;
+        shift += 11;
+    }
+    a
+}
+
+fn find(p: &mut Vec<usize>, x: usize) -> usize {
+    let mut r = x;
+    while p[r] != r {
+        p[r] = p[p[r]];
+        r = p[r];
+    }
+    r
+}
+
+fn next_corner(k: usize, face: usize, starts: &Vec<usize>) -> usize {
+    if k + 1 == starts[face + 1] { starts[face] } else { k + 1 }
+}
+
+pub fn tetra(a: [f64; 3], b: [f64; 3], c: [f64; 3], origin: [f64; 3]) -> f64 {
+    let a = [a[0] - origin[0], a[1] - origin[1], a[2] - origin[2]];
+    let b = [b[0] - origin[0], b[1] - origin[1], b[2] - origin[2]];
+    let c = [c[0] - origin[0], c[1] - origin[1], c[2] - origin[2]];
+    (a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0])
+        + a[2] * (b[0] * c[1] - b[1] * c[0])) / 6.0
+}
+
+pub fn measure(pos: &Vec<[f64; 3]>, starts: &Vec<usize>, corners: &Vec<usize>) -> Measure {
+    measure_with_volumes(pos, starts, corners).0
+}
+
+pub fn measure_with_volumes(pos: &Vec<[f64; 3]>, starts: &Vec<usize>, corners: &Vec<usize>) -> (Measure, Vec<f64>) {
+    let nv = pos.len();
+    let nf = starts.len().saturating_sub(1);
+    let mut m = Measure {
+        vertices: nv,
+        faces: nf,
+        open_edges: 0,
+        non_manifold: 0,
+        conflicts: 0,
+        closed: false,
+        volume: 0.0,
+        area: 0.0,
+        lo: [f64::MAX; 3],
+        hi: [-f64::MAX; 3],
+        parts: 0,
+        part_of_face: vec![NONE; nf],
+        part_genus: Vec::new(),
+        part_area: Vec::new(),
+        part_lo: Vec::new(),
+        part_hi: Vec::new(),
+        first_bad: NONE,
+    };
+    if nf == 0 {
+        m.lo = [0.0; 3];
+        m.hi = [0.0; 3];
+        return (m, Vec::new());
+    }
+    // Edges: key, face, direction.
+    let mut keys: Vec<u64> = Vec::with_capacity(corners.len());
+    let mut face: Vec<usize> = Vec::with_capacity(corners.len());
+    let mut fwd: Vec<bool> = Vec::with_capacity(corners.len());
+    let mut face_area = vec![0.0; nf];
+    for f in 0..nf {
+        let s = starts[f];
+        let e = starts[f + 1];
+        let mut n = [0.0; 3];
+        let origin = pos[corners[s]];
+        for k in s..e {
+            let a = corners[k];
+            let b = corners[if k + 1 == e { s } else { k + 1 }];
+            let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+            keys.push((lo as u64) * (nv as u64) + (hi as u64));
+            face.push(f);
+            fwd.push(a < b);
+            let pa = pos[a];
+            let pb = pos[b];
+            let p = [pa[0] - origin[0], pa[1] - origin[1], pa[2] - origin[2]];
+            let q = [pb[0] - origin[0], pb[1] - origin[1], pb[2] - origin[2]];
+            n[0] += (p[1] - q[1]) * (p[2] + q[2]);
+            n[1] += (p[2] - q[2]) * (p[0] + q[0]);
+            n[2] += (p[0] - q[0]) * (p[1] + q[1]);
+        }
+        face_area[f] = 0.5 * crate::numeric::root(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        m.area += face_area[f];
+    }
+    let order = order_of(&keys);
+    let mut parent: Vec<usize> = Vec::with_capacity(nf);
+    for f in 0..nf {
+        parent.push(f);
+    }
+    let mut links = Vec::with_capacity(corners.len());
+    for k in 0..corners.len() {
+        links.push(k);
+    }
+    let mut i = 0;
+    while i < order.len() {
+        let mut j = i;
+        let mut forward = 0;
+        while j < order.len() && keys[order[j]] == keys[order[i]] {
+            if fwd[order[j]] {
+                forward += 1;
+            }
+            j += 1;
+        }
+        let uses = j - i;
+        let lo = (keys[order[i]] / (nv as u64)) as usize;
+        if uses == 1 {
+            m.open_edges += 1;
+        } else if uses > 2 {
+            m.non_manifold += 1;
+        } else if forward != 1 {
+            m.conflicts += 1;
+        } else {
+            let a = order[i];
+            let b = order[i + 1];
+            let an = next_corner(a, face[a], starts);
+            let bn = next_corner(b, face[b], starts);
+            let ra = find(&mut links, a);
+            let rb = find(&mut links, bn);
+            links[ra] = rb;
+            let ra = find(&mut links, an);
+            let rb = find(&mut links, b);
+            links[ra] = rb;
+        }
+        if (uses != 2 || forward != 1) && m.first_bad == NONE {
+            m.first_bad = lo;
+        }
+        for x in (i + 1)..j {
+            let a = find(&mut parent, face[order[i]]);
+            let b = find(&mut parent, face[order[x]]);
+            if a != b {
+                parent[a] = b;
+            }
+        }
+        i = j;
+    }
+    m.closed = nf > 0 && m.open_edges == 0 && m.non_manifold == 0 && m.conflicts == 0;
+    // Edges alone miss a pinched vertex. Incident corners must form one fan.
+    if m.closed {
+        let mut fans = vec![NONE; nv];
+        for k in 0..corners.len() {
+            let v = corners[k];
+            let fan = find(&mut links, k);
+            if fans[v] == NONE {
+                fans[v] = fan;
+            } else if fans[v] != nv + corners.len() && fans[v] != fan {
+                fans[v] = nv + corners.len();
+                m.non_manifold += 1;
+                if m.first_bad == NONE { m.first_bad = v; }
+            }
+        }
+        m.closed = m.non_manifold == 0;
+    }
+    // Parts and their Euler characteristic.
+    let mut slot = vec![NONE; nf];
+    for f in 0..nf {
+        let r = find(&mut parent, f);
+        if slot[r] == NONE {
+            slot[r] = m.parts;
+            m.parts += 1;
+            m.part_area.push(0.0);
+            m.part_lo.push([f64::MAX; 3]);
+            m.part_hi.push([-f64::MAX; 3]);
+        }
+        m.part_of_face[f] = slot[r];
+    }
+    let mut pf = vec![0i64; m.parts];
+    let mut pe = vec![0i64; m.parts];
+    let mut pv = vec![0i64; m.parts];
+    let mut vpart = vec![NONE; nv];
+    for f in 0..nf {
+        let p = m.part_of_face[f];
+        pf[p] += 1;
+        m.part_area[p] += face_area[f];
+        for k in starts[f]..starts[f + 1] {
+            let v = corners[k];
+            if vpart[v] == NONE {
+                vpart[v] = p;
+                pv[p] += 1;
+            }
+            for c in 0..3 {
+                m.part_lo[p][c] = m.part_lo[p][c].min(pos[v][c]);
+                m.part_hi[p][c] = m.part_hi[p][c].max(pos[v][c]);
+            }
+        }
+    }
+    let mut i = 0;
+    while i < order.len() {
+        let mut j = i;
+        while j < order.len() && keys[order[j]] == keys[order[i]] {
+            j += 1;
+        }
+        pe[m.part_of_face[face[order[i]]]] += 1;
+        i = j;
+    }
+    let mut volumes = vec![0.0; m.parts];
+    for f in 0..nf {
+        let part = m.part_of_face[f];
+        let a = pos[corners[starts[f]]];
+        for k in (starts[f] + 1)..(starts[f + 1] - 1) {
+            volumes[part] += tetra(a, pos[corners[k]], pos[corners[k + 1]], m.part_lo[part]);
+        }
+    }
+    for p in 0..m.parts {
+        m.volume += volumes[p];
+        for c in 0..3 {
+            m.lo[c] = m.lo[c].min(m.part_lo[p][c]);
+            m.hi[c] = m.hi[c].max(m.part_hi[p][c]);
+        }
+        if m.closed && (volumes[p] == 0.0 || !volumes[p].is_finite()) {
+            m.conflicts += 1;
+        }
+        let chi = pv[p] - pe[p] + pf[p];
+        let orientable = chi <= 2 && (2 - chi) % 2 == 0;
+        if m.closed && !orientable {
+            m.non_manifold += 1;
+        }
+        let g = if orientable { ((2 - chi) / 2) as usize } else { 0 };
+        m.part_genus.push(g);
+    }
+    // Cavity boundaries contribute negative signed volume inside a solid.
+    if m.closed && (!(m.volume > 0.0) || !m.volume.is_finite()) {
+        m.conflicts += 1;
+    }
+    if m.conflicts > 0 || m.non_manifold > 0 {
+        m.closed = false;
+        if m.first_bad == NONE { m.first_bad = corners[0]; }
+    }
+    (m, volumes)
+}

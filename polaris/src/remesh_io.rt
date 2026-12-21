@@ -1,0 +1,244 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Route "remesh" to run(&a[1..]). Bound the request at the dispatcher before
+// tokenizing, and let the dispatcher supply the final "end" marker.
+use crate::remesh::{self, Estimate, Mesh, Output, Settings};
+use crate::remesh_check::{Measure, NONE};
+
+pub const MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
+const MAX_RESPONSE_BYTES: usize = 40 * 1024 * 1024;
+const MAX_VERTICES: usize = 250_000;
+const MAX_FACES: usize = 250_000;
+const MAX_CORNERS: usize = 1_000_000;
+const MAX_FACE_COMPARISONS: usize = 16_000_000;
+const MAX_POINTS: usize = 64_000_000;
+const MAX_BYTES: usize = 2_000_000_000;
+const HEADER: usize = 14;
+
+fn count(word: &str, cap: usize) -> Option<usize> {
+    if word.is_empty() || word.len() > 10 || !word.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n = word.parse::<usize>().ok()?;
+    if n <= cap { Some(n) } else { None }
+}
+
+fn flag(word: &str) -> Option<bool> {
+    match word {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    }
+}
+
+fn scalar(word: &str, low: f64, high: f64) -> Option<f64> {
+    if word.is_empty() || word.len() > 21 { return None; }
+    let x = if let Some(bits) = word.strip_prefix("~") {
+        if bits.is_empty() || !bits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        f64::from_bits(bits.parse::<u64>().ok()?)
+    } else {
+        let n = word.parse::<i64>().ok()?;
+        if n < -1_000_000 || n > 1_000_000 { return None; }
+        let magnitude = if n < 0 { -n } else { n };
+        let v = crate::numeric::real(magnitude as usize);
+        if n < 0 { -v } else { v }
+    };
+    if x >= low && x <= high { Some(x) } else { None }
+}
+
+fn settings(a: &[&str]) -> Option<Settings> {
+    let voxel = scalar(a[0], 0.0, remesh::MAX_COORD)?;
+    let mut s = remesh::settings(voxel);
+    s.project = flag(a[1])?;
+    s.preserve_volume = flag(a[2])?;
+    s.keep_shape = flag(a[3])?;
+    s.separate_parts = flag(a[4])?;
+    s.keep_sharp = flag(a[5])?;
+    s.sharp_angle = scalar(a[6], 0.0, 3.2)?;
+    s.max_points = count(a[7], MAX_POINTS)?;
+    s.max_bytes = count(a[8], MAX_BYTES)?;
+    s.max_refine = count(a[9], 16)?;
+    s.max_volume_change = scalar(a[10], 0.0, f64::MAX)?;
+    if voxel == 0.0 || s.sharp_angle == 0.0 || s.sharp_angle == 3.2 || s.max_points == 0 {
+        return None;
+    }
+    Some(s)
+}
+
+fn coord(word: &str) -> Option<f64> {
+    scalar(word, -remesh::MAX_COORD, remesh::MAX_COORD)
+}
+
+fn request(a: &[&str]) -> Result<(Mesh, Settings), (usize, usize)> {
+    let bad_count = (remesh::INVALID_COUNT, NONE);
+    if a.len() < HEADER { return Err(bad_count); }
+    let mut bytes = "remesh".len();
+    for word in a {
+        if word.len() >= MAX_REQUEST_BYTES - bytes { return Err(bad_count); }
+        bytes += word.len() + 1;
+    }
+    let s = settings(a).ok_or((remesh::INVALID_SETTINGS, NONE))?;
+    let nv = count(a[11], MAX_VERTICES).ok_or(bad_count)?;
+    let nf = count(a[12], MAX_FACES).ok_or(bad_count)?;
+    let nc = count(a[13], MAX_CORNERS).ok_or(bad_count)?;
+    if nv < 3 || nf == 0 || nc < 3 * nf || a.len() != HEADER + 3 * nv + nf + nc {
+        return Err(bad_count);
+    }
+    let mut m = remesh::empty_mesh();
+    let mut k = HEADER;
+    for v in 0..nv {
+        let bad = (remesh::INVALID_COORDINATE, v);
+        m.positions.push([coord(a[k]).ok_or(bad)?, coord(a[k + 1]).ok_or(bad)?, coord(a[k + 2]).ok_or(bad)?]);
+        k += 3;
+    }
+    let mut seen = vec![NONE; nv];
+    let mut remaining = MAX_FACE_COMPARISONS;
+    for f in 0..nf {
+        let bad = (remesh::INVALID_FACE, f);
+        if k == a.len() { return Err(bad); }
+        let n = count(a[k], MAX_CORNERS).ok_or(bad)?;
+        if n > remesh::MAX_FACE_CORNERS { return Err((remesh::INVALID_COUNT, f)); }
+        k += 1;
+        if n < 3 || n > a.len() - k || n > nc - m.corners.len() { return Err(bad); }
+        // The geometry entry point checks every pair of corners in a face.
+        let comparisons = n * (n - 1) / 2;
+        if comparisons > remaining { return Err((remesh::INVALID_COUNT, f)); }
+        remaining -= comparisons;
+        for _ in 0..n {
+            let v = count(a[k], nv - 1).ok_or(bad)?;
+            if seen[v] == f { return Err(bad); }
+            seen[v] = f;
+            m.corners.push(v);
+            k += 1;
+        }
+        m.face_starts.push(m.corners.len());
+    }
+    if k != a.len() || m.corners.len() != nc { return Err(bad_count); }
+    Ok((m, s))
+}
+
+fn optional(i: usize) -> String {
+    if i == NONE { "-".to_string() } else { i.to_string() }
+}
+
+fn print_estimate(e: &Estimate) {
+    println!("estimate {} {} {} {} {}", e.grid[0], e.grid[1], e.grid[2], e.points, e.bytes);
+}
+
+fn finite_point(p: [f64; 3]) -> bool {
+    p[0].is_finite() && p[1].is_finite() && p[2].is_finite()
+}
+
+fn measure_valid(m: &Measure) -> bool {
+    if m.parts > m.faces || m.part_of_face.len() != m.faces
+        || m.part_genus.len() != m.parts || m.part_area.len() != m.parts
+        || m.part_lo.len() != m.parts || m.part_hi.len() != m.parts
+        || !m.volume.is_finite() || !m.area.is_finite() || !finite_point(m.lo) || !finite_point(m.hi) {
+        return false;
+    }
+    for f in &m.part_of_face {
+        if *f >= m.parts { return false; }
+    }
+    for p in 0..m.parts {
+        if !m.part_area[p].is_finite() || !finite_point(m.part_lo[p]) || !finite_point(m.part_hi[p]) {
+            return false;
+        }
+    }
+    true
+}
+
+fn print_measure(label: &str, m: &Measure) {
+    println!("{} {} {} {} {} {} {} ~{} ~{} ~{} ~{} ~{} ~{} ~{} ~{} {}",
+        label, m.vertices, m.faces, m.open_edges, m.non_manifold, m.conflicts, m.closed as usize,
+        m.volume.to_bits(), m.area.to_bits(), m.lo[0].to_bits(), m.lo[1].to_bits(), m.lo[2].to_bits(),
+        m.hi[0].to_bits(), m.hi[1].to_bits(), m.hi[2].to_bits(), optional(m.first_bad));
+    println!("parts {}", m.parts);
+    for n in &m.part_of_face { println!("id {}", n); }
+    for p in 0..m.parts {
+        let a = m.part_lo[p];
+        let b = m.part_hi[p];
+        println!("part {} ~{} ~{} ~{} ~{} ~{} ~{} ~{}", m.part_genus[p], m.part_area[p].to_bits(),
+            a[0].to_bits(), a[1].to_bits(), a[2].to_bits(), b[0].to_bits(), b[1].to_bits(), b[2].to_bits());
+    }
+}
+
+fn result_too_large(o: &Output, nv: usize, nf: usize) -> bool {
+    if nv > MAX_VERTICES || nf > MAX_FACES || o.before.vertices > MAX_VERTICES
+        || o.before.faces > MAX_FACES || o.before.parts > MAX_FACES
+        || o.after.vertices > MAX_VERTICES || o.after.faces > MAX_FACES || o.after.parts > MAX_FACES
+        || o.lost_parts.len() > MAX_FACES || o.warnings.len() > 3 {
+        return true;
+    }
+    let bytes = 1536 + 70 * nv + 40 * nf + 12 * (o.before.faces + o.after.faces + o.lost_parts.len())
+        + 176 * (o.before.parts + o.after.parts);
+    bytes > MAX_RESPONSE_BYTES
+}
+
+fn print_result(o: &Output, input: &Mesh) {
+    let m = &o.mesh;
+    let nv = m.positions.len();
+    if m.face_starts.is_empty() {
+        println!("rejected response_layout");
+        return;
+    }
+    let nf = m.face_starts.len() - 1;
+    if result_too_large(o, nv, nf) {
+        println!("rejected output_limit");
+        print_estimate(&o.estimate);
+        return;
+    }
+    if o.status > remesh::STATUS_INVALID || o.face_source.len() != nf
+        || m.corners.len() != 4 * nf || m.face_starts[nf] != m.corners.len()
+        || !measure_valid(&o.before) || !measure_valid(&o.after)
+        || !o.voxel_used.is_finite() || !o.suggested_voxel.is_finite()
+        || !o.volume_change.is_finite() || !o.bounds_change.is_finite()
+        || !o.deviation_max.is_finite() || !o.deviation_mean.is_finite() || !o.coverage_max.is_finite() {
+        println!("rejected response_layout");
+        return;
+    }
+    for p in &m.positions {
+        if !finite_point(*p) {
+            println!("rejected response_layout");
+            return;
+        }
+    }
+    for f in 0..nf {
+        let k = 4 * f;
+        let a = m.corners[k];
+        let b = m.corners[k + 1];
+        let c = m.corners[k + 2];
+        let d = m.corners[k + 3];
+        if m.face_starts[f] != k || a >= nv || b >= nv || c >= nv || d >= nv
+            || a == b || a == c || a == d || b == c || b == d || c == d
+            || o.face_source[f] >= input.face_starts.len() - 1 {
+            println!("rejected response_layout");
+            return;
+        }
+    }
+    println!("result {} {} {} {} {}", o.status, o.invalid, optional(o.bad), o.warnings.len(), o.lost_parts.len());
+    print_estimate(&o.estimate);
+    println!("metrics ~{} ~{} {} {} ~{} ~{} ~{} ~{} ~{} {} {} {}", o.voxel_used.to_bits(),
+        o.suggested_voxel.to_bits(), o.refinements, o.sharp_vertices, o.volume_change.to_bits(),
+        o.bounds_change.to_bits(), o.deviation_max.to_bits(), o.deviation_mean.to_bits(),
+        o.coverage_max.to_bits(), o.genus_before, o.genus_after, o.parts_joined);
+    print_measure("before", &o.before);
+    print_measure("after", &o.after);
+    println!("mesh {} {}", nv, nf);
+    for p in &m.positions { println!("v ~{} ~{} ~{}", p[0].to_bits(), p[1].to_bits(), p[2].to_bits()); }
+    for f in 0..nf {
+        let k = 4 * f;
+        println!("f {} {} {} {} {}", m.corners[k], m.corners[k + 1], m.corners[k + 2], m.corners[k + 3], o.face_source[f]);
+    }
+    for n in &o.warnings { println!("warning {}", n); }
+    for n in &o.lost_parts { println!("lost {}", n); }
+}
+
+pub fn run(items: &[&str]) {
+    match request(items) {
+        Ok((m, s)) => print_result(&remesh::remesh(&m, &s), &m),
+        Err((code, bad)) => println!("rejected input {} {}", code, optional(bad)),
+    }
+}

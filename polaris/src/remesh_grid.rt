@@ -1,0 +1,740 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Voxel grid and bounded surface queries.
+//
+// Points of a regular grid (spacing `step`, two spare voxels round the
+// input's box) are marked inside or outside by a winding count along z:
+// each column's crossings with the input's triangles, counted +1 where the
+// surface faces down (the ray enters) and -1 where it faces up, so that
+// overlapping closed parts are joined (a union), not cancelled. Columns
+// are sampled a hair off the grid line so they never run exactly along an
+// edge of the input.
+//
+// Every point at an end of a grid edge whose ends differ (the only edges
+// the surface crosses) also gets its distance to the nearest triangle,
+// signed by inside / outside: that is all the surface extraction needs.
+//
+// Triangles are also kept in buckets of one voxel, so that the nearest
+// input triangle to a point near the surface can be found quickly.
+
+use crate::numeric::root;
+
+pub const FAR: f64 = f64::MAX;
+pub const MAX_WORK: usize = 320_000_000;
+
+pub struct Work {
+    pub remaining: usize,
+}
+
+impl Work {
+    pub fn spend(&mut self, amount: usize) -> Option<()> {
+        if amount > self.remaining {
+            self.remaining = 0;
+            return None;
+        }
+        self.remaining -= amount;
+        Some(())
+    }
+}
+
+pub struct Grid {
+    pub origin: [f64; 3],
+    pub step: f64,
+    pub n: [usize; 3],      // points along x, y, z
+    pub inside: Vec<bool>,  // per point
+    pub dist: Vec<f64>,     // signed distance near the surface, FAR elsewhere
+    pub near: Vec<bool>,    // next to a change of side (set by fill_distance)
+}
+
+impl Grid {
+    pub fn index(&self, i: usize, j: usize, k: usize) -> usize {
+        i + self.n[0] * (j + self.n[1] * k)
+    }
+    pub fn point(&self, i: usize, j: usize, k: usize) -> [f64; 3] {
+        [
+            self.origin[0] + crate::numeric::real(i) * self.step,
+            self.origin[1] + crate::numeric::real(j) * self.step,
+            self.origin[2] + crate::numeric::real(k) * self.step,
+        ]
+    }
+}
+
+pub struct Tris {
+    pub p: Vec<[[f64; 3]; 3]>,
+    pub face: Vec<usize>, // input face of each triangle
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn turn(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+fn within(a: [f64; 2], b: [f64; 2], q: [f64; 2]) -> bool {
+    q[0] >= a[0].min(b[0]) && q[0] <= a[0].max(b[0])
+        && q[1] >= a[1].min(b[1]) && q[1] <= a[1].max(b[1])
+}
+
+fn touches(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
+    let x = turn(a, b, c);
+    let y = turn(a, b, d);
+    let u = turn(c, d, a);
+    let v = turn(c, d, b);
+    ((x < 0.0 && y > 0.0 || x > 0.0 && y < 0.0) && (u < 0.0 && v > 0.0 || u > 0.0 && v < 0.0))
+        || x == 0.0 && within(a, b, c) || y == 0.0 && within(a, b, d)
+        || u == 0.0 && within(c, d, a) || v == 0.0 && within(c, d, b)
+}
+
+// The first diagonal is retained for convex inputs. Concave polygons are
+// ear clipped in the dominant projection, preserving their winding.
+pub fn polygon(out: &mut Tris, p: &Vec<[f64; 3]>, ids: &[usize], face: usize, work: &mut Work) -> Result<(), bool> {
+    let len = ids.len();
+    if len < 3 || len > 128 {
+        return Err(false);
+    }
+    work.spend(len * len).ok_or(true)?;
+    let origin = p[ids[0]];
+    let mut n = [0.0; 3];
+    for i in 0..len {
+        let a = p[ids[i]];
+        let b = p[ids[(i + 1) % len]];
+        if a == b {
+            return Err(false);
+        }
+        let c = cross(sub(a, origin), sub(b, origin));
+        for axis in 0..3 {
+            n[axis] += c[axis];
+        }
+    }
+    let axis = if n[0].abs() >= n[1].abs() && n[0].abs() >= n[2].abs() { 0 }
+        else if n[1].abs() >= n[2].abs() { 1 } else { 2 };
+    if n[axis] == 0.0 || !n[axis].is_finite() {
+        return Err(false);
+    }
+    let hand = if n[axis] > 0.0 { 1.0 } else { -1.0 };
+    let mut q = Vec::with_capacity(len);
+    let mut count = 0;
+    for i in 0..len {
+        let a = sub(p[ids[i]], origin);
+        q.push([a[(axis + 1) % 3], hand * a[(axis + 2) % 3]]);
+    }
+    let mut convex = true;
+    for i in 0..len {
+        let ni = (i + 1) % len;
+        if q[i] == q[ni] {
+            return Err(false);
+        }
+        convex = convex && turn(q[i], q[ni], q[(i + 2) % len]) > 0.0;
+        for j in (i + 2)..len {
+            if (j + 1) % len != i && touches(q[i], q[ni], q[j], q[(j + 1) % len]) {
+                return Err(false);
+            }
+        }
+    }
+    if convex {
+        // Every fan triangle of a strictly convex polygon has positive area.
+        for i in 1..len - 1 {
+            out.p.push([origin, p[ids[i]], p[ids[i + 1]]]);
+            out.face.push(face);
+        }
+        return Ok(());
+    }
+    let mut left = Vec::with_capacity(len);
+    for i in 0..len {
+        left.push(i);
+    }
+    while left.len() > 3 {
+        let m = left.len();
+        let mut selected = usize::MAX;
+        for i in 0..m {
+            work.spend(m).ok_or(true)?;
+            let a = left[(i + m - 1) % m];
+            let b = left[i];
+            let c = left[(i + 1) % m];
+            if turn(q[a], q[b], q[c]) <= 0.0 {
+                continue;
+            }
+            let mut clear = true;
+            for j in 0..m {
+                let x = left[j];
+                if x != a && x != b && x != c && turn(q[a], q[b], q[x]) >= 0.0
+                    && turn(q[b], q[c], q[x]) >= 0.0 && turn(q[c], q[a], q[x]) >= 0.0 {
+                    clear = false;
+                    break;
+                }
+            }
+            if clear {
+                out.p.push([p[ids[a]], p[ids[b]], p[ids[c]]]);
+                out.face.push(face);
+                selected = i;
+                break;
+            }
+        }
+        if selected == usize::MAX {
+            return Err(false);
+        }
+        left.remove(selected);
+        count += 1;
+    }
+    if count != len - 3 || turn(q[left[0]], q[left[1]], q[left[2]]) <= 0.0 {
+        return Err(false);
+    }
+    out.p.push([p[ids[left[0]]], p[ids[left[1]]], p[ids[left[2]]]]);
+    out.face.push(face);
+    Ok(())
+}
+
+pub fn triangles(positions: &Vec<[f64; 3]>, starts: &Vec<usize>, corners: &Vec<usize>, keep: &Vec<bool>) -> Tris {
+    let mut t = Tris { p: Vec::new(), face: Vec::new() };
+    let mut work = Work { remaining: MAX_WORK };
+    if starts.is_empty() || !keep.is_empty() && keep.len() != starts.len() - 1 {
+        return t;
+    }
+    for f in 0..starts.len() - 1 {
+        if !keep.is_empty() && !keep[f] {
+            continue;
+        }
+        if starts[f] > starts[f + 1] || starts[f + 1] > corners.len() {
+            return Tris { p: Vec::new(), face: Vec::new() };
+        }
+        let ids = &corners[starts[f]..starts[f + 1]];
+        for v in ids {
+            if *v >= positions.len() {
+                return Tris { p: Vec::new(), face: Vec::new() };
+            }
+        }
+        if polygon(&mut t, positions, ids, f, &mut work).is_err() {
+            return Tris { p: Vec::new(), face: Vec::new() };
+        }
+    }
+    t
+}
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+// Closest point on a triangle (Ericson, Real-Time Collision Detection,
+// 5.1.5), by regions.
+pub fn closest(p: [f64; 3], t: &[[f64; 3]; 3]) -> [f64; 3] {
+    let a = t[0];
+    let b = t[1];
+    let c = t[2];
+    let ab = sub(b, a);
+    let ac = sub(c, a);
+    let normal = cross(ab, ac);
+    if dot(normal, normal) == 0.0 {
+        let mut q = a;
+        let mut best = FAR;
+        for i in 0..3 {
+            let a = t[i];
+            let d = sub(t[(i + 1) % 3], a);
+            let len = dot(d, d);
+            let f = if len > 0.0 { (dot(sub(p, a), d) / len).max(0.0).min(1.0) } else { 0.0 };
+            let r = [a[0] + f * d[0], a[1] + f * d[1], a[2] + f * d[2]];
+            let delta = sub(p, r);
+            let score = dot(delta, delta);
+            if score < best {
+                q = r;
+                best = score;
+            }
+        }
+        return q;
+    }
+    let ap = sub(p, a);
+    let d1 = dot(ab, ap);
+    let d2 = dot(ac, ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+    let bp = sub(p, b);
+    let d3 = dot(ab, bp);
+    let d4 = dot(ac, bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3);
+        return [a[0] + v * ab[0], a[1] + v * ab[1], a[2] + v * ab[2]];
+    }
+    let cp = sub(p, c);
+    let d5 = dot(ab, cp);
+    let d6 = dot(ac, cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6);
+        return [a[0] + w * ac[0], a[1] + w * ac[1], a[2] + w * ac[2]];
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let bc = sub(c, b);
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return [b[0] + w * bc[0], b[1] + w * bc[1], b[2] + w * bc[2]];
+    }
+    let denom = 1.0 / (va + vb + vc);
+    let v = vb * denom;
+    let w = vc * denom;
+    [a[0] + ab[0] * v + ac[0] * w, a[1] + ab[1] * v + ac[1] * w, a[2] + ab[2] * v + ac[2] * w]
+}
+
+pub fn distance(p: [f64; 3], t: &[[f64; 3]; 3]) -> f64 {
+    let q = closest(p, t);
+    let d = sub(p, q);
+    root(dot(d, d))
+}
+
+// Grid index range [lo, hi] of coordinate interval [a, b] on axis `ax`.
+fn span(g: &Grid, ax: usize, a: f64, b: f64) -> (usize, usize) {
+    let lo = (a - g.origin[ax]) / g.step;
+    let hi = (b - g.origin[ax]) / g.step;
+    (up_from(lo, g.n[ax]), down_from(hi, g.n[ax]))
+}
+
+// Smallest whole number >= x in [0, n-1] (n if none).
+fn up_from(x: f64, n: usize) -> usize {
+    if !(x > 0.0) {
+        return 0;
+    }
+    let mut lo = 0usize;
+    let mut hi = n;
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if crate::numeric::real(mid) < x {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+// Largest whole number <= x in [0, n-1] (usize::MAX if none).
+fn down_from(x: f64, n: usize) -> usize {
+    if x < 0.0 {
+        return usize::MAX;
+    }
+    let mut lo = 0usize;
+    let mut hi = n; // answer in [0, n-1]
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        if crate::numeric::real(mid) <= x {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+pub fn layout(origin: [f64; 3], step: f64, n: [usize; 3]) -> Grid {
+    Grid { origin: origin, step: step, n: n, inside: Vec::new(), dist: Vec::new(), near: Vec::new() }
+}
+
+pub fn new_grid(origin: [f64; 3], step: f64, n: [usize; 3]) -> Grid {
+    let mut g = layout(origin, step, n);
+    if let Some(count) = n[0].checked_mul(n[1]).and_then(|x| x.checked_mul(n[2])) {
+        if count <= 64_000_000 && n[0] >= 2 && n[1] >= 2 && n[2] >= 2 &&
+            n[0] <= (1 << 20) && n[1] <= (1 << 20) && n[2] <= (1 << 20) && step.is_finite() && step > 0.0 {
+            g.inside = vec![false; count];
+            g.dist = vec![FAR; count];
+        }
+    }
+    g
+}
+
+// Inside / outside by winding along z.
+pub fn fill_inside(g: &mut Grid, t: &Tris) {
+    let _ = fill_inside_limited(g, t, 2_000_000_000, &mut Work { remaining: MAX_WORK });
+}
+
+fn edge_hit(w: f64, a: [f64; 2], b: [f64; 2], positive: bool) -> bool {
+    let (a, b, w) = if positive { (a, b, w) } else { (b, a, -w) };
+    w > 0.0 || w == 0.0 && (a[1] < b[1] || a[1] == b[1] && a[0] > b[0])
+}
+
+pub fn fill_inside_limited(g: &mut Grid, t: &Tris, room: usize, work: &mut Work) -> Option<usize> {
+    if g.inside.is_empty() { return None; }
+    work.spend(g.inside.len())?;
+    let mut bytes = 0;
+    let nx = g.n[0];
+    let ny = g.n[1];
+    let nz = g.n[2];
+    // A hair off the grid line, in no simple ratio to it.
+    let ex = g.step * 1.2345678e-6;
+    let ey = g.step * 2.7182818e-6;
+    let cols = nx * ny;
+    let mut count = vec![0usize; cols + 1];
+    // Pass 1 counts, pass 2 stores (z, +1 / -1).
+    for pass in 0..2 {
+        let mut zs: Vec<f64> = Vec::new();
+        let mut ws: Vec<i32> = Vec::new();
+        let mut fill: Vec<usize> = Vec::new();
+        if pass == 1 {
+            for c in 0..cols {
+                count[c + 1] += count[c];
+            }
+            bytes = count[cols].checked_mul(12)?;
+            if bytes > room { return None; }
+            zs = vec![0.0; count[cols]];
+            ws = vec![0; count[cols]];
+            fill = count.clone();
+        }
+        for ti in 0..t.p.len() {
+            let tr = t.p[ti];
+            let a = [tr[0][0], tr[0][1]];
+            let b = [tr[1][0], tr[1][1]];
+            let c = [tr[2][0], tr[2][1]];
+            let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+            if area == 0.0 {
+                continue; // edge-on: no column passes through its inside
+            }
+            let mut xl = a[0];
+            let mut xh = a[0];
+            let mut yl = a[1];
+            let mut yh = a[1];
+            for v in 1..3 {
+                let q = tr[v];
+                if q[0] < xl {
+                    xl = q[0];
+                }
+                if q[0] > xh {
+                    xh = q[0];
+                }
+                if q[1] < yl {
+                    yl = q[1];
+                }
+                if q[1] > yh {
+                    yh = q[1];
+                }
+            }
+            let (i0, i1) = span(g, 0, xl - ex, xh - ex);
+            let (j0, j1) = span(g, 1, yl - ey, yh - ey);
+            if i1 == usize::MAX || j1 == usize::MAX || i0 > i1 || j0 > j1 {
+                continue;
+            }
+            work.spend((i1 - i0 + 1).checked_mul(j1 - j0 + 1)?)?;
+            for j in j0..=j1 {
+                for i in i0..=i1 {
+                    let p = g.point(i, j, 0);
+                    let x = p[0] + ex;
+                    let y = p[1] + ey;
+                    let w0 = (b[0] - x) * (c[1] - y) - (b[1] - y) * (c[0] - x);
+                    let w1 = (c[0] - x) * (a[1] - y) - (c[1] - y) * (a[0] - x);
+                    let w2 = (a[0] - x) * (b[1] - y) - (a[1] - y) * (b[0] - x);
+                    let positive = area > 0.0;
+                    let inside = edge_hit(w0, b, c, positive) && edge_hit(w1, c, a, positive) && edge_hit(w2, a, b, positive);
+                    if !inside {
+                        continue;
+                    }
+                    let col = i + nx * j;
+                    if pass == 0 {
+                        count[col + 1] += 1;
+                    } else {
+                        let z = tr[0][2] + (w1 * (tr[1][2] - tr[0][2]) + w2 * (tr[2][2] - tr[0][2])) / area;
+                        if !z.is_finite() || fill[col] >= count[col + 1] { return None; }
+                        zs[fill[col]] = z;
+                        // Facing down (area < 0 seen from above): entering.
+                        ws[fill[col]] = if area < 0.0 { 1 } else { -1 };
+                        fill[col] += 1;
+                    }
+                }
+            }
+        }
+        if pass == 1 {
+            for col in 0..cols {
+                let s = count[col];
+                let e = count[col + 1];
+                // Insertion sort by z (columns hold few crossings).
+                for x in (s + 1)..e {
+                    let mut y = x;
+                    while y > s && zs[y - 1] > zs[y] {
+                        work.spend(1)?;
+                        zs.swap(y - 1, y);
+                        ws.swap(y - 1, y);
+                        y -= 1;
+                    }
+                }
+                let i = col % nx;
+                let j = col / nx;
+                let mut ptr = s;
+                let mut wind = 0i32;
+                for k in 0..nz {
+                    let z = g.origin[2] + crate::numeric::real(k) * g.step;
+                    while ptr < e && zs[ptr] < z {
+                        wind += ws[ptr];
+                        ptr += 1;
+                    }
+                    let idx = g.index(i, j, k);
+                    g.inside[idx] = wind > 0;
+                }
+            }
+        }
+    }
+    Some(bytes)
+}
+
+// Signed distances within the band.
+// Distances are needed only at grid points next to a change of side (an
+// end of a grid edge the surface crosses): those are marked first, and
+// each triangle measures only the marked points near it.
+pub fn crossing_points(g: &Grid) -> Vec<bool> {
+    let nx = g.n[0];
+    let ny = g.n[1];
+    let nz = g.n[2];
+    let mut near = vec![false; g.inside.len()];
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                let a = g.index(i, j, k);
+                let ia = g.inside[a];
+                if i + 1 < nx && g.inside[a + 1] != ia {
+                    near[a] = true;
+                    near[a + 1] = true;
+                }
+                if j + 1 < ny && g.inside[a + nx] != ia {
+                    near[a] = true;
+                    near[a + nx] = true;
+                }
+                if k + 1 < nz && g.inside[a + nx * ny] != ia {
+                    near[a] = true;
+                    near[a + nx * ny] = true;
+                }
+            }
+        }
+    }
+    near
+}
+
+pub fn fill_distance(g: &mut Grid, t: &Tris) {
+    let _ = fill_distance_limited(g, t, &mut Work { remaining: MAX_WORK });
+}
+
+pub fn fill_distance_limited(g: &mut Grid, t: &Tris, work: &mut Work) -> Option<()> {
+    if g.inside.is_empty() { return None; }
+    work.spend(g.inside.len().checked_mul(2)?)?;
+    let near = crossing_points(g);
+    let band = 1.75 * g.step;
+    for ti in 0..t.p.len() {
+        let tr = t.p[ti];
+        let mut lo = tr[0];
+        let mut hi = tr[0];
+        for q in 1..3 {
+            for c in 0..3 {
+                if tr[q][c] < lo[c] {
+                    lo[c] = tr[q][c];
+                }
+                if tr[q][c] > hi[c] {
+                    hi[c] = tr[q][c];
+                }
+            }
+        }
+        let (i0, i1) = span(g, 0, lo[0] - band, hi[0] + band);
+        let (j0, j1) = span(g, 1, lo[1] - band, hi[1] + band);
+        let (k0, k1) = span(g, 2, lo[2] - band, hi[2] + band);
+        if i1 == usize::MAX || j1 == usize::MAX || k1 == usize::MAX || i0 > i1 || j0 > j1 || k0 > k1 {
+            continue;
+        }
+        work.spend((i1 - i0 + 1).checked_mul(j1 - j0 + 1)?.checked_mul(k1 - k0 + 1)?)?;
+        for k in k0..=k1 {
+            for j in j0..=j1 {
+                for i in i0..=i1 {
+                    let idx = g.index(i, j, k);
+                    if !near[idx] {
+                        continue;
+                    }
+                    let d = distance(g.point(i, j, k), &tr);
+                    let cur = g.dist[idx];
+                    if cur == FAR || d < cur {
+                        g.dist[idx] = d;
+                    }
+                }
+            }
+        }
+    }
+    for idx in 0..g.dist.len() {
+        if g.dist[idx] != FAR && g.inside[idx] {
+            g.dist[idx] = -g.dist[idx];
+        }
+    }
+    g.near = near;
+    Some(())
+}
+
+// Triangles bucketed by voxel, each in every bucket its box (grown by
+// `grow`) touches.
+pub struct Buckets {
+    pub start: Vec<usize>,
+    pub tri: Vec<usize>,
+}
+
+pub fn buckets(g: &Grid, t: &Tris, grow: f64) -> Buckets {
+    match buckets_limited(g, t, grow, 2_000_000_000, &mut Work { remaining: MAX_WORK }) {
+        Some(b) => b,
+        None => Buckets { start: Vec::new(), tri: Vec::new() },
+    }
+}
+
+pub fn buckets_limited(g: &Grid, t: &Tris, grow: f64, room: usize, work: &mut Work) -> Option<Buckets> {
+    let cells = g.n[0].checked_mul(g.n[1])?.checked_mul(g.n[2])?;
+    if cells == 0 || cells > 64_000_000 || cells.checked_add(1)?.checked_mul(16)? > room { return None; }
+    work.spend(cells.checked_mul(2)?)?;
+    let mut count = vec![0usize; cells + 1];
+    let mut out = Buckets { start: Vec::new(), tri: Vec::new() };
+    for pass in 0..2 {
+        let mut fill: Vec<usize> = Vec::new();
+        if pass == 1 {
+            for c in 0..cells {
+                count[c + 1] += count[c];
+            }
+            if count[cells].checked_mul(8)?.checked_add((cells + 1) * 16)? > room { return None; }
+            out.tri = vec![0; count[cells]];
+            fill = count.clone();
+        }
+        for ti in 0..t.p.len() {
+            let tr = t.p[ti];
+            let mut lo = tr[0];
+            let mut hi = tr[0];
+            for q in 1..3 {
+                for c in 0..3 {
+                    if tr[q][c] < lo[c] {
+                        lo[c] = tr[q][c];
+                    }
+                    if tr[q][c] > hi[c] {
+                        hi[c] = tr[q][c];
+                    }
+                }
+            }
+            // Bucket (i, j, k) covers [point(i), point(i + 1)).
+            let (i0, i1) = span(g, 0, lo[0] - grow - g.step, hi[0] + grow);
+            let (j0, j1) = span(g, 1, lo[1] - grow - g.step, hi[1] + grow);
+            let (k0, k1) = span(g, 2, lo[2] - grow - g.step, hi[2] + grow);
+            if i1 == usize::MAX || j1 == usize::MAX || k1 == usize::MAX || i0 > i1 || j0 > j1 || k0 > k1 {
+                continue;
+            }
+            work.spend((i1 - i0 + 1).checked_mul(j1 - j0 + 1)?.checked_mul(k1 - k0 + 1)?)?;
+            for k in k0..=k1 {
+                for j in j0..=j1 {
+                    for i in i0..=i1 {
+                        let b = g.index(i, j, k);
+                        if pass == 0 {
+                            count[b + 1] += 1;
+                        } else {
+                            out.tri[fill[b]] = ti;
+                            fill[b] += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out.start = count;
+    Some(out)
+}
+
+// The nearest triangle to p among those bucketed where p lies (p must be
+// within the buckets' growth of the surface); NONE if none is there.
+// The bucket (voxel) holding p, clamped to the grid.
+pub fn cell_of(g: &Grid, p: [f64; 3]) -> usize {
+    let mut idx = [0usize; 3];
+    for ax in 0..3 {
+        let x = (p[ax] - g.origin[ax]) / g.step;
+        let d = down_from(x, g.n[ax]);
+        idx[ax] = if d == usize::MAX { 0 } else { d };
+    }
+    g.index(idx[0], idx[1], idx[2])
+}
+
+// The nearest triangle to p among those bucketed within `reach` buckets
+// of p's own in each direction (buckets made with little or no growth);
+// NONE if none is there. A triangle may sit in several buckets and is then
+// looked at more than once, which changes nothing.
+pub fn nearest_around(g: &Grid, t: &Tris, b: &Buckets, p: [f64; 3], reach: usize) -> (usize, [f64; 3], f64) {
+    nearest_limited(g, t, b, p, reach, &mut Work { remaining: MAX_WORK }).unwrap_or((usize::MAX, p, FAR))
+}
+
+pub fn nearest_limited(g: &Grid, t: &Tris, b: &Buckets, p: [f64; 3], reach: usize, work: &mut Work) -> Option<(usize, [f64; 3], f64)> {
+    if b.start.is_empty() { return None; }
+    let mut idx = [0usize; 3];
+    for ax in 0..3 {
+        let x = (p[ax] - g.origin[ax]) / g.step;
+        let d = down_from(x, g.n[ax]);
+        idx[ax] = if d == usize::MAX { 0 } else { d };
+    }
+    let mut best = usize::MAX;
+    let mut best_q = p;
+    let mut best_d = f64::MAX;
+    let k0 = if idx[2] > reach { idx[2] - reach } else { 0 };
+    let j0 = if idx[1] > reach { idx[1] - reach } else { 0 };
+    let i0 = if idx[0] > reach { idx[0] - reach } else { 0 };
+    for k in k0..idx[2].saturating_add(reach).saturating_add(1).min(g.n[2]) {
+        if k >= g.n[2] {
+            break;
+        }
+        for j in j0..idx[1].saturating_add(reach).saturating_add(1).min(g.n[1]) {
+            if j >= g.n[1] {
+                break;
+            }
+            for i in i0..idx[0].saturating_add(reach).saturating_add(1).min(g.n[0]) {
+                if i >= g.n[0] {
+                    break;
+                }
+                let cell = g.index(i, j, k);
+                work.spend(1 + b.start[cell + 1] - b.start[cell])?;
+                for x in b.start[cell]..b.start[cell + 1] {
+                    let ti = b.tri[x];
+                    let q = closest(p, &t.p[ti]);
+                    let d = sub(p, q);
+                    let dd = dot(d, d);
+                    if dd < best_d {
+                        best_d = dd;
+                        best = ti;
+                        best_q = q;
+                    }
+                }
+            }
+        }
+    }
+    Some((best, best_q, if best == usize::MAX { FAR } else { root(best_d) }))
+}
+
+pub fn nearest(g: &Grid, t: &Tris, b: &Buckets, p: [f64; 3]) -> (usize, [f64; 3], f64) {
+    nearest_around(g, t, b, p, 0)
+}
+
+// When the nearest hit lies beyond the covered radius, compare every
+// triangle once. This also handles distant geometry without rescanning
+// an entire grid of empty or repeated buckets per vertex.
+pub fn nearest_exact(g: &Grid, t: &Tris, b: &Buckets, p: [f64; 3], reach: usize, work: &mut Work) -> Option<(usize, [f64; 3], f64)> {
+    let (mut best, mut q, d) = nearest_limited(g, t, b, p, reach, work)?;
+    let mut inside = true;
+    for axis in 0..3 {
+        inside = inside && p[axis] >= g.origin[axis]
+            && p[axis] < g.origin[axis] + crate::numeric::real(g.n[axis]) * g.step;
+    }
+    if inside && d <= g.step {
+        return Some((best, q, d));
+    }
+    work.spend(t.p.len())?;
+    let mut best2 = if best == usize::MAX { FAR } else { dot(sub(p, q), sub(p, q)) };
+    for i in 0..t.p.len() {
+        let r = closest(p, &t.p[i]);
+        let delta = sub(p, r);
+        let value = dot(delta, delta);
+        if value < best2 {
+            best = i;
+            q = r;
+            best2 = value;
+        }
+    }
+    Some((best, q, if best == usize::MAX { FAR } else { root(best2) }))
+}

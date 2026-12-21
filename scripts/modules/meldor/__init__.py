@@ -36,6 +36,8 @@ from .curve_budget import arc_segments
 from .surface_quality import map_quality
 from .bake_check import baked_normal_quality
 from .adaptive import auto_reduce
+from .remeshing import remesh
+from .remesh_object import remesh_object
 __version__ = VERSION
 _MAX_INPUT = 4 * 1024 * 1024
 

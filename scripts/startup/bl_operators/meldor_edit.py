@@ -8,7 +8,7 @@ from bpy.props import BoolProperty, EnumProperty, FloatProperty, FloatVectorProp
 
 import meldor as m
 
-from .meldor_mesh_ui import _select_result
+from .meldor_mesh_ui import _localized_error, _select_result
 
 
 _TITLE = ("Meldor Basic Edit", "Meldor 基本編集")
@@ -24,7 +24,7 @@ _BAD_LOCK = ("Enter nonnegative vertex indices separated by spaces or commas.",
              "0以上の頂点番号を空白かコンマで区切って入力してください。")
 _COORD = 1_000_000
 _COLLECT = {}
-_MENUS = []
+_MENU = "VIEW3D_MT_meldor_mesh_tools"
 
 # Each operation names exactly the controls it uses.
 _OPERATIONS = {
@@ -191,7 +191,9 @@ def _report_edit(operator, result, separated, report, selection_error):
     if flipped:
         notes.append(_text("Corrected the winding of {} faces", "{} 面の向きを補正").format(flipped))
     if selection_error is not None:
-        notes.append(_text("The result could not be selected", "結果を選択できませんでした") + f" ({selection_error})")
+        reason = _localized_error(selection_error, ("", "現在のビューレイヤーと選択状態を確認してください。"))
+        note = _text("The result could not be selected", "結果を選択できませんでした")
+        notes.append(_text(f"{note} ({reason})", f"{note}。{reason}"))
     level = {'WARNING'} if partial or warnings or repair or skipped or damaged or selection_error is not None else {'INFO'}
     operator.report(level, " | ".join((message, *notes)))
 
@@ -320,7 +322,8 @@ class MESH_OT_meldor_basic_edit(bpy.types.Operator):
             # Leaving all three selection arguments omitted preserves the live selection and its order.
             result, separated, report = m.edit_object(source, self.operation, **self._settings())
         except (ValueError, RuntimeError) as exc:
-            self.report({'ERROR'}, _text("Mesh edit failed", "メッシュを編集できませんでした") + f" ({exc})")
+            reason = _localized_error(exc, ("", "選択範囲と操作の設定を確認してください。"))
+            self.report({'ERROR'}, _text(f"Mesh edit failed ({reason})", f"メッシュを編集できませんでした。{reason}"))
             return {'CANCELLED'}
 
         selection_error = None
@@ -339,17 +342,13 @@ class MESH_OT_meldor_basic_edit(bpy.types.Operator):
             ("Operator", _DESCRIPTION[0]): _DESCRIPTION[1],
             **{(_CONTEXT, en): ja for en, ja in _COLLECT.items()},
         }})
-        for name in ("VIEW3D_MT_edit_mesh", "VIEW3D_MT_object"):
-            menu = getattr(bpy.types, name, None)
-            if menu is not None:
-                menu.append(draw_menu)
-                _MENUS.append(menu)
+        getattr(bpy.types, _MENU).append(draw_menu)
 
     @classmethod
     def unregister(cls):
-        for menu in reversed(_MENUS):
+        menu = getattr(bpy.types, _MENU, None)
+        if menu is not None:
             menu.remove(draw_menu)
-        _MENUS.clear()
         bpy.app.translations.unregister(__name__)
 
 

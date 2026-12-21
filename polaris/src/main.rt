@@ -55,6 +55,12 @@ mod quadrics;
 mod reduce_io;
 mod refine;
 mod relief;
+mod remesh;
+mod remesh_check;
+mod remesh_grid;
+mod remesh_io;
+mod remesh_nets;
+mod remesh_sharp;
 mod reshape;
 mod rims;
 mod ring_pitch;
@@ -174,6 +180,12 @@ fn evaluate(src: &str) -> std::process::ExitCode {
     let mut solid = "";
     let mut material = "";
     for line in src.lines() {
+        if line.split_whitespace().next() == Some("remesh")
+            && (line.len() > remesh_io::MAX_REQUEST_BYTES
+                || line.split_whitespace().take(2_000_016).count() > 2_000_015) {
+            println!("rejected input 2 -");
+            continue;
+        }
         let a: Vec<&str> = line.split_whitespace().collect();
         if a.is_empty() {
             continue;
@@ -307,6 +319,7 @@ fn evaluate(src: &str) -> std::process::ExitCode {
             "uvpack" => uv_io::run(&a[1..]),
             "editmesh" => edit_io::run(&a[1..]),
             "arc" => curve_budget::run(&a[1..]),
+            "remesh" => remesh_io::run(&a[1..]),
             "modify" | "reduce" | "fillet" | "triangulate" => {
                 assert!(!solid.is_empty());
                 if !tools.is_empty() {

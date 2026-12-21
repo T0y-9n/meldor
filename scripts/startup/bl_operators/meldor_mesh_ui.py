@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Shared 3D View controls for available mesh operations."""
 
+from errno import ENOSPC
+import re
+
 import bpy
 
 import meldor as md
@@ -17,8 +20,55 @@ _ERRORS = (ValueError, RuntimeError, TypeError, ReferenceError, AttributeError,
            ArithmeticError, KeyError, IndexError, OSError)
 
 
+_MESH_ERRORS = {
+    "Choose a mesh in Object or Edit Mode": "オブジェクトモードか編集モードでメッシュを選択してください。",
+    "Choose an object in the current local scene": "現在のローカルシーンにあるオブジェクトを選択してください。",
+    "Use a surface mesh without wire edges": "面に属さない辺を取り除いてから実行してください。",
+    "Remove isolated vertices before changing the topology": "トポロジーを変える前に孤立頂点を取り除いてください。",
+    "Use one UV map per mesh for this operation": "この操作ではメッシュごとにUVマップを1つだけ使ってください。",
+    "Remove empty material slots": "空のマテリアルスロットを取り除いてください。",
+    "Use an unrigged mesh without shape keys, groups or color attributes":
+        "リグ、シェイプキー、頂点グループ、カラー属性のないメッシュを使ってください。",
+    "Remove custom normals on a copy before changing topology":
+        "コピーからカスタム法線を取り除いてから、トポロジーを変えてください。",
+    "The mesh would need corrections after conversion": "変換後のメッシュに修正が必要なため、処理を中止しました。",
+    "Corner order changed during conversion": "変換時に面の角の順序が変わりました。",
+    "A material slot is missing": "必要なマテリアルスロットがありません。",
+    "This operation cannot preserve crease weights": "この操作ではクリースの重みを保持できません。",
+    "Choose a material slot on the source mesh": "元のメッシュのマテリアルスロットを選択してください。",
+    "Select the elements to protect in Edit Mode": "編集モードで保護する要素を選択してください。",
+    "Specify either vertex weights or one source vertex group":
+        "頂点の重みか元の頂点グループ1つのどちらかを指定してください。",
+}
+
+
 def text(en, ja):
     return ja if bpy.app.translations.locale.startswith("ja") else en
+
+
+def _localized_error(exc, fallback, messages=None):
+    """Keep user-facing Japanese reasons independent of system error wording."""
+    detail = str(exc)
+    if not bpy.app.translations.locale.startswith("ja"):
+        return detail or fallback[0]
+    if messages is not None and detail in messages:
+        return messages[detail]
+    if isinstance(exc, FileExistsError):
+        return "指定先にはすでにファイルかフォルダーがあります。別の名前を指定してください。"
+    if isinstance(exc, FileNotFoundError):
+        return "指定したファイルかフォルダーが見つかりません。パスを確認してください。"
+    if isinstance(exc, PermissionError):
+        return "ファイルを操作する権限がありません。アクセス権を確認してください。"
+    if isinstance(exc, OSError):
+        if exc.errno == ENOSPC:
+            return "保存先の空き容量が不足しています。"
+        return "ファイルを操作できませんでした。パスとアクセス権を確認してください。"
+    if isinstance(exc, ReferenceError):
+        return "対象が見つかりません。選択し直してください。"
+    # Some operators and the editing API have already localized the reason.
+    if re.match(r"^[\s「『（【]*(?:(?:[A-Z][A-Z0-9]*|\.[a-z]+|\d[\d.,]*|[%/])\s*)*[ぁ-ヿ一-龯]", detail):
+        return detail
+    return fallback[1]
 
 
 def available(name):
@@ -118,7 +168,9 @@ class MeshAction:
                 raise RuntimeError(text("The operation did not return a new mesh object.",
                                         "新しいメッシュオブジェクトが返されませんでした。"))
         except _ERRORS as exc:
-            self.report({'ERROR'}, str(exc) or text("Mesh operation failed.", "メッシュを処理できませんでした。"))
+            self.report({'ERROR'}, _localized_error(exc, (
+                "Mesh operation failed.", "メッシュを処理できませんでした。形状と設定を確認してください。",
+            ), _MESH_ERRORS))
             return {'CANCELLED'}
 
         stats = md.mesh_report(result)
@@ -150,7 +202,9 @@ class MeshAction:
                                           "結果を作成している間にモードが変わりました。"))
                 _select_result(context, result)
             except _ERRORS as exc:
-                self.report({'WARNING'}, str(exc))
+                self.report({'WARNING'}, _localized_error(exc, (
+                    "The new mesh could not be selected.", "作成したメッシュを選択できませんでした。",
+                )))
         return {'FINISHED'}
 
 
