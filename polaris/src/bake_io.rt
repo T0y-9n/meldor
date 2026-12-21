@@ -5,31 +5,31 @@ use crate::bake::{self, Mesh, Settings};
 use crate::bake_band::{self, Band};
 use crate::bake_margin::{BAKED, EMPTY, MARGIN};
 
-const MAX_REQUEST: usize = 32 * 1024 * 1024 - 1;
-const MAX_RESPONSE: usize = 96 * 1024 * 1024;
+pub(crate) const MAX_REQUEST: usize = 32 * 1024 * 1024 - 1;
+pub(crate) const MAX_RESPONSE: usize = 96 * 1024 * 1024;
 const MAX_ITEMS: usize = 65_536;
 const MAX_HIGH_TRIANGLES: u64 = 65_536;
 const MAX_SIDE: usize = 2048;
-const MAX_PIXELS: usize = 1_048_576;
-const MAX_MARGIN: usize = 64;
+pub(crate) const MAX_PIXELS: usize = 1_048_576;
+pub(crate) const MAX_MARGIN: usize = 64;
 const MAX_OVERLAP: usize = 2_000_000;
 const PIXEL_BATCH: usize = 128;
 
-type InputResult<T> = Result<T, &'static str>;
+pub(crate) type InputResult<T> = Result<T, &'static str>;
 
-struct Input<'a> {
-    words: std::str::SplitAsciiWhitespace<'a>,
-    remaining: usize,
+pub(crate) struct Input<'a> {
+    pub(crate) words: std::str::SplitAsciiWhitespace<'a>,
+    pub(crate) remaining: usize,
 }
 
 impl<'a> Input<'a> {
-    fn word(&mut self) -> InputResult<&'a str> {
+    pub(crate) fn word(&mut self) -> InputResult<&'a str> {
         let word = self.words.next().ok_or("truncated")?;
         self.remaining = self.remaining.saturating_sub(word.len() + 1);
         Ok(word)
     }
 
-    fn count(&mut self, maximum: usize) -> InputResult<usize> {
+    pub(crate) fn count(&mut self, maximum: usize) -> InputResult<usize> {
         let word = self.word()?;
         if word.len() > 9 || !word.as_bytes().iter().all(|b| b.is_ascii_digit()) {
             return Err("integer");
@@ -45,7 +45,7 @@ impl<'a> Input<'a> {
         Ok(self.count(1)? == 1)
     }
 
-    fn scalar(&mut self) -> InputResult<f64> {
+    pub(crate) fn scalar(&mut self) -> InputResult<f64> {
         let word = self.word()?;
         if word.len() != 16 {
             return Err("real");
@@ -70,7 +70,7 @@ impl<'a> Input<'a> {
         Ok([self.scalar()?, self.scalar()?, self.scalar()?])
     }
 
-    fn end(&mut self) -> InputResult<()> {
+    pub(crate) fn end(&mut self) -> InputResult<()> {
         if self.words.next().is_some() {
             return Err("trailing_data");
         }
@@ -78,13 +78,13 @@ impl<'a> Input<'a> {
     }
 }
 
-struct Geometry {
-    mesh: Mesh,
-    triangles: u64,
-    ear_work: u64,
+pub(crate) struct Geometry {
+    pub(crate) mesh: Mesh,
+    pub(crate) triangles: u64,
+    pub(crate) ear_work: u64,
 }
 
-fn read_mesh(input: &mut Input) -> InputResult<Geometry> {
+pub(crate) fn read_mesh(input: &mut Input) -> InputResult<Geometry> {
     let nv = input.count(MAX_ITEMS)?;
     let nf = input.count(MAX_ITEMS / 3)?;
     let nc = input.count(MAX_ITEMS)?;
@@ -227,15 +227,15 @@ fn push_hex(out: &mut String, value: u64, digits: usize) {
     }
 }
 
-fn push_real(out: &mut String, value: f64) {
+pub(crate) fn push_real(out: &mut String, value: f64) {
     push_hex(out, value.to_bits(), 16);
 }
 
-fn index(value: usize) -> i64 {
+pub(crate) fn index(value: usize) -> i64 {
     if value == usize::MAX { -1 } else { value as i64 }
 }
 
-fn valid_real32(value: f64) -> bool {
+pub(crate) fn valid_real32(value: f64) -> bool {
     value.is_finite() && value.abs() <= 3.4028234663852886e38
 }
 

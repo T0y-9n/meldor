@@ -1,18 +1,22 @@
-# Meldor 0.16.2
+# Meldor 0.16.3
 
-[日本語の使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.16.2/meldor/GUIDE.ja.md) · [English guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.16.2/meldor/GUIDE.en.md)
+[日本語の使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.16.3/meldor/GUIDE.ja.md) · [English guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.16.3/meldor/GUIDE.en.md)
 
 Meldor はゲーム向けの 3D モデルを設計し、寸法を変えながら部品の収まりを確かめるためのソフトです。Blender 5.3.1 から派生し、形状の計算に Rattle を使います。
 
-Blender 5.3.1で、スクリプトがシーンと表示レイヤーを一時指定したまま複数のシーンをGLBに書き出すと、異常終了する場合がありました。Meldorでは切り替え先に属するレイヤーで計算します。UV展開で切れ目の補完が行き詰まった場合も、指定した角度を使って一度だけやり直します。
+一つのメッシュに塗り分けた材質を、基本色、粗さと金属度、法線、発光の4枚に焼き付けられます。UVの重なりや、焼き付け後に残らなかった材質を調べ、合格した画像を複製に接続できます。
 
-自動減面は、画面上で許せるずれを指定すると複数の候補を六方向から比べます。手動で減面率を探す手間を減らせます。貨物容器の例で画面上の基準を満たしたのは、元の380三角形に対して近景350、中景332、遠景178でした。さらに「寸法と中心を保つ」で許容差を1 mmにすると、近景350、中景332、遠景186となりました。個々の取付穴の位置は別に確かめてください。[条件と不採用の例](https://github.com/T0y-9n/meldor/blob/meldor-v0.16.2/meldor/GUIDE.ja.md#減面率を手で探す手間を減らす)もご覧ください。
+Blender 5.3.1で、線形のOpenEXRを使った基本色と発光がGLBに書き出すと暗くなる現象を確認しました。Meldorは書き出す色画像だけをsRGBに変換し、元の画像と法線などの数値を保ちます。
+
+自動減面は、画面上で許せるずれを指定すると複数の候補を六方向から比べます。手動で減面率を探す手間を減らせます。貨物容器の例で画面上の基準を満たしたのは、元の380三角形に対して近景350、中景332、遠景178でした。さらに「寸法と中心を保つ」で許容差を1 mmにすると、近景350、中景332、遠景186となりました。個々の取付穴の位置は別に確かめてください。[条件と不採用の例](https://github.com/T0y-9n/meldor/blob/meldor-v0.16.3/meldor/GUIDE.ja.md#減面率を手で探す手間を減らす)もご覧ください。
 
 Meldor is a 3D modeling application for game assets. Change dimensions, inspect how the parts fit, and keep the result editable. Meldor is based on Blender 5.3.1 and uses Rattle for geometry calculations.
 
-Blender 5.3.1 could close unexpectedly during a multi-scene GLB export under a temporary scene and view layer override. Meldor now evaluates each scene with a layer it owns. UV unwrapping also gets one more attempt along sharp edges when seam completion stalls.
+Bake several materials on one mesh into four maps for base color, roughness and metallic, normals, and emission. Meldor checks for overlapping UVs and identifies materials that lost every pixel. You can connect the approved maps to a separate copy.
 
-Automatic reduction saves you from adjusting the ratio by hand. Set a screen-space tolerance and Meldor compares candidates from six directions. For a 380-triangle cargo container, the screen-space checks accepted 350 triangles up close, 332 at medium range and 178 in the distance. With Preserve Size and Center set to 1 mm, those counts were 350, 332 and 186. Check the positions of individual mounting holes separately. See [the settings and a rejected candidate](https://github.com/T0y-9n/meldor/blob/meldor-v0.16.2/meldor/GUIDE.en.md#spend-less-time-tuning-the-reduction-ratio).
+In Blender 5.3.1, we reproduced a GLB export that darkened base color and emission from linear OpenEXR images. Meldor converts the temporary color images to sRGB for export and preserves the source images and data channels.
+
+Automatic reduction saves you from adjusting the ratio by hand. Set a screen-space tolerance and Meldor compares candidates from six directions. For a 380-triangle cargo container, the screen-space checks accepted 350 triangles up close, 332 at medium range and 178 in the distance. With Preserve Size and Center set to 1 mm, those counts were 350, 332 and 186. Check the positions of individual mounting holes separately. See [the settings and a rejected candidate](https://github.com/T0y-9n/meldor/blob/meldor-v0.16.3/meldor/GUIDE.en.md#spend-less-time-tuning-the-reduction-ratio).
 
 Windows x64 向けのソース版です。組み立てた本体でそのまま使えます。  
 This is a source release for Windows x64. The tools are built into the application.

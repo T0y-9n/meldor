@@ -65,6 +65,12 @@ mod loft;
 mod loft_exact;
 mod loft_profile;
 mod loft_skin;
+mod material;
+mod material_bake;
+mod material_hash;
+mod material_io;
+mod material_noise;
+mod material_tex;
 mod measures;
 mod mesh;
 mod mesh_links;
@@ -201,7 +207,8 @@ fn main() -> std::process::ExitCode {
 
 fn evaluate(src: &str) -> std::process::ExitCode {
     if batch_io::dispatch(src) || bake_io::dispatch(src)
-        || generate_io::dispatch(src) || cleanup_io::dispatch(src) {
+        || generate_io::dispatch(src) || cleanup_io::dispatch(src)
+        || material_io::dispatch(src) {
         println!("end");
         return std::process::ExitCode::SUCCESS;
     }

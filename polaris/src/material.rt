@@ -1,0 +1,600 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: materials as node graphs. A material is a list of
+// nodes, each reading constants or earlier nodes' outputs, ending in a
+// Principled BSDF whose inputs (base colour, metallic, roughness, normal,
+// emission, transmission, IOR) are what the material is. A graph is
+// evaluated at a point of a surface the way Blender's Cycles evaluates the
+// same nodes, so maps made from it match Cycles' bakes (material_bake.rt).
+//
+// Nodes (inputs in Blender's socket order; outputs numbered):
+// - TEXCOORD: 0 Generated (0..1 over the mesh's bounds), 1 Normal, 2 UV,
+//   3 Object (the object sits at the origin, unrotated).
+// - MAPPING (Point): Vector, Location, Rotation, Scale -> 0 Vector.
+// - NOISE: Vector, W, Scale, Detail, Roughness, Lacunarity, Distortion
+//   (params: dims 3 or 4, normalize) -> 0 Fac, 1 Color.
+// - VORONOI: Vector, W, Scale, Detail, Roughness, Lacunarity, Randomness
+//   (params: dims, feature F1 / Distance to Edge, metric, normalize)
+//   -> 0 Distance, 1 Color, 2 Position, 3 W.
+// - BRICK: Vector, Color1, Color2, Mortar, Scale, Mortar Size, Mortar
+//   Smooth, Bias, Brick Width, Row Height (params: offset, offset
+//   frequency, squash, squash frequency) -> 0 Color, 1 Fac.
+// - RAMP: Fac (stops) -> 0 Color, 1 Alpha.
+// - MAP_RANGE: Value, From Min, From Max, To Min, To Max (param clamp)
+//   -> 0 Result.
+// - MIX (colour): Factor, A, B (params: blend, clamp factor, clamp
+//   result) -> 0 Result.
+// - SEPARATE_HSV: Color -> 0 H, 1 S, 2 V.
+// - MATH: A, B (params: operation, clamp) -> 0 Value.
+// - BUMP: Strength, Distance, Filter Width, Height, Normal (param invert)
+//   -> 0 Normal. As Cycles: Height is evaluated again at the point moved
+//   by Filter Width x the point's footprint along two directions in the
+//   surface, and the normal tilted by the differences.
+// - PRINCIPLED: Base Color, Metallic, Roughness, IOR, Normal,
+//   Transmission Weight, Emission Color, Emission Strength (the last
+//   node; its inputs are the material).
+//
+// check_graph refuses a graph whose links point forwards or out of range,
+// whose node kinds or parameters are unknown, or that does not end in one
+// Principled node.
+
+use crate::material_hash::NONE_USIZE;
+use crate::material_noise::*;
+use crate::material_tex::*;
+use crate::numeric::root;
+
+pub const NONE: usize = NONE_USIZE;
+
+pub const TEXCOORD: usize = 0;
+pub const MAPPING: usize = 1;
+pub const NOISE: usize = 2;
+pub const VORONOI: usize = 3;
+pub const BRICK: usize = 4;
+pub const RAMP: usize = 5;
+pub const MAP_RANGE: usize = 6;
+pub const MIX: usize = 7;
+pub const SEPARATE_HSV: usize = 8;
+pub const MATH: usize = 9;
+pub const BUMP: usize = 10;
+pub const PRINCIPLED: usize = 11;
+
+// Principled inputs.
+pub const P_BASE_COLOR: usize = 0;
+pub const P_METALLIC: usize = 1;
+pub const P_ROUGHNESS: usize = 2;
+pub const P_IOR: usize = 3;
+pub const P_NORMAL: usize = 4;
+pub const P_TRANSMISSION: usize = 5;
+pub const P_EMISSION_COLOR: usize = 6;
+pub const P_EMISSION_STRENGTH: usize = 7;
+
+pub const INVALID_NONE: usize = 0;
+pub const INVALID_LINK: usize = 1;   // a link to a later node or a missing output
+pub const INVALID_NODE: usize = 2;   // unknown kind, wrong number of inputs or params
+pub const INVALID_OUTPUT: usize = 3; // no Principled node at the end, or more than one
+pub const INVALID_VALUE: usize = 4;  // a constant or parameter not finite or out of range
+
+// An input: a constant, or output `out` of an earlier node.
+#[derive(Clone)]
+pub struct Input {
+    pub node: usize,
+    pub out: usize,
+    pub value: [f64; 4],
+}
+
+#[derive(Clone)]
+pub struct Node {
+    pub kind: usize,
+    pub inputs: Vec<Input>,
+    pub params: Vec<f64>,
+    pub stops: Vec<(f64, [f64; 4])>,
+}
+
+pub fn constant(v: f64) -> Input {
+    Input { node: NONE, out: 0, value: [v, v, v, 1.0] }
+}
+
+pub fn color(r: f64, g: f64, b: f64) -> Input {
+    Input { node: NONE, out: 0, value: [r, g, b, 1.0] }
+}
+
+pub fn vector(x: f64, y: f64, z: f64) -> Input {
+    Input { node: NONE, out: 0, value: [x, y, z, 0.0] }
+}
+
+pub fn link(node: usize, out: usize) -> Input {
+    Input { node: node, out: out, value: [0.0; 4] }
+}
+
+// Number of inputs, outputs and params of each kind.
+pub fn shape(kind: usize) -> (usize, usize, usize) {
+    if kind == TEXCOORD {
+        (0, 4, 0)
+    } else if kind == MAPPING {
+        (4, 1, 0)
+    } else if kind == NOISE {
+        (7, 2, 2)
+    } else if kind == VORONOI {
+        (7, 4, 4)
+    } else if kind == BRICK {
+        (10, 2, 4)
+    } else if kind == RAMP {
+        (1, 2, 0)
+    } else if kind == MAP_RANGE {
+        (5, 1, 1)
+    } else if kind == MIX {
+        (3, 1, 3)
+    } else if kind == SEPARATE_HSV {
+        (1, 3, 0)
+    } else if kind == MATH {
+        (2, 1, 2)
+    } else if kind == BUMP {
+        (5, 1, 1)
+    } else if kind == PRINCIPLED {
+        (8, 0, 0)
+    } else {
+        (NONE, NONE, NONE)
+    }
+}
+
+// Blender's defaults for each kind, links to nothing.
+pub fn node(kind: usize) -> Node {
+    let (inputs, params): (Vec<Input>, Vec<f64>) = if kind == TEXCOORD {
+        (vec![], vec![])
+    } else if kind == MAPPING {
+        (vec![vector(0.0, 0.0, 0.0), vector(0.0, 0.0, 0.0), vector(0.0, 0.0, 0.0), vector(1.0, 1.0, 1.0)], vec![])
+    } else if kind == NOISE {
+        (vec![vector(0.0, 0.0, 0.0), constant(0.0), constant(5.0), constant(2.0), constant(0.5), constant(2.0), constant(0.0)], vec![3.0, 1.0])
+    } else if kind == VORONOI {
+        (vec![vector(0.0, 0.0, 0.0), constant(0.0), constant(5.0), constant(0.0), constant(0.5), constant(2.0), constant(1.0)], vec![3.0, 0.0, 0.0, 0.0])
+    } else if kind == BRICK {
+        (vec![vector(0.0, 0.0, 0.0), color(0.8, 0.8, 0.8), color(0.2, 0.2, 0.2), color(0.0, 0.0, 0.0), constant(5.0), constant(0.02), constant(0.1), constant(0.0), constant(0.5), constant(0.25)], vec![0.5, 2.0, 1.0, 2.0])
+    } else if kind == RAMP {
+        (vec![constant(0.5)], vec![])
+    } else if kind == MAP_RANGE {
+        (vec![constant(1.0), constant(0.0), constant(1.0), constant(0.0), constant(1.0)], vec![1.0])
+    } else if kind == MIX {
+        (vec![constant(0.5), color(0.5, 0.5, 0.5), color(0.5, 0.5, 0.5)], vec![0.0, 1.0, 0.0])
+    } else if kind == SEPARATE_HSV {
+        (vec![color(0.8, 0.8, 0.8)], vec![])
+    } else if kind == MATH {
+        (vec![constant(0.5), constant(0.5)], vec![0.0, 0.0])
+    } else if kind == BUMP {
+        (vec![constant(1.0), constant(0.001), constant(0.1), constant(1.0), Input { node: NONE, out: 0, value: [0.0; 4] }], vec![0.0])
+    } else {
+        (vec![color(0.8, 0.8, 0.8), constant(0.0), constant(0.5), constant(1.5), Input { node: NONE, out: 0, value: [0.0; 4] }, constant(0.0), color(1.0, 1.0, 1.0), constant(0.0)], vec![])
+    };
+    let stops = if kind == RAMP { vec![(0.0, [0.0, 0.0, 0.0, 1.0]), (1.0, [1.0, 1.0, 1.0, 1.0])] } else { vec![] };
+    Node { kind: kind, inputs: inputs, params: params, stops: stops }
+}
+
+// The host can flush subnormal doubles to zero. Inspect the encoding
+// before a tiny nonzero divisor could be mistaken for a zero input.
+fn valid_scalar(value: f64, limit: f64) -> bool {
+    let magnitude = value.to_bits() & 0x7fff_ffff_ffff_ffff;
+    (magnitude == 0 || magnitude >= 0x0010_0000_0000_0000)
+        && value.is_finite() && value.abs() <= limit
+}
+
+fn finite4(v: [f64; 4]) -> bool {
+    valid_scalar(v[0], 1e9) && valid_scalar(v[1], 1e9)
+        && valid_scalar(v[2], 1e9) && valid_scalar(v[3], 1e9)
+}
+
+// (why, node) for the first problem, (INVALID_NONE, NONE) if none.
+pub fn check_graph(g: &Vec<Node>) -> (usize, usize) {
+    if g.is_empty() || g.len() > 10000 {
+        return (INVALID_OUTPUT, NONE);
+    }
+    for i in 0..g.len() {
+        let n = &g[i];
+        let (ni, _no, np) = shape(n.kind);
+        if ni == NONE || n.inputs.len() != ni || n.params.len() != np || (n.kind != RAMP && !n.stops.is_empty()) {
+            return (INVALID_NODE, i);
+        }
+        if (n.kind == PRINCIPLED) != (i + 1 == g.len()) {
+            return (INVALID_OUTPUT, i);
+        }
+        for k in 0..n.inputs.len() {
+            let inp = &n.inputs[k];
+            if inp.node != NONE {
+                if inp.node >= i || inp.out >= shape(g[inp.node].kind).1 {
+                    return (INVALID_LINK, i);
+                }
+            } else if !finite4(inp.value) {
+                return (INVALID_VALUE, i);
+            }
+        }
+        for k in 0..n.params.len() {
+            if !valid_scalar(n.params[k], 1e6) {
+                return (INVALID_VALUE, i);
+            }
+        }
+        if n.kind == RAMP {
+            if n.stops.is_empty() || n.stops.len() > 32 {
+                return (INVALID_NODE, i);
+            }
+            for s in 0..n.stops.len() {
+                if !valid_scalar(n.stops[s].0, 1.0) || n.stops[s].0 < 0.0 || !finite4(n.stops[s].1) || (s > 0 && n.stops[s].0 < n.stops[s - 1].0) {
+                    return (INVALID_VALUE, i);
+                }
+            }
+        }
+        if n.kind == NOISE && !(n.params[0] == 3.0 || n.params[0] == 4.0) {
+            return (INVALID_VALUE, i);
+        }
+        if n.kind == VORONOI && (!(n.params[0] == 3.0 || n.params[0] == 4.0) || !(n.params[1] == 0.0 || n.params[1] == 1.0) || !(n.params[2] == 0.0 || n.params[2] == 1.0 || n.params[2] == 2.0)) {
+            return (INVALID_VALUE, i);
+        }
+        let flag = |v: f64| v == 0.0 || v == 1.0;
+        let choice = |v: f64, max: u64| v >= 0.0 && v <= crate::material_hash::whole_real(max)
+            && crate::material_hash::floor_f(v) == v;
+        let p = &n.params;
+        let valid = match n.kind {
+            NOISE => flag(p[1]),
+            VORONOI => flag(p[3]),
+            MAP_RANGE | BUMP => flag(p[0]),
+            MIX => choice(p[0], BLEND_LINEAR_LIGHT as u64) && flag(p[1]) && flag(p[2]),
+            MATH => choice(p[0], MATH_ABSOLUTE as u64) && flag(p[1]),
+            BRICK => choice(p[1], 1_000_000) && choice(p[3], 1_000_000),
+            _ => true,
+        };
+        if !valid {
+            return (INVALID_VALUE, i);
+        }
+        if n.kind == BRICK && (n.inputs[8].node == NONE && n.inputs[8].value[0] <= 0.0 || n.inputs[9].node == NONE && n.inputs[9].value[0] <= 0.0) {
+            return (INVALID_VALUE, i);
+        }
+    }
+    (INVALID_NONE, NONE)
+}
+
+// Where a graph is evaluated.
+#[derive(Clone)]
+pub struct Point {
+    pub position: [f64; 3],
+    pub normal: [f64; 3],     // shading normal (unit)
+    pub geo_normal: [f64; 3], // the face's normal (unit)
+    pub generated: [f64; 3],
+    pub uv: [f64; 3],
+    pub footprint: f64,       // size of the point's pixel on the surface (Cycles' compact dP)
+    // How generated and UV coordinates change with position on this face
+    // (rows: d coordinate / d position), for the bump offsets.
+    pub d_generated: [[f64; 3]; 3],
+    pub d_uv: [[f64; 3]; 2],
+}
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+pub fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn normalize(v: [f64; 3]) -> [f64; 3] {
+    if v.iter().any(|x| !x.is_finite()) {
+        return [f64::NAN; 3];
+    }
+    let size = v[0].abs().max(v[1].abs()).max(v[2].abs());
+    let v = if size > 1e100 || (size > 0.0 && size < 1e-100) {
+        [v[0] / size, v[1] / size, v[2] / size]
+    } else {
+        v
+    };
+    let l = root(dot(v, v));
+    if l > 0.0 { [v[0] / l, v[1] / l, v[2] / l] } else { [0.0; 3] }
+}
+
+// Cycles' make_orthonormals: two unit directions across a normal.
+pub fn orthonormals(n: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let a = if n[0] != n[1] || n[0] != n[2] {
+        [n[2] - n[1], n[0] - n[2], n[1] - n[0]]
+    } else {
+        [n[2] - n[1], n[0] + n[2], -n[1] - n[0]]
+    };
+    let a = normalize(a);
+    (a, cross(n, a))
+}
+
+// The point moved by d along the face.
+fn moved(p: &Point, d: [f64; 3]) -> Point {
+    let mut q = p.clone();
+    q.position = [p.position[0] + d[0], p.position[1] + d[1], p.position[2] + d[2]];
+    for k in 0..3 {
+        q.generated[k] += dot(p.d_generated[k], d);
+    }
+    for k in 0..2 {
+        q.uv[k] += dot(p.d_uv[k], d);
+    }
+    q
+}
+
+fn get(vals: &Vec<[[f64; 4]; 4]>, inp: &Input) -> [f64; 4] {
+    if inp.node == NONE { inp.value } else { vals[inp.node][inp.out] }
+}
+
+fn v3(v: [f64; 4]) -> [f64; 3] {
+    [v[0], v[1], v[2]]
+}
+
+// Blender's implicit conversion of a colour to a value (luminance with
+// Rec. 709 weights) where a colour output feeds a value input.
+fn as_value(g: &Vec<Node>, vals: &Vec<[[f64; 4]; 4]>, inp: &Input) -> f64 {
+    let v = get(vals, inp);
+    if inp.node != NONE && is_vector_out(g[inp.node].kind, inp.out) {
+        // Cycles reads a vector as a number by averaging its components.
+        (v[0] + v[1] + v[2]) / 3.0
+    } else if inp.node != NONE && is_color_out(g[inp.node].kind, inp.out) {
+        0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2]
+    } else {
+        v[0]
+    }
+}
+
+fn is_vector_out(kind: usize, out: usize) -> bool {
+    kind == TEXCOORD || kind == MAPPING || kind == BUMP || (kind == VORONOI && out == 2)
+}
+
+// Outputs that are colours (or vectors read as three numbers).
+fn is_color_out(kind: usize, out: usize) -> bool {
+    (kind == NOISE && out == 1) || (kind == VORONOI && (out == 1 || out == 2)) || (kind == BRICK && out == 0) || (kind == RAMP && out == 0) || kind == MIX || kind == TEXCOORD || kind == MAPPING || kind == BUMP
+}
+
+// A value fed into a colour or vector input becomes (v, v, v).
+fn as_color(vals: &Vec<[[f64; 4]; 4]>, g: &Vec<Node>, inp: &Input) -> [f64; 3] {
+    let v = get(vals, inp);
+    if inp.node != NONE && !is_color_out(g[inp.node].kind, inp.out) {
+        [v[0], v[0], v[0]]
+    } else {
+        v3(v)
+    }
+}
+
+// Which outputs of each node a result needs (bit k: output k), walking the
+// links back from the roots. In an offset evaluation, only the requested
+// Height is a root and a bump passes through its Normal input.
+fn wanted(g: &Vec<Node>, height: Option<&Input>) -> Vec<u8> {
+    let n = g.len();
+    let mut want = vec![0u8; n];
+    let mark = |want: &mut Vec<u8>, inp: &Input| {
+        if inp.node != NONE {
+            want[inp.node] |= 1u8 << inp.out;
+        }
+    };
+    if let Some(height) = height {
+        mark(&mut want, height);
+    } else {
+        for k in 0..g[n - 1].inputs.len() {
+            mark(&mut want, &g[n - 1].inputs[k]);
+        }
+    }
+    let mut i = n;
+    while i > 0 {
+        i -= 1;
+        if want[i] == 0 {
+            continue;
+        }
+        if height.is_some() && g[i].kind == BUMP {
+            mark(&mut want, &g[i].inputs[4]);
+        } else {
+            for k in 0..g[i].inputs.len() {
+                mark(&mut want, &g[i].inputs[k]);
+            }
+        }
+    }
+    want
+}
+
+// Evaluate the wanted nodes at p (the rest give zeros); `bumps` false
+// inside a bump's offset evaluation (bump nodes then pass their normal
+// through).
+fn eval_all(g: &Vec<Node>, p: &Point, bumps: bool, want: &Vec<u8>) -> Option<Vec<[[f64; 4]; 4]>> {
+    let mut vals: Vec<[[f64; 4]; 4]> = Vec::with_capacity(g.len());
+    // Cache the two height values for bumps sharing an input and filter width.
+    let mut offset_cache: Vec<((u64, usize, usize), [f64; 2])> = Vec::new();
+    for i in 0..g.len() {
+        let n = &g[i];
+        let mut out = [[0.0; 4]; 4];
+        if want[i] == 0 {
+            vals.push(out);
+            continue;
+        }
+        if n.kind == TEXCOORD {
+            out[0] = [p.generated[0], p.generated[1], p.generated[2], 0.0];
+            out[1] = [p.normal[0], p.normal[1], p.normal[2], 0.0];
+            out[2] = [p.uv[0], p.uv[1], p.uv[2], 0.0];
+            out[3] = [p.position[0], p.position[1], p.position[2], 0.0];
+        } else if n.kind == MAPPING {
+            let r = mapping(as_color(&vals, g, &n.inputs[0]), as_color(&vals, g, &n.inputs[1]), as_color(&vals, g, &n.inputs[2]), as_color(&vals, g, &n.inputs[3]));
+            out[0] = [r[0], r[1], r[2], 0.0];
+        } else if n.kind == NOISE {
+            let mut s = noise_settings();
+            s.dims = if n.params[0] == 4.0 { 4 } else { 3 };
+            s.normalize = n.params[1] != 0.0;
+            s.w = as_value(g, &vals, &n.inputs[1]);
+            s.scale = as_value(g, &vals, &n.inputs[2]);
+            s.detail = as_value(g, &vals, &n.inputs[3]);
+            s.roughness = as_value(g, &vals, &n.inputs[4]);
+            s.lacunarity = as_value(g, &vals, &n.inputs[5]);
+            s.distortion = as_value(g, &vals, &n.inputs[6]);
+            let co = if n.inputs[0].node == NONE { p.generated } else { as_color(&vals, g, &n.inputs[0]) };
+            let (f, c) = noise_texture_parts(co, &s, want[i] & 2 != 0);
+            out[0] = [f, f, f, 1.0];
+            out[1] = [c[0], c[1], c[2], 1.0];
+        } else if n.kind == VORONOI {
+            let mut s = voronoi_settings();
+            s.dims = if n.params[0] == 4.0 { 4 } else { 3 };
+            s.feature = if n.params[1] == 1.0 { FEATURE_EDGE } else { FEATURE_F1 };
+            s.metric = if n.params[2] == 2.0 { METRIC_CHEBYCHEV } else if n.params[2] == 1.0 { METRIC_MANHATTAN } else { METRIC_EUCLIDEAN };
+            s.normalize = n.params[3] != 0.0;
+            s.w = as_value(g, &vals, &n.inputs[1]);
+            s.scale = as_value(g, &vals, &n.inputs[2]);
+            s.detail = as_value(g, &vals, &n.inputs[3]);
+            s.roughness = as_value(g, &vals, &n.inputs[4]);
+            s.lacunarity = as_value(g, &vals, &n.inputs[5]);
+            s.randomness = as_value(g, &vals, &n.inputs[6]);
+            let co = if n.inputs[0].node == NONE { p.generated } else { as_color(&vals, g, &n.inputs[0]) };
+            let r = voronoi(co, &s);
+            out[0] = [r.distance, r.distance, r.distance, 1.0];
+            out[1] = [r.color[0], r.color[1], r.color[2], 1.0];
+            out[2] = [r.position[0], r.position[1], r.position[2], 0.0];
+            out[3] = [r.w, r.w, r.w, 1.0];
+        } else if n.kind == BRICK {
+            let mut s = brick_settings();
+            s.offset = n.params[0];
+            s.offset_frequency = crate::material_hash::floor_i(n.params[1] + 0.5);
+            s.squash = n.params[2];
+            s.squash_frequency = crate::material_hash::floor_i(n.params[3] + 0.5);
+            s.scale = as_value(g, &vals, &n.inputs[4]);
+            s.mortar_size = as_value(g, &vals, &n.inputs[5]);
+            s.mortar_smooth = as_value(g, &vals, &n.inputs[6]);
+            s.bias = as_value(g, &vals, &n.inputs[7]);
+            s.brick_width = as_value(g, &vals, &n.inputs[8]);
+            s.row_height = as_value(g, &vals, &n.inputs[9]);
+            let co = if n.inputs[0].node == NONE { p.generated } else { as_color(&vals, g, &n.inputs[0]) };
+            let (tint, f) = brick(co, &s);
+            let mut c1 = as_color(&vals, g, &n.inputs[1]);
+            let c2 = as_color(&vals, g, &n.inputs[2]);
+            let m = as_color(&vals, g, &n.inputs[3]);
+            if f != 1.0 {
+                for k in 0..3 {
+                    c1[k] = (1.0 - tint) * c1[k] + tint * c2[k];
+                }
+            }
+            out[0] = [c1[0] * (1.0 - f) + m[0] * f, c1[1] * (1.0 - f) + m[1] * f, c1[2] * (1.0 - f) + m[2] * f, 1.0];
+            out[1] = [f, f, f, 1.0];
+        } else if n.kind == RAMP {
+            let c = ramp(&n.stops, as_value(g, &vals, &n.inputs[0]));
+            out[0] = c;
+            out[1] = [c[3], c[3], c[3], 1.0];
+        } else if n.kind == MAP_RANGE {
+            let r = map_range(as_value(g, &vals, &n.inputs[0]), as_value(g, &vals, &n.inputs[1]), as_value(g, &vals, &n.inputs[2]), as_value(g, &vals, &n.inputs[3]), as_value(g, &vals, &n.inputs[4]), n.params[0] != 0.0);
+            out[0] = [r, r, r, 1.0];
+        } else if n.kind == MIX {
+            let blend = crate::material_hash::floor_i(n.params[0] + 0.5) as usize;
+            let r = mix_color(blend, as_value(g, &vals, &n.inputs[0]), as_color(&vals, g, &n.inputs[1]), as_color(&vals, g, &n.inputs[2]), n.params[1] != 0.0, n.params[2] != 0.0);
+            out[0] = [r[0], r[1], r[2], 1.0];
+        } else if n.kind == SEPARATE_HSV {
+            let h = rgb_to_hsv(as_color(&vals, g, &n.inputs[0]));
+            for k in 0..3 {
+                out[k] = [h[k], h[k], h[k], 1.0];
+            }
+        } else if n.kind == MATH {
+            let op = crate::material_hash::floor_i(n.params[0] + 0.5) as usize;
+            let r = math(op, as_value(g, &vals, &n.inputs[0]), as_value(g, &vals, &n.inputs[1]), n.params[1] != 0.0);
+            out[0] = [r, r, r, 1.0];
+        } else if n.kind == BUMP {
+            let normal_in = if n.inputs[4].node == NONE { p.normal } else { normalize(v3(get(&vals, &n.inputs[4]))) };
+            if !bumps {
+                out[0] = [normal_in[0], normal_in[1], normal_in[2], 0.0];
+            } else {
+                let strength = as_value(g, &vals, &n.inputs[0]).max(0.0).min(1.0);
+                let mut scale = as_value(g, &vals, &n.inputs[1]);
+                let width = as_value(g, &vals, &n.inputs[2]).max(0.001).min(10.0);
+                if n.params[0] != 0.0 {
+                    scale = -scale;
+                }
+                let (a, b) = orthonormals(p.geo_normal);
+                let dx = [a[0] * p.footprint, a[1] * p.footprint, a[2] * p.footprint];
+                let dy = [b[0] * p.footprint, b[1] * p.footprint, b[2] * p.footprint];
+                let height = &n.inputs[3];
+                let h_c = as_value(g, &vals, height);
+                let key = (width.to_bits(), height.node, height.out);
+                let [h_x, h_y] = if height.node == NONE {
+                    [h_c; 2]
+                } else if let Some(entry) = offset_cache.iter().find(|entry| entry.0 == key) {
+                    entry.1
+                } else {
+                    let offset_want = wanted(g, Some(height));
+                    let px = moved(p, [dx[0] * width, dx[1] * width, dx[2] * width]);
+                    let py = moved(p, [dy[0] * width, dy[1] * width, dy[2] * width]);
+                    let hs = [as_value(g, &eval_all(g, &px, false, &offset_want)?, height),
+                              as_value(g, &eval_all(g, &py, false, &offset_want)?, height)];
+                    offset_cache.push((key, hs));
+                    hs
+                };
+                let rx = cross(dy, normal_in);
+                let ry = cross(normal_in, dx);
+                let det = dot(dx, rx);
+                let grad = [(h_x - h_c) * rx[0] + (h_y - h_c) * ry[0], (h_x - h_c) * rx[1] + (h_y - h_c) * ry[1], (h_x - h_c) * rx[2] + (h_y - h_c) * ry[2]];
+                let sign = if det > 0.0 { 1.0 } else if det < 0.0 { -1.0 } else { 0.0 };
+                let raw = [
+                    width * det.abs() * normal_in[0] - scale * sign * grad[0],
+                    width * det.abs() * normal_in[1] - scale * sign * grad[1],
+                    width * det.abs() * normal_in[2] - scale * sign * grad[2],
+                ];
+                let nn = normalize(raw);
+                let r = if nn == [0.0; 3] {
+                    normal_in
+                } else {
+                    normalize([strength * nn[0] + (1.0 - strength) * normal_in[0], strength * nn[1] + (1.0 - strength) * normal_in[1], strength * nn[2] + (1.0 - strength) * normal_in[2]])
+                };
+                out[0] = [r[0], r[1], r[2], 0.0];
+            }
+        }
+        for (k, output) in out.iter().enumerate() {
+            if want[i] & (1u8 << k) != 0 && output.iter().any(|v| !v.is_finite()) {
+                return None;
+            }
+        }
+        vals.push(out);
+    }
+    Some(vals)
+}
+
+// What a material is at a point.
+#[derive(Clone)]
+pub struct Surface {
+    pub base_color: [f64; 3],
+    pub metallic: f64,
+    pub roughness: f64,
+    pub ior: f64,
+    pub normal: [f64; 3],
+    pub transmission: f64,
+    pub emission_color: [f64; 3],
+    pub emission_strength: f64,
+}
+
+// Evaluate a checked graph at a point.
+pub fn evaluate(g: &Vec<Node>, p: &Point) -> Surface {
+    match evaluate_checked(g, p) {
+        Some(surface) => surface,
+        None => Surface {
+            base_color: [f64::NAN; 3], metallic: f64::NAN, roughness: f64::NAN,
+            ior: f64::NAN, normal: [f64::NAN; 3], transmission: f64::NAN,
+            emission_color: [f64::NAN; 3], emission_strength: f64::NAN,
+        },
+    }
+}
+
+pub(crate) fn evaluate_checked(g: &Vec<Node>, p: &Point) -> Option<Surface> {
+    let vals = eval_all(g, p, true, &wanted(g, None))?;
+    let out = &g[g.len() - 1];
+    let normal = if out.inputs[P_NORMAL].node == NONE { p.normal } else { normalize(v3(get(&vals, &out.inputs[P_NORMAL]))) };
+    Some(Surface {
+        base_color: as_color(&vals, g, &out.inputs[P_BASE_COLOR]),
+        metallic: as_value(g, &vals, &out.inputs[P_METALLIC]),
+        roughness: as_value(g, &vals, &out.inputs[P_ROUGHNESS]),
+        ior: as_value(g, &vals, &out.inputs[P_IOR]),
+        normal: normal,
+        transmission: as_value(g, &vals, &out.inputs[P_TRANSMISSION]),
+        emission_color: as_color(&vals, g, &out.inputs[P_EMISSION_COLOR]),
+        emission_strength: as_value(g, &vals, &out.inputs[P_EMISSION_STRENGTH]),
+    })
+}
+
+// The value of one node output at a point (for checks and comparisons).
+pub fn probe(g: &Vec<Node>, p: &Point, node: usize, out: usize) -> [f64; 4] {
+    if node >= g.len() || out >= shape(g[node].kind).1 {
+        return [f64::NAN; 4];
+    }
+    match eval_all(g, p, true, &vec![15u8; g.len()]) {
+        Some(vals) => vals[node][out],
+        None => [f64::NAN; 4],
+    }
+}

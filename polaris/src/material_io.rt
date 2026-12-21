@@ -1,0 +1,361 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use crate::bake_io::{
+    index, push_real, read_mesh, valid_real32, Geometry, Input, InputResult,
+    MAX_MARGIN, MAX_PIXELS, MAX_REQUEST, MAX_RESPONSE,
+};
+use crate::bake_margin::{BAKED, EMPTY, MARGIN};
+use crate::material::{self, Node};
+use crate::material_bake::{self, Maps, Settings};
+use crate::material_hash::{f32_bits, f32_round};
+
+const MAX_SIDE: usize = 1024;
+const MAX_GRAPHS: usize = 128;
+const MAX_NODES: usize = 128;
+const MAX_TOTAL_NODES: usize = 2048;
+const BATCH: usize = 512;
+const PIXEL_BYTES: usize = 65;
+
+enum Failure {
+    Input(&'static str),
+    Graph(usize, usize, &'static str),
+    Kernel(usize, usize, usize, usize),
+    Output(&'static str),
+}
+
+impl From<&'static str> for Failure {
+    fn from(reason: &'static str) -> Self {
+        Self::Input(reason)
+    }
+}
+
+fn read_node(input: &mut Input, graph: &Vec<Node>) -> InputResult<Node> {
+    let kind = input.count(material::PRINCIPLED)?;
+    let (ni, _, np) = material::shape(kind);
+    let entries = input.count(ni)?;
+    let params = input.count(np)?;
+    let stops = input.count(if kind == material::RAMP { 32 } else { 0 })?;
+    let mut node = material::node(kind);
+    let mut seen = [false; 10];
+    for _ in 0..entries {
+        let socket = input.count(ni - 1)?;
+        if seen[socket] {
+            return Err("duplicate_socket");
+        }
+        seen[socket] = true;
+        node.inputs[socket] = match input.word()? {
+            "s" => material::constant(input.scalar()?),
+            "v" => material::vector(input.scalar()?, input.scalar()?, input.scalar()?),
+            "c" => material::Input {
+                node: material::NONE, out: 0,
+                value: [input.scalar()?, input.scalar()?, input.scalar()?, input.scalar()?],
+            },
+            "l" => {
+                let source = input.count(MAX_NODES)?;
+                if source >= graph.len() {
+                    return Err("forward_link");
+                }
+                let output = input.count(material::shape(graph[source].kind).1.saturating_sub(1))?;
+                if graph[source].kind == material::PRINCIPLED {
+                    return Err("link_output");
+                }
+                material::link(source, output)
+            }
+            _ => return Err("socket_value"),
+        };
+    }
+    for i in 0..params {
+        node.params[i] = input.scalar()?;
+    }
+    if stops > 0 {
+        node.stops.clear();
+        let mut previous = 0.0;
+        for _ in 0..stops {
+            let at = input.scalar()?;
+            if at < previous || at > 1.0 {
+                return Err("ramp_order");
+            }
+            previous = at;
+            node.stops.push((at, [input.scalar()?, input.scalar()?, input.scalar()?, input.scalar()?]));
+        }
+    }
+    Ok(node)
+}
+
+fn work_per_sample(graph: &Vec<Node>) -> u64 {
+    let mut units = 0;
+    let mut bumps = 0;
+    for node in graph {
+        let mut cost = 1;
+        if node.kind == material::BUMP {
+            bumps += 1;
+        }
+        if node.kind == material::NOISE || node.kind == material::VORONOI {
+            let detail = &node.inputs[3];
+            let octaves = if detail.node == material::NONE {
+                // The core reads a direct constant's first component.
+                let d = detail.value[0];
+                crate::material_hash::floor_i(d.max(0.0).min(15.0)) as u64 + 2
+            } else {
+                17
+            };
+            let weight = if node.kind == material::NOISE { 4 }
+                else if node.params[0] == 4.0 { 81 } else { 27 };
+            cost += octaves * weight;
+        }
+        units += cost;
+    }
+    units * (1 + 2 * bumps)
+}
+
+fn span(lo: f64, hi: f64, size: usize) -> u64 {
+    let scale = crate::numeric::real(size);
+    let pad = 1.0 / scale;
+    if hi < -pad || lo > 1.0 + pad {
+        return 0;
+    }
+    let scaled = (hi.max(0.0).min(1.0) - lo.max(0.0).min(1.0)) * scale;
+    ((crate::material_hash::floor_i(scaled) as u64) + 4).min(size as u64)
+}
+
+fn check_work(geo: &Geometry, weights: &Vec<u64>, face_material: &Vec<usize>,
+              s: &Settings) -> InputResult<()> {
+    let mesh = &geo.mesh;
+    let uv = &mesh.uvs[s.uv_set];
+    if geo.ear_work > 32_000_000 || geo.triangles > 65_536 {
+        return Err("work_limit");
+    }
+    let mut area = vec![0u64; weights.len()];
+    let mut edge_buckets = vec![0u64; mesh.positions.len()];
+    let pixels = (s.width * s.height) as u64;
+    for f in 0..face_material.len() {
+        let start = mesh.face_starts[f];
+        let stop = mesh.face_starts[f + 1];
+        let mut lo = uv[start];
+        let mut hi = lo;
+        for k in start..stop {
+            lo = [lo[0].min(uv[k][0]), lo[1].min(uv[k][1])];
+            hi = [hi[0].max(uv[k][0]), hi[1].max(uv[k][1])];
+            let next = if k + 1 == stop { start } else { k + 1 };
+            edge_buckets[mesh.corners[k].min(mesh.corners[next])] += 1;
+        }
+        area[face_material[f]] += span(lo[0], hi[0], s.width) * span(lo[1], hi[1], s.height)
+            * (stop - start - 2) as u64;
+    }
+    let pairs: u64 = edge_buckets.iter().map(|&n| n * n.saturating_sub(1) / 2).sum();
+    let raster: u64 = area.iter().sum();
+    if pairs > 2_000_000 || raster > 64_000_000 {
+        return Err("work_limit");
+    }
+    // The core samples the winning material once per pixel, four more times
+    // on a grid, and up to six times per seam pair.
+    let fine = (((s.width + 3) / 8) * ((s.height + 3) / 8)) as u64;
+    let mut maximum = 0;
+    let mut shader = 0;
+    for g in 0..weights.len() {
+        if area[g] > 0 {
+            shader += pixels.min(area[g]) * weights[g];
+        }
+        if face_material.contains(&g) {
+            maximum = maximum.max(weights[g]);
+        }
+    }
+    if shader + (4 * fine + 6 * pairs) * maximum > 400_000_000 {
+        return Err("work_limit");
+    }
+    Ok(())
+}
+
+// Match single precision, including the subnormal range which the procedural
+// hash conversion does not handle. Preserve signed zero.
+fn pixel_bits(value: f64) -> u32 {
+    if value.abs() < 1.1754943508222875e-38 {
+        let rounded = value.abs() * 7.1362384635298e44 + 4_503_599_627_370_496.0;
+        let sign = ((value.to_bits() >> 63) as u32) << 31;
+        sign | ((rounded.to_bits() & 0x000f_ffff_ffff_ffff) as u32)
+    } else {
+        f32_bits(f32_round(value))
+    }
+}
+
+fn encode(data: &Vec<u8>) -> String {
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(4 * ((data.len() + 2) / 3));
+    let mut i = 0;
+    while i < data.len() {
+        let left = data.len() - i;
+        let a = data[i] as usize;
+        let b = if left > 1 { data[i + 1] as usize } else { 0 };
+        let c = if left > 2 { data[i + 2] as usize } else { 0 };
+        out.push(alphabet[a >> 2] as char);
+        out.push(alphabet[((a & 3) << 4) | (b >> 4)] as char);
+        out.push(if left > 1 { alphabet[((b & 15) << 2) | (c >> 6)] as char } else { '=' });
+        out.push(if left > 2 { alphabet[c & 63] as char } else { '=' });
+        i += 3;
+    }
+    out
+}
+
+fn emit(maps: &Maps, s: &Settings, faces: usize, count: usize) -> Result<(), Failure> {
+    let n = s.width * s.height;
+    let images = [&maps.base_color, &maps.metal_rough, &maps.normal, &maps.emission_map];
+    let c = &maps.checks;
+    if maps.width != s.width || maps.height != s.height || maps.mask.len() != n
+        || images.iter().any(|image| image.len() != n)
+        || !maps.emission_scale.is_finite() || maps.emission_scale < 1.0
+        || !c.largest_step.is_finite() || c.largest_step < 0.0
+        || !c.largest_seam_jump.is_finite() || c.largest_seam_jump < 0.0
+        || (c.seam_worst_face != usize::MAX && c.seam_worst_face >= faces) {
+        return Err(Failure::Output("image_metadata"));
+    }
+    let mut covered = 0;
+    for &value in &maps.mask {
+        if value != EMPTY && value != BAKED && value != MARGIN || value == MARGIN && s.margin == 0 {
+            return Err(Failure::Output("image_mask"));
+        }
+        covered += (value == BAKED) as usize;
+    }
+    if covered != c.covered {
+        return Err(Failure::Output("image_mask"));
+    }
+    for image in images {
+        if image.iter().any(|rgba| rgba[3] != 1.0 || rgba.iter().any(|&v| !valid_real32(v))) {
+            return Err(Failure::Output("image_pixel"));
+        }
+    }
+    if c.uv_overlap > 2 || c.material_pixels.len() != count || c.missing_materials > count
+        || c.material_pixels.iter().sum::<usize>() != covered {
+        return Err(Failure::Output("image_metadata"));
+    }
+    let mut coverage = String::new();
+    for pixels in &c.material_pixels {
+        coverage.push(' ');
+        coverage.push_str(&pixels.to_string());
+    }
+    let mut scale = String::new();
+    let mut step = String::new();
+    let mut seam = String::new();
+    push_real(&mut scale, maps.emission_scale);
+    push_real(&mut step, c.largest_step);
+    push_real(&mut seam, c.largest_seam_jump);
+    println!("material done {} {} {} {}", s.width, s.height, scale, c.passed as usize);
+    println!("checks {} {} {} {} {} {} {} {} {} {} {} {} {} {}{}",
+        c.covered, c.out_of_range, c.implausible_base, c.turned_normals,
+        c.fine_sampled, c.too_fine, c.sharp_edges, step, c.seam_edges, c.seam_jumps,
+        seam, index(c.seam_worst_face), c.uv_overlap, c.missing_materials, coverage);
+    let mut data = Vec::with_capacity(PIXEL_BYTES * BATCH);
+    let mut start = 0;
+    while start < n {
+        let stop = (start + BATCH).min(n);
+        data.clear();
+        for image in images {
+            for rgba in &image[start..stop] {
+                for &value in rgba {
+                    let bits = pixel_bits(value);
+                    for byte in 0..4 {
+                        data.push((bits >> (8 * byte)) as u8);
+                    }
+                }
+            }
+        }
+        for &value in &maps.mask[start..stop] {
+            data.push(value);
+        }
+        println!("pixels {} {}", start, encode(&data));
+        start = stop;
+    }
+    Ok(())
+}
+
+fn run(source: &str) -> Result<(), Failure> {
+    let mut input = Input { words: source.split_ascii_whitespace(), remaining: source.len() };
+    if input.word()? != "bakematerial" || input.count(1)? != 1 {
+        return Err(Failure::Input("operation"));
+    }
+    let width = input.count(MAX_SIDE)?;
+    let height = input.count(MAX_SIDE)?;
+    let pixels = width * height;
+    if pixels == 0 || pixels > MAX_PIXELS {
+        return Err(Failure::Input("image_size"));
+    }
+    let batches = (pixels + BATCH - 1) / BATCH;
+    if 4 * ((PIXEL_BYTES * pixels + 2) / 3) + 24 * batches + 2048 > MAX_RESPONSE {
+        return Err(Failure::Input("response_size"));
+    }
+    let s = Settings {
+        width, height, uv_set: input.count(3)?, margin: input.count(MAX_MARGIN)?, edges: input.count(1)?,
+    };
+    let geo = read_mesh(&mut input)?;
+    if s.uv_set >= geo.mesh.uvs.len() || !geo.mesh.colors.is_empty() {
+        return Err(Failure::Input("mesh_attributes"));
+    }
+    let count = input.count(MAX_GRAPHS)?;
+    if count == 0 {
+        return Err(Failure::Input("graph_count"));
+    }
+    let mut graphs = Vec::with_capacity(count);
+    let mut weights = Vec::with_capacity(count);
+    let mut total = 0;
+    for g in 0..count {
+        let nodes = input.count(MAX_NODES)?;
+        total += nodes;
+        if nodes == 0 || total > MAX_TOTAL_NODES {
+            return Err(Failure::Graph(g, usize::MAX, "node_count"));
+        }
+        let mut graph = Vec::with_capacity(nodes);
+        for at in 0..nodes {
+            let node = read_node(&mut input, &graph).map_err(|e| Failure::Graph(g, at, e))?;
+            graph.push(node);
+        }
+        weights.push(work_per_sample(&graph));
+        graphs.push(graph);
+    }
+    let faces = geo.mesh.face_starts.len() - 1;
+    let mut face_material = Vec::with_capacity(faces);
+    for f in 0..faces {
+        let material = input.count(count - 1).map_err(|e| Failure::Graph(usize::MAX, f, e))?;
+        face_material.push(material);
+    }
+    input.end()?;
+    check_work(&geo, &weights, &face_material, &s)?;
+    let maps = material_bake::bake_materials(&geo.mesh, &graphs, &face_material, &s);
+    if maps.status != material_bake::STATUS_DONE {
+        return Err(Failure::Kernel(maps.invalid, maps.bad, maps.bad_material, maps.graph_reason));
+    }
+    emit(&maps, &s, faces, count)
+}
+
+// Call before the general evaluator splits ordinary instructions into words.
+pub fn dispatch(source: &str) -> bool {
+    let mut found = false;
+    let mut lines = 0;
+    for line in source.lines() {
+        if let Some(first) = line.split_whitespace().next() {
+            lines += 1;
+            found = found || first == "bakematerial";
+        }
+    }
+    if !found {
+        return false;
+    }
+    let result = if source.len() > MAX_REQUEST {
+        Err(Failure::Input("request_size"))
+    } else if lines != 1 || !source.is_ascii() || source.as_bytes().contains(&0) {
+        Err(Failure::Input("request_layout"))
+    } else {
+        run(source)
+    };
+    match result {
+        Ok(()) => {}
+        Err(Failure::Input(reason)) => println!("rejected input {}", reason),
+        Err(Failure::Graph(graph, node, reason)) => {
+            println!("rejected graph {} {} {}", index(graph), index(node), reason);
+        }
+        Err(Failure::Kernel(why, bad, graph, reason)) => {
+            println!("rejected kernel {} {} {} {}", why, index(bad), index(graph), reason);
+        }
+        Err(Failure::Output(reason)) => println!("rejected output {}", reason),
+    }
+    true
+}

@@ -1,0 +1,260 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: Perlin noise and the Noise Texture, the same
+// computation as Blender's Cycles: improved Perlin noise (fade
+// 6t^5 - 15t^4 + 10t^3, lookup3-hashed gradients from the 16 / 32 gradient
+// sets), scaled to about [-1, 1] by Cycles' factors (0.9820 in 3D,
+// 0.8344 in 4D), repeated every 100,000 to keep precision; fractal
+// Brownian motion over Detail + 1 octaves with Roughness and Lacunarity,
+// the fraction of the last octave blended in; Distortion moves the point
+// by three or four more noise lookups at fixed offsets; the colour output
+// is the value and two more lookups at further offsets.
+
+use crate::material_hash::*;
+
+fn fade(t: f64) -> f64 {
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+// The gradients as coefficient rows (Perlin's 12 + 4 in 3D, 32 in 4D):
+// grad = row . (x, y, z[, w]), the same sums as the branching form, with
+// no branch on the hash.
+const GRAD3: [[f64; 3]; 16] = [
+    [1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [1.0, -1.0, 0.0],
+    [-1.0, -1.0, 0.0],
+    [1.0, 0.0, 1.0],
+    [-1.0, 0.0, 1.0],
+    [1.0, 0.0, -1.0],
+    [-1.0, 0.0, -1.0],
+    [0.0, 1.0, 1.0],
+    [0.0, -1.0, 1.0],
+    [0.0, 1.0, -1.0],
+    [0.0, -1.0, -1.0],
+    [1.0, 1.0, 0.0],
+    [0.0, -1.0, 1.0],
+    [-1.0, 1.0, 0.0],
+    [0.0, -1.0, -1.0],
+];
+
+const GRAD4: [[f64; 4]; 32] = [
+    [1.0, 1.0, 1.0, 0.0],
+    [-1.0, 1.0, 1.0, 0.0],
+    [1.0, -1.0, 1.0, 0.0],
+    [-1.0, -1.0, 1.0, 0.0],
+    [1.0, 1.0, -1.0, 0.0],
+    [-1.0, 1.0, -1.0, 0.0],
+    [1.0, -1.0, -1.0, 0.0],
+    [-1.0, -1.0, -1.0, 0.0],
+    [1.0, 1.0, 0.0, 1.0],
+    [-1.0, 1.0, 0.0, 1.0],
+    [1.0, -1.0, 0.0, 1.0],
+    [-1.0, -1.0, 0.0, 1.0],
+    [1.0, 1.0, 0.0, -1.0],
+    [-1.0, 1.0, 0.0, -1.0],
+    [1.0, -1.0, 0.0, -1.0],
+    [-1.0, -1.0, 0.0, -1.0],
+    [1.0, 0.0, 1.0, 1.0],
+    [-1.0, 0.0, 1.0, 1.0],
+    [1.0, 0.0, -1.0, 1.0],
+    [-1.0, 0.0, -1.0, 1.0],
+    [1.0, 0.0, 1.0, -1.0],
+    [-1.0, 0.0, 1.0, -1.0],
+    [1.0, 0.0, -1.0, -1.0],
+    [-1.0, 0.0, -1.0, -1.0],
+    [0.0, 1.0, 1.0, 1.0],
+    [0.0, -1.0, 1.0, 1.0],
+    [0.0, 1.0, -1.0, 1.0],
+    [0.0, -1.0, -1.0, 1.0],
+    [0.0, 1.0, 1.0, -1.0],
+    [0.0, -1.0, 1.0, -1.0],
+    [0.0, 1.0, -1.0, -1.0],
+    [0.0, -1.0, -1.0, -1.0],
+];
+
+fn grad3(hash: u32, x: f64, y: f64, z: f64) -> f64 {
+    let g = GRAD3[(hash & 15) as usize];
+    g[0] * x + g[1] * y + g[2] * z
+}
+
+fn grad4(hash: u32, x: f64, y: f64, z: f64, w: f64) -> f64 {
+    let g = GRAD4[(hash & 31) as usize];
+    g[0] * x + g[1] * y + g[2] * z + g[3] * w
+}
+
+fn lerp(a: f64, b: f64, t: f64) -> f64 {
+    (1.0 - t) * a + t * b
+}
+
+fn tri(v: [f64; 8], x: f64, y: f64, z: f64) -> f64 {
+    let (x1, y1, z1) = (1.0 - x, 1.0 - y, 1.0 - z);
+    z1 * (y1 * (v[0] * x1 + v[1] * x) + y * (v[2] * x1 + v[3] * x)) + z * (y1 * (v[4] * x1 + v[5] * x) + y * (v[6] * x1 + v[7] * x))
+}
+
+pub fn perlin3(p: [f64; 3]) -> f64 {
+    if p.iter().any(|x| !(x.abs() < 2251799813685248.0)) {
+        return f64::NAN;
+    }
+    let (xi, yi, zi) = (floor_i(p[0]), floor_i(p[1]), floor_i(p[2]));
+    let (fx, fy, fz) = (p[0] - signed_real(xi), p[1] - signed_real(yi), p[2] - signed_real(zi));
+    let (x0, y0, z0) = (xi as u32, yi as u32, zi as u32);
+    let (x1, y1, z1) = (x0.wrapping_add(1), y0.wrapping_add(1), z0.wrapping_add(1));
+    let (gx, gy, gz) = (fx - 1.0, fy - 1.0, fz - 1.0);
+    let v = [
+        grad3(hash3(x0, y0, z0), fx, fy, fz),
+        grad3(hash3(x1, y0, z0), gx, fy, fz),
+        grad3(hash3(x0, y1, z0), fx, gy, fz),
+        grad3(hash3(x1, y1, z0), gx, gy, fz),
+        grad3(hash3(x0, y0, z1), fx, fy, gz),
+        grad3(hash3(x1, y0, z1), gx, fy, gz),
+        grad3(hash3(x0, y1, z1), fx, gy, gz),
+        grad3(hash3(x1, y1, z1), gx, gy, gz),
+    ];
+    tri(v, fade(fx), fade(fy), fade(fz))
+}
+
+pub fn perlin4(p: [f64; 4]) -> f64 {
+    if p.iter().any(|x| !(x.abs() < 2251799813685248.0)) {
+        return f64::NAN;
+    }
+    let c = [floor_i(p[0]), floor_i(p[1]), floor_i(p[2]), floor_i(p[3])];
+    let f = [p[0] - signed_real(c[0]), p[1] - signed_real(c[1]), p[2] - signed_real(c[2]), p[3] - signed_real(c[3])];
+    let mut lo = [0.0; 8];
+    let mut hi = [0.0; 8];
+    for k in 0..16 {
+        let d = [(k & 1) as i64, ((k >> 1) & 1) as i64, ((k >> 2) & 1) as i64, ((k >> 3) & 1) as i64];
+        let h = hash4((c[0] + d[0]) as u32, (c[1] + d[1]) as u32, (c[2] + d[2]) as u32, (c[3] + d[3]) as u32);
+        let g = grad4(h, f[0] - signed_real(d[0]), f[1] - signed_real(d[1]), f[2] - signed_real(d[2]), f[3] - signed_real(d[3]));
+        if k < 8 {
+            lo[k] = g;
+        } else {
+            hi[k - 8] = g;
+        }
+    }
+    let (u, v, t, s) = (fade(f[0]), fade(f[1]), fade(f[2]), fade(f[3]));
+    lerp(tri(lo, u, v, t), tri(hi, u, v, t), s)
+}
+
+fn wrap(x: f64) -> f64 {
+    if x.abs() < 100000.0 {
+        return x; // fmod leaves it as it is
+    }
+    let corr = if x.abs() >= 1000000.0 { 0.5 } else { 0.0 };
+    fmod(x, 100000.0) + corr
+}
+
+// Signed noise, about -1..1.
+pub fn snoise3(p: [f64; 3]) -> f64 {
+    0.9820 * perlin3([wrap(p[0]), wrap(p[1]), wrap(p[2])])
+}
+
+pub fn snoise4(p: [f64; 4]) -> f64 {
+    0.8344 * perlin4([wrap(p[0]), wrap(p[1]), wrap(p[2]), wrap(p[3])])
+}
+
+// Fractal Brownian motion in 3 or 4 dimensions (dims 3: p[3] unused).
+pub fn fbm(p: [f64; 4], dims: usize, detail: f64, roughness: f64, lacunarity: f64, normalize: bool) -> f64 {
+    if !detail.is_finite() || !roughness.is_finite() || !lacunarity.is_finite() {
+        return f64::NAN;
+    }
+    let detail = detail.max(0.0).min(15.0);
+    let roughness = roughness.max(0.0);
+    let mut fscale = 1.0;
+    let mut amp = 1.0;
+    let mut maxamp = 0.0;
+    let mut sum = 0.0;
+    let octaves = floor_i(detail);
+    let look = |s: f64| -> f64 {
+        if dims == 4 {
+            snoise4([s * p[0], s * p[1], s * p[2], s * p[3]])
+        } else {
+            snoise3([s * p[0], s * p[1], s * p[2]])
+        }
+    };
+    let mut i = 0;
+    while i <= octaves {
+        let t = look(fscale);
+        sum += t * amp;
+        maxamp += amp;
+        amp *= roughness;
+        fscale *= lacunarity;
+        i += 1;
+    }
+    let rmd = detail - floor_f(detail);
+    if rmd != 0.0 {
+        let t = look(fscale);
+        let sum2 = sum + t * amp;
+        return if normalize {
+            lerp(0.5 * sum / maxamp + 0.5, 0.5 * sum2 / (maxamp + amp) + 0.5, rmd)
+        } else {
+            lerp(sum, sum2, rmd)
+        };
+    }
+    if normalize { 0.5 * sum / maxamp + 0.5 } else { sum }
+}
+
+pub struct NoiseSettings {
+    pub dims: usize, // 3 or 4
+    pub scale: f64,
+    pub w: f64,
+    pub detail: f64,
+    pub roughness: f64,
+    pub lacunarity: f64,
+    pub distortion: f64,
+    pub normalize: bool,
+}
+
+pub fn noise_settings() -> NoiseSettings {
+    NoiseSettings { dims: 3, scale: 5.0, w: 0.0, detail: 2.0, roughness: 0.5, lacunarity: 2.0, distortion: 0.0, normalize: true }
+}
+
+// Cycles' random offsets 100 + hash(seed, k) x 100.
+fn offset(seed: i64, k: i64, single: bool) -> f64 {
+    let hash = hash_float2_whole(seed, k);
+    if single {
+        // Distorted 3D noise samples depend on the phase of this offset.
+        // Round each operation as in the reference shader's float expression.
+        f32_round(100.0 + f32_round(f32_round(hash) * 100.0))
+    } else {
+        100.0 + hash * 100.0
+    }
+}
+
+fn shift(p: [f64; 4], seed: i64, dims: usize, single_offset: bool) -> [f64; 4] {
+    let mut q = p;
+    for k in 0..dims {
+        q[k] += offset(seed, k as i64, single_offset);
+    }
+    q
+}
+
+// The Noise Texture: (Fac, Color).
+pub fn noise_texture(co: [f64; 3], s: &NoiseSettings) -> (f64, [f64; 3]) {
+    noise_texture_parts(co, s, true)
+}
+
+// The same, the colour's two extra lookups only when `color` (else the
+// colour is (Fac, 0, 0)).
+pub fn noise_texture_parts(co: [f64; 3], s: &NoiseSettings, color: bool) -> (f64, [f64; 3]) {
+    let dims = if s.dims == 4 { 4 } else { 3 };
+    let mut p = [co[0] * s.scale, co[1] * s.scale, co[2] * s.scale, s.w * s.scale];
+    if s.distortion != 0.0 {
+        let mut d = [0.0; 4];
+        for k in 0..dims {
+            let q = shift(p, k as i64, dims, dims == 3);
+            d[k] = if dims == 4 { snoise4(q) } else { snoise3([q[0], q[1], q[2]]) } * s.distortion;
+        }
+        for k in 0..dims {
+            p[k] += d[k];
+        }
+    }
+    let value = fbm(p, dims, s.detail, s.roughness, s.lacunarity, s.normalize);
+    if !color {
+        return (value, [value, 0.0, 0.0]);
+    }
+    let (s1, s2) = if dims == 4 { (4, 5) } else { (3, 4) };
+    let g = fbm(shift(p, s1, dims, false), dims, s.detail, s.roughness, s.lacunarity, s.normalize);
+    let b = fbm(shift(p, s2, dims, false), dims, s.detail, s.roughness, s.lacunarity, s.normalize);
+    (value, [value, g, b])
+}

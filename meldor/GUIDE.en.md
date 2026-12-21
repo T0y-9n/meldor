@@ -419,3 +419,27 @@ When you export a selection from multiple scenes, the exporter includes selected
 In Blender 5.3.1, switching scenes during an export under temporary scene and view layer overrides could leave the previous layer in use and cause a crash. Meldor checks that the layer belongs to the current scene. If it belongs to another scene, Meldor uses a layer from the new one, even when the names match.
 
 When seam completion stalls, Meldor can retry once from the original seams, cutting sharp edges first. Both attempts share the same work limit. Try `hard_angle=35` on mechanical parts and inspect the island count, padding and coverage. An angle of 180 degrees disables the retry.
+
+## Bake materials into four maps
+
+Select a mesh in Object Mode and choose **Meldor Bake Material** in Mesh Tools. Leave UV Map blank to use the active layer. Set each side to 1–1,024 pixels and the margin to 0–64 pixels. Keep UVs in the 0–1 tile. If a shader uses implicit UV coordinates, choose its render UV map.
+
+A successful bake packs four maps into the file. The metallic-roughness map uses green for roughness and blue for metallic. Normals use tangent space with positive Y. When any emission component exceeds 1, a separate multiplier preserves its intensity.
+
+**Connect Maps on a Copy** creates an independent mesh at the same location. The copy starts hidden in the viewport and in renders so the two surfaces do not overlap on screen. Show the copy in the Outliner and hide the original to compare them. To export the baked mesh as GLB, show and select the copy and limit the export to selected objects.
+
+```python
+import bpy
+import meldor as m
+
+obj = bpy.context.active_object
+copy, images, result = m.bake_material_copy(obj, width=512, height=512, margin=8)
+print(copy.name, result["emission_scale"])
+print(list(zip(result["material_slots"], result["checks"]["material_pixels"])))
+```
+
+`bake_material_object` returns the images and result without assigning a new material. Both object operations discard incomplete images on failure. Read the exception message and its `report` when available. For arrays, call `bake_materials(mesh, graphs, face_material)`. A `status` of `done` means the computation finished. Check `accepted` before using the maps. The `checks` dictionary reports UV overlap, final pixel counts per material, missing material indices, turned normals and seam jumps. Pixel counts exclude padding. A sample of pixels is checked for detail too fine to reproduce.
+
+Use procedural materials with a single Principled BSDF. Supported settings cover texture coordinates, Mapping, Noise, Voronoi, Brick, Color Ramp, Map Range, Mix, Separate Color in HSV mode, Math and Bump. Image Texture and Normal Map inputs, displacement and volume shaders are outside this set. Image baking uses the evaluated geometry. Creating a copy requires a static mesh without modifiers or shape keys. If the shader uses transmission or a custom index of refraction, the four maps cannot reproduce it and the copy operation stops.
+
+The mesh can have up to 65,536 vertices and 65,536 face corners, with up to 32 corners per face. Use up to 128 materials and 128 nodes per material, with 2,048 nodes in total. Split the mesh into smaller parts if the workload reaches the limit or the UV check cannot finish.

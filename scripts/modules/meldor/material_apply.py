@@ -1,0 +1,124 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Connect a checked material bake on an independent static mesh."""
+
+import math
+
+import bpy
+
+from .material_object import bake_material_object, _text
+
+
+def _texture(tree, uv, image, x, y):
+    node = tree.nodes.new('ShaderNodeTexImage')
+    node.image = image
+    node.location = x, y
+    tree.links.new(uv.outputs["UV"], node.inputs["Vector"])
+    return node.outputs["Color"]
+
+
+def _shader(material, layer, images, strength):
+    material.use_nodes = True
+    tree = material.node_tree
+    nodes = tree.nodes
+    nodes.clear()
+    link = tree.links.new
+    uv = nodes.new('ShaderNodeUVMap')
+    uv.uv_map = layer
+    uv.location = -1150, 0
+    output = nodes.new('ShaderNodeOutputMaterial')
+    output.location = 350, 200
+    bsdf = nodes.new('ShaderNodeBsdfPrincipled')
+    bsdf.location = 0, 200
+    link(bsdf.outputs["BSDF"], output.inputs["Surface"])
+    color = _texture(tree, uv, images["base_color"], -840, 670)
+    packed = _texture(tree, uv, images["metal_rough"], -840, 320)
+    normal = _texture(tree, uv, images["normal"], -840, -40)
+    emission = _texture(tree, uv, images["emission_map"], -840, -410)
+    link(color, bsdf.inputs["Base Color"])
+    split = nodes.new('ShaderNodeSeparateColor')
+    split.mode = 'RGB'
+    split.location = -400, 290
+    link(packed, split.inputs[0])
+    link(split.outputs[1], bsdf.inputs["Roughness"])
+    link(split.outputs[2], bsdf.inputs["Metallic"])
+    convert = nodes.new('ShaderNodeNormalMap')
+    convert.location = -400, -30
+    convert.space = 'TANGENT'
+    convert.uv_map = layer
+    link(normal, convert.inputs["Color"])
+    link(convert.outputs["Normal"], bsdf.inputs["Normal"])
+    link(emission, bsdf.inputs["Emission Color"])
+    bsdf.inputs["Emission Strength"].default_value = strength
+    if not math.isclose(bsdf.inputs["Emission Strength"].default_value, strength, rel_tol=1e-6):
+        raise ValueError(_text("The emission multiplier is too large.", "発光倍率が大きすぎます。"))
+
+
+def _publish(obj, context, images, report):
+    if not report["accepted"] or not report["checks"]["passed"]:
+        raise ValueError(_text("The material did not pass its checks.", "材質が検査に合格しませんでした。"))
+    mesh = material = copy = None
+    try:
+        mesh = obj.data.copy()
+        layer = mesh.uv_layers[report["uv_map"]]
+        layer.active_render = True
+        mesh.uv_layers.active = layer
+        label = obj.name + _text(" · Baked PBR", " · 焼付済みPBR")
+        material = bpy.data.materials.new(label)
+        _shader(material, layer.name, images, report["emission_scale"])
+        mesh.materials.clear()
+        mesh.materials.append(material)
+        mesh.polygons.foreach_set("material_index", [0] * len(mesh.polygons))
+        mesh.update()
+        copy = bpy.data.objects.new(label, mesh)
+        context.scene.collection.objects.link(copy)
+        copy.matrix_world = obj.matrix_world
+        context.view_layer.update()
+        if any(not math.isclose(a, b, abs_tol=1e-6, rel_tol=1e-6)
+               for u, v in zip(copy.matrix_world, obj.matrix_world)
+               for a, b in zip(u, v)):
+            raise ValueError(_text("Apply shear on a copy first.", "作業用の複製でせん断変形を適用してください。"))
+        if context.view_layer.objects.get(copy.name) != copy:
+            raise ValueError(_text("The new copy is outside the view layer.", "作成した複製を表示できません。"))
+        copy.hide_render = True
+        for view in context.scene.view_layers:
+            if view.objects.get(copy.name) == copy:
+                copy.hide_set(True, view_layer=view)
+        for image in images.values():
+            image.use_fake_user = False
+        return copy
+    except BaseException:
+        if copy is not None:
+            bpy.data.objects.remove(copy, do_unlink=True)
+        if mesh is not None and not mesh.users:
+            bpy.data.meshes.remove(mesh)
+        if material is not None and not material.users:
+            bpy.data.materials.remove(material)
+        raise
+
+
+def bake_material_copy(obj, *, uv_map=None, width=512, height=512, margin=8,
+                       edges="nearest", context=None):
+    """Return (hidden copy, images, report) for a static mesh. Leave the source intact.
+
+    The copy uses one opaque metallic-roughness material. Its normal map
+    is tangent-space +Y. Keep the source for transmission and custom IOR.
+    """
+    context = context or bpy.context
+    if (obj is None or obj.type != 'MESH' or obj.mode != 'OBJECT' or obj.modifiers
+            or obj.data.shape_keys or obj.instance_type != 'NONE' or obj.find_armature()
+            or not context.scene.collection.is_editable):
+        raise ValueError(_text("Choose a static mesh without modifiers or shape keys.",
+                               "モディファイアーとシェイプキーがない静止メッシュを選んでください。"))
+    images, report = bake_material_object(obj, uv_map=uv_map, width=width, height=height,
+                                          margin=margin, edges=edges, context=context)
+    try:
+        if report["optical_slots"]:
+            slots = ", ".join(map(str, report["optical_slots"]))
+            raise ValueError(_text(f"Four maps cannot reproduce transmission or custom IOR in slots {slots}.",
+                                   f"スロット {slots} の透過か屈折率は4枚の画像で再現できません。"))
+        copy = _publish(obj, context, images, report)
+    except BaseException:
+        for image in images.values():
+            bpy.data.images.remove(image, do_unlink=True)
+        raise
+    return copy, images, report

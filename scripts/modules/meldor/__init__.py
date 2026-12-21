@@ -49,6 +49,10 @@ from .generating import mirror_mesh, array_mesh, solidify_mesh, split_edges
 from .generating_objects import mirror_object, array_object, solidify_object, split_edges_object
 from .mesh_cleanup import cleanup_mesh
 from .cleanup_object import cleanup_object
+from .mesh_material import bake_materials
+from .material_nodes import graph_for_material
+from .material_object import bake_material_object
+from .material_apply import bake_material_copy
 __version__ = VERSION
 _MAX_INPUT = 4 * 1024 * 1024
 

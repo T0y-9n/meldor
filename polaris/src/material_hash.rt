@@ -1,0 +1,243 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: hashes and small number helpers for the procedural textures
+// Written to give the same numbers as Blender's Cycles
+// textures, which hash integer cells and float bit patterns:
+//
+// - Bob Jenkins' lookup3 final mix (public domain) on 2, 3 or 4 words,
+//   with the same seeds as Cycles' hash_uint2/3/4;
+// - the PCG 3D / 4D integer hashes Cycles uses for Voronoi cells;
+// - the IEEE single bit pattern of a whole number or of a small real, so
+//   a float key hashes as Cycles' float hashes do (no float casts: the
+//   bits are put together from integers);
+// - whole numbers to f64 (bits trick), floor to a whole number, fmod.
+//
+// Cycles computes in single precision; here everything is f64, so values
+// agree to about 1e-6 rather than bit for bit.
+
+pub const TWO_32: f64 = 4294967296.0;
+pub const TWO_31: f64 = 2147483648.0;
+
+fn rot(x: u32, k: u32) -> u32 {
+    (x << k) | (x >> (32 - k))
+}
+
+fn final_mix(mut a: u32, mut b: u32, mut c: u32) -> u32 {
+    c ^= b;
+    c = c.wrapping_sub(rot(b, 14));
+    a ^= c;
+    a = a.wrapping_sub(rot(c, 11));
+    b ^= a;
+    b = b.wrapping_sub(rot(a, 25));
+    c ^= b;
+    c = c.wrapping_sub(rot(b, 16));
+    a ^= c;
+    a = a.wrapping_sub(rot(c, 4));
+    b ^= a;
+    b = b.wrapping_sub(rot(a, 14));
+    c ^= b;
+    c = c.wrapping_sub(rot(b, 24));
+    let _ = a;
+    c
+}
+
+pub fn hash2(x: u32, y: u32) -> u32 {
+    let s = 0xdeadbeefu32.wrapping_add((2u32 << 2) + 13);
+    final_mix(s.wrapping_add(x), s.wrapping_add(y), s)
+}
+
+pub fn hash3(x: u32, y: u32, z: u32) -> u32 {
+    let s = 0xdeadbeefu32.wrapping_add((3u32 << 2) + 13);
+    final_mix(s.wrapping_add(x), s.wrapping_add(y), s.wrapping_add(z))
+}
+
+pub fn hash4(x: u32, y: u32, z: u32, w: u32) -> u32 {
+    let s = 0xdeadbeefu32.wrapping_add((4u32 << 2) + 13);
+    let mut a = s.wrapping_add(x);
+    let mut b = s.wrapping_add(y);
+    let mut c = s.wrapping_add(z);
+    // lookup3's mix.
+    a = a.wrapping_sub(c);
+    a ^= rot(c, 4);
+    c = c.wrapping_add(b);
+    b = b.wrapping_sub(a);
+    b ^= rot(a, 6);
+    a = a.wrapping_add(c);
+    c = c.wrapping_sub(b);
+    c ^= rot(b, 8);
+    b = b.wrapping_add(a);
+    a = a.wrapping_sub(c);
+    a ^= rot(c, 16);
+    c = c.wrapping_add(b);
+    b = b.wrapping_sub(a);
+    b ^= rot(a, 19);
+    a = a.wrapping_add(c);
+    c = c.wrapping_sub(b);
+    c ^= rot(b, 4);
+    b = b.wrapping_add(a);
+    final_mix(a.wrapping_add(w), b, c)
+}
+
+// A whole number below 2^52 as f64 (no integer-to-float cast).
+pub fn whole_real(n: u64) -> f64 {
+    f64::from_bits(0x4330000000000000u64 + n) - 4503599627370496.0
+}
+
+pub fn signed_real(n: i64) -> f64 {
+    if n >= 0 {
+        whole_real(n as u64)
+    } else {
+        -whole_real((-n) as u64)
+    }
+}
+
+// The hash as Cycles' uint_to_float_incl: n / 2^32 (its single-precision
+// 1 / 0xFFFFFFFF rounds to 2^-32).
+pub fn unit_of(h: u32) -> f64 {
+    whole_real(h as u64) / TWO_32
+}
+
+// Largest whole number not above x, for |x| below 2^51.
+pub fn floor_i(x: f64) -> i64 {
+    let shifted = x + 6755399441055744.0; // 1.5 x 2^52: rounds to the nearest whole number
+    let n = (shifted.to_bits() as i64) - (6755399441055744.0f64.to_bits() as i64);
+    if signed_real(n) > x {
+        n - 1
+    } else {
+        n
+    }
+}
+
+pub fn floor_f(x: f64) -> f64 {
+    signed_real(floor_i(x))
+}
+
+// Truncating remainder, with the sign of x. Scale by powers of two to
+// avoid rounding the quotient to a whole number or overflowing it.
+pub fn fmod(x: f64, m: f64) -> f64 {
+    if !x.is_finite() || m == 0.0 || m.is_nan() {
+        return f64::NAN;
+    }
+    let mut r = x.abs();
+    let m = m.abs();
+    if r < m {
+        return x;
+    }
+    let mut d = m;
+    while d <= r * 0.5 {
+        d *= 2.0;
+    }
+    loop {
+        if r >= d {
+            r -= d;
+        }
+        if d == m || r == 0.0 {
+            break;
+        }
+        d *= 0.5;
+    }
+    if x < 0.0 { -r } else { r }
+}
+
+// The single-precision bit pattern of a whole number (|n| < 2^24).
+pub fn f32_bits_of_int(n: i64) -> u32 {
+    if n == 0 {
+        return 0;
+    }
+    let sign: u32 = if n < 0 { 0x80000000 } else { 0 };
+    let mut m = if n < 0 { (-n) as u64 } else { n as u64 };
+    let mut e: u32 = 0;
+    while (m >> (e + 1)) != 0 {
+        e += 1;
+    }
+    // Mantissa: the bits below the top one, moved up to 23 places.
+    m = if e <= 23 { m << (23 - e) } else { m >> (e - 23) };
+    sign | ((e + 127) << 23) | ((m as u32) & 0x7fffff)
+}
+
+// PCG hashes (Cycles' hash_pcg3d_i / hash_pcg4d_i), on wrapping 32-bit ints.
+pub fn pcg3(k: [i64; 3]) -> [u32; 3] {
+    let mut v = [0u32; 3];
+    for i in 0..3 {
+        v[i] = (k[i] as u32).wrapping_mul(1664525).wrapping_add(1013904223);
+    }
+    v[0] = v[0].wrapping_add(v[1].wrapping_mul(v[2]));
+    v[1] = v[1].wrapping_add(v[2].wrapping_mul(v[0]));
+    v[2] = v[2].wrapping_add(v[0].wrapping_mul(v[1]));
+    for i in 0..3 {
+        // Arithmetic shift of the signed value, as in C on an int.
+        v[i] ^= ((v[i] as i32) >> 16) as u32;
+    }
+    v[0] = v[0].wrapping_add(v[1].wrapping_mul(v[2]));
+    v[1] = v[1].wrapping_add(v[2].wrapping_mul(v[0]));
+    v[2] = v[2].wrapping_add(v[0].wrapping_mul(v[1]));
+    [v[0] & 0x7fffffff, v[1] & 0x7fffffff, v[2] & 0x7fffffff]
+}
+
+pub fn pcg4(k: [i64; 4]) -> [u32; 4] {
+    let mut v = [0u32; 4];
+    for i in 0..4 {
+        v[i] = (k[i] as u32).wrapping_mul(1664525).wrapping_add(1013904223);
+    }
+    v[0] = v[0].wrapping_add(v[1].wrapping_mul(v[3]));
+    v[1] = v[1].wrapping_add(v[2].wrapping_mul(v[0]));
+    v[2] = v[2].wrapping_add(v[0].wrapping_mul(v[1]));
+    v[3] = v[3].wrapping_add(v[1].wrapping_mul(v[2]));
+    for i in 0..4 {
+        v[i] ^= ((v[i] as i32) >> 16) as u32;
+    }
+    v[0] = v[0].wrapping_add(v[1].wrapping_mul(v[3]));
+    v[1] = v[1].wrapping_add(v[2].wrapping_mul(v[0]));
+    v[2] = v[2].wrapping_add(v[0].wrapping_mul(v[1]));
+    v[3] = v[3].wrapping_add(v[1].wrapping_mul(v[2]));
+    [v[0] & 0x7fffffff, v[1] & 0x7fffffff, v[2] & 0x7fffffff, v[3] & 0x7fffffff]
+}
+
+// Cycles' hash_int3_to_float3 / hash_int4_to_float4: each 31-bit hash / 2^31.
+pub fn cell3(k: [i64; 3]) -> [f64; 3] {
+    let h = pcg3(k);
+    [whole_real(h[0] as u64) / TWO_31, whole_real(h[1] as u64) / TWO_31, whole_real(h[2] as u64) / TWO_31]
+}
+
+pub fn cell4(k: [i64; 4]) -> [f64; 4] {
+    let h = pcg4(k);
+    [whole_real(h[0] as u64) / TWO_31, whole_real(h[1] as u64) / TWO_31, whole_real(h[2] as u64) / TWO_31, whole_real(h[3] as u64) / TWO_31]
+}
+
+// Cycles' hash_float2_to_float for whole-number keys (the noise offsets).
+pub fn hash_float2_whole(a: i64, b: i64) -> f64 {
+    unit_of(hash2(f32_bits_of_int(a), f32_bits_of_int(b)))
+}
+pub const NONE_USIZE: usize = usize::MAX;
+
+// x rounded to single precision (nearest, ties to even; normal range).
+pub fn f32_round(x: f64) -> f64 {
+    if x == 0.0 || !x.is_finite() {
+        return x;
+    }
+    let b = x.to_bits();
+    let low = b & ((1u64 << 29) - 1);
+    let mut r = b >> 29;
+    if low > (1u64 << 28) || (low == (1u64 << 28) && (r & 1) == 1) {
+        r += 1;
+    }
+    f64::from_bits(r << 29)
+}
+
+// The single-precision bits of x, which must already be a single (f32_round).
+pub fn f32_bits(x: f64) -> u32 {
+    if x == 0.0 {
+        return 0;
+    }
+    let b = x.to_bits();
+    let sign = ((b >> 63) as u32) << 31;
+    let e = ((b >> 52) & 0x7ff) as i64 - 1023 + 127;
+    let mant = ((b >> 29) & 0x7f_ffff) as u32;
+    sign | ((e as u32) << 23) | mant
+}
+
+// Cycles' uint_to_float_incl in single precision: float(n) * (1 / 0xFFFFFFFF),
+// whose factor rounds to 2^-32.
+pub fn unit_of_single(h: u32) -> f64 {
+    f32_round(whole_real(h as u64)) / TWO_32
+}

@@ -457,6 +457,16 @@ def _encode_temp_image(tmp_image: bpy.types.Image, file_format: str, is_data: bo
 
         with tempfile.TemporaryDirectory() as tmpdirname:
             tmpfilename = tmpdirname + '/img'
+            # glTF samples colour textures as sRGB. A linear float source
+            # needs that transfer function on the temporary copy only.
+            # Changing a file-backed image's colour space can reload its data.
+            if (not is_data and tmp_image.is_float and
+                    tmp_image.colorspace_settings.name == 'Linear Rec.709'):
+                linear = np.empty(len(tmp_image.pixels), dtype=np.float32)
+                tmp_image.pixels.foreach_get(linear)
+                tmp_image.colorspace_settings.name = 'sRGB'
+                tmp_image.pixels.foreach_set(linear)
+                tmp_image.update()
             tmp_image.filepath_raw = tmpfilename
 
             tmp_image.file_format = file_format
