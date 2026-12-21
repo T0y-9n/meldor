@@ -1,0 +1,1021 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Basic mesh edits.
+//
+// Each edit takes a mesh, a selection and its own settings, and returns a
+// new mesh with where every vertex and face came from and what is selected
+// afterwards; the input is never changed, so keeping it is the undo.
+//
+// - transform: move, rotate or scale the selected vertices about a pivot
+//   (median of the selection, centre of its bounds, the origin or a given
+//   point), along or about a given axis.
+// - extrude: faces as regions (side walls on the region's border), edges
+//   into new faces, vertices into new loose edges; the new geometry is
+//   moved by an offset and becomes the selection.
+// - delete: vertices (with their edges and faces), edges (with their
+//   faces), faces (with the edges and vertices only they used), or only
+//   the faces (their edges stay as loose edges).
+// - dissolve: vertices, edges or faces are removed and the faces round
+//   them joined into one face, so no hole is left.
+// - merge: selected vertices to one point (their centre, the first, the
+//   last or a given point), per connected part (collapse), or those
+//   closer than a distance.
+// - separate: the selected part is cut out into its own mesh (or split
+//   off inside the same mesh).
+// - inset, loop cut, knife and bridge (edit_cut.rt): a smaller copy of the
+//   selected faces inside them with a ring of faces round it; cuts across
+//   a ring of quads; a cut along a drawn path seen from a direction; faces
+//   joining two edge loops.
+//
+// Locked vertices are never moved, merged or removed: an edit that would
+// is refused and names the vertex, or with skip_locked leaves them out and
+// says so (STATUS_PARTIAL). Every result is checked against the input
+// (edit_check.rt): an edit that would leave a non-manifold edge, a face
+// run the same way as its neighbour, a degenerate face or a hole the edit
+// does not explain is refused (INVALID_WOULD_DAMAGE, with the check and
+// the element), unless allow_damage is set.
+
+use crate::edit_check::{damage, damage_moved, measure_with, Measure};
+use crate::edit_topo::{edges, key, Edges, NONE};
+
+pub const STATUS_DONE: usize = 0;
+pub const STATUS_PARTIAL: usize = 1;
+pub const STATUS_INVALID: usize = 2;
+
+pub const INVALID_NONE: usize = 0;
+pub const INVALID_SETTINGS: usize = 1;
+pub const INVALID_COUNT: usize = 2;
+pub const INVALID_COORDINATE: usize = 3;
+pub const INVALID_FACE: usize = 4;
+pub const INVALID_SELECTION: usize = 5;   // an index out of range, or an edge that is not an edge
+pub const INVALID_EMPTY: usize = 6;       // nothing the edit can act on is selected
+pub const INVALID_LOCKED: usize = 7;      // the edit would move or remove a locked vertex
+pub const INVALID_WOULD_DAMAGE: usize = 8; // the result failed the check (see `damage`)
+
+pub const DAMAGE_NONE: usize = 0;
+pub const DAMAGE_NOT_FINITE: usize = 1;
+pub const DAMAGE_NON_MANIFOLD: usize = 2; // an edge used by more faces than before
+pub const DAMAGE_WINDING: usize = 3;      // two faces run an edge the same way
+pub const DAMAGE_DEGENERATE: usize = 4;   // a face with no area
+pub const DAMAGE_OPENED: usize = 5;       // a hole the edit does not explain
+pub const DAMAGE_OVERLAP: usize = 6;      // a new face lying back over its neighbour (an inward extrusion)
+
+pub const WARN_DISTORTED: usize = 0;      // a face that was flat is not any more (dissolve, merge)
+pub const WARN_INSIDE_OUT: usize = 1;     // a closed part's volume turned negative (keep_outward off)
+pub const WARN_DISSOLVED_SIDES: usize = 2; // extrude: side walls folded into their neighbours (inward)
+
+pub const SKIP_LOCKED: usize = 1;      // reasons in `skipped_why`
+pub const SKIP_NOT_DISK: usize = 2;    // dissolve: the faces would not make one face
+pub const SKIP_TOO_FEW: usize = 3;     // dissolve: a face would keep under 3 corners
+
+pub const PIVOT_MEDIAN: usize = 0;
+pub const PIVOT_BOUNDS: usize = 1;
+pub const PIVOT_ORIGIN: usize = 2;
+pub const PIVOT_POINT: usize = 3;
+
+pub const MOVE: usize = 0;
+pub const ROTATE: usize = 1;       // `angle` radians about `axis` (right hand)
+pub const SCALE: usize = 2;        // `factors` along x, y, z
+pub const SCALE_ALONG: usize = 3;  // `factors[0]` along `axis` only
+
+pub const EXTRUDE_REGION: usize = 0;
+pub const EXTRUDE_EDGES: usize = 1;
+pub const EXTRUDE_VERTICES: usize = 2;
+
+pub const DELETE_VERTICES: usize = 0;
+pub const DELETE_EDGES: usize = 1;
+pub const DELETE_FACES: usize = 2;
+pub const DELETE_ONLY_FACES: usize = 3;
+
+pub const DISSOLVE_VERTICES: usize = 0;
+pub const DISSOLVE_EDGES: usize = 1;
+pub const DISSOLVE_FACES: usize = 2;
+
+pub const MERGE_CENTER: usize = 0;
+pub const MERGE_FIRST: usize = 1;
+pub const MERGE_LAST: usize = 2;
+pub const MERGE_POINT: usize = 3;
+pub const MERGE_COLLAPSE: usize = 4;  // each connected part to its centre
+pub const MERGE_DISTANCE: usize = 5;  // vertices closer than `distance`
+
+pub const SEPARATE_OUT: usize = 0;    // into `separated`
+pub const SEPARATE_SPLIT: usize = 1;  // off, in the same mesh
+
+pub const INSET_REGION: usize = 0;     // the selected faces together, one ring round each region
+pub const INSET_INDIVIDUAL: usize = 1; // each selected face on its own
+
+pub const LOOP_CUT: usize = 0;         // `cuts` cuts across the ring of quads through each selected edge
+
+pub const KNIFE_THROUGH: usize = 0;    // every selected face under the path
+pub const KNIFE_VISIBLE: usize = 1;    // only faces seen from the path's side (facing it and not hidden)
+
+pub const BRIDGE_LOOPS: usize = 0;     // two edge loops (or the borders of two face regions) joined by faces
+
+pub const WARN_CUT_ENDS_INSIDE: usize = 3; // knife: the path ended inside a face, which was left uncut
+pub const WARN_RING_ENDS: usize = 4;       // loop cut: the ring stopped at a face that is not a quad
+pub const WARN_UNEVEN_BRIDGE: usize = 5;   // bridge: the loops differ in length, so some faces are triangles
+
+pub const MAX_COORD: f64 = 1_000_000.0;
+pub const MAX_VERTICES: usize = 250_000;
+pub const MAX_FACES: usize = 250_000;
+pub const MAX_CORNERS: usize = 1_000_000;
+pub const MAX_LOOSE_EDGES: usize = 500_000;
+pub const MAX_FACE_CORNERS: usize = 4_096;
+pub const MAX_EDIT_WORK: usize = 16_000_000;
+
+pub fn spend_work(remaining: &mut usize, units: usize) -> bool {
+    if units > *remaining {
+        return false;
+    }
+    *remaining -= units;
+    true
+}
+
+pub struct Mesh {
+    pub positions: Vec<[f64; 3]>,
+    pub face_starts: Vec<usize>, // starts with 0, one more than the faces
+    pub corners: Vec<usize>,
+    pub uvs: Vec<[f64; 2]>,      // per corner, or empty
+    pub materials: Vec<usize>,   // per face, or empty
+    pub loose_edges: Vec<[usize; 2]>,
+    pub locked: Vec<usize>,      // vertices that must not move or go
+}
+
+pub struct Selection {
+    pub vertices: Vec<usize>, // in selection order (MERGE_FIRST / LAST)
+    pub edges: Vec<[usize; 2]>,
+    pub faces: Vec<usize>,
+}
+
+pub struct Settings {
+    pub kind: usize,          // the edit's own kind (MOVE, EXTRUDE_REGION, ...)
+    pub offset: [f64; 3],     // MOVE, extrude
+    pub along_normal: f64,    // extrude: also move this far along the selection's normal
+    pub factors: [f64; 3],    // SCALE, SCALE_ALONG (first)
+    pub axis: [f64; 3],       // ROTATE, SCALE_ALONG
+    pub angle: f64,           // ROTATE, radians
+    pub pivot: usize,
+    pub point: [f64; 3],      // PIVOT_POINT, MERGE_POINT
+    pub distance: f64,        // MERGE_DISTANCE
+    pub skip_locked: bool,
+    pub allow_damage: bool,
+    pub keep_outward: bool,   // a mirroring scale of whole closed parts keeps their faces facing out
+    pub dissolve_orthogonal: bool, // extrude inward: fold side walls into the faces they lie on
+    pub thickness: f64,       // inset: how far the border moves in, across the faces
+    pub depth: f64,           // inset: how far the inset faces move along their normal
+    pub even_offset: bool,    // inset: keep the border `thickness` from its old edges at corners too
+    pub use_boundary: bool,   // inset: open (mesh border) edges of a region are inset as well
+    pub cuts: usize,          // loop cut: number of cuts
+    pub factor: f64,          // loop cut with one cut: -1 .. 1 along the ring edges (0 is the middle)
+    pub path: Vec<[f64; 3]>,  // knife: points of the cut, seen along `axis`
+    pub twist: usize,         // bridge: turn the second loop this many steps
+    pub bridge_cuts: usize,   // bridge: rings of vertices between the two loops
+    pub bridge_smooth: f64,   // bridge: 0 straight; above 0 the rings bend to leave each loop square to it
+}
+
+pub struct Output {
+    pub status: usize,
+    pub invalid: usize,
+    pub damage: usize,
+    pub bad: usize,                    // the vertex, face or edge's first vertex behind the refusal
+    pub mesh: Mesh,
+    pub vertex_source: Vec<usize>,     // per new vertex: the input vertex it is, or was made from
+    pub vertex_new: Vec<bool>,         // made by the edit (extruded, split)
+    pub face_source: Vec<usize>,       // per new face: the input face it is, was made from, or borders
+    pub face_new: Vec<bool>,
+    pub selection: Selection,          // in the new numbering
+    pub separated: Mesh,               // SEPARATE_OUT: the part cut out
+    pub separated_vertex_source: Vec<usize>,
+    pub separated_face_source: Vec<usize>,
+    pub skipped: Vec<usize>,           // input vertices or faces left out
+    pub skipped_why: Vec<usize>,       // SKIP_* per skipped item
+    pub flipped_faces: usize,          // turned to keep facing out (keep_outward)
+    pub warnings: Vec<usize>,          // WARN_*
+    pub before: Measure,
+    pub after: Measure,
+}
+
+pub fn empty_mesh() -> Mesh {
+    Mesh { positions: Vec::new(), face_starts: vec![0], corners: Vec::new(), uvs: Vec::new(), materials: Vec::new(), loose_edges: Vec::new(), locked: Vec::new() }
+}
+
+pub fn empty_selection() -> Selection {
+    Selection { vertices: Vec::new(), edges: Vec::new(), faces: Vec::new() }
+}
+
+pub fn settings(kind: usize) -> Settings {
+    Settings {
+        kind: kind,
+        offset: [0.0, 0.0, 0.0],
+        along_normal: 0.0,
+        factors: [1.0, 1.0, 1.0],
+        axis: [0.0, 0.0, 1.0],
+        angle: 0.0,
+        pivot: PIVOT_MEDIAN,
+        point: [0.0, 0.0, 0.0],
+        distance: 0.0001,
+        skip_locked: false,
+        allow_damage: false,
+        keep_outward: true,
+        dissolve_orthogonal: true,
+        thickness: 0.0,
+        depth: 0.0,
+        even_offset: true,
+        use_boundary: true,
+        cuts: 1,
+        factor: 0.0,
+        path: Vec::new(),
+        twist: 0,
+        bridge_cuts: 0,
+        bridge_smooth: 0.0,
+    }
+}
+
+pub fn copy_mesh(m: &Mesh) -> Mesh {
+    Mesh {
+        positions: m.positions.clone(),
+        face_starts: m.face_starts.clone(),
+        corners: m.corners.clone(),
+        uvs: m.uvs.clone(),
+        materials: m.materials.clone(),
+        loose_edges: m.loose_edges.clone(),
+        locked: m.locked.clone(),
+    }
+}
+
+// Working copy: faces as corner lists, everything traced to the input.
+pub struct Work {
+    pub pos: Vec<[f64; 3]>,
+    pub vsrc: Vec<usize>,
+    pub vnew: Vec<bool>,
+    pub valive: Vec<bool>,
+    pub faces: Vec<Vec<usize>>,
+    pub fuv: Vec<Vec<[f64; 2]>>,
+    pub fmat: Vec<usize>,
+    pub fsrc: Vec<usize>,
+    pub fnew: Vec<bool>,
+    pub falive: Vec<bool>,
+    pub loose: Vec<[usize; 2]>,
+    pub has_uv: bool,
+    pub has_mat: bool,
+    // Selection afterwards, in work numbering.
+    pub sel_v: Vec<usize>,
+    pub sel_e: Vec<[usize; 2]>,
+    pub sel_f: Vec<usize>,
+    pub warnings: Vec<usize>,
+}
+
+pub fn work_of(m: &Mesh) -> Work {
+    let nv = m.positions.len();
+    let nf = m.face_starts.len() - 1;
+    let mut w = Work {
+        pos: m.positions.clone(),
+        vsrc: Vec::with_capacity(nv),
+        vnew: vec![false; nv],
+        valive: vec![true; nv],
+        faces: Vec::with_capacity(nf),
+        fuv: Vec::with_capacity(nf),
+        fmat: Vec::with_capacity(nf),
+        fsrc: Vec::with_capacity(nf),
+        fnew: vec![false; nf],
+        falive: vec![true; nf],
+        loose: m.loose_edges.clone(),
+        has_uv: !m.uvs.is_empty(),
+        has_mat: !m.materials.is_empty(),
+        sel_v: Vec::new(),
+        sel_e: Vec::new(),
+        sel_f: Vec::new(),
+        warnings: Vec::new(),
+    };
+    for v in 0..nv {
+        w.vsrc.push(v);
+    }
+    for f in 0..nf {
+        let mut c = Vec::new();
+        let mut u = Vec::new();
+        for k in m.face_starts[f]..m.face_starts[f + 1] {
+            c.push(m.corners[k]);
+            u.push(if w.has_uv { m.uvs[k] } else { [0.0, 0.0] });
+        }
+        w.faces.push(c);
+        w.fuv.push(u);
+        w.fmat.push(if w.has_mat { m.materials[f] } else { 0 });
+        w.fsrc.push(f);
+    }
+    w
+}
+
+impl Work {
+    pub fn add_vertex(&mut self, p: [f64; 3], from: usize) -> usize {
+        self.pos.push(p);
+        self.vsrc.push(if from < self.vsrc.len() { self.vsrc[from] } else { NONE });
+        self.vnew.push(true);
+        self.valive.push(true);
+        self.pos.len() - 1
+    }
+    pub fn add_face(&mut self, c: Vec<usize>, uv: Vec<[f64; 2]>, mat: usize, src: usize) -> usize {
+        self.faces.push(c);
+        self.fuv.push(uv);
+        self.fmat.push(mat);
+        self.fsrc.push(src);
+        self.fnew.push(true);
+        self.falive.push(true);
+        self.faces.len() - 1
+    }
+    pub fn edge_table(&self) -> Edges {
+        edges(self.pos.len(), &self.faces, &self.falive, &self.loose)
+    }
+}
+
+// Selection flushed the way an editor shows it: selected vertices select
+// the edges and faces they close, selected edges the faces they close;
+// then everything selected selects what it is made of. Vertices that are
+// only ends of selected edges or corners of selected faces select nothing
+// more (in edge or face mode an editor does not grow the selection).
+pub struct Flags {
+    pub v: Vec<bool>,
+    pub e: Vec<bool>, // per edge of `table`
+    pub f: Vec<bool>,
+    pub table: Edges,
+}
+
+pub fn flags(w: &Work, s: &Selection) -> Flags {
+    let nv = w.pos.len();
+    let table = w.edge_table();
+    let mut given = vec![false; nv];
+    let mut e = vec![false; table.count()];
+    let mut f = vec![false; w.faces.len()];
+    for i in 0..s.vertices.len() {
+        given[s.vertices[i]] = true;
+    }
+    for i in 0..s.edges.len() {
+        let x = table.find(s.edges[i][0], s.edges[i][1], nv);
+        e[x] = true;
+    }
+    for x in 0..table.count() {
+        if given[table.ends[x][0]] && given[table.ends[x][1]] {
+            e[x] = true;
+        }
+    }
+    for i in 0..s.faces.len() {
+        f[s.faces[i]] = true;
+    }
+    // Faces closed by selected edges (only when vertices or edges were
+    // given: selected faces select nothing more here).
+    if !s.vertices.is_empty() || !s.edges.is_empty() {
+        for fi in 0..w.faces.len() {
+            let n = w.faces[fi].len();
+            let mut all = true;
+            for i in 0..n {
+                let x = table.edge_of(fi, i);
+                if x == NONE || !e[x] {
+                    all = false;
+                    break;
+                }
+            }
+            if all {
+                f[fi] = true;
+            }
+        }
+    }
+    let mut v = given;
+    for fi in 0..w.faces.len() {
+        if !f[fi] {
+            continue;
+        }
+        let n = w.faces[fi].len();
+        for i in 0..n {
+            let x = table.edge_of(fi, i);
+            if x != NONE {
+                e[x] = true;
+            }
+        }
+    }
+    for x in 0..table.count() {
+        if e[x] {
+            v[table.ends[x][0]] = true;
+            v[table.ends[x][1]] = true;
+        }
+    }
+    Flags { v: v, e: e, f: f, table: table }
+}
+
+fn finite_within(x: f64, limit: f64) -> bool {
+    x.is_finite() && x.abs() <= limit
+}
+
+pub fn check_mesh(m: &Mesh) -> (usize, usize) {
+    let nv = m.positions.len();
+    let st = &m.face_starts;
+    if nv > MAX_VERTICES || st.len() > MAX_FACES + 1 || m.corners.len() > MAX_CORNERS
+        || m.loose_edges.len() > MAX_LOOSE_EDGES || m.locked.len() > MAX_VERTICES
+    {
+        return (INVALID_COUNT, NONE);
+    }
+    if st.is_empty() || st[0] != 0 || st[st.len() - 1] != m.corners.len() {
+        return (INVALID_COUNT, NONE);
+    }
+    let nf = st.len() - 1;
+    if (!m.uvs.is_empty() && m.uvs.len() != m.corners.len()) || (!m.materials.is_empty() && m.materials.len() != nf) {
+        return (INVALID_COUNT, NONE);
+    }
+    for f in 0..nf {
+        let a = st[f];
+        let b = st[f + 1];
+        if a > b || b > m.corners.len() || b - a < 3 {
+            return (INVALID_FACE, f);
+        }
+        if b - a > MAX_FACE_CORNERS {
+            return (INVALID_COUNT, f);
+        }
+    }
+    let mut seen = vec![NONE; nv];
+    for f in 0..nf {
+        for k in st[f]..st[f + 1] {
+            let v = m.corners[k];
+            if v >= nv || seen[v] == f {
+                return (INVALID_FACE, f);
+            }
+            seen[v] = f;
+        }
+    }
+    for v in 0..nv {
+        for c in 0..3 {
+            if !finite_within(m.positions[v][c], MAX_COORD) {
+                return (INVALID_COORDINATE, v);
+            }
+        }
+    }
+    for k in 0..m.uvs.len() {
+        if !finite_within(m.uvs[k][0], MAX_COORD) || !finite_within(m.uvs[k][1], MAX_COORD) {
+            return (INVALID_COORDINATE, NONE);
+        }
+    }
+    for i in 0..m.loose_edges.len() {
+        let e = m.loose_edges[i];
+        if e[0] >= nv || e[1] >= nv || e[0] == e[1] {
+            return (INVALID_COUNT, NONE);
+        }
+    }
+    for i in 0..m.locked.len() {
+        if m.locked[i] >= nv {
+            return (INVALID_COUNT, NONE);
+        }
+    }
+    (INVALID_NONE, NONE)
+}
+
+fn check_selection(w: &Work, s: &Selection) -> (usize, usize) {
+    let nv = w.pos.len();
+    for i in 0..s.vertices.len() {
+        if s.vertices[i] >= nv {
+            return (INVALID_SELECTION, s.vertices[i]);
+        }
+    }
+    for i in 0..s.faces.len() {
+        if s.faces[i] >= w.faces.len() {
+            return (INVALID_SELECTION, s.faces[i]);
+        }
+    }
+    if !s.edges.is_empty() {
+        let table = w.edge_table();
+        for i in 0..s.edges.len() {
+            let e = s.edges[i];
+            if e[0] >= nv || e[1] >= nv || e[0] == e[1] || table.find(e[0], e[1], nv) == NONE {
+                return (INVALID_SELECTION, if e[0] < nv { e[0] } else { NONE });
+            }
+        }
+    }
+    (INVALID_NONE, NONE)
+}
+
+fn check_vec(v: [f64; 3]) -> bool {
+    finite_within(v[0], MAX_COORD) && finite_within(v[1], MAX_COORD) && finite_within(v[2], MAX_COORD)
+}
+
+pub fn check_settings(s: &Settings) -> bool {
+    check_vec(s.offset) && finite_within(s.along_normal, MAX_COORD) && check_vec(s.factors) && check_vec(s.axis) && check_vec(s.point) && finite_within(s.angle, 64.0) && s.pivot <= PIVOT_POINT && finite_within(s.distance, MAX_COORD) && s.distance >= 0.0 && check_cut_settings(s)
+}
+
+fn check_cut_settings(s: &Settings) -> bool {
+    if !finite_within(s.thickness, MAX_COORD) || s.thickness < 0.0 || !finite_within(s.depth, MAX_COORD) {
+        return false;
+    }
+    if s.cuts > 1000 || !finite_within(s.factor, 1.0) || s.path.len() > 100_000 || s.twist > 1_000_000 || s.bridge_cuts > 1000 || !(s.bridge_smooth >= 0.0) || s.bridge_smooth > 4.0 {
+        return false;
+    }
+    for i in 0..s.path.len() {
+        if !check_vec(s.path[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn invalid(why: usize, bad: usize) -> Output {
+    Output {
+        status: STATUS_INVALID,
+        invalid: why,
+        damage: DAMAGE_NONE,
+        bad: bad,
+        mesh: empty_mesh(),
+        vertex_source: Vec::new(),
+        vertex_new: Vec::new(),
+        face_source: Vec::new(),
+        face_new: Vec::new(),
+        selection: empty_selection(),
+        separated: empty_mesh(),
+        separated_vertex_source: Vec::new(),
+        separated_face_source: Vec::new(),
+        skipped: Vec::new(),
+        skipped_why: Vec::new(),
+        flipped_faces: 0,
+        warnings: Vec::new(),
+        before: crate::edit_check::empty_measure(),
+        after: crate::edit_check::empty_measure(),
+    }
+}
+
+// Common start: check the mesh, settings and selection, and make the
+// working copy. Err is the refusal.
+pub fn begin(m: &Mesh, sel: &Selection, s: &Settings) -> Result<Work, Output> {
+    if sel.vertices.len() > MAX_VERTICES || sel.faces.len() > MAX_FACES
+        || sel.edges.len() > MAX_CORNERS + MAX_LOOSE_EDGES
+    {
+        return Err(invalid(INVALID_COUNT, NONE));
+    }
+    let (why, bad) = check_mesh(m);
+    if why != INVALID_NONE {
+        return Err(invalid(why, bad));
+    }
+    if !check_settings(s) {
+        return Err(invalid(INVALID_SETTINGS, NONE));
+    }
+    let w = work_of(m);
+    let (why, bad) = check_selection(&w, sel);
+    if why != INVALID_NONE {
+        return Err(invalid(why, bad));
+    }
+    Ok(w)
+}
+
+pub fn locked_flags(m: &Mesh) -> Vec<bool> {
+    let mut l = vec![false; m.positions.len()];
+    for i in 0..m.locked.len() {
+        l[m.locked[i]] = true;
+    }
+    l
+}
+
+// Common end: drop dead faces and unused new or removed vertices, number
+// everything afresh, map the selection, check against the input.
+// `opening` says the edit may open holes (delete, separate, extruding
+// edges or vertices); `removed` marks input vertices the edit took away.
+// `input` is the edge table of the input (from flags); with
+// `same_topology` (a transform) it serves the result too.
+pub fn finish(m: &Mesh, w: Work, input: &Edges, same_topology: bool, s: &Settings, opening: bool, skipped: Vec<usize>, skipped_why: Vec<usize>, flipped: usize) -> Output {
+    let nv = w.pos.len();
+    if w.loose.len() > MAX_LOOSE_EDGES {
+        return invalid(INVALID_COUNT, NONE);
+    }
+    // Mark live references as they are validated, before renumbering.
+    let mut used = vec![false; nv];
+    let mut face_count = 0;
+    let mut corner_count = 0;
+    for f in 0..w.faces.len() {
+        if !w.falive[f] {
+            continue;
+        }
+        let n = w.faces[f].len();
+        face_count += 1;
+        corner_count += n;
+        if n > MAX_FACE_CORNERS || face_count > MAX_FACES || corner_count > MAX_CORNERS {
+            return invalid(INVALID_COUNT, w.fsrc[f]);
+        }
+        if n < 3 || w.fuv[f].len() != n {
+            return invalid(INVALID_FACE, w.fsrc[f]);
+        }
+        for i in 0..n {
+            let v = w.faces[f][i];
+            if v >= nv || !w.valive[v] {
+                return invalid(INVALID_FACE, w.fsrc[f]);
+            }
+            used[v] = true;
+        }
+    }
+    for i in 0..w.loose.len() {
+        let e = w.loose[i];
+        if e[0] >= nv || e[1] >= nv || e[0] == e[1] || !w.valive[e[0]] || !w.valive[e[1]] {
+            return invalid(INVALID_COUNT, NONE);
+        }
+        used[e[0]] = true;
+        used[e[1]] = true;
+    }
+    // Input vertices that were already loose stay unless removed.
+    let mut keep = vec![false; nv];
+    for v in 0..nv {
+        keep[v] = w.valive[v] && (used[v] || !w.vnew[v]);
+    }
+    let mut new_index = vec![NONE; nv];
+    let mut out = empty_mesh();
+    let mut vsrc = Vec::new();
+    let mut vnew = Vec::new();
+    for v in 0..nv {
+        if keep[v] {
+            if out.positions.len() == MAX_VERTICES {
+                return invalid(INVALID_COUNT, NONE);
+            }
+            new_index[v] = out.positions.len();
+            out.positions.push(w.pos[v]);
+            vsrc.push(w.vsrc[v]);
+            vnew.push(w.vnew[v]);
+        }
+    }
+    let mut fsrc = Vec::new();
+    let mut fnew = Vec::new();
+    let mut face_index = vec![NONE; w.faces.len()];
+    for f in 0..w.faces.len() {
+        if !w.falive[f] {
+            continue;
+        }
+        face_index[f] = fsrc.len();
+        for i in 0..w.faces[f].len() {
+            out.corners.push(new_index[w.faces[f][i]]);
+            if w.has_uv {
+                out.uvs.push(w.fuv[f][i]);
+            }
+        }
+        out.face_starts.push(out.corners.len());
+        if w.has_mat {
+            out.materials.push(w.fmat[f]);
+        }
+        fsrc.push(w.fsrc[f]);
+        fnew.push(w.fnew[f]);
+    }
+    for i in 0..w.loose.len() {
+        out.loose_edges.push([new_index[w.loose[i][0]], new_index[w.loose[i][1]]]);
+    }
+    for i in 0..m.locked.len() {
+        let v = new_index[m.locked[i]];
+        if v != NONE {
+            out.locked.push(v);
+        }
+    }
+    let (why, bad) = check_mesh(&out);
+    if why != INVALID_NONE {
+        return invalid(why, bad);
+    }
+    let input_faces = face_lists(m);
+    let before = measure_with(&m.positions, &input_faces, &m.loose_edges, input);
+    // Selection in the new numbering, flushed down: a selected face selects
+    // its edges and vertices, a selected edge its vertices.
+    let nvo = out.positions.len();
+    let mut sv = vec![false; nvo];
+    let mut sf = vec![false; fsrc.len()];
+    // The result's edge table (the input's when only positions changed)
+    // serves both the selection and the check.
+    let same = same_topology && flipped == 0;
+    let out_lists = if same { Vec::new() } else { face_lists(&out) };
+    let out_faces = if same { &input_faces } else { &out_lists };
+    let built = if same { None } else { Some(edges(nvo, out_faces, &Vec::new(), &out.loose_edges)) };
+    let table: &Edges = match &built {
+        Some(t) => t,
+        None => input,
+    };
+    let mut se = vec![false; table.count()];
+    for i in 0..w.sel_v.len() {
+        let v = w.sel_v[i];
+        if v >= nv {
+            return invalid(INVALID_SELECTION, v);
+        }
+        let v = new_index[v];
+        if v != NONE {
+            sv[v] = true;
+        }
+    }
+    for i in 0..w.sel_e.len() {
+        let e = w.sel_e[i];
+        if e[0] >= nv || e[1] >= nv {
+            return invalid(INVALID_SELECTION, NONE);
+        }
+        let a = new_index[e[0]];
+        let b = new_index[e[1]];
+        if a != NONE && b != NONE && a != b {
+            let x = table.find(a, b, nvo);
+            if x != NONE {
+                se[x] = true;
+                sv[a] = true;
+                sv[b] = true;
+            }
+        }
+    }
+    for i in 0..w.sel_f.len() {
+        let f = w.sel_f[i];
+        if f >= face_index.len() {
+            return invalid(INVALID_SELECTION, f);
+        }
+        let f = face_index[f];
+        if f == NONE {
+            continue;
+        }
+        sf[f] = true;
+        let st = out.face_starts[f];
+        let n = out.face_starts[f + 1] - st;
+        for k in 0..n {
+            sv[out.corners[st + k]] = true;
+            let x = table.edge_of(f, k);
+            if x != NONE {
+                se[x] = true;
+            }
+        }
+    }
+    let mut sel = empty_selection();
+    for v in 0..nvo {
+        if sv[v] {
+            sel.vertices.push(v);
+        }
+    }
+    for x in 0..se.len() {
+        if se[x] {
+            sel.edges.push(table.ends[x]);
+        }
+    }
+    for f in 0..sf.len() {
+        if sf[f] {
+            sel.faces.push(f);
+        }
+    }
+    let after = measure_with(&out.positions, out_faces, &out.loose_edges, table);
+    let (mut d, mut at) = damage(&before, &after, opening);
+    if d == DAMAGE_NONE && same_topology && before.degenerate + before.short_edges > 0
+        && after.degenerate + after.short_edges > 0
+    {
+        (d, at) = damage_moved(&m.positions, &out.positions, &input_faces, input);
+    }
+    if d != DAMAGE_NONE && (!s.allow_damage || d == DAMAGE_NOT_FINITE) {
+        let mut o = invalid(INVALID_WOULD_DAMAGE, at);
+        o.damage = d;
+        o.before = before;
+        o.after = after;
+        return o;
+    }
+    let status = if skipped.is_empty() && d == DAMAGE_NONE { STATUS_DONE } else { STATUS_PARTIAL };
+    let mut warnings = w.warnings.clone();
+    if after.distorted > before.distorted {
+        warnings.push(WARN_DISTORTED);
+    }
+    if before.closed && after.closed && before.volume > 0.0 && after.volume < 0.0 {
+        warnings.push(WARN_INSIDE_OUT);
+    }
+    Output {
+        status: status,
+        invalid: INVALID_NONE,
+        damage: d,
+        bad: NONE,
+        mesh: out,
+        vertex_source: vsrc,
+        vertex_new: vnew,
+        face_source: fsrc,
+        face_new: fnew,
+        selection: sel,
+        separated: empty_mesh(),
+        separated_vertex_source: Vec::new(),
+        separated_face_source: Vec::new(),
+        skipped: skipped,
+        skipped_why: skipped_why,
+        flipped_faces: flipped,
+        warnings: warnings,
+        before: before,
+        after: after,
+    }
+}
+
+pub fn face_lists(m: &Mesh) -> Vec<Vec<usize>> {
+    let mut out = Vec::with_capacity(m.face_starts.len() - 1);
+    for f in 0..m.face_starts.len() - 1 {
+        let mut c = Vec::new();
+        for k in m.face_starts[f]..m.face_starts[f + 1] {
+            c.push(m.corners[k]);
+        }
+        out.push(c);
+    }
+    out
+}
+
+// The pivot of the selected vertices.
+pub fn pivot(w: &Work, v: &Vec<bool>, s: &Settings) -> [f64; 3] {
+    if s.pivot == PIVOT_ORIGIN {
+        return [0.0, 0.0, 0.0];
+    }
+    if s.pivot == PIVOT_POINT {
+        return s.point;
+    }
+    let mut sum = [0.0; 3];
+    let mut lo = [f64::MAX; 3];
+    let mut hi = [-f64::MAX; 3];
+    let mut n = 0;
+    for i in 0..v.len() {
+        if v[i] {
+            n += 1;
+            for k in 0..3 {
+                let x = w.pos[i][k];
+                sum[k] += x;
+                if x < lo[k] {
+                    lo[k] = x;
+                }
+                if x > hi[k] {
+                    hi[k] = x;
+                }
+            }
+        }
+    }
+    if n == 0 {
+        return [0.0, 0.0, 0.0];
+    }
+    if s.pivot == PIVOT_BOUNDS {
+        return [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), 0.5 * (lo[2] + hi[2])];
+    }
+    let r = crate::numeric::real(n);
+    [sum[0] / r, sum[1] / r, sum[2] / r]
+}
+
+pub fn unit(a: [f64; 3]) -> Option<[f64; 3]> {
+    let l = crate::numeric::root(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+    if l > 1e-300 {
+        Some([a[0] / l, a[1] / l, a[2] / l])
+    } else {
+        None
+    }
+}
+
+// The 3 x 3 linear part of a transform (rows), or None for a zero axis.
+pub fn linear(s: &Settings) -> Option<[[f64; 3]; 3]> {
+    if s.kind == MOVE {
+        return Some([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+    }
+    if s.kind == SCALE {
+        return Some([[s.factors[0], 0.0, 0.0], [0.0, s.factors[1], 0.0], [0.0, 0.0, s.factors[2]]]);
+    }
+    let a = match unit(s.axis) {
+        Some(x) => x,
+        None => return None,
+    };
+    if s.kind == SCALE_ALONG {
+        let k = s.factors[0] - 1.0;
+        let mut m = [[0.0; 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                m[i][j] = if i == j { 1.0 } else { 0.0 } + k * a[i] * a[j];
+            }
+        }
+        return Some(m);
+    }
+    // Rodrigues.
+    let c = crate::numeric::cosine(s.angle);
+    let sn = crate::numeric::sine(s.angle);
+    let t = 1.0 - c;
+    Some([
+        [c + t * a[0] * a[0], t * a[0] * a[1] - sn * a[2], t * a[0] * a[2] + sn * a[1]],
+        [t * a[1] * a[0] + sn * a[2], c + t * a[1] * a[1], t * a[1] * a[2] - sn * a[0]],
+        [t * a[2] * a[0] - sn * a[1], t * a[2] * a[1] + sn * a[0], c + t * a[2] * a[2]],
+    ])
+}
+
+fn det3(m: [[f64; 3]; 3]) -> f64 {
+    m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+}
+
+// Locked vertices among those an edit acts on: refuse, or leave them out.
+// Returns the refusal, or the vertices left out.
+pub fn guard(m: &Mesh, acts: &mut Vec<bool>, s: &Settings) -> Result<Vec<usize>, Output> {
+    let l = locked_flags(m);
+    let mut out = Vec::new();
+    for v in 0..acts.len() {
+        if v < l.len() && l[v] && acts[v] {
+            if !s.skip_locked {
+                return Err(invalid(INVALID_LOCKED, v));
+            }
+            acts[v] = false;
+            out.push(v);
+        }
+    }
+    Ok(out)
+}
+
+pub fn transform(m: &Mesh, sel: &Selection, s: &Settings) -> Output {
+    let mut w = match begin(m, sel, s) {
+        Ok(w) => w,
+        Err(o) => return o,
+    };
+    if s.kind > SCALE_ALONG {
+        return invalid(INVALID_SETTINGS, NONE);
+    }
+    let fl = flags(&w, sel);
+    let mut v = fl.v.clone();
+    let mut any = false;
+    for i in 0..v.len() {
+        any = any || v[i];
+    }
+    if !any {
+        return invalid(INVALID_EMPTY, NONE);
+    }
+    let skipped = match guard(m, &mut v, s) {
+        Ok(x) => x,
+        Err(o) => return o,
+    };
+    let lin = match linear(s) {
+        Some(x) => x,
+        None => return invalid(INVALID_SETTINGS, NONE),
+    };
+    let c = pivot(&w, &fl.v, s);
+    for i in 0..v.len() {
+        if !v[i] {
+            continue;
+        }
+        let p = w.pos[i];
+        if s.kind == MOVE {
+            w.pos[i] = [p[0] + s.offset[0], p[1] + s.offset[1], p[2] + s.offset[2]];
+        } else {
+            let d = [p[0] - c[0], p[1] - c[1], p[2] - c[2]];
+            let mut q = [0.0; 3];
+            for r in 0..3 {
+                q[r] = c[r] + lin[r][0] * d[0] + lin[r][1] * d[1] + lin[r][2] * d[2];
+            }
+            w.pos[i] = q;
+        }
+    }
+    // A mirroring scale turns whole closed parts inside out: turn their
+    // faces back so they keep facing out.
+    let mut flipped = 0;
+    if s.keep_outward && s.kind != MOVE && s.kind != ROTATE && det3(lin) < 0.0 {
+        flipped = turn_whole_parts(&mut w, &v);
+    }
+    for i in 0..fl.v.len() {
+        if fl.v[i] {
+            w.sel_v.push(i);
+        }
+    }
+    for f in 0..w.faces.len() {
+        if fl.f[f] {
+            w.sel_f.push(f);
+        }
+    }
+    for x in 0..fl.table.count() {
+        if fl.e[x] {
+            w.sel_e.push(fl.table.ends[x]);
+        }
+    }
+    let why = vec![SKIP_LOCKED; skipped.len()];
+    finish(m, w, &fl.table, true, s, false, skipped, why, flipped)
+}
+
+// Reverse the faces of every connected part whose vertices all moved.
+fn turn_whole_parts(w: &mut Work, moved: &Vec<bool>) -> usize {
+    let nv = w.pos.len();
+    let mut p: Vec<usize> = Vec::with_capacity(nv);
+    for i in 0..nv {
+        p.push(i);
+    }
+    for f in 0..w.faces.len() {
+        let c = &w.faces[f];
+        for i in 1..c.len() {
+            let a = crate::edit_topo::find(&mut p, c[0]);
+            let b = crate::edit_topo::find(&mut p, c[i]);
+            if a != b {
+                p[a] = b;
+            }
+        }
+    }
+    let mut whole = vec![true; nv];
+    for v in 0..nv {
+        let r = crate::edit_topo::find(&mut p, v);
+        if !moved[v] {
+            whole[r] = false;
+        }
+    }
+    let mut count = 0;
+    for f in 0..w.faces.len() {
+        let r = crate::edit_topo::find(&mut p, w.faces[f][0]);
+        if whole[r] {
+            reverse_face(w, f);
+            count += 1;
+        }
+    }
+    count
+}
+
+pub fn reverse_face(w: &mut Work, f: usize) {
+    let n = w.faces[f].len();
+    let mut c = Vec::with_capacity(n);
+    let mut u = Vec::with_capacity(n);
+    for i in 0..n {
+        c.push(w.faces[f][n - 1 - i]);
+        u.push(w.fuv[f][n - 1 - i]);
+    }
+    w.faces[f] = c;
+    w.fuv[f] = u;
+}
+
+pub fn key_of(a: usize, b: usize, nv: usize) -> u64 {
+    key(a, b, nv)
+}

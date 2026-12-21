@@ -1,0 +1,355 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// One whitespace-delimited request line. Float tokens use ~<IEEE-754 bits>.
+// The dispatch layer owns the final "end" marker and the pre-tokenization limit.
+use crate::edit::{self, Mesh, Output, Selection, Settings};
+use crate::edit_check::Measure;
+use crate::edit_topo::NONE;
+
+const MAX_VERTICES: usize = 250_000;
+const MAX_FACES: usize = 250_000;
+const MAX_CORNERS: usize = 1_000_000;
+const MAX_FACE: usize = 4_096;
+const MAX_LOOSE: usize = 500_000;
+const MAX_EDGES: usize = MAX_CORNERS + MAX_LOOSE;
+const MAX_PATH: usize = 100_000;
+const MAX_BYTES: usize = 40 * 1024 * 1024;
+
+type ReadResult<T> = Result<T, &'static str>;
+
+struct Reader<'a, 'b> {
+    words: &'a [&'b str],
+    at: usize,
+}
+
+impl<'a, 'b> Reader<'a, 'b> {
+    fn word(&mut self) -> ReadResult<&'b str> {
+        if self.at == self.words.len() { return Err("layout"); }
+        let word = self.words[self.at];
+        self.at += 1;
+        Ok(word)
+    }
+
+    fn count(&mut self, limit: usize) -> ReadResult<usize> {
+        let w = self.word()?;
+        if w.is_empty() || w.len() > 7 || !w.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("integer");
+        }
+        let n = w.parse::<usize>().map_err(|_| "integer")?;
+        if n > limit { return Err("counts"); }
+        Ok(n)
+    }
+
+    fn index(&mut self, limit: usize) -> ReadResult<usize> {
+        if limit == 0 { return Err("index"); }
+        self.count(limit - 1)
+    }
+
+    fn flag(&mut self) -> ReadResult<bool> {
+        match self.word()? {
+            "0" => Ok(false),
+            "1" => Ok(true),
+            _ => Err("flag"),
+        }
+    }
+
+    fn scalar(&mut self, low: f64, high: f64) -> ReadResult<f64> {
+        let word = self.word()?;
+        if word.is_empty() || word.len() > 21 { return Err("number"); }
+        let v = if let Some(bits) = word.strip_prefix("~") {
+            if bits.is_empty() || !bits.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("number");
+            }
+            f64::from_bits(bits.parse::<u64>().map_err(|_| "number")?)
+        } else {
+            let n = word.parse::<i64>().map_err(|_| "number")?;
+            if n < -1_000_000 || n > 1_000_000 { return Err("number"); }
+            let magnitude = if n < 0 { -n } else { n };
+            let v = crate::numeric::real(magnitude as usize);
+            if n < 0 { -v } else { v }
+        };
+        if v >= low && v <= high { Ok(v) } else { Err("number") }
+    }
+
+    fn coord(&mut self) -> ReadResult<f64> {
+        self.scalar(-edit::MAX_COORD, edit::MAX_COORD)
+    }
+
+    fn point(&mut self) -> ReadResult<[f64; 3]> {
+        Ok([self.coord()?, self.coord()?, self.coord()?])
+    }
+
+    fn edge(&mut self, nv: usize) -> ReadResult<[usize; 2]> {
+        let a = self.index(nv)?;
+        let b = self.index(nv)?;
+        if a == b { return Err("edge"); }
+        Ok([a, b])
+    }
+}
+
+const TRANSFORM: usize = 0;
+const EXTRUDE: usize = 1;
+const DELETE: usize = 2;
+const DISSOLVE: usize = 3;
+const MERGE: usize = 4;
+const SEPARATE: usize = 5;
+const INSET: usize = 6;
+const LOOP: usize = 7;
+const KNIFE: usize = 8;
+const BRIDGE: usize = 9;
+
+fn operation(word: &str) -> ReadResult<(usize, usize)> {
+    use crate::edit::*;
+    match word {
+        "move" => Ok((TRANSFORM, MOVE)),
+        "rotate" => Ok((TRANSFORM, ROTATE)),
+        "scale" => Ok((TRANSFORM, SCALE)),
+        "scale_along" => Ok((TRANSFORM, SCALE_ALONG)),
+        "extrude_region" => Ok((EXTRUDE, EXTRUDE_REGION)),
+        "extrude_edges" => Ok((EXTRUDE, EXTRUDE_EDGES)),
+        "extrude_vertices" => Ok((EXTRUDE, EXTRUDE_VERTICES)),
+        "delete_vertices" => Ok((DELETE, DELETE_VERTICES)),
+        "delete_edges" => Ok((DELETE, DELETE_EDGES)),
+        "delete_faces" => Ok((DELETE, DELETE_FACES)),
+        "delete_only_faces" => Ok((DELETE, DELETE_ONLY_FACES)),
+        "dissolve_vertices" => Ok((DISSOLVE, DISSOLVE_VERTICES)),
+        "dissolve_edges" => Ok((DISSOLVE, DISSOLVE_EDGES)),
+        "dissolve_faces" => Ok((DISSOLVE, DISSOLVE_FACES)),
+        "merge_center" => Ok((MERGE, MERGE_CENTER)),
+        "merge_first" => Ok((MERGE, MERGE_FIRST)),
+        "merge_last" => Ok((MERGE, MERGE_LAST)),
+        "merge_point" => Ok((MERGE, MERGE_POINT)),
+        "merge_collapse" => Ok((MERGE, MERGE_COLLAPSE)),
+        "merge_distance" => Ok((MERGE, MERGE_DISTANCE)),
+        "separate_out" => Ok((SEPARATE, SEPARATE_OUT)),
+        "separate_split" => Ok((SEPARATE, SEPARATE_SPLIT)),
+        "inset_region" => Ok((INSET, INSET_REGION)),
+        "inset_individual" => Ok((INSET, INSET_INDIVIDUAL)),
+        "loop_cut" => Ok((LOOP, LOOP_CUT)),
+        "knife_through" => Ok((KNIFE, KNIFE_THROUGH)),
+        "knife_visible" => Ok((KNIFE, KNIFE_VISIBLE)),
+        "bridge_loops" => Ok((BRIDGE, BRIDGE_LOOPS)),
+        _ => Err("operation"),
+    }
+}
+
+fn settings(r: &mut Reader, kind: usize) -> ReadResult<Settings> {
+    let mut s = edit::settings(kind);
+    s.offset = r.point()?;
+    s.along_normal = r.coord()?;
+    s.factors = r.point()?;
+    s.axis = r.point()?;
+    s.angle = r.scalar(-64.0, 64.0)?;
+    s.pivot = r.count(edit::PIVOT_POINT)?;
+    s.point = r.point()?;
+    s.distance = r.scalar(0.0, edit::MAX_COORD)?;
+    s.skip_locked = r.flag()?;
+    s.allow_damage = r.flag()?;
+    s.keep_outward = r.flag()?;
+    s.dissolve_orthogonal = r.flag()?;
+    s.thickness = r.scalar(0.0, edit::MAX_COORD)?;
+    s.depth = r.coord()?;
+    s.even_offset = r.flag()?;
+    s.use_boundary = r.flag()?;
+    s.cuts = r.count(1000)?;
+    s.factor = r.scalar(-1.0, 1.0)?;
+    s.twist = r.count(1_000_000)?;
+    s.bridge_cuts = r.count(1000)?;
+    s.bridge_smooth = r.scalar(0.0, 4.0)?;
+    Ok(s)
+}
+
+fn request(words: &[&str]) -> ReadResult<(usize, Mesh, Selection, Settings)> {
+    let mut bytes = "editmesh".len();
+    for word in words {
+        if word.len() >= MAX_BYTES - bytes { return Err("request_size"); }
+        bytes += word.len() + 1;
+    }
+    let mut r = Reader { words, at: 0 };
+    let (group, kind) = operation(r.word()?)?;
+    let mut s = settings(&mut r, kind)?;
+    let nv = r.count(MAX_VERTICES)?;
+    let nf = r.count(MAX_FACES)?;
+    let nc = r.count(MAX_CORNERS)?;
+    let nu = r.count(nc)?;
+    let nm = r.count(nf)?;
+    let ne = r.count(MAX_LOOSE)?;
+    let nl = r.count(nv)?;
+    let sv = r.count(nv)?;
+    let se = r.count((nc + ne).min(MAX_EDGES))?;
+    let sf = r.count(nf)?;
+    let np = r.count(MAX_PATH)?;
+    if nv == 0 || nc < 3 * nf || (nu != 0 && nu != nc) || (nm != 0 && nm != nf) {
+        return Err("counts");
+    }
+    if words.len() - r.at != 3 * (nv + np) + nf + nc + 2 * (nu + ne + se) + nm + nl + sv + sf {
+        return Err("layout");
+    }
+    let mut m = edit::empty_mesh();
+    let mut sel = edit::empty_selection();
+    for _ in 0..nv { m.positions.push(r.point()?); }
+    let mut seen = vec![NONE; nv];
+    for f in 0..nf {
+        let n = r.count(MAX_FACE)?;
+        if n < 3 || n > nc - m.corners.len() { return Err("face"); }
+        for _ in 0..n {
+            let i = r.index(nv)?;
+            if seen[i] == f { return Err("face"); }
+            seen[i] = f;
+            m.corners.push(i);
+        }
+        m.face_starts.push(m.corners.len());
+    }
+    if m.corners.len() != nc { return Err("face"); }
+    for _ in 0..nu { m.uvs.push([r.coord()?, r.coord()?]); }
+    for _ in 0..nm { m.materials.push(r.count(MAX_CORNERS)?); }
+    for _ in 0..ne { m.loose_edges.push(r.edge(nv)?); }
+    let mut locks = vec![false; nv];
+    let mut selected_vertices = vec![false; nv];
+    let mut selected_faces = vec![false; nf];
+    for _ in 0..nl {
+        let i = r.index(nv)?;
+        if locks[i] { return Err("index"); }
+        locks[i] = true;
+        m.locked.push(i);
+    }
+    for _ in 0..sv {
+        let i = r.index(nv)?;
+        if selected_vertices[i] { return Err("index"); }
+        selected_vertices[i] = true;
+        sel.vertices.push(i);
+    }
+    for _ in 0..se { sel.edges.push(r.edge(nv)?); }
+    for _ in 0..sf {
+        let i = r.index(nf)?;
+        if selected_faces[i] { return Err("index"); }
+        selected_faces[i] = true;
+        sel.faces.push(i);
+    }
+    for _ in 0..np { s.path.push(r.point()?); }
+    Ok((group, m, sel, s))
+}
+
+fn evaluate(group: usize, m: &Mesh, sel: &Selection, s: &Settings) -> Output {
+    match group {
+        TRANSFORM => edit::transform(m, sel, s),
+        EXTRUDE => crate::edit_ops::extrude(m, sel, s),
+        DELETE => crate::edit_ops::delete(m, sel, s),
+        DISSOLVE => crate::edit_ops::dissolve(m, sel, s),
+        MERGE => crate::edit_ops::merge(m, sel, s),
+        SEPARATE => crate::edit_ops::separate(m, sel, s),
+        INSET => crate::edit_cut::inset(m, sel, s),
+        LOOP => crate::edit_cut::loop_cut(m, sel, s),
+        KNIFE => crate::edit_cut::knife(m, sel, s),
+        BRIDGE => crate::edit_cut::bridge(m, sel, s),
+        _ => edit::invalid(edit::INVALID_SETTINGS, NONE),
+    }
+}
+
+fn source(i: usize) -> String {
+    if i == NONE { "-".to_string() } else { i.to_string() }
+}
+
+fn mesh_bytes(m: &Mesh, vs: usize, fs: usize) -> ReadResult<usize> {
+    let nv = m.positions.len();
+    let nc = m.corners.len();
+    if m.face_starts.is_empty() { return Err("response_layout"); }
+    let nf = m.face_starts.len() - 1;
+    if nv > MAX_VERTICES || nf > MAX_FACES || nc > MAX_CORNERS
+        || m.loose_edges.len() > MAX_LOOSE || m.locked.len() > nv
+        || vs != nv || fs != nf || (!m.uvs.is_empty() && m.uvs.len() != nc)
+        || (!m.materials.is_empty() && m.materials.len() != nf)
+        || m.face_starts[0] != 0 || m.face_starts[nf] != nc {
+        return Err("response_layout");
+    }
+    for f in 0..nf {
+        let start = m.face_starts[f];
+        let end = m.face_starts[f + 1];
+        if end > nc || end < start || end - start < 3 || end - start > MAX_FACE {
+            return Err("response_layout");
+        }
+    }
+    // Upper bounds from the longest row prefix and bounded field widths.
+    Ok(128 + 80 * nv + 20 * nf + 8 * nc + 48 * m.uvs.len() + 12 * m.materials.len()
+        + 24 * m.loose_edges.len() + 14 * m.locked.len())
+}
+
+fn print_measure(tag: &str, m: &Measure) {
+    println!("{} {} {} {} {} {} {} {} {} {} {} {} {} ~{} ~{} {} {} {} {}",
+        tag, m.vertices, m.faces, m.loose_edges, m.edges, m.open_edges, m.non_manifold,
+        m.winding_conflicts, m.degenerate, m.short_edges, m.distorted, m.finite as usize,
+        m.closed as usize, m.volume.to_bits(), m.area.to_bits(), source(m.first_open),
+        source(m.first_non_manifold), source(m.first_conflict), source(m.first_degenerate));
+}
+
+fn print_mesh(tag: &str, m: &Mesh, vs: &[usize], fs: &[usize], vn: &[bool], fnw: &[bool]) {
+    println!("{} {} {} {} {} {} {} {}", tag, m.positions.len(), m.face_starts.len() - 1,
+        m.corners.len(), m.uvs.len(), m.materials.len(), m.loose_edges.len(), m.locked.len());
+    for i in 0..m.positions.len() {
+        let p = m.positions[i];
+        println!("v ~{} ~{} ~{} {} {}", p[0].to_bits(), p[1].to_bits(), p[2].to_bits(),
+            source(vs[i]), (!vn.is_empty() && vn[i]) as usize);
+    }
+    for i in 0..m.face_starts.len() - 1 {
+        let lo = m.face_starts[i];
+        let hi = m.face_starts[i + 1];
+        let mut line = format!("f {} {} {}", hi - lo, source(fs[i]), (!fnw.is_empty() && fnw[i]) as usize);
+        for k in lo..hi { line.push_str(&format!(" {}", m.corners[k])); }
+        println!("{}", line);
+    }
+    for uv in &m.uvs { println!("uv ~{} ~{}", uv[0].to_bits(), uv[1].to_bits()); }
+    for mat in &m.materials { println!("mat {}", mat); }
+    for e in &m.loose_edges { println!("loose {} {}", e[0], e[1]); }
+    for v in &m.locked { println!("lock {}", v); }
+}
+
+fn print_result(out: &Output, separate: bool) -> ReadResult<()> {
+    if out.status == edit::STATUS_INVALID {
+        println!("rejected engine {} {} {}", out.invalid, out.damage, source(out.bad));
+        return Ok(());
+    }
+    let sel = &out.selection;
+    if out.status > edit::STATUS_PARTIAL || !out.before.finite || !out.after.finite
+        || out.vertex_new.len() != out.vertex_source.len() || out.face_new.len() != out.face_source.len()
+        || out.skipped.len() != out.skipped_why.len() || out.skipped.len() > MAX_EDGES
+        || out.warnings.len() > 6 || sel.vertices.len() > MAX_VERTICES
+        || sel.edges.len() > MAX_EDGES || sel.faces.len() > MAX_FACES {
+        return Err("response_layout");
+    }
+    let mut size = 1024 + mesh_bytes(&out.mesh, out.vertex_source.len(), out.face_source.len())?;
+    if separate {
+        size += mesh_bytes(&out.separated, out.separated_vertex_source.len(), out.separated_face_source.len())?;
+    }
+    size += 18 * out.skipped.len() + 12 * sel.vertices.len() + 22 * sel.edges.len() + 12 * sel.faces.len();
+    if size > MAX_BYTES { return Err("response_size"); }
+    println!("result {} {} {} {} {} {} {} {} {} {} {}", out.status, out.invalid, out.damage,
+        source(out.bad), out.flipped_faces, separate as usize, out.warnings.len(), out.skipped.len(),
+        sel.vertices.len(), sel.edges.len(), sel.faces.len());
+    print_measure("before", &out.before);
+    print_measure("after", &out.after);
+    print_mesh("mesh", &out.mesh, &out.vertex_source, &out.face_source, &out.vertex_new, &out.face_new);
+    if separate {
+        print_mesh("separated", &out.separated, &out.separated_vertex_source, &out.separated_face_source, &[], &[]);
+    }
+    for i in &sel.vertices { println!("sv {}", i); }
+    for e in &sel.edges { println!("se {} {}", e[0], e[1]); }
+    for i in &sel.faces { println!("sf {}", i); }
+    for w in &out.warnings { println!("warning {}", w); }
+    for i in 0..out.skipped.len() { println!("skip {} {}", out.skipped[i], out.skipped_why[i]); }
+    Ok(())
+}
+
+pub fn run(items: &[&str]) {
+    let (group, m, sel, s) = match request(items) {
+        Ok(input) => input,
+        Err(reason) => {
+            println!("rejected {}", reason);
+            return;
+        }
+    };
+    let out = evaluate(group, &m, &sel, &s);
+    if let Err(reason) = print_result(&out, group == SEPARATE && s.kind == edit::SEPARATE_OUT) {
+        println!("rejected {}", reason);
+    }
+}

@@ -30,6 +30,8 @@ from .mesh_lod import lod_object
 from .uv_packing import pack_uv
 from .uv_object import uv_object
 from .uv_review import uv_review
+from .editing import edit_mesh
+from .edit_object import edit_object
 __version__ = VERSION
 _MAX_INPUT = 4 * 1024 * 1024
 

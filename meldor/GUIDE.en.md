@@ -179,3 +179,31 @@ if result["status"] == "done":
 To rearrange existing islands, pass `mode="pack"`. Use `m.pack_uv(vertices, faces)` to work directly with mesh data. If `status` is `partial`, check `islands`, `warnings` and `report` for unplaced islands, stretching or overlap before using the copy.
 
 Choose a new folder in **Meldor UV Review** to save the layout and a view of the model with a grid. Supply a baked tangent-space normal map to add a matching view. In a script, pass `normal_image` to `uv_review`. Use a +Y RGB or RGBA PNG or a loaded Non-Color image. The normal preview requires UVs in the 0 to 1 range. Existing folders are never overwritten.
+
+## Edit a mesh
+
+Press F3 in Object Mode or Edit Mode and choose **Meldor Basic Edit**. Operations include transforms, extrusion, deletion, dissolution, merging, separation, inset, loop cut, knife and bridge. Each edit creates an independent mesh at the original location. Hide one of the two objects in the Outliner to compare them.
+
+Select a unit cube in Object Mode to extrude the top face by one unit. Positions and directions use object space. Angles use radians.
+
+```python
+import bpy
+import meldor as m
+
+source = bpy.context.active_object
+top = max(source.data.polygons, key=lambda f: f.center.z)
+result, other, report = m.edit_object(source, "extrude_region",
+                                      selected_faces=(top.index,),
+                                      offset=(0, 0, 1))
+print(report["status"], report["after"], report["uv_repair_faces"])
+```
+
+Omit `vertices`, `edges` and `selected_faces` to use the current selection. Supplying any of the three switches to the explicit selection only. Specify an edge by its two vertex indices. To work on arrays directly, use `m.edit_mesh(positions, faces, operation="move", vertices=(0,), offset=(1, 0, 0))`.
+
+The second object, `other`, holds the separated part or is `None`. Check `vertex_source` and `face_source` for the original indices and `selection` for the new selection. Skipping a locked vertex or another element returns `partial` with a reason. The knife checks visibility at the midpoint of each cut.
+
+Basic Edit handles one UV layer. It stops when it cannot preserve data such as seams, sharp edges, shape keys or vertex groups. Check `uv_repair_faces` for new faces with collapsed UVs, especially bridge faces and extrusion walls. Unwrap these with **Meldor UV Unwrap and Pack** and check the grid before applying textures.
+
+### Inset foldovers
+
+In Blender 5.3.1, an even inset of 0.6 on the top face of a unit cube produced crossing edges on all four rim faces. At 0.5 the inner vertices coincided. By default, Meldor’s Rattle implementation rejects both edits and preserves the original. An inset of 0.49 succeeded. These values apply to a unit square.

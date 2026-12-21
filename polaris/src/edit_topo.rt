@@ -1,0 +1,291 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: edges and neighbours for the basic mesh edits (edit.rt).
+//
+// The mesh keeps faces as corner lists and loose edges apart; edges of
+// faces are not stored. This file builds them when an edit needs them:
+// every edge once (faces' edges and loose edges), sorted by a key, with
+// how many faces use it, the first two of those faces and whether two
+// faces run it the same way (a winding conflict).
+
+pub const NONE: usize = usize::MAX;
+
+pub fn key(a: usize, b: usize, nv: usize) -> u64 {
+    let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+    (lo as u64) * (nv as u64) + (hi as u64)
+}
+
+// Indices that sort `keys`, stably: least significant digit radix sort,
+// 11 bits a pass, only as many passes as the largest key needs (edge keys
+// stay under nv^2).
+pub fn order_of(keys: &Vec<u64>) -> Vec<usize> {
+    let n = keys.len();
+    let mut a: Vec<usize> = Vec::with_capacity(n);
+    for i in 0..n {
+        a.push(i);
+    }
+    let mut top: u64 = 0;
+    for i in 0..n {
+        if keys[i] > top {
+            top = keys[i];
+        }
+    }
+    let mut b = vec![0usize; n];
+    let mut shift = 0u32;
+    while shift < 64 && (shift == 0 || (top >> shift) > 0) {
+        let mut count = vec![0usize; 2049];
+        for i in 0..n {
+            let d = ((keys[a[i]] >> shift) & 2047) as usize;
+            count[d + 1] += 1;
+        }
+        for d in 0..2048 {
+            count[d + 1] += count[d];
+        }
+        for i in 0..n {
+            let d = ((keys[a[i]] >> shift) & 2047) as usize;
+            b[count[d]] = a[i];
+            count[d] += 1;
+        }
+        let t = a;
+        a = b;
+        b = t;
+        shift += 11;
+    }
+    a
+}
+
+pub struct Edges {
+    pub keys: Vec<u64>,         // sorted
+    pub ends: Vec<[usize; 2]>,  // lower vertex first
+    pub faces: Vec<usize>,      // faces using the edge (count)
+    pub first: Vec<[usize; 2]>, // the first two faces, NONE if fewer
+    pub forward: Vec<usize>,    // faces running it lower -> higher
+    pub loose: Vec<bool>,       // a loose edge (used by no face)
+    // Offsets into corner_edge, with an end offset. Dead faces have empty
+    // ranges, and a corner followed by the same vertex has no edge.
+    pub face_first: Vec<usize>,
+    pub corner_edge: Vec<usize>,
+}
+
+impl Edges {
+    pub fn find(&self, a: usize, b: usize, nv: usize) -> usize {
+        let k = key(a, b, nv);
+        let mut lo = 0;
+        let mut hi = self.keys.len();
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if self.keys[mid] < k {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo < self.keys.len() && self.keys[lo] == k {
+            lo
+        } else {
+            NONE
+        }
+    }
+    pub fn count(&self) -> usize {
+        self.keys.len()
+    }
+    // The edge from corner i of face f to the next corner.
+    pub fn edge_of(&self, f: usize, i: usize) -> usize {
+        if self.face_first.is_empty() || f >= self.face_first.len() - 1 {
+            return NONE;
+        }
+        let start = self.face_first[f];
+        let end = self.face_first[f + 1];
+        if i >= end - start {
+            NONE
+        } else {
+            self.corner_edge[start + i]
+        }
+    }
+    // Two faces use it, in opposite directions.
+    pub fn manifold(&self, e: usize) -> bool {
+        self.faces[e] == 2 && self.forward[e] == 1
+    }
+}
+
+// Edges of the live faces and loose edges. `alive` may be shorter than
+// `faces` (then every face is live).
+pub fn edges(nv: usize, faces: &Vec<Vec<usize>>, alive: &Vec<bool>, loose: &Vec<[usize; 2]>) -> Edges {
+    let mut keys: Vec<u64> = Vec::new();
+    let mut face_of: Vec<usize> = Vec::new();
+    let mut fwd: Vec<bool> = Vec::new();
+    let mut slot: Vec<usize> = Vec::new();
+    let mut face_first = Vec::with_capacity(faces.len() + 1);
+    let mut corners = 0;
+    for f in 0..faces.len() {
+        face_first.push(corners);
+        if f < alive.len() && !alive[f] {
+            continue;
+        }
+        let n = faces[f].len();
+        for i in 0..n {
+            let a = faces[f][i];
+            let b = faces[f][(i + 1) % n];
+            if a != b {
+                keys.push(key(a, b, nv));
+                face_of.push(f);
+                fwd.push(a < b);
+                slot.push(corners + i);
+            }
+        }
+        corners += n;
+    }
+    face_first.push(corners);
+    let face_corners = keys.len();
+    for i in 0..loose.len() {
+        if loose[i][0] != loose[i][1] {
+            keys.push(key(loose[i][0], loose[i][1], nv));
+            face_of.push(NONE);
+            fwd.push(false);
+        }
+    }
+    let order = order_of(&keys);
+    let mut out = Edges { keys: Vec::new(), ends: Vec::new(), faces: Vec::new(), first: Vec::new(), forward: Vec::new(), loose: Vec::new(), face_first: face_first, corner_edge: vec![NONE; corners] };
+    let mut i = 0;
+    while i < order.len() {
+        let k = keys[order[i]];
+        let mut j = i;
+        let mut count = 0;
+        let mut first = [NONE, NONE];
+        let mut forward = 0;
+        let here = out.keys.len();
+        while j < order.len() && keys[order[j]] == k {
+            if order[j] < face_corners {
+                out.corner_edge[slot[order[j]]] = here;
+            }
+            let f = face_of[order[j]];
+            if f != NONE {
+                if count < 2 {
+                    first[count] = f;
+                }
+                count += 1;
+                if fwd[order[j]] {
+                    forward += 1;
+                }
+            }
+            j += 1;
+        }
+        let lo = (k / (nv as u64)) as usize;
+        let hi = (k % (nv as u64)) as usize;
+        out.keys.push(k);
+        out.ends.push([lo, hi]);
+        out.faces.push(count);
+        out.first.push(first);
+        out.forward.push(forward);
+        out.loose.push(count == 0);
+        i = j;
+    }
+    out
+}
+
+// Union-find root with path halving.
+pub fn find(p: &mut Vec<usize>, x: usize) -> usize {
+    let mut r = x;
+    while p[r] != r {
+        p[r] = p[p[r]];
+        r = p[r];
+    }
+    r
+}
+
+// The boundary of a group of faces as one loop of vertices, following the
+// faces' winding: the directed edges whose reverse is not in the group.
+// None when they do not form exactly one simple loop (the group is not a
+// disk, or touches itself at a vertex).
+pub fn boundary_loop(faces: &Vec<Vec<usize>>, group: &Vec<usize>, nv: usize) -> Option<Vec<usize>> {
+    let mut keys: Vec<u64> = Vec::new();
+    let mut from: Vec<usize> = Vec::new();
+    let mut to: Vec<usize> = Vec::new();
+    for g in 0..group.len() {
+        let f = &faces[group[g]];
+        let n = f.len();
+        for i in 0..n {
+            from.push(f[i]);
+            to.push(f[(i + 1) % n]);
+            keys.push((f[i] as u64) * (nv as u64) + (f[(i + 1) % n] as u64));
+        }
+    }
+    let order = order_of(&keys);
+    let mut sorted: Vec<u64> = Vec::with_capacity(keys.len());
+    for i in 0..order.len() {
+        let k = keys[order[i]];
+        if i > 0 && k == keys[order[i - 1]] {
+            // An undirected edge may have at most one face in each direction.
+            return None;
+        }
+        sorted.push(k);
+    }
+    let has = |k: u64, s: &Vec<u64>| -> bool {
+        let mut lo = 0;
+        let mut hi = s.len();
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if s[mid] < k {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo < s.len() && s[lo] == k
+    };
+    // next[v] along the boundary; a vertex with two outgoing boundary
+    // edges means the group touches itself there.
+    let mut out_from: Vec<usize> = Vec::new();
+    let mut out_to: Vec<usize> = Vec::new();
+    for i in 0..from.len() {
+        let rev = (to[i] as u64) * (nv as u64) + (from[i] as u64);
+        if !has(rev, &sorted) {
+            out_from.push(from[i]);
+            out_to.push(to[i]);
+        }
+    }
+    if out_from.len() < 3 {
+        return None;
+    }
+    let mut vkeys: Vec<u64> = Vec::with_capacity(out_from.len());
+    for i in 0..out_from.len() {
+        vkeys.push(out_from[i] as u64);
+    }
+    let vo = order_of(&vkeys);
+    for i in 1..vo.len() {
+        if vkeys[vo[i]] == vkeys[vo[i - 1]] {
+            return None;
+        }
+    }
+    let next_of = |v: usize| -> usize {
+        let mut lo = 0;
+        let mut hi = vo.len();
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if vkeys[vo[mid]] < v as u64 {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo < vo.len() && vkeys[vo[lo]] == v as u64 {
+            out_to[vo[lo]]
+        } else {
+            NONE
+        }
+    };
+    let start = out_from[0];
+    let mut lp = vec![start];
+    let mut v = next_of(start);
+    while v != start {
+        if v == NONE || lp.len() > out_from.len() {
+            return None;
+        }
+        lp.push(v);
+        v = next_of(v);
+    }
+    if lp.len() != out_from.len() {
+        return None; // more than one loop
+    }
+    Some(lp)
+}

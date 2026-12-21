@@ -23,6 +23,12 @@ mod decimate_collapse;
 mod decimate_mesh;
 mod decimate_planar;
 mod decimate_unsubdivide;
+mod edit;
+mod edit_check;
+mod edit_cut;
+mod edit_io;
+mod edit_ops;
+mod edit_topo;
 mod emission;
 mod emit;
 mod fillet_io;
@@ -298,6 +304,7 @@ fn evaluate(src: &str) -> std::process::ExitCode {
             "shading" => shading_io::run(&a[1..]),
             "measure" => measures::run(&a[1..]),
             "uvpack" => uv_io::run(&a[1..]),
+            "editmesh" => edit_io::run(&a[1..]),
             "modify" | "reduce" | "fillet" | "triangulate" => {
                 assert!(!solid.is_empty());
                 if !tools.is_empty() {

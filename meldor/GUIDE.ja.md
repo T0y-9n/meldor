@@ -179,3 +179,31 @@ if result["status"] == "done":
 配置だけを変える場合は `mode="pack"` を指定します。頂点と面の配列から直接計算するには `m.pack_uv(vertices, faces)` を使います。`status` が `partial` のときは、未配置の島や伸び、重なりなどを `islands`、`warnings`、`report` で確認してから使ってください。
 
 「Meldor UV検品」で新しい保存先を指定すると、UVの配置図と、格子を貼ったモデルの画像ができます。焼き付けた接空間法線を指定すると、同じ角度からの比較画像も加わります。スクリプトでは `uv_review` に `normal_image` を渡します。Y成分が上向きのRGBまたはRGBAのPNGか、非カラーに設定した読み込み済み画像を使います。法線の確認には、UVを0から1の範囲に収めてください。保存済みのフォルダーは上書きしません。
+
+## メッシュを編集する
+
+オブジェクトモードまたは編集モードで F3 を押し、「Meldor 基本編集」を開きます。移動、回転、拡縮、押し出し、削除、溶解、結合、分離、インセット、ループカット、ナイフ、ブリッジを選べます。結果は元と同じ位置の独立したメッシュです。アウトライナーで片方を隠すと見比べられます。
+
+オブジェクトモードで一辺1の立方体を選び、上面を1だけ押し出す例です。座標と方向は物体に対する値で、角度はラジアンです。
+
+```python
+import bpy
+import meldor as m
+
+source = bpy.context.active_object
+top = max(source.data.polygons, key=lambda f: f.center.z)
+result, other, report = m.edit_object(source, "extrude_region",
+                                      selected_faces=(top.index,),
+                                      offset=(0, 0, 1))
+print(report["status"], report["after"], report["uv_repair_faces"])
+```
+
+`vertices`、`edges`、`selected_faces` をすべて省略すると、今の選択を使います。一つでも指定すると、明示した選択だけを使います。辺は両端の頂点番号で指定します。配列を直接渡すときは `m.edit_mesh(positions, faces, operation="move", vertices=(0,), offset=(1, 0, 0))` を使います。
+
+`other` には別の物体に分離した部分が入ります。その他の操作では `None` です。`vertex_source` と `face_source` で元の要素を、`selection` で新しい選択をたどれます。固定頂点などを除外した場合には `partial` と理由が返ります。ナイフの可視判定は切り口の中点を使います。
+
+基本編集が扱うUVマップは1枚です。シームやシャープ辺、シェイプキー、頂点グループなどを引き継げない場合は止まります。押し出した側面やブリッジで新しい面のUVがつぶれた場合は、`uv_repair_faces` に面番号が入ります。テクスチャを使う前に「Meldor UV展開・配置」で展開し、格子で確認してください。
+
+### インセットの折り返し
+
+Blender 5.3.1 で一辺1の立方体の上面を均等に0.6だけ内側へ寄せると、周囲の4面で辺が交差しました。0.5では内側の頂点が重なります。Meldor の Rattle 版ではどちらも既定で止めて元の形を残し、0.49では編集できることを確認しました。この値は一辺1の正方形での結果です。

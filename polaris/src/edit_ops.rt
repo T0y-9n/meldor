@@ -1,0 +1,1296 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: the topology edits of edit.rt: extrude, delete, dissolve, merge
+// and separate. Each one checks its input with edit::begin, works on the
+// traced working copy (edit::Work) and ends with edit::finish, which
+// numbers the result afresh and checks it against the input.
+
+use crate::edit::*;
+use crate::edit_topo::{boundary_loop, find, NONE};
+
+fn any(v: &Vec<bool>) -> bool {
+    for i in 0..v.len() {
+        if v[i] {
+            return true;
+        }
+    }
+    false
+}
+
+fn has(list: &Vec<usize>, x: usize) -> bool {
+    for i in 0..list.len() {
+        if list[i] == x {
+            return true;
+        }
+    }
+    false
+}
+
+fn join(p: &mut Vec<usize>, a: usize, b: usize) {
+    let ra = find(p, a);
+    let rb = find(p, b);
+    if ra != rb {
+        if ra < rb {
+            p[rb] = ra;
+        } else {
+            p[ra] = rb;
+        }
+    }
+}
+
+// Vertices no live face or loose edge uses go, unless `keep` says so.
+fn drop_unused(wk: &mut Work, keep: &Vec<bool>) {
+    let nv = wk.pos.len();
+    let mut used = vec![false; nv];
+    for f in 0..wk.faces.len() {
+        if wk.falive[f] {
+            for i in 0..wk.faces[f].len() {
+                used[wk.faces[f][i]] = true;
+            }
+        }
+    }
+    for i in 0..wk.loose.len() {
+        used[wk.loose[i][0]] = true;
+        used[wk.loose[i][1]] = true;
+    }
+    for v in 0..nv {
+        if !used[v] && !keep[v] {
+            wk.valive[v] = false;
+        }
+    }
+}
+
+fn add3(a: [f64; 3], b: [f64; 3], k: f64) -> [f64; 3] {
+    [a[0] + k * b[0], a[1] + k * b[1], a[2] + k * b[2]]
+}
+
+// Area-weighted normal of some faces (Newell), unit, or zero.
+fn normal_of(w: &Work, fs: &Vec<usize>) -> [f64; 3] {
+    let mut n = [0.0; 3];
+    for i in 0..fs.len() {
+        let c = &w.faces[fs[i]];
+        let k = c.len();
+        for j in 0..k {
+            let a = w.pos[c[j]];
+            let b = w.pos[c[(j + 1) % k]];
+            n[0] += (a[1] - b[1]) * (a[2] + b[2]);
+            n[1] += (a[2] - b[2]) * (a[0] + b[0]);
+            n[2] += (a[0] - b[0]) * (a[1] + b[1]);
+        }
+    }
+    match unit(n) {
+        Some(u) => u,
+        None => [0.0, 0.0, 0.0],
+    }
+}
+
+// Vertex normal from the faces using it (for extruded edges and vertices).
+fn vertex_normals(w: &Work) -> Vec<[f64; 3]> {
+    let mut n = vec![[0.0; 3]; w.pos.len()];
+    for f in 0..w.faces.len() {
+        if !w.falive[f] {
+            continue;
+        }
+        let fn_ = normal_of(w, &vec![f]);
+        for i in 0..w.faces[f].len() {
+            let v = w.faces[f][i];
+            n[v] = add3(n[v], fn_, 1.0);
+        }
+    }
+    for v in 0..n.len() {
+        n[v] = match unit(n[v]) {
+            Some(u) => u,
+            None => [0.0, 0.0, 0.0],
+        };
+    }
+    n
+}
+
+// ---------------------------------------------------------------- extrude
+
+pub fn extrude(m: &Mesh, sel: &Selection, s: &Settings) -> Output {
+    let mut w = match begin(m, sel, s) {
+        Ok(w) => w,
+        Err(o) => return o,
+    };
+    if s.kind > EXTRUDE_VERTICES {
+        return invalid(INVALID_SETTINGS, NONE);
+    }
+    let fl = flags(&w, sel);
+    let mut kind = s.kind;
+    if kind == EXTRUDE_REGION && !any(&fl.f) {
+        kind = if any(&fl.e) { EXTRUDE_EDGES } else { EXTRUDE_VERTICES };
+    }
+    if kind == EXTRUDE_EDGES && !any(&fl.e) {
+        kind = EXTRUDE_VERTICES;
+    }
+    if !any(&fl.v) {
+        return invalid(INVALID_EMPTY, NONE);
+    }
+    let locked = locked_flags(m);
+    let nv0 = w.pos.len();
+    let nf0 = w.faces.len();
+    let opening = kind != EXTRUDE_REGION;
+    let mut remaining = MAX_EDIT_WORK;
+    if kind == EXTRUDE_REGION {
+        // Selected faces per edge, and faces using each vertex.
+        let mut region_count = vec![0usize; fl.table.count()];
+        for f in 0..nf0 {
+            if !fl.f[f] {
+                continue;
+            }
+            let c = &w.faces[f];
+            let n = c.len();
+            for i in 0..n {
+                region_count[fl.table.find(c[i], c[(i + 1) % n], nv0)] += 1;
+            }
+        }
+        let mut in_region = vec![false; nv0];
+        let mut outside = vec![false; nv0];
+        for f in 0..nf0 {
+            for i in 0..w.faces[f].len() {
+                let v = w.faces[f][i];
+                if fl.f[f] {
+                    in_region[v] = true;
+                } else {
+                    outside[v] = true;
+                }
+            }
+        }
+        for i in 0..w.loose.len() {
+            outside[w.loose[i][0]] = true;
+            outside[w.loose[i][1]] = true;
+        }
+        let mut on_border = vec![false; nv0];
+        for x in 0..fl.table.count() {
+            if region_count[x] == 1 {
+                on_border[fl.table.ends[x][0]] = true;
+                on_border[fl.table.ends[x][1]] = true;
+            }
+        }
+        // Vertices that move: copies of the border, the region's inside.
+        let mut dup = vec![NONE; nv0];
+        for v in 0..nv0 {
+            if !in_region[v] {
+                continue;
+            }
+            if on_border[v] || outside[v] {
+                dup[v] = w.add_vertex(w.pos[v], v);
+            } else if locked[v] {
+                return invalid(INVALID_LOCKED, v);
+            }
+        }
+        let mut region: Vec<usize> = Vec::new();
+        for f in 0..nf0 {
+            if fl.f[f] {
+                region.push(f);
+            }
+        }
+        let normal = normal_of(&w, &region);
+        let mut walls: Vec<[usize; 4]> = Vec::new(); // wall face, a, b, neighbour across a-b
+        // Side walls on the border: [a, b, b', a'] for each border edge
+        // a -> b of a region face, facing out with the region.
+        for r in 0..region.len() {
+            let f = region[r];
+            let n = w.faces[f].len();
+            for i in 0..n {
+                let a = w.faces[f][i];
+                let b = w.faces[f][(i + 1) % n];
+                if region_count[fl.table.find(a, b, nv0)] != 1 {
+                    continue;
+                }
+                let ua = w.fuv[f][i];
+                let ub = w.fuv[f][(i + 1) % n];
+                let mat = w.fmat[f];
+                let src = w.fsrc[f];
+                let wall = w.add_face(vec![a, b, dup[b], dup[a]], vec![ua, ub, ub, ua], mat, src);
+                let x = fl.table.find(a, b, nv0);
+                let fs = fl.table.first[x];
+                let other = if fs[0] == f { fs[1] } else { fs[0] };
+                walls.push([wall, a, b, if fl.table.faces[x] == 2 { other } else { NONE }]);
+            }
+        }
+        for r in 0..region.len() {
+            let f = region[r];
+            for i in 0..w.faces[f].len() {
+                let v = w.faces[f][i];
+                if dup[v] != NONE {
+                    w.faces[f][i] = dup[v];
+                }
+            }
+        }
+        let mut moved = vec![false; w.pos.len()];
+        for r in 0..region.len() {
+            let f = region[r];
+            for i in 0..w.faces[f].len() {
+                moved[w.faces[f][i]] = true;
+            }
+        }
+        for v in 0..w.pos.len() {
+            if moved[v] {
+                let p = add3(w.pos[v], s.offset, 1.0);
+                w.pos[v] = add3(p, normal, s.along_normal);
+                w.sel_v.push(v);
+            }
+        }
+        for r in 0..region.len() {
+            w.sel_f.push(region[r]);
+        }
+        // Walls that lie back over the face next to them (an inward
+        // extrusion): fold them into that face, or refuse.
+        let mut folded = 0;
+        let mut old_corner = vec![false; w.pos.len()];
+        for i in 0..walls.len() {
+            let wall = walls[i][0];
+            let a = walls[i][1];
+            let b = walls[i][2];
+            let nb = walls[i][3];
+            if nb == NONE {
+                continue;
+            }
+            if !spend_work(&mut remaining, w.faces[nb].len()) {
+                return invalid(INVALID_COUNT, w.fsrc[nb]);
+            }
+            let nw = normal_of(&w, &vec![wall]);
+            let nn = normal_of(&w, &vec![nb]);
+            let dot = nw[0] * nn[0] + nw[1] * nn[1] + nw[2] * nn[2];
+            if dot > -1.0 + 1e-9 {
+                continue;
+            }
+            // Coplanar: the moved corners lie on the neighbour's plane.
+            let pa = w.pos[a];
+            let mut flat = true;
+            for k in 0..2 {
+                let q = w.pos[dup[if k == 0 { a } else { b }]];
+                let d = (q[0] - pa[0]) * nn[0] + (q[1] - pa[1]) * nn[1] + (q[2] - pa[2]) * nn[2];
+                if d * d > 1e-20 * (1.0 + pa[0] * pa[0] + pa[1] * pa[1] + pa[2] * pa[2]) {
+                    flat = false;
+                }
+            }
+            if !flat {
+                continue;
+            }
+            if !s.dissolve_orthogonal {
+                let mut o = invalid(INVALID_WOULD_DAMAGE, w.fsrc[nb]);
+                o.damage = DAMAGE_OVERLAP;
+                return o;
+            }
+            for k in 0..w.faces[nb].len() {
+                let v = w.faces[nb][k];
+                if v == a || v == b {
+                    w.faces[nb][k] = dup[v];
+                    old_corner[v] = true;
+                }
+            }
+            let after = normal_of(&w, &vec![nb]);
+            if after[0] * nn[0] + after[1] * nn[1] + after[2] * nn[2] <= 0.0 {
+                // Pushed past the face's far side: nothing sound to fold into.
+                let mut o = invalid(INVALID_WOULD_DAMAGE, w.fsrc[nb]);
+                o.damage = DAMAGE_OVERLAP;
+                return o;
+            }
+            w.falive[wall] = false;
+            folded += 1;
+        }
+        if folded > 0 {
+            let mut used = vec![false; w.pos.len()];
+            for f in 0..w.faces.len() {
+                if w.falive[f] {
+                    for k in 0..w.faces[f].len() {
+                        used[w.faces[f][k]] = true;
+                    }
+                }
+            }
+            for i in 0..w.loose.len() {
+                used[w.loose[i][0]] = true;
+                used[w.loose[i][1]] = true;
+            }
+            for v in 0..old_corner.len() {
+                if old_corner[v] && !used[v] {
+                    if locked[v] {
+                        return invalid(INVALID_LOCKED, v);
+                    }
+                    w.valive[v] = false;
+                }
+            }
+            w.warnings.push(WARN_DISSOLVED_SIDES);
+        }
+    } else if kind == EXTRUDE_EDGES {
+        let normals = vertex_normals(&w);
+        let mut dup = vec![NONE; nv0];
+        for x in 0..fl.table.count() {
+            if !fl.e[x] {
+                continue;
+            }
+            let e = fl.table.ends[x];
+            for k in 0..2 {
+                let v = e[k];
+                if dup[v] == NONE {
+                    dup[v] = w.add_vertex(w.pos[v], v);
+                }
+            }
+            // Wind against the edge's one face, so the new face continues it.
+            let mut a = e[0];
+            let mut b = e[1];
+            let mut mat = 0;
+            let mut src = NONE;
+            let mut ua = [0.0, 0.0];
+            let mut ub = [0.0, 0.0];
+            let f0 = fl.table.first[x][0];
+            if f0 != NONE {
+                let c = &w.faces[f0];
+                let n = c.len();
+                if !spend_work(&mut remaining, n) {
+                    return invalid(INVALID_COUNT, w.fsrc[f0]);
+                }
+                for i in 0..n {
+                    if c[i] == e[0] && c[(i + 1) % n] == e[1] {
+                        a = e[1];
+                        b = e[0];
+                    }
+                }
+                for i in 0..n {
+                    if c[i] == a {
+                        ua = w.fuv[f0][i];
+                    }
+                    if c[i] == b {
+                        ub = w.fuv[f0][i];
+                    }
+                }
+                mat = w.fmat[f0];
+                src = w.fsrc[f0];
+            }
+            w.add_face(vec![a, b, dup[b], dup[a]], vec![ua, ub, ub, ua], mat, src);
+            w.sel_e.push([dup[a], dup[b]]);
+        }
+        let mut kept = Vec::new();
+        for i in 0..w.loose.len() {
+            let e = w.loose[i];
+            let x = fl.table.find(e[0], e[1], nv0);
+            if !fl.e[x] || !fl.table.loose[x] {
+                kept.push(e);
+            }
+        }
+        w.loose = kept;
+        for v in 0..nv0 {
+            if dup[v] != NONE {
+                let d = dup[v];
+                let p = add3(w.pos[d], s.offset, 1.0);
+                w.pos[d] = add3(p, normals[v], s.along_normal);
+                w.sel_v.push(d);
+            }
+        }
+    } else {
+        let normals = vertex_normals(&w);
+        for v in 0..nv0 {
+            if fl.v[v] {
+                let d = w.add_vertex(w.pos[v], v);
+                let p = add3(w.pos[d], s.offset, 1.0);
+                w.pos[d] = add3(p, normals[v], s.along_normal);
+                w.loose.push([v, d]);
+                w.sel_v.push(d);
+            }
+        }
+    }
+    finish(m, w, &fl.table, false, s, opening, Vec::new(), Vec::new(), 0)
+}
+
+// ----------------------------------------------------------------- delete
+
+pub fn delete(m: &Mesh, sel: &Selection, s: &Settings) -> Output {
+    let mut w = match begin(m, sel, s) {
+        Ok(w) => w,
+        Err(o) => return o,
+    };
+    if s.kind > DELETE_ONLY_FACES {
+        return invalid(INVALID_SETTINGS, NONE);
+    }
+    let fl = flags(&w, sel);
+    let nv = w.pos.len();
+    let locked = locked_flags(m);
+    let mut skipped = Vec::new();
+    let mut why = Vec::new();
+    let mut kill_face = vec![false; w.faces.len()];
+    let mut kill_vertex = vec![false; nv];
+    let mut kill_loose = vec![false; w.loose.len()];
+    if s.kind == DELETE_VERTICES {
+        if !any(&fl.v) {
+            return invalid(INVALID_EMPTY, NONE);
+        }
+        for v in 0..nv {
+            if fl.v[v] {
+                if locked[v] {
+                    if !s.skip_locked {
+                        return invalid(INVALID_LOCKED, v);
+                    }
+                    skipped.push(v);
+                    why.push(SKIP_LOCKED);
+                } else {
+                    kill_vertex[v] = true;
+                }
+            }
+        }
+        for f in 0..w.faces.len() {
+            for i in 0..w.faces[f].len() {
+                if kill_vertex[w.faces[f][i]] {
+                    kill_face[f] = true;
+                }
+            }
+        }
+        for i in 0..w.loose.len() {
+            if kill_vertex[w.loose[i][0]] || kill_vertex[w.loose[i][1]] {
+                kill_loose[i] = true;
+            }
+        }
+    } else if s.kind == DELETE_EDGES {
+        if !any(&fl.e) {
+            return invalid(INVALID_EMPTY, NONE);
+        }
+        for f in 0..w.faces.len() {
+            let c = &w.faces[f];
+            let n = c.len();
+            for i in 0..n {
+                if fl.e[fl.table.find(c[i], c[(i + 1) % n], nv)] {
+                    kill_face[f] = true;
+                }
+            }
+        }
+        for i in 0..w.loose.len() {
+            if fl.e[fl.table.find(w.loose[i][0], w.loose[i][1], nv)] {
+                kill_loose[i] = true;
+            }
+        }
+    } else {
+        if !any(&fl.f) {
+            return invalid(INVALID_EMPTY, NONE);
+        }
+        for f in 0..w.faces.len() {
+            kill_face[f] = fl.f[f];
+        }
+    }
+    // Faces and loose edges go.
+    for f in 0..w.faces.len() {
+        if kill_face[f] {
+            w.falive[f] = false;
+        }
+    }
+    let mut loose = Vec::new();
+    for i in 0..w.loose.len() {
+        if !kill_loose[i] {
+            loose.push(w.loose[i]);
+        }
+    }
+    w.loose = loose;
+    if s.kind == DELETE_ONLY_FACES {
+        // Their edges stay as loose edges where no face is left on them.
+        let left = w.edge_table();
+        let mut added = vec![false; fl.table.count()];
+        for f in 0..w.faces.len() {
+            if !kill_face[f] {
+                continue;
+            }
+            let c = &w.faces[f];
+            let n = c.len();
+            for i in 0..n {
+                let a = c[i];
+                let b = c[(i + 1) % n];
+                let x = fl.table.find(a, b, nv);
+                if !added[x] && left.find(a, b, nv) == NONE {
+                    if w.loose.len() == MAX_LOOSE_EDGES {
+                        return invalid(INVALID_COUNT, NONE);
+                    }
+                    added[x] = true;
+                    w.loose.push(fl.table.ends[x]);
+                }
+            }
+        }
+    } else {
+        // Vertices of what went that nothing uses any more go too (the
+        // selected ones, for vertices; those only the deleted parts used,
+        // otherwise), unless locked.
+        let mut used = vec![false; nv];
+        for f in 0..w.faces.len() {
+            if w.falive[f] {
+                for i in 0..w.faces[f].len() {
+                    used[w.faces[f][i]] = true;
+                }
+            }
+        }
+        for i in 0..w.loose.len() {
+            used[w.loose[i][0]] = true;
+            used[w.loose[i][1]] = true;
+        }
+        let mut touched = vec![false; nv];
+        for f in 0..w.faces.len() {
+            if kill_face[f] {
+                for i in 0..w.faces[f].len() {
+                    touched[w.faces[f][i]] = true;
+                }
+            }
+        }
+        for x in 0..fl.table.count() {
+            if fl.e[x] && s.kind == DELETE_EDGES {
+                touched[fl.table.ends[x][0]] = true;
+                touched[fl.table.ends[x][1]] = true;
+            }
+        }
+        for v in 0..nv {
+            if kill_vertex[v] || (touched[v] && !used[v]) {
+                if locked[v] && !kill_vertex[v] {
+                    if !s.skip_locked {
+                        return invalid(INVALID_LOCKED, v);
+                    }
+                    skipped.push(v);
+                    why.push(SKIP_LOCKED);
+                    continue;
+                }
+                w.valive[v] = false;
+            }
+        }
+    }
+    finish(m, w, &fl.table, false, s, true, skipped, why, 0)
+}
+
+// --------------------------------------------------------------- dissolve
+
+// Join each group of faces into one face along its boundary loop. Returns
+// the groups' first faces that could not be joined. `drop` are vertices
+// to take out of the joined loop where it passes through them.
+fn join_groups(w: &mut Work, groups: &Vec<Vec<usize>>, drop: &Vec<bool>, locked: &Vec<bool>, skip_locked: bool, skipped: &mut Vec<usize>, why: &mut Vec<usize>, retire: &mut Vec<bool>, remaining: &mut usize) -> Result<(), Output> {
+    let nv = w.pos.len();
+    for g in 0..groups.len() {
+        let group = &groups[g];
+        if group.len() < 2 && !(group.len() == 1 && touches(&w.faces[group[0]], drop)) {
+            continue;
+        }
+        let lp = match boundary_loop(&w.faces, group, nv) {
+            Some(x) => x,
+            None => {
+                skipped.push(w.fsrc[group[0]]);
+                why.push(SKIP_NOT_DISK);
+                continue;
+            }
+        };
+        let mut corners: Vec<usize> = Vec::new();
+        for i in 0..lp.len() {
+            if !drop[lp[i]] {
+                corners.push(lp[i]);
+            }
+        }
+        if corners.len() < 3 {
+            skipped.push(w.fsrc[group[0]]);
+            why.push(SKIP_TOO_FEW);
+            continue;
+        }
+        if corners.len() > MAX_FACE_CORNERS || !spend_work(remaining, nv) {
+            return Err(invalid(INVALID_COUNT, w.fsrc[group[0]]));
+        }
+        // Vertices inside the group that the joined face leaves out.
+        let mut on_loop = vec![false; nv];
+        for i in 0..corners.len() {
+            on_loop[corners[i]] = true;
+        }
+        let mut gone: Vec<usize> = Vec::new();
+        let mut seen = vec![false; nv];
+        let mut blocked = NONE;
+        // UV of each corner: from the first group face that has it.
+        let mut uv_of = vec![[0.0, 0.0]; nv];
+        let mut has_uv = vec![false; nv];
+        for i in 0..group.len() {
+            let c = &w.faces[group[i]];
+            for j in 0..c.len() {
+                let v = c[j];
+                if !has_uv[v] {
+                    has_uv[v] = true;
+                    uv_of[v] = w.fuv[group[i]][j];
+                }
+                if !on_loop[v] && !seen[v] {
+                    seen[v] = true;
+                    if locked[v] {
+                        blocked = v;
+                    }
+                    gone.push(v);
+                }
+            }
+        }
+        if blocked != NONE {
+            if !skip_locked {
+                return Err(invalid(INVALID_LOCKED, blocked));
+            }
+            skipped.push(blocked);
+            why.push(SKIP_LOCKED);
+            continue;
+        }
+        let mut uv: Vec<[f64; 2]> = Vec::with_capacity(corners.len());
+        for i in 0..corners.len() {
+            uv.push(uv_of[corners[i]]);
+        }
+        let first = group[0];
+        let mat = w.fmat[first];
+        let src = w.fsrc[first];
+        for i in 0..group.len() {
+            w.falive[group[i]] = false;
+        }
+        let f = w.add_face(corners, uv, mat, src);
+        w.fnew[f] = false;
+        w.sel_f.push(f);
+        for i in 0..gone.len() {
+            retire[gone[i]] = true;
+        }
+    }
+    Ok(())
+}
+
+fn touches(c: &Vec<usize>, drop: &Vec<bool>) -> bool {
+    for i in 0..c.len() {
+        if drop[c[i]] {
+            return true;
+        }
+    }
+    false
+}
+
+// Faces grouped by a union over pairs.
+fn groups_of(nf: usize, pairs: &Vec<[usize; 2]>, member: &Vec<bool>) -> Vec<Vec<usize>> {
+    let mut p: Vec<usize> = Vec::with_capacity(nf);
+    for i in 0..nf {
+        p.push(i);
+    }
+    for i in 0..pairs.len() {
+        let a = find(&mut p, pairs[i][0]);
+        let b = find(&mut p, pairs[i][1]);
+        if a != b {
+            if a < b {
+                p[b] = a;
+            } else {
+                p[a] = b;
+            }
+        }
+    }
+    let mut slot = vec![NONE; nf];
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    for f in 0..nf {
+        if !member[f] {
+            continue;
+        }
+        let r = find(&mut p, f);
+        if slot[r] == NONE {
+            slot[r] = out.len();
+            out.push(Vec::new());
+        }
+        out[slot[r]].push(f);
+    }
+    out
+}
+
+pub fn dissolve(m: &Mesh, sel: &Selection, s: &Settings) -> Output {
+    let mut w = match begin(m, sel, s) {
+        Ok(w) => w,
+        Err(o) => return o,
+    };
+    if s.kind > DISSOLVE_FACES {
+        return invalid(INVALID_SETTINGS, NONE);
+    }
+    let fl = flags(&w, sel);
+    let nv = w.pos.len();
+    let nf = w.faces.len();
+    let locked = locked_flags(m);
+    let mut skipped = Vec::new();
+    let mut why = Vec::new();
+    let mut pairs: Vec<[usize; 2]> = Vec::new();
+    let mut member = vec![false; nf];
+    let mut drop = vec![false; nv];
+    if s.kind == DISSOLVE_FACES {
+        if !any(&fl.f) {
+            return invalid(INVALID_EMPTY, NONE);
+        }
+        for x in 0..fl.table.count() {
+            let f = fl.table.first[x];
+            if fl.table.manifold(x) && fl.f[f[0]] && fl.f[f[1]] {
+                pairs.push(f);
+            }
+        }
+        for f in 0..nf {
+            member[f] = fl.f[f];
+        }
+    } else if s.kind == DISSOLVE_EDGES {
+        if !any(&fl.e) {
+            return invalid(INVALID_EMPTY, NONE);
+        }
+        let mut loose = Vec::new();
+        for i in 0..w.loose.len() {
+            if !fl.e[fl.table.find(w.loose[i][0], w.loose[i][1], nv)] {
+                loose.push(w.loose[i]);
+            }
+        }
+        w.loose = loose;
+        for x in 0..fl.table.count() {
+            if fl.e[x] && fl.table.manifold(x) {
+                let f = fl.table.first[x];
+                pairs.push(f);
+                member[f[0]] = true;
+                member[f[1]] = true;
+            }
+        }
+    } else {
+        if !any(&fl.v) {
+            return invalid(INVALID_EMPTY, NONE);
+        }
+        for v in 0..nv {
+            if fl.v[v] {
+                if locked[v] {
+                    if !s.skip_locked {
+                        return invalid(INVALID_LOCKED, v);
+                    }
+                    skipped.push(v);
+                    why.push(SKIP_LOCKED);
+                } else {
+                    drop[v] = true;
+                }
+            }
+        }
+        // Faces round a dropped vertex join across the edges at it.
+        for x in 0..fl.table.count() {
+            let e = fl.table.ends[x];
+            if (drop[e[0]] || drop[e[1]]) && fl.table.manifold(x) {
+                pairs.push(fl.table.first[x]);
+            }
+        }
+        for f in 0..nf {
+            if touches(&w.faces[f], &drop) {
+                member[f] = true;
+            }
+        }
+    }
+    let groups = groups_of(nf, &pairs, &member);
+    let mut retire = drop.clone();
+    let mut remaining = MAX_EDIT_WORK;
+    match join_groups(&mut w, &groups, &drop, &locked, s.skip_locked, &mut skipped, &mut why, &mut retire, &mut remaining) {
+        Ok(()) => {}
+        Err(o) => return o,
+    }
+    if s.kind == DISSOLVE_EDGES {
+        // Ends of the dissolved edges that had three edges and are left
+        // between two go as well (a corner whose third edge went).
+        let mut before = vec![0usize; nv];
+        for x in 0..fl.table.count() {
+            before[fl.table.ends[x][0]] += 1;
+            before[fl.table.ends[x][1]] += 1;
+        }
+        let t = w.edge_table();
+        let mut degree = vec![0usize; nv];
+        for x in 0..t.count() {
+            degree[t.ends[x][0]] += 1;
+            degree[t.ends[x][1]] += 1;
+        }
+        let mut ends = vec![false; nv];
+        for x in 0..fl.table.count() {
+            if fl.e[x] {
+                ends[fl.table.ends[x][0]] = true;
+                ends[fl.table.ends[x][1]] = true;
+            }
+        }
+        let mut scan_size = w.faces.len();
+        for f in 0..w.faces.len() {
+            if w.falive[f] {
+                scan_size += w.faces[f].len();
+            }
+        }
+        for v in 0..nv {
+            if !(ends[v] && before[v] == 3 && degree[v] == 2 && !locked[v] && w.valive[v]) {
+                continue;
+            }
+            if !spend_work(&mut remaining, scan_size) {
+                return invalid(INVALID_COUNT, v);
+            }
+            let mut ok = true;
+            for f in 0..w.faces.len() {
+                if w.falive[f] && has(&w.faces[f], v) && w.faces[f].len() < 4 {
+                    ok = false;
+                }
+            }
+            if !ok {
+                continue;
+            }
+            for f in 0..w.faces.len() {
+                if w.falive[f] && has(&w.faces[f], v) {
+                    let mut c = Vec::new();
+                    let mut u = Vec::new();
+                    for i in 0..w.faces[f].len() {
+                        if w.faces[f][i] != v {
+                            c.push(w.faces[f][i]);
+                            u.push(w.fuv[f][i]);
+                        }
+                    }
+                    w.faces[f] = c;
+                    w.fuv[f] = u;
+                }
+            }
+            w.valive[v] = false;
+        }
+    }
+    let mut used = vec![false; nv];
+    for f in 0..w.faces.len() {
+        if w.falive[f] {
+            for i in 0..w.faces[f].len() {
+                used[w.faces[f][i]] = true;
+            }
+        }
+    }
+    let mut loose = Vec::with_capacity(w.loose.len());
+    for i in 0..w.loose.len() {
+        let e = w.loose[i];
+        if (drop[e[0]] && !used[e[0]]) || (drop[e[1]] && !used[e[1]]) {
+            continue;
+        }
+        loose.push(e);
+    }
+    w.loose = loose;
+    for i in 0..w.loose.len() {
+        used[w.loose[i][0]] = true;
+        used[w.loose[i][1]] = true;
+    }
+    for v in 0..nv {
+        if retire[v] && !used[v] {
+            w.valive[v] = false;
+        }
+    }
+    finish(m, w, &fl.table, false, s, false, skipped, why, 0)
+}
+
+// ------------------------------------------------------------------ merge
+
+pub fn merge(m: &Mesh, sel: &Selection, s: &Settings) -> Output {
+    let mut w = match begin(m, sel, s) {
+        Ok(w) => w,
+        Err(o) => return o,
+    };
+    if s.kind > MERGE_DISTANCE {
+        return invalid(INVALID_SETTINGS, NONE);
+    }
+    let fl = flags(&w, sel);
+    let nv = w.pos.len();
+    if !any(&fl.v) {
+        return invalid(INVALID_EMPTY, NONE);
+    }
+    if (s.kind == MERGE_FIRST || s.kind == MERGE_LAST) && sel.vertices.is_empty() {
+        return invalid(INVALID_SELECTION, NONE);
+    }
+    let locked = locked_flags(m);
+    let mut skipped = Vec::new();
+    let mut why = Vec::new();
+    // Groups: union-find over the selected vertices.
+    let mut p: Vec<usize> = Vec::with_capacity(nv);
+    for i in 0..nv {
+        p.push(i);
+    }
+    let mut remaining = MAX_EDIT_WORK;
+    if s.kind == MERGE_COLLAPSE {
+        for x in 0..fl.table.count() {
+            if fl.e[x] {
+                join(&mut p, fl.table.ends[x][0], fl.table.ends[x][1]);
+            }
+        }
+    } else if s.kind == MERGE_DISTANCE {
+        // Sweep along x: pairs closer than the distance.
+        let mut ids: Vec<usize> = Vec::new();
+        let mut keys: Vec<u64> = Vec::new();
+        for v in 0..nv {
+            if fl.v[v] {
+                ids.push(v);
+                // Order-preserving bits of x.
+                let b = w.pos[v][0].to_bits();
+                keys.push(if b >> 63 == 1 { !b } else { b | (1u64 << 63) });
+            }
+        }
+        let order = crate::edit_topo::order_of(&keys);
+        let d2 = s.distance * s.distance;
+        for i in 0..order.len() {
+            let a = ids[order[i]];
+            let mut j = i + 1;
+            while j < order.len() {
+                let b = ids[order[j]];
+                if w.pos[b][0] - w.pos[a][0] > s.distance {
+                    break;
+                }
+                if !spend_work(&mut remaining, 1) {
+                    return invalid(INVALID_COUNT, a);
+                }
+                let d = [w.pos[b][0] - w.pos[a][0], w.pos[b][1] - w.pos[a][1], w.pos[b][2] - w.pos[a][2]];
+                if d[0] * d[0] + d[1] * d[1] + d[2] * d[2] <= d2 {
+                    join(&mut p, a, b);
+                }
+                j += 1;
+            }
+        }
+    } else {
+        let mut first = NONE;
+        for v in 0..nv {
+            if fl.v[v] {
+                if first == NONE {
+                    first = v;
+                } else {
+                    join(&mut p, first, v);
+                }
+            }
+        }
+    }
+    // Target of each group: its locked vertex if it has one (it does not
+    // move; the others come to it), else by the merge kind.
+    let mut target = vec![NONE; nv];
+    let mut place = vec![[0.0; 3]; nv];
+    let mut count = vec![0usize; nv];
+    let mut sum = vec![[0.0; 3]; nv];
+    let mut locked_in = vec![NONE; nv];
+    let mut blocked = vec![false; nv];
+    for v in 0..nv {
+        if !fl.v[v] {
+            continue;
+        }
+        let r = find(&mut p, v);
+        count[r] += 1;
+        sum[r] = add3(sum[r], w.pos[v], 1.0);
+        if locked[v] {
+            if locked_in[r] == NONE {
+                locked_in[r] = v;
+            } else {
+                if !s.skip_locked {
+                    return invalid(INVALID_LOCKED, v);
+                }
+                if !blocked[r] {
+                    skipped.push(v);
+                    why.push(SKIP_LOCKED);
+                }
+                blocked[r] = true;
+            }
+        }
+    }
+    for v in 0..nv {
+        if !fl.v[v] {
+            continue;
+        }
+        let r = find(&mut p, v);
+        if target[r] != NONE || blocked[r] {
+            continue;
+        }
+        let rr = crate::numeric::real(count[r]);
+        if locked_in[r] != NONE {
+            target[r] = locked_in[r];
+            place[r] = w.pos[locked_in[r]];
+        } else if s.kind == MERGE_FIRST {
+            target[r] = sel.vertices[0];
+            place[r] = w.pos[sel.vertices[0]];
+        } else if s.kind == MERGE_LAST {
+            target[r] = sel.vertices[sel.vertices.len() - 1];
+            place[r] = w.pos[target[r]];
+        } else if s.kind == MERGE_POINT {
+            target[r] = r;
+            place[r] = s.point;
+        } else {
+            // Centre, collapse and by distance: the group's centre.
+            // The lowest index keeps its number.
+            target[r] = r;
+            place[r] = [sum[r][0] / rr, sum[r][1] / rr, sum[r][2] / rr];
+        }
+    }
+    let mut rep: Vec<usize> = Vec::with_capacity(nv);
+    for v in 0..nv {
+        rep.push(v);
+    }
+    for v in 0..nv {
+        if !fl.v[v] {
+            continue;
+        }
+        let r = find(&mut p, v);
+        if target[r] == NONE {
+            continue;
+        }
+        rep[v] = target[r];
+    }
+    let mut targets: Vec<usize> = Vec::new();
+    for v in 0..nv {
+        if fl.v[v] {
+            let r = find(&mut p, v);
+            if target[r] != NONE && rep[v] == v {
+                w.pos[v] = place[r];
+                targets.push(v);
+            } else if target[r] != NONE {
+                w.valive[v] = false;
+            }
+        }
+    }
+    // Faces: renumber, drop repeated neighbours, drop faces left with
+    // fewer than 3 corners and faces that now repeat another corner cycle.
+    let mut sig: Vec<u64> = Vec::new();
+    let mut sig_face: Vec<usize> = Vec::new();
+    let mut sig_corners: Vec<Vec<usize>> = Vec::new();
+    let mut changed = vec![false; w.faces.len()];
+    let mut seen = vec![NONE; nv];
+    for f in 0..w.faces.len() {
+        let n = w.faces[f].len();
+        let mut c = Vec::new();
+        let mut u = Vec::new();
+        for i in 0..n {
+            let v = rep[w.faces[f][i]];
+            if v != w.faces[f][i] {
+                changed[f] = true;
+            }
+            if c.is_empty() || c[c.len() - 1] != v {
+                c.push(v);
+                u.push(w.fuv[f][i]);
+            }
+        }
+        while c.len() > 1 && c[0] == c[c.len() - 1] {
+            c.pop();
+            u.pop();
+        }
+        if c.len() < 3 {
+            w.falive[f] = false;
+            continue;
+        }
+        let mut first = 0;
+        for i in 0..c.len() {
+            let v = c[i];
+            if seen[v] == f {
+                return invalid(INVALID_FACE, w.fsrc[f]);
+            }
+            seen[v] = f;
+            if v < c[first] {
+                first = i;
+            }
+        }
+        let n = c.len();
+        let forward = c[(first + 1) % n] < c[(first + n - 1) % n];
+        let mut cycle = Vec::with_capacity(n);
+        let mut h: u64 = 0;
+        for i in 0..n {
+            let v = c[(first + if forward { i } else { n - i }) % n];
+            cycle.push(v);
+            h = (h % 1_000_000_007) * 1_000_003 + v as u64;
+        }
+        w.faces[f] = c;
+        w.fuv[f] = u;
+        sig.push(h);
+        sig_face.push(f);
+        sig_corners.push(cycle);
+    }
+    let order = crate::edit_topo::order_of(&sig);
+    let mut i = 0;
+    while i < order.len() {
+        let mut j = i + 1;
+        while j < order.len() && sig[order[j]] == sig[order[i]] {
+            j += 1;
+        }
+        for a in i..j {
+            let fa = sig_face[order[a]];
+            if !w.falive[fa] {
+                continue;
+            }
+            for b in (a + 1)..j {
+                let fb = sig_face[order[b]];
+                if !spend_work(&mut remaining, 1) {
+                    return invalid(INVALID_COUNT, fa);
+                }
+                if w.falive[fb] && (changed[fa] || changed[fb]) && w.faces[fa].len() == w.faces[fb].len() {
+                    if !spend_work(&mut remaining, w.faces[fa].len() + w.faces[fb].len()) {
+                        return invalid(INVALID_COUNT, fa);
+                    }
+                    if sig_corners[order[a]] == sig_corners[order[b]] {
+                        if changed[fa] && !changed[fb] {
+                            w.falive[fa] = false;
+                            break;
+                        }
+                        w.falive[fb] = false;
+                    }
+                }
+            }
+        }
+        i = j;
+    }
+    let mut loose = Vec::new();
+    for i in 0..w.loose.len() {
+        let a = rep[w.loose[i][0]];
+        let b = rep[w.loose[i][1]];
+        if a != b {
+            loose.push([a, b]);
+        }
+    }
+    w.loose = loose;
+    // Loose edges now on a face, or twice, go.
+    let faces_only = crate::edit_topo::edges(nv, &w.faces, &w.falive, &Vec::new());
+    let mut keys = Vec::with_capacity(w.loose.len());
+    for i in 0..w.loose.len() {
+        let e = w.loose[i];
+        keys.push(crate::edit_topo::key(e[0], e[1], nv));
+    }
+    let order = crate::edit_topo::order_of(&keys);
+    let mut keep = vec![false; w.loose.len()];
+    for i in 0..order.len() {
+        let at = order[i];
+        let e = w.loose[at];
+        if (i == 0 || keys[at] != keys[order[i - 1]]) && faces_only.find(e[0], e[1], nv) == NONE {
+            keep[at] = true;
+        }
+    }
+    let mut kept = Vec::new();
+    for i in 0..w.loose.len() {
+        if keep[i] {
+            kept.push(w.loose[i]);
+        }
+    }
+    w.loose = kept;
+    w.sel_v = targets;
+    finish(m, w, &fl.table, false, s, false, skipped, why, 0)
+}
+
+// --------------------------------------------------------------- separate
+
+pub fn separate(m: &Mesh, sel: &Selection, s: &Settings) -> Output {
+    let w = match begin(m, sel, s) {
+        Ok(w) => w,
+        Err(o) => return o,
+    };
+    if s.kind > SEPARATE_SPLIT {
+        return invalid(INVALID_SETTINGS, NONE);
+    }
+    let fl = flags(&w, sel);
+    let nv = w.pos.len();
+    if !any(&fl.f) && !any(&fl.v) {
+        return invalid(INVALID_EMPTY, NONE);
+    }
+    // Loose parts that go with the selection: selected loose edges and
+    // selected vertices no face uses.
+    let mut face_used = vec![false; nv];
+    for f in 0..w.faces.len() {
+        for i in 0..w.faces[f].len() {
+            face_used[w.faces[f][i]] = true;
+        }
+    }
+    let mut loose_goes = vec![false; w.loose.len()];
+    for i in 0..w.loose.len() {
+        let x = fl.table.find(w.loose[i][0], w.loose[i][1], nv);
+        loose_goes[i] = fl.e[x];
+    }
+    if s.kind == SEPARATE_SPLIT {
+        // Copies of the vertices the selection shares with the rest.
+        let mut w = w;
+        let mut rest = vec![false; nv];
+        for f in 0..w.faces.len() {
+            if !fl.f[f] {
+                for i in 0..w.faces[f].len() {
+                    rest[w.faces[f][i]] = true;
+                }
+            }
+        }
+        for i in 0..w.loose.len() {
+            if !loose_goes[i] {
+                rest[w.loose[i][0]] = true;
+                rest[w.loose[i][1]] = true;
+            }
+        }
+        let mut dup = vec![NONE; nv];
+        for f in 0..w.faces.len() {
+            if !fl.f[f] {
+                continue;
+            }
+            for i in 0..w.faces[f].len() {
+                let v = w.faces[f][i];
+                if rest[v] {
+                    if dup[v] == NONE {
+                        dup[v] = w.add_vertex(w.pos[v], v);
+                    }
+                    w.faces[f][i] = dup[v];
+                }
+            }
+            w.sel_f.push(f);
+        }
+        for i in 0..w.loose.len() {
+            if loose_goes[i] {
+                for k in 0..2 {
+                    let v = w.loose[i][k];
+                    if rest[v] {
+                        if dup[v] == NONE {
+                            dup[v] = w.add_vertex(w.pos[v], v);
+                        }
+                        w.loose[i][k] = dup[v];
+                    }
+                }
+            }
+        }
+        return finish(m, w, &fl.table, false, s, true, Vec::new(), Vec::new(), 0);
+    }
+    // Out: what stays (the selected faces and loose parts deleted), and
+    // what goes (everything else deleted).
+    let mut stay = w;
+    let mut go = work_of(m);
+    for f in 0..stay.faces.len() {
+        stay.falive[f] = !fl.f[f];
+        go.falive[f] = fl.f[f];
+    }
+    let mut ls = Vec::new();
+    let mut lg = Vec::new();
+    for i in 0..stay.loose.len() {
+        if loose_goes[i] {
+            lg.push(stay.loose[i]);
+        } else {
+            ls.push(stay.loose[i]);
+        }
+    }
+    stay.loose = ls;
+    go.loose = lg;
+    // A vertex no face or edge uses stays with the side it is selected on.
+    let mut loose_used = vec![false; nv];
+    for i in 0..m.loose_edges.len() {
+        loose_used[m.loose_edges[i][0]] = true;
+        loose_used[m.loose_edges[i][1]] = true;
+    }
+    let mut keep_stay = vec![false; nv];
+    let mut keep_go = vec![false; nv];
+    for v in 0..nv {
+        let lone = !face_used[v] && !loose_used[v];
+        keep_stay[v] = lone && !fl.v[v];
+        keep_go[v] = lone && fl.v[v];
+    }
+    drop_unused(&mut stay, &keep_stay);
+    drop_unused(&mut go, &keep_go);
+    let mut skipped = Vec::new();
+    let mut why = Vec::new();
+    for i in 0..m.locked.len() {
+        let v = m.locked[i];
+        if !stay.valive[v] {
+            if !s.skip_locked {
+                return invalid(INVALID_LOCKED, v);
+            }
+            stay.valive[v] = true;
+            if !face_used[v] && !loose_used[v] {
+                go.valive[v] = false;
+            }
+            skipped.push(v);
+            why.push(SKIP_LOCKED);
+        }
+    }
+    let mut a = finish(m, stay, &fl.table, false, s, true, skipped, why, 0);
+    if a.status == STATUS_INVALID {
+        return a;
+    }
+    let b = finish(m, go, &fl.table, false, s, true, Vec::new(), Vec::new(), 0);
+    if b.status == STATUS_INVALID {
+        return b;
+    }
+    if b.status == STATUS_PARTIAL {
+        a.status = STATUS_PARTIAL;
+        if a.damage == DAMAGE_NONE {
+            a.damage = b.damage;
+            a.bad = b.bad;
+        }
+    }
+    for i in 0..b.warnings.len() {
+        if !has(&a.warnings, b.warnings[i]) {
+            a.warnings.push(b.warnings[i]);
+        }
+    }
+    a.separated = b.mesh;
+    a.separated_vertex_source = b.vertex_source;
+    a.separated_face_source = b.face_source;
+    a
+}

@@ -1,0 +1,259 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: measuring a mesh before and after an edit (edit.rt), and
+// telling an opening the edit meant from damage.
+//
+// Counts vertices, faces, loose edges and edges; open edges (one face),
+// non-manifold edges (three faces or more), winding conflicts (two faces
+// running an edge the same way), degenerate faces (no area, or a vertex
+// twice); whether every value is finite, whether the surface is closed,
+// and its signed volume (outward faces give a positive volume on a closed
+// surface). An edit damages the mesh when any of the bad counts goes up,
+// or when open edges go up and the edit is not one that opens.
+
+use crate::edit_topo::{edges, Edges, NONE};
+
+pub struct Measure {
+    pub vertices: usize,
+    pub faces: usize,
+    pub loose_edges: usize,
+    pub edges: usize,
+    pub open_edges: usize,
+    pub non_manifold: usize,
+    pub winding_conflicts: usize,
+    pub degenerate: usize,
+    pub short_edges: usize,         // edges of no length
+    pub distorted: usize,           // faces whose corners leave their plane
+    pub finite: bool,
+    pub closed: bool,
+    pub volume: f64,
+    pub area: f64,
+    pub first_open: usize,          // a vertex of the first open edge
+    pub first_non_manifold: usize,  // a vertex of the first such edge
+    pub first_conflict: usize,      // a vertex of the first such edge
+    pub first_degenerate: usize,    // the first such face
+}
+
+pub fn empty_measure() -> Measure {
+    Measure {
+        vertices: 0,
+        faces: 0,
+        loose_edges: 0,
+        edges: 0,
+        open_edges: 0,
+        non_manifold: 0,
+        winding_conflicts: 0,
+        degenerate: 0,
+        short_edges: 0,
+        distorted: 0,
+        finite: true,
+        closed: false,
+        volume: 0.0,
+        area: 0.0,
+        first_open: NONE,
+        first_non_manifold: NONE,
+        first_conflict: NONE,
+        first_degenerate: NONE,
+    }
+}
+
+fn newell(p: &Vec<[f64; 3]>, c: &Vec<usize>) -> [f64; 3] {
+    let mut n = [0.0; 3];
+    let k = c.len();
+    for i in 0..k {
+        let a = p[c[i]];
+        let b = p[c[(i + 1) % k]];
+        n[0] += (a[1] - b[1]) * (a[2] + b[2]);
+        n[1] += (a[2] - b[2]) * (a[0] + b[0]);
+        n[2] += (a[0] - b[0]) * (a[1] + b[1]);
+    }
+    [0.5 * n[0], 0.5 * n[1], 0.5 * n[2]]
+}
+
+fn diagonal_squared(p: &Vec<[f64; 3]>) -> f64 {
+    if p.is_empty() {
+        return 0.0;
+    }
+    let mut lo = p[0];
+    let mut hi = p[0];
+    for v in 1..p.len() {
+        for k in 0..3 {
+            if p[v][k] < lo[k] {
+                lo[k] = p[v][k];
+            }
+            if p[v][k] > hi[k] {
+                hi[k] = p[v][k];
+            }
+        }
+    }
+    norm_squared([hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]])
+}
+
+fn norm_squared(v: [f64; 3]) -> f64 {
+    v[0] * v[0] + v[1] * v[1] + v[2] * v[2]
+}
+
+fn small_face(a2: f64, diag2: f64) -> bool {
+    !(a2 > 1e-24 * diag2 * diag2)
+}
+
+fn short_edge(a: [f64; 3], b: [f64; 3], diag2: f64) -> bool {
+    !(norm_squared([a[0] - b[0], a[1] - b[1], a[2] - b[2]]) > 1e-24 * diag2)
+}
+
+// A transform preserves identity, so a repaired element cannot hide a
+// different element becoming degenerate.
+pub fn damage_moved(before: &Vec<[f64; 3]>, after: &Vec<[f64; 3]>, faces: &Vec<Vec<usize>>, t: &Edges) -> (usize, usize) {
+    let old_diag = diagonal_squared(before);
+    let new_diag = diagonal_squared(after);
+    for f in 0..faces.len() {
+        let c = &faces[f];
+        if small_face(norm_squared(newell(after, c)), new_diag)
+            && !small_face(norm_squared(newell(before, c)), old_diag)
+        {
+            return (crate::edit::DAMAGE_DEGENERATE, f);
+        }
+    }
+    for i in 0..t.count() {
+        let a = t.ends[i][0];
+        let b = t.ends[i][1];
+        if short_edge(after[a], after[b], new_diag) && !short_edge(before[a], before[b], old_diag) {
+            return (crate::edit::DAMAGE_DEGENERATE, a);
+        }
+    }
+    (crate::edit::DAMAGE_NONE, NONE)
+}
+
+pub fn measure(p: &Vec<[f64; 3]>, faces: &Vec<Vec<usize>>, loose: &Vec<[usize; 2]>) -> Measure {
+    let t = edges(p.len(), faces, &Vec::new(), loose);
+    measure_with(p, faces, loose, &t)
+}
+
+// The same with the edge table already built for these faces.
+pub fn measure_with(p: &Vec<[f64; 3]>, faces: &Vec<Vec<usize>>, loose: &Vec<[usize; 2]>, t: &Edges) -> Measure {
+    let nv = p.len();
+    let mut m = empty_measure();
+    m.vertices = nv;
+    m.faces = faces.len();
+    m.loose_edges = loose.len();
+    for v in 0..nv {
+        for k in 0..3 {
+            if !p[v][k].is_finite() {
+                m.finite = false;
+                return m;
+            }
+        }
+    }
+    let diag2 = diagonal_squared(p);
+    m.edges = t.count();
+    for e in 0..t.count() {
+        if t.loose[e] {
+            continue;
+        }
+        if t.faces[e] == 1 {
+            m.open_edges += 1;
+            if m.first_open == NONE {
+                m.first_open = t.ends[e][0];
+            }
+        } else if t.faces[e] > 2 {
+            m.non_manifold += 1;
+            if m.first_non_manifold == NONE {
+                m.first_non_manifold = t.ends[e][0];
+            }
+        } else if t.forward[e] != 1 {
+            m.winding_conflicts += 1;
+            if m.first_conflict == NONE {
+                m.first_conflict = t.ends[e][0];
+            }
+        }
+    }
+    for e in 0..t.count() {
+        let a = p[t.ends[e][0]];
+        let b = p[t.ends[e][1]];
+        if short_edge(a, b, diag2) {
+            m.short_edges += 1;
+        }
+    }
+    let mut seen = vec![NONE; nv];
+    for f in 0..faces.len() {
+        let c = &faces[f];
+        let mut twice = false;
+        for i in 0..c.len() {
+            if seen[c[i]] == f {
+                twice = true;
+            }
+            seen[c[i]] = f;
+        }
+        let n = newell(p, c);
+        let a2 = norm_squared(n);
+        if twice || c.len() < 3 || small_face(a2, diag2) {
+            m.degenerate += 1;
+            if m.first_degenerate == NONE {
+                m.first_degenerate = f;
+            }
+        }
+        if !a2.is_finite() {
+            m.finite = false;
+            return m;
+        }
+        m.area += crate::numeric::root(a2);
+        // Flatness: every corner within a millionth of the face's size of
+        // the plane through its centre.
+        if c.len() > 3 && a2 > 0.0 {
+            let len = crate::numeric::root(a2);
+            let u = [n[0] / len, n[1] / len, n[2] / len];
+            let mut ctr = [0.0; 3];
+            for i in 0..c.len() {
+                for k in 0..3 {
+                    ctr[k] += p[c[i]][k];
+                }
+            }
+            let r = crate::numeric::real(c.len());
+            let size = crate::numeric::root(len);
+            let mut far = 0.0;
+            for i in 0..c.len() {
+                let q = p[c[i]];
+                let d = (q[0] - ctr[0] / r) * u[0] + (q[1] - ctr[1] / r) * u[1] + (q[2] - ctr[2] / r) * u[2];
+                let d = if d < 0.0 { -d } else { d };
+                if d > far {
+                    far = d;
+                }
+            }
+            if far > 1e-6 * size {
+                m.distorted += 1;
+            }
+        }
+        // Volume: fan triangles from the first corner, each with the origin.
+        for i in 1..c.len() {
+            if i + 1 < c.len() {
+                let a = p[c[0]];
+                let b = p[c[i]];
+                let d = p[c[i + 1]];
+                m.volume += (a[0] * (b[1] * d[2] - b[2] * d[1]) - a[1] * (b[0] * d[2] - b[2] * d[0]) + a[2] * (b[0] * d[1] - b[1] * d[0])) / 6.0;
+            }
+        }
+    }
+    m.finite = m.area.is_finite() && m.volume.is_finite();
+    m.closed = faces.len() > 0 && m.open_edges == 0 && m.non_manifold == 0;
+    m
+}
+
+// The first way `after` is worse than `before`, with an element of it.
+pub fn damage(before: &Measure, after: &Measure, opening: bool) -> (usize, usize) {
+    if !after.finite {
+        return (crate::edit::DAMAGE_NOT_FINITE, NONE);
+    }
+    if after.non_manifold > before.non_manifold {
+        return (crate::edit::DAMAGE_NON_MANIFOLD, after.first_non_manifold);
+    }
+    if after.winding_conflicts > before.winding_conflicts {
+        return (crate::edit::DAMAGE_WINDING, after.first_conflict);
+    }
+    if after.degenerate > before.degenerate || after.short_edges > before.short_edges {
+        return (crate::edit::DAMAGE_DEGENERATE, after.first_degenerate);
+    }
+    if !opening && after.open_edges > before.open_edges {
+        return (crate::edit::DAMAGE_OPENED, after.first_open);
+    }
+    (crate::edit::DAMAGE_NONE, NONE)
+}
