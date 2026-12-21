@@ -336,24 +336,9 @@ class OBJECT_OT_meldor_shots(bpy.types.Operator):
             self.report({'INFO'}, _text("Saved {count} PNG images.", "PNG画像を{count}枚保存しました。").format(count=count))
         return {'FINISHED'}
 
-
-def _button(layout):
-    layout.operator_context = 'INVOKE_REGION_WIN'
-    layout.operator(OBJECT_OT_meldor_shots.bl_idname, text=_text(_TITLE, _TITLE_JA), translate=False, icon='RENDER_STILL')
-
-
-class VIEW3D_MT_meldor_shots(bpy.types.Menu):
-    bl_label = "Review Shots"
-    bl_translation_context = _TRANSLATION
-
-    def draw(self, _context):
-        _button(self.layout)
-
     @classmethod
     def register(cls):
         bpy.app.translations.register(__name__, {"ja_JP": {
-            (_TRANSLATION, "Review Shots"): "確認用撮影",
-            (_TRANSLATION, "Shots"): "多方向撮影",
             ("Operator", _TITLE): _TITLE_JA,
             ("Operator", _DESCRIPTION): _DESCRIPTION_JA,
             ("*", _DESCRIPTION): _DESCRIPTION_JA,
@@ -365,28 +350,4 @@ class VIEW3D_MT_meldor_shots(bpy.types.Menu):
         bpy.app.translations.unregister(__name__)
 
 
-class VIEW3D_PT_meldor_shots(bpy.types.Panel):
-    bl_label = "Shots"
-    bl_translation_context = _TRANSLATION
-    bl_space_type = 'VIEW_3D'
-    bl_region_type = 'UI'
-    bl_category = "Meldor"
-
-    def draw(self, context):
-        if _selected_mesh(context) is None:
-            self.layout.label(text=_text(*_SELECT), translate=False, icon='INFO')
-            return
-        _button(self.layout)
-
-
-def draw_menu(self, context):
-    """Expose the operator to the 3D View header and its F3 menu search."""
-    if context.mode == 'OBJECT':
-        self.layout.menu(VIEW3D_MT_meldor_shots.__name__)
-
-
-classes = (
-    OBJECT_OT_meldor_shots,
-    VIEW3D_MT_meldor_shots,
-    VIEW3D_PT_meldor_shots,
-)
+classes = (OBJECT_OT_meldor_shots,)

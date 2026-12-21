@@ -2,7 +2,7 @@
 
 ## Editable assemblies
 
-Press N in the 3D Viewport and open Meldor. In Object Mode, choose a design and build it. Select any of its parts to work on the assembly. Set the unit scale of the scene to 1.
+In Object Mode, choose **Add > Assembly** in the 3D Viewport. Select any part to reach **Object > Assembly**. Press N to see the selected assembly in the Item tab. Set the unit scale of the scene to 1.
 
 In the Python console, this example lengthens a hull to 45 m. It opens the saved project as a separate assembly and restores only the original hull to its first revision.
 
@@ -35,7 +35,7 @@ Start `meldor-launcher.exe` in the installation directory. To override the defau
 
 ## Bevel edges and vertices
 
-Select a mesh and choose Meldor Bevel in the Meldor panel. Object Mode targets all edges. In Edit Mode, select vertices, edges or faces to bevel their perimeters. Widths use local mesh units, except when set to a percentage. Adjust the corner treatment, profile, segments and material slot as needed.
+Select a mesh and choose **Bevel a Copy** under **Object > Modifiers** or in the **Edge** menu in Edit Mode. Object Mode targets all edges. In Edit Mode, select vertices, edges or faces to bevel their perimeters. Widths use local mesh units, except when set to a percentage. Adjust the corner treatment, profile, segments and material slot as needed.
 
 ```python
 import bpy, meldor as m
@@ -46,11 +46,11 @@ print(m.mesh_report(rounded))
 
 Use zero-based indices, for example `edges=[(0, 1)]`, `points=[0]` or `face_selection=[0]`. For an array result without a scene object, call `m.bevel(vertices, faces, edges=[(0, 1)])`. In the report, `clamp` gives the width multiplier. If you allow partial work with `strict=False`, check `skipped` as well.
 
-Mesh operations create a separate object from the base mesh. The panel places it beside the original. Python keeps its position unless you set `beside=True`. Use a single UV map. Modifiers and arbitrary custom attributes stay on the original. Bevel stops if it finds vertex groups, shape keys, color attributes, custom normals or creases.
+Mesh operations create a separate object from the base mesh. The command places it beside the original. Python keeps its position unless you set `beside=True`. Use a single UV map. Modifiers and arbitrary custom attributes stay on the original. Bevel stops if it finds vertex groups, shape keys, color attributes, custom normals or creases.
 
 ## Reduce mesh complexity
 
-Choose Collapse Edges in Meldor Reduce Mesh and set the fraction of triangles to keep. In Edit Mode, enable Protect Selection to keep selected vertices and edges. Reverse Subdivision works on regular grids. Dissolve Planar Edges merges flat regions and lets you preserve material borders, seams, sharp edges and UV boundaries separately.
+Open **Object > Modifiers > Reduce Mesh and Set Up LOD**. Choose Collapse Edges and set the fraction of triangles to keep. In Edit Mode, enable Protect Selection to keep selected vertices and edges. Reverse Subdivision works on regular grids. Dissolve Planar Edges merges flat regions and lets you preserve material borders, seams, sharp edges and UV boundaries separately.
 
 ```python
 import bpy, meldor as m
@@ -62,7 +62,7 @@ The result can retain one vertex group. For arrays, use `m.reduce(vertices, face
 
 ## Simple and Catmull–Clark subdivision
 
-In Meldor Subdivide Mesh, set the level and the face limit. Choose Keep Original Shape for flat panels. For a curved surface, choose how to treat boundaries and UVs and whether to move the final vertices to the limit surface.
+In **Subdivide a Copy** under **Object > Modifiers** or **Edge**, set the level and the face limit. Choose Keep Original Shape for flat panels. For a curved surface, choose how to treat boundaries and UVs and whether to move the final vertices to the limit surface.
 
 ```python
 import bpy, meldor as m
@@ -74,7 +74,7 @@ Set `simple=True` to keep the original shape. For arrays, use `m.refine(vertices
 
 ## Bake surface normals
 
-Align the two meshes in world space. Select the detailed mesh first, then the low-poly mesh with a UV map. Choose Meldor Bake Normal Map. Set a distance limit to avoid sampling a distant surface. If a covered pixel exceeds the limit, the bake stops before creating an image.
+Align the two meshes in world space. Select the detailed mesh first, then the low-poly mesh with a UV map. Choose **Object > Bake > Bake Normal Map**. Set a distance limit to avoid sampling a distant surface. If a covered pixel exceeds the limit, the bake stops before creating an image.
 
 ```python
 from pathlib import Path
@@ -89,7 +89,7 @@ Inspect the result in the Image Editor. The original materials stay intact. The 
 
 ## Inspect mesh geometry
 
-Select a mesh in Object Mode and run the audit in the Meldor panel. It measures the evaluated mesh, including modifiers. Dimensions use metres and volume uses cubic metres. An open boundary loop is a ring of edges with a face on one side only. A through-hole in a closed solid has no such boundary.
+Select a mesh in Object Mode and choose **Object > Clean Up > Audit Mesh Shape**. Reopen the latest result from the Item tab. It measures the evaluated mesh, including modifiers. Dimensions use metres and volume uses cubic metres. An open boundary loop is a ring of edges with a face on one side only. A through-hole in a closed solid has no such boundary.
 
 ```python
 import bpy, meldor as m
@@ -106,7 +106,7 @@ In Blender 5.3.1 the Exact Boolean solver dropped one cube from a union and retu
 
 ## Station levels of detail
 
-Select a part of the near station and measure a distance level in the Meldor panel. The medium budget is 60% of the original triangle count and the far budget is 30%. Each placed instance counts even if it shares its mesh. The contour limits are one pixel at a projected height of 360 pixels and two pixels at 120 pixels.
+Select a part of the near station and choose **Object > Assembly > Measure Station LOD**. Pick the distance to measure. The medium budget is 60% of the original triangle count and the far budget is 30%. Each placed instance counts even if it shares its mesh. The contour limits are one pixel at a projected height of 360 pixels and two pixels at 120 pixels.
 
 ```python
 from pathlib import Path
@@ -123,7 +123,7 @@ Use 0 for near, 1 for medium and 2 for far. Save a design as .pma or include edi
 
 ## Review views and close-ups
 
-Select a mesh in Object Mode and open Shots in the Meldor sidebar. Frame the whole collection, a part or a point. Pick a parent directory and name a new folder. For a part, choose whether to show the surrounding meshes.
+Select a mesh in Object Mode and choose **View > Capture Review Views**. Frame the whole collection, a part or a point. Pick a parent directory and name a new folder. For a part, choose whether to show the surrounding meshes.
 
 ```python
 from pathlib import Path
@@ -142,7 +142,7 @@ Only visible meshes in the collection are captured. To focus on a position, repl
 
 ## Distance levels in Reduce Mesh
 
-Select a static mesh in Object Mode. Open Meldor Reduce Mesh and choose Distance Models (LOD). Enter the percentage of triangles to retain for medium and far views. Both versions come directly from the original. They start hidden at the same position, with rendering disabled. Use the Outliner to inspect one at a time.
+Select a static mesh in Object Mode. Open **Reduce Mesh and Set Up LOD** and choose Distance Models (LOD). Enter the percentage of triangles to retain for medium and far views. Both versions come directly from the original. They start hidden at the same position, with rendering disabled. Use the Outliner to inspect one at a time.
 
 ```python
 import bpy
@@ -161,7 +161,7 @@ Use a static mesh with at most 65,536 triangles and one UV map. Apply modifiers 
 
 ## Unwrap, pack and inspect UVs
 
-In Object Mode, select a mesh and open **Meldor UV Unwrap and Pack**. Keep existing seams, fill in missing cuts or let Meldor choose the seams. Set the texture dimensions to control spacing in pixels. The original mesh stays intact.
+In Object Mode, select a mesh and open **Object > UV > UV Unwrap and Pack**. Keep existing seams, fill in missing cuts or let Meldor choose the seams. Set the texture dimensions to control spacing in pixels. The original mesh stays intact.
 
 ```python
 from pathlib import Path
@@ -178,7 +178,7 @@ if result["status"] == "done":
 
 To rearrange existing islands, pass `mode="pack"`. Use `m.pack_uv(vertices, faces)` to work directly with mesh data. If `status` is `partial`, check `islands`, `warnings` and `report` for unplaced islands, stretching or overlap before using the copy.
 
-Choose a new folder in **Meldor UV Review** to save the layout and a view of the model with a grid. Supply a baked tangent-space normal map to add a matching view. In a script, pass `normal_image` to `uv_review`. Use a +Y RGB or RGBA PNG or a loaded Non-Color image. The normal preview requires UVs in the 0 to 1 range. Existing folders are never overwritten.
+Choose a new folder in **Object > UV > UV Review** to save the layout and a view of the model with a grid. Supply a baked tangent-space normal map to add a matching view. In a script, pass `normal_image` to `uv_review`. Use a +Y RGB or RGBA PNG or a loaded Non-Color image. The normal preview requires UVs in the 0 to 1 range. Existing folders are never overwritten.
 
 ## Edit a mesh
 
@@ -210,7 +210,7 @@ In Blender 5.3.1, an even inset of 0.6 on the top face of a unit cube produced c
 
 ## Reduce a mesh to fit its screen size
 
-In Object Mode, open Meldor Reduce Mesh and choose Automatic (Screen Error). Enter the projected long side of the object in pixels. Try 720 for a close view, 360 for a medium view or 120 for a distant one. With a tolerance of one pixel, the six outlines and sampled surface distances must stay within one pixel. Openings and connected regions must keep their counts.
+In Object Mode, open **Reduce Mesh and Set Up LOD** and choose Automatic (Screen Error). Enter the projected long side of the object in pixels. Try 720 for a close view, 360 for a medium view or 120 for a distant one. With a tolerance of one pixel, the six outlines and sampled surface distances must stay within one pixel. Openings and connected regions must keep their counts.
 
 UV drift is measured in texels and normal error in degrees. At least 90% of the samples must match in each direction. The 95th percentile of each error must fall within its limit. Select any images to check with a single UV map in the unit tile. Base color uses the root mean square of the RGB differences. Roughness, metallic and ambient occlusion use the red channel. The image limit applies to every measured point. Baking checks the normals reconstructed from a packed tangent-space image and leaves the material connections intact.
 
@@ -243,7 +243,7 @@ At medium range, a 326-triangle candidate failed the outline check. A separate r
 
 ## Remesh a closed surface into quads
 
-In Object Mode, select a closed mesh and choose Meldor Remesh from Mesh Tools. The voxel size is the width of a grid cell. Reduce it if thin details or openings disappear. Use Separate Parts to keep nearby pieces apart. To cut the triangle count, choose Meldor Reduce Mesh.
+In Object Mode, select a closed mesh and choose **Object > Remesh a Copy**. The voxel size is the width of a grid cell. Reduce it if thin details or openings disappear. Use Separate Parts to keep nearby pieces apart. To cut the triangle count, choose **Reduce Mesh and Set Up LOD**.
 
 The editable copy occupies the same space as the source. Hide the source temporarily to inspect it. The integer face attribute `source_face` identifies the original face. Check the material boundaries and unwrap the copy again. Remesh works on the base mesh. Modifiers, shape keys, vertex groups, color attributes and custom normals stay on the source.
 
@@ -267,7 +267,7 @@ Open Preferences, choose Interface and set Language to English or Japanese. For 
 
 ## Weight normals by face area and corner angle
 
-In Object Mode or Mesh Edit Mode, open Meldor Weighted Normals from Mesh Tools. Choose Face Area to favor broad panels, Corner Angle to weigh how much of each vertex a face occupies, or Area and Corner Angle to use their product. The neutral weight is 50.
+Choose **Weighted Normals on a Copy** under **Object** or, in Edit Mode, under **Mesh > Normals**. Choose Face Area to favor broad panels, Corner Angle to weigh how much of each vertex a face occupies, or Area and Corner Angle to use their product. The neutral weight is 50.
 
 In Edit Mode you can change only the selected faces. Surrounding faces still contribute to the calculation, and unselected normals retain their directions. The calculation respects flat shading and the sharp-edge settings. If the normals already point in the calculated directions, shading will stay the same.
 
@@ -356,7 +356,7 @@ Only `done` passes the requested checks. `unchecked` means a check was incomplet
 
 ## Mirror, array, solidify and split edges
 
-Select a mesh in Object Mode and open **Mesh Tools** in the 3D View. Each operation creates a separate editable mesh and leaves the original in place.
+Select a mesh in Object Mode and open **Object > Modifiers** in the 3D Viewport. Each operation creates a separate editable mesh and leaves the original in place.
 
 For a mirror, choose the axes and an optional reference object. When cutting before mirroring, check which side to keep and how far apart vertices may be before merging. Arrays can use relative spacing, a fixed offset or a reference transform. Rotating the reference makes a circular array. Solidify can close the rim. Split Edges can use an angle, marked sharp edges or both.
 
@@ -375,9 +375,9 @@ You can keep up to four UV sets. If an operation cannot preserve modifiers, shap
 
 ## Inspect and clean up a mesh
 
-Select a mesh in Object Mode and choose **Meldor Inspect Mesh** under **Mesh Tools**. Look for boundary loops, edges with inconsistent winding, zero-area faces and loose vertices. Check which openings the part needs before filling holes.
+Select a mesh in Object Mode and choose **Object > Clean Up > Inspect Mesh**. Look for boundary loops, edges with inconsistent winding, zero-area faces and loose vertices. Check which openings the part needs before filling holes.
 
-**Meldor Clean Up Mesh** can merge vertices by distance, remove loose vertices, dissolve degenerate geometry, fill holes, recalculate normals, or split nonplanar or concave faces. Distances use local coordinates. When preserving a position, equal distances favor the lower vertex index.
+**Clean Up a Copy** can merge vertices by distance, remove loose vertices, dissolve degenerate geometry, fill holes, recalculate normals, or split nonplanar or concave faces. Distances use local coordinates. When preserving a position, equal distances favor the lower vertex index.
 
 ```python
 import bpy
@@ -422,7 +422,7 @@ When seam completion stalls, Meldor can retry once from the original seams, cutt
 
 ## Bake materials into four maps
 
-Select a mesh in Object Mode and choose **Meldor Bake Material** in Mesh Tools. Leave UV Map blank to use the active layer. Set each side to 1–1,024 pixels and the margin to 0–64 pixels. Keep UVs in the 0–1 tile. Image textures without linked coordinates use the render UV map.
+Select a mesh in Object Mode and choose **Object > Bake > Bake Material**. Leave UV Map blank to use the active layer. Set each side to 1–1,024 pixels and the margin to 0–64 pixels. Keep UVs in the 0–1 tile. Image textures without linked coordinates use the render UV map.
 
 A successful bake packs four maps into the file. The metallic-roughness map uses green for roughness and blue for metallic. Normals use tangent space with positive Y. When any emission component exceeds 1, a separate multiplier preserves its intensity.
 
@@ -466,3 +466,11 @@ result = m.bake_materials(mesh, graphs, face_material, uv_set=0,
 ```
 
 Provide one binding dictionary per material. Omit image-bound sockets from the final Principled node's `inputs`.
+
+## Find tools in the usual menus
+
+Use F3 to search by the original command names. Menu labels such as **Bevel a Copy** identify operations that leave the source mesh intact. To reduce a mesh in Edit Mode, open **Mesh > Clean Up**.
+
+Add assemblies from **Add**. Use **Object** to edit their dimensions or browse revisions. **View** contains review shots and **File** contains the GLB check. Press N to see the selected assembly and recent results in the Item tab.
+
+For a headless workflow, follow the [guide for AI agents](AI.en.md).

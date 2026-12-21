@@ -2,8 +2,10 @@
 """Display diagnostics for the evaluated mesh selected for inspection."""
 
 import bpy
+from bpy.app.handlers import persistent
 
 from meldor import audit_mesh
+from meldor.audit_mesh import _selected_mesh
 
 from .meldor_mesh_ui import _localized_error
 
@@ -11,6 +13,8 @@ from .meldor_mesh_ui import _localized_error
 _ACTION = ("Audit Mesh Shape", "形状検査")
 _PANEL = ("Mesh Audit", "形状検査")
 _RESULT = ("Mesh Audit Result", "形状検査結果")
+_SHOW_RESULT = ("Show Last Audit", "直近の検査結果を表示")
+_last_result = None
 _NO_MESH = ("Select a mesh in Object Mode.", "オブジェクトモードでメッシュを選択してください。")
 _UNAVAILABLE = ("Unavailable", "算出不可")
 _YES_NO = (("No", "いいえ"), ("Yes", "はい"))
@@ -171,6 +175,37 @@ def _can_audit(context):
             and any(obj.type == 'MESH' for obj in (getattr(context, "selected_objects", None) or ())))
 
 
+def _result_key(context, source):
+    return context.window.as_pointer(), context.scene.session_uid, source.session_uid
+
+
+def _current_result(context):
+    if _last_result is None or context.window is None or not _can_audit(context):
+        return None
+    try:
+        key = _result_key(context, _selected_mesh(context))
+    except (ValueError, ReferenceError):
+        return None
+    recorded_key, result = _last_result
+    return result if key == recorded_key else None
+
+
+@persistent
+def _clear_result(_unused):
+    global _last_result
+    _last_result = None
+
+
+def _show_result(operator, context, result):
+    alert = result["status"] != "ok" or bool(result["warning_codes"])
+    operator.report({'WARNING'} if alert else {'INFO'}, _summary(result))
+    if not bpy.app.background and context.window is not None and context.area is not None:
+        def draw(popup, _context):
+            _draw_result(popup.layout, result, alert)
+
+        context.window_manager.popup_menu(draw, title=_text(*_RESULT), icon='ERROR' if alert else 'INFO')
+
+
 class OBJECT_OT_meldor_audit(bpy.types.Operator):
     bl_idname = "object.meldor_audit"
     caption = _ACTION
@@ -189,8 +224,10 @@ class OBJECT_OT_meldor_audit(bpy.types.Operator):
         return False
 
     def execute(self, context):
+        global _last_result
         try:
-            result = audit_mesh(None, context=context)
+            source = _selected_mesh(context)
+            result = audit_mesh(source, context=context)
         except (ValueError, RuntimeError, ReferenceError) as exc:
             detail = _localized_error(exc, ("", "選択中のメッシュとビューレイヤーを確認してください。"),
                                       _CORE_ERRORS)
@@ -198,13 +235,26 @@ class OBJECT_OT_meldor_audit(bpy.types.Operator):
                         + (" " + detail if detail else ""))
             return {'CANCELLED'}
 
-        alert = result["status"] != "ok" or bool(result["warning_codes"])
-        self.report({'WARNING'} if alert else {'INFO'}, _summary(result))
-        if not bpy.app.background and context.window is not None and context.area is not None:
-            def draw(popup, _context):
-                _draw_result(popup.layout, result, alert)
+        if context.window is not None:
+            _last_result = (_result_key(context, source), result)
+        _show_result(self, context, result)
+        return {'FINISHED'}
 
-            context.window_manager.popup_menu(draw, title=_text(*_RESULT), icon='ERROR' if alert else 'INFO')
+
+class OBJECT_OT_meldor_audit_result(bpy.types.Operator):
+    bl_idname = "object.meldor_audit_result"
+    bl_label = _SHOW_RESULT[0]
+
+    @classmethod
+    def poll(cls, context):
+        return _current_result(context) is not None
+
+    def execute(self, context):
+        result = _current_result(context)
+        if result is None:
+            self.report({'WARNING'}, _text("Audit this mesh first.", "先にこのメッシュを検査してください。"))
+            return {'CANCELLED'}
+        _show_result(self, context, result)
         return {'FINISHED'}
 
 
@@ -214,27 +264,43 @@ def _draw_action(layout):
     row.operator(OBJECT_OT_meldor_audit.bl_idname, text=_text(*_ACTION), icon='VIEWZOOM', translate=False)
 
 
+def draw_menu(self, context):
+    """Draw the shape audit entry from the standard Object menu."""
+    if _can_audit(context):
+        _draw_action(self.layout)
+        if _current_result(context) is not None:
+            self.layout.operator(OBJECT_OT_meldor_audit_result.bl_idname,
+                                 text=_text(*_SHOW_RESULT), icon='INFO', translate=False)
+
+
 class VIEW3D_PT_meldor_audit(bpy.types.Panel):
     bl_label = _PANEL[0]
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
-    bl_category = "Meldor"
+    bl_category = "Item"
 
-    def draw(self, context):
-        _draw_action(self.layout)
-        if not _can_audit(context):
-            self.layout.label(text=_text(*_NO_MESH), icon='INFO', translate=False)
+    @classmethod
+    def poll(cls, context):
+        return _current_result(context) is not None
+
+    def draw(self, _context):
+        self.layout.operator(OBJECT_OT_meldor_audit_result.bl_idname,
+                             text=_text(*_SHOW_RESULT), icon='INFO', translate=False)
 
     @classmethod
     def register(cls):
         bpy.app.translations.register(__name__, {"ja_JP": {
             ("*", cls.bl_label): _PANEL[1],
             ("Operator", OBJECT_OT_meldor_audit.bl_label): _ACTION[1],
+            ("Operator", _SHOW_RESULT[0]): _SHOW_RESULT[1],
         }})
+        bpy.app.handlers.load_post.append(_clear_result)
 
     @classmethod
     def unregister(cls):
+        bpy.app.handlers.load_post.remove(_clear_result)
         bpy.app.translations.unregister(__name__)
+        _clear_result(None)
 
 
-classes = (OBJECT_OT_meldor_audit, VIEW3D_PT_meldor_audit)
+classes = (OBJECT_OT_meldor_audit, OBJECT_OT_meldor_audit_result, VIEW3D_PT_meldor_audit)

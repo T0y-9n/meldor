@@ -80,7 +80,7 @@ def _path(filepath, suffix, *, saving=False):
 
 
 def _example_items(_operator, _context):
-    # Dynamic enum strings must outlive Blender's calls into this function.
+    # Keep dynamic enum strings alive after the callback returns.
     global _EXAMPLES
     if _EXAMPLES is None:
         _EXAMPLES = [(key, key, "") for key in pd.examples()]
@@ -147,7 +147,7 @@ def _inspection_lines(result):
     )
 
 
-_DIMENSION_CONTEXT = "Meldor Assembly Dimensions"
+_DIMENSION_CONTEXT = "Assembly Dimensions"
 _DIMENSION_TEXT = {
     "Hull Length": "船体の全長",
     "Uniform Scale": "一様倍率",
@@ -167,10 +167,7 @@ _DIMENSION_TEXT = {
 _ASSEMBLY_ERRORS = {
     "Assembly history is full. Save a design and start a new assembly":
         "履歴が上限に達しました。設計を保存し、新しい組み立てを始めてください。",
-    "Select a Meldor assembly": "組み立てを選択してください。",
     "Incorrect assembly state": "組み立ての状態を読み取れません。元の設計を確認してください。",
-    "Damaged or unsupported Meldor assembly. The original was kept":
-        "組み立てが破損しているか、対応していない形式です。元の組み立ては保持しました。",
     "A part was duplicated or replaced outside the design": "設計の外で複製または置換された部品があります。",
     "A part must refer to exactly one assembly": "部品は1つの組み立てにだけ属する必要があります。",
     "Return to Object Mode before checking a design": "設計を確認するにはオブジェクトモードへ戻ってください。",
@@ -187,12 +184,20 @@ _ASSEMBLY_PART_ERRORS = {
     "Missing assembly part: ": "組み立てに含まれる部品が見つかりません",
     "Hand-edited part protected: ": "手編集した部品を保護しました",
     "Externally referenced part protected: ": "外部から参照されている部品を保護しました",
-    "Blender had to repair ": "形状の修正が必要な部品があります",
 }
 
 
 def _assembly_error(exc, fallback):
     detail = str(exc)
+    if detail.startswith("Select a ") and detail.endswith(" assembly"):
+        return _text("Select an assembly.", "組み立てを選択してください。")
+    if detail.startswith("Damaged or unsupported ") and detail.endswith(" assembly. The original was kept"):
+        return _text("The assembly is damaged or unsupported. The original was kept.",
+                     "組み立てが破損しているか、対応していない形式です。元の組み立ては保持しました。")
+    _subject, repair, name = detail.partition(" had to repair ")
+    if repair:
+        return _text("Part geometry needed repair ({name}).",
+                     "形状の修正が必要な部品があります（{name}）。").format(name=name)
     if bpy.app.translations.locale.startswith("ja"):
         if isinstance(exc, BadZipFile):
             return "プロジェクトのファイルを読み取れません。保存形式とファイルの状態を確認してください。"
@@ -636,9 +641,9 @@ def _button(layout, operator, icon='NONE'):
 
 
 def _draw_add(layout):
-    for kind, key, en, ja in _BUILTINS:
+    for kind, _key, en, ja in _BUILTINS:
         layout.operator(OBJECT_OT_meldor_assembly_add.bl_idname,
-                        text=f"{key}  {_text(en, ja)}", translate=False).asset = kind
+                        text=_text(en, ja), translate=False).asset = kind
     _button(layout, OBJECT_OT_meldor_assembly_example)
     _button(layout, OBJECT_OT_meldor_assembly_import)
     _button(layout, OBJECT_OT_meldor_assembly_open_project)
@@ -654,15 +659,20 @@ def _draw_actions(layout):
     _button(layout, OBJECT_OT_meldor_assembly_save_project)
 
 
-class VIEW3D_MT_meldor_assembly(bpy.types.Menu):
-    bl_label = "Meldor"
+class VIEW3D_MT_meldor_assembly_add(bpy.types.Menu):
+    bl_label = "Assembly"
 
     def draw(self, _context):
-        layout = self.layout
-        layout.operator_context = 'INVOKE_REGION_WIN'
-        _draw_add(layout)
-        layout.separator()
-        _draw_actions(layout)
+        self.layout.operator_context = 'INVOKE_REGION_WIN'
+        _draw_add(self.layout)
+
+
+class VIEW3D_MT_meldor_assembly(bpy.types.Menu):
+    bl_label = "Assembly"
+
+    def draw(self, _context):
+        self.layout.operator_context = 'INVOKE_REGION_WIN'
+        _draw_actions(self.layout)
 
     @classmethod
     def register(cls):
@@ -677,9 +687,23 @@ class VIEW3D_MT_meldor_assembly(bpy.types.Menu):
         bpy.app.translations.unregister(__name__)
 
 
+def _has_selected_assembly(context):
+    if context.mode != 'OBJECT' or not context.scene or context.scene.library:
+        return False
+    obj = context.active_object
+    return bool(obj is not None and obj.type == 'MESH' and obj.select_get(view_layer=context.view_layer)
+                and obj.get(parts.ID) and any(parts.KEY in group for group in obj.users_collection))
+
+
+def draw_add_menu(self, context):
+    """Draw the assembly entry from the standard Add menu."""
+    if context.mode == 'OBJECT' and context.scene and not context.scene.library:
+        self.layout.menu(VIEW3D_MT_meldor_assembly_add.__name__)
+
+
 def draw_menu(self, context):
-    """Expose this menu to the 3D View header and its F3 menu search."""
-    if context.mode == 'OBJECT':
+    """Draw the assembly actions entry from the standard Object menu."""
+    if _has_selected_assembly(context):
         self.layout.menu(VIEW3D_MT_meldor_assembly.__name__)
 
 
@@ -687,28 +711,22 @@ class VIEW3D_PT_meldor_assembly(bpy.types.Panel):
     bl_label = "Assembly"
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
-    bl_category = "Meldor"
+    bl_category = "Item"
+
+    @classmethod
+    def poll(cls, context):
+        return _has_selected_assembly(context)
 
     def draw(self, context):
         layout = self.layout
-        if context.mode != 'OBJECT':
-            _note(layout, _text("Switch to Object Mode to work on an assembly.",
-                                "組み立てを操作するにはオブジェクトモードに切り替えてください。"), 'INFO')
-            return
-        layout.operator_context = 'INVOKE_REGION_WIN'
-        if not pd.available:
-            _note(layout, _text("The assembly calculation engine is unavailable.",
-                                "組み立ての計算機能を利用できません。"), 'ERROR')
-        _draw_add(layout)
-        layout.separator()
         try:
             group = _selected_group(context)
         except _ERRORS as exc:
-            _note(layout, _assembly_error(exc, ("Select an assembly to continue.",
-                                               "操作する組み立てを選択してください。")), 'INFO')
+            _note(layout, _assembly_error(exc, ("Select an assembly part.",
+                                               "組み立ての部品を選択してください。")), 'INFO')
             return
         _note(layout, group.name, 'OUTLINER_COLLECTION')
-        _draw_actions(layout)
+        layout.menu(VIEW3D_MT_meldor_assembly.__name__)
 
 
 classes = (
@@ -723,6 +741,7 @@ classes = (
     OBJECT_OT_meldor_assembly_save_design,
     OBJECT_OT_meldor_assembly_save_project,
     OBJECT_OT_meldor_assembly_open_project,
+    VIEW3D_MT_meldor_assembly_add,
     VIEW3D_MT_meldor_assembly,
     VIEW3D_PT_meldor_assembly,
 )

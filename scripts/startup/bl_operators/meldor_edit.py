@@ -25,7 +25,6 @@ _BAD_LOCK = ("Enter nonnegative vertex indices separated by spaces or commas.",
              "0以上の頂点番号を空白かコンマで区切って入力してください。")
 _COORD = 1_000_000
 _COLLECT = {}
-_MENU = "VIEW3D_MT_meldor_mesh_tools"
 
 # Each operation names exactly the controls it uses.
 _OPERATIONS = {
@@ -344,21 +343,10 @@ class MESH_OT_meldor_basic_edit(bpy.types.Operator):
             ("Operator", _DESCRIPTION[0]): _DESCRIPTION[1],
             **{(_CONTEXT, en): ja for en, ja in _COLLECT.items()},
         }})
-        getattr(bpy.types, _MENU).append(draw_menu)
 
     @classmethod
     def unregister(cls):
-        menu = getattr(bpy.types, _MENU, None)
-        if menu is not None:
-            menu.remove(draw_menu)
         bpy.app.translations.unregister(__name__)
-
-
-def draw_menu(menu, context):
-    if m.available and _source(context) is not None:
-        row = menu.layout.row()
-        row.operator_context = 'INVOKE_REGION_WIN'
-        row.operator(MESH_OT_meldor_basic_edit.bl_idname, text=_text(*_TITLE), translate=False)
 
 
 def _step_object(pairs):

@@ -1,0 +1,79 @@
+# Using Meldor from an AI agent
+
+[日本語](AI.ja.md) · [User guide](GUIDE.en.md)
+
+## Build and inspect a 45 m hull
+
+This example creates a hull from a bundled design in a fresh scene. It previews a change to the length, applies it, then checks both the design and the evaluated objects. If both checks pass, the project stores the design, revision history, editable Blend file and GLB together.
+
+Use the Python interpreter in a [Windows x64 build of Meldor](GUIDE.en.md#building-on-windows). Save this example as `build_hull.py`.
+
+```python
+import json
+import sys
+from pathlib import Path
+
+import bpy
+import meldor as m
+
+
+def build(output):
+    if not m.available or bpy.context.scene.unit_settings.scale_length != 1:
+        raise RuntimeError("Use a Meldor build with a scene unit scale of 1")
+    if output.suffix != ".pmz" or output.exists() or not output.parent.is_dir():
+        raise ValueError("Choose a new .pmz path in an existing folder")
+
+    group = m.create("@hull")
+    initial = m.history(group)["current"]
+    proposal = m.preview(group, length=45)
+    if proposal["blocked"]:
+        raise RuntimeError(f"Protected parts: {proposal['blocked']}")
+    change = m.apply(group, proposal)
+    result = m.inspect(group)
+    actual = result["actual"]
+    if not result["design"]["valid"] or not actual["valid"] or result["modified"]:
+        m.restore(group, initial)
+        raise RuntimeError(f"Inspection failed: {result}")
+
+    m.save(group, output)
+    print("MELDOR_RESULT", json.dumps({
+        "project": str(output),
+        "revision": change["current"],
+        "updated": change["changes"]["update"],
+        "triangles": actual["triangles"],
+        "contacts": actual["contacts"],
+        "declared": actual["declared"],
+    }))
+
+
+build(Path(sys.argv[sys.argv.index("--") + 1]).resolve())
+```
+
+Run the command from a writable working directory. Adjust the paths to the executable and script as needed. Give the output a new filename.
+
+```powershell
+.\meldor.exe --background --factory-startup --offline-mode --disable-autoexec --python-exit-code 7 --python build_hull.py -- demo.pmz
+```
+
+The command runs in a separate process with factory settings. It does not depend on the selection in an open scene.
+
+## Read the result and recover from a failed edit
+
+Check for exit code 0, one line starting with `MELDOR_RESULT` on standard output and a project at the requested path. Parse the rest of that line as JSON. The example produced revision 1 with one updated part, `Skin`, and 276 triangles. The hull has a single part and no declared joints, so the contact and joint counts are both zero.
+
+- Inspect `changes` from `m.preview` to see which parts would change, appear or disappear. If `blocked` contains names, stop and report the hand-edited parts.
+- If the scene changes after the preview, read `m.history(group)` and request a fresh preview. Leave the proposal dictionary intact.
+- In `actual`, inspect `interference` for collisions and `missing_joints_upper_bound_m` for distance bounds at unconfirmed joints. A valid design can still fail inspection in the scene.
+- Use `m.restore(group, initial)` to return the assembly to the saved revision. Applying a new edit from an earlier revision replaces later history. Save any versions you need to keep under separate names.
+- Running the example again with the same path exits with code 7. Keep the first project and choose a new filename.
+
+## Choose the next operation
+
+| Goal | Start with | Check |
+| --- | --- | --- |
+| Inspect an existing mesh | `m.audit_mesh(obj)` | `status`, `issue_codes` and any skipped intersection checks |
+| Reduce a mesh for a given screen size | `m.auto_reduce(obj, pixels=120, error_px=2)` | Acceptance and silhouette error. Add a dimensional tolerance for parts that need to fit |
+| Identify assembly parts | `m.objects(group)` | Part names and their corresponding scene objects |
+| Inspect an exported GLB | `m.check_glb(path.read_bytes(), compare_levels=False)` | Geometry, materials and incomplete checks for each part |
+
+If an inspection stops early, report what you could verify and what remains unknown. Inspect materials and the in-game result separately.

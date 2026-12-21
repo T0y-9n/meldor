@@ -18,6 +18,7 @@ from bpy_extras.io_utils import ExportHelper
 import meldor
 from meldor import lod, parts, lod_views
 
+from .meldor_assembly import _has_selected_assembly
 from .meldor_mesh_ui import _localized_error
 
 _ERRORS = (ValueError, RuntimeError, OSError, KeyError, IndexError, TypeError,
@@ -33,7 +34,9 @@ _VIEWS = {
 _SUFFIX = {'DESIGN': ".pma", 'PROJECT': ".pmz"}
 _PREVIEWS = {}
 
-_LOD_CONTEXT = "Meldor Assembly LOD"
+_LOD_CONTEXT = "Assembly LOD"
+_RESULT = ("LOD Measurement", "LODの計測結果")
+_SHOW_RESULT = ("Show LOD Result", "LODの結果を表示")
 _LOD_TEXT = {
     "Near": "近距離",
     "Medium": "中距離",
@@ -135,6 +138,8 @@ def _window_key(context):
 
 
 def _current(context):
+    if not _has_selected_assembly(context):
+        return None
     entry = _PREVIEWS.get(_window_key(context))
     if entry is None:
         return None
@@ -337,16 +342,7 @@ class OBJECT_OT_meldor_lod_preview(_ObjectMode, bpy.types.Operator):
         except _ERRORS as exc:
             return self._cancel(exc)
         _PREVIEWS[key] = entry
-        if context.area and context.window:
-            def show(popup, _context):
-                _draw_summary(popup.layout, entry, expanded=True)
-                if entry["ready"]:
-                    _export_button(popup.layout)
-            context.window_manager.popup_menu(show, title=_text("LOD measurement", "LODの計測結果"))
-        elif entry["errors"]:
-            self.report({'WARNING'}, " / ".join(entry["errors"]))
-        else:
-            self.report({'INFO'}, _text("LOD measurement passed.", "LODの計測に合格しました。"))
+        _show_result(self, context, entry)
         return {'FINISHED'}
 
 
@@ -448,42 +444,86 @@ def _export_button(layout):
                     text=_text(*OBJECT_OT_meldor_lod_export.caption), translate=False, icon='EXPORT')
 
 
+def _show_result(operator, context, entry):
+    if not bpy.app.background and context.area is not None and context.window is not None:
+        def draw(popup, _context):
+            _draw_summary(popup.layout, entry, expanded=True)
+            if entry["ready"]:
+                _export_button(popup.layout)
+
+        context.window_manager.popup_menu(draw, title=_text(*_RESULT))
+    elif entry["errors"]:
+        operator.report({'WARNING'}, " / ".join(entry["errors"]))
+    else:
+        operator.report({'INFO'}, _text("LOD measurement passed.", "LODの計測に合格しました。"))
+
+
+class OBJECT_OT_meldor_lod_result(_ObjectMode, bpy.types.Operator):
+    bl_idname = "object.meldor_lod_result"
+    bl_label = _SHOW_RESULT[0]
+    hint = ("Show the last measurement for this assembly.", "この組み立ての直近の計測結果を表示します。")
+
+    @classmethod
+    def poll(cls, context):
+        return super().poll(context) and _current(context) is not None
+
+    def execute(self, context):
+        entry = _current(context)
+        if entry is None:
+            return self._cancel(ValueError(_text("Measure this assembly first.", "この組み立てを先に計測してください。")))
+        _show_result(self, context, entry)
+        return {'FINISHED'}
+
+
+def _result_button(layout):
+    layout.operator(OBJECT_OT_meldor_lod_result.bl_idname, text=_text(*_SHOW_RESULT),
+                    translate=False, icon='INFO')
+
+
 def _draw_menu(menu, context):
-    if context.mode == 'OBJECT':
-        menu.layout.separator()
-        menu.layout.operator_context = 'INVOKE_REGION_WIN'
-        _preview_button(menu.layout)
-        _export_button(menu.layout)
+    if not _has_selected_assembly(context):
+        return
+    menu.layout.separator()
+    menu.layout.operator_context = 'INVOKE_REGION_WIN'
+    _preview_button(menu.layout)
+    if _current(context) is not None:
+        _result_button(menu.layout)
+    _export_button(menu.layout)
 
 
 class VIEW3D_PT_meldor_lod(bpy.types.Panel):
     bl_label = "Level of Detail"
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
-    bl_category = "Meldor"
+    bl_category = "Item"
     bl_parent_id = "VIEW3D_PT_meldor_assembly"
 
     @classmethod
     def poll(cls, context):
-        return context.mode == 'OBJECT'
+        return _has_selected_assembly(context)
 
     def draw(self, context):
         layout = self.layout
         layout.operator_context = 'INVOKE_REGION_WIN'
-        _preview_button(layout)
         entry = _current(context)
-        if entry:
-            _draw_summary(layout.box(), entry)
-            if entry["ready"]:
-                _export_button(layout)
+        if entry is None:
+            _preview_button(layout)
+            return
+        if entry.get("export_error"):
+            _label(layout, _text("Export failed", "書き出しに失敗しました"), 'ERROR')
+        elif entry.get("exported"):
+            _label(layout, _text("LOD saved", "LODを保存しました"), 'CHECKMARK')
+        elif entry["ready"]:
+            _label(layout, _text("Measurement passed", "計測に合格しました"), 'CHECKMARK')
         else:
-            _label(layout, _text("Other meshes use Reduce Mesh > Distance Models.",
-                                 "一般のメッシュは「減面」の「距離別モデル」を使います。"), 'INFO')
+            _label(layout, _text("Measurement did not pass", "計測に合格しませんでした"), 'ERROR')
+        _result_button(layout)
 
     @classmethod
     def register(cls):
         bpy.app.translations.register(__name__, {"ja_JP": {
             ("*", cls.bl_label): "詳細度（LOD）",
+            ("Operator", _SHOW_RESULT[0]): _SHOW_RESULT[1],
             **{(_LOD_CONTEXT, en): ja for en, ja in _LOD_TEXT.items()},
             **{("Operator", op.bl_label): op.caption[1]
                for op in (OBJECT_OT_meldor_lod_preview, OBJECT_OT_meldor_lod_export)},
@@ -499,4 +539,5 @@ class VIEW3D_PT_meldor_lod(bpy.types.Panel):
         _PREVIEWS.clear()
 
 
-classes = (OBJECT_OT_meldor_lod_preview, OBJECT_OT_meldor_lod_export, VIEW3D_PT_meldor_lod)
+classes = (OBJECT_OT_meldor_lod_preview, OBJECT_OT_meldor_lod_export, OBJECT_OT_meldor_lod_result,
+           VIEW3D_PT_meldor_lod)

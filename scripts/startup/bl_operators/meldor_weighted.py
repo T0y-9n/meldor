@@ -10,7 +10,7 @@ import meldor as m
 
 from . import meldor_mesh_ui
 from .meldor_mesh_ui import (
-    MeshAction, VIEW3D_MT_meldor_mesh_tools, _select_result, available,
+    MeshAction, _select_result, available,
     draw_fields, enum_items, mesh_object, text,
 )
 
@@ -242,20 +242,10 @@ class OBJECT_OT_meldor_weighted(MeshAction, bpy.types.Operator):
             strings[(_CONTEXT, label[0])] = label[1]
             strings[(_CONTEXT, help_text[0])] = help_text[1]
         bpy.app.translations.register(__name__, {"ja_JP": strings})
-        VIEW3D_MT_meldor_mesh_tools.append(draw_menu)
 
     @classmethod
     def unregister(cls):
-        VIEW3D_MT_meldor_mesh_tools.remove(draw_menu)
         bpy.app.translations.unregister(__name__)
-
-
-def draw_menu(menu, context):
-    if available("weighted_object") and mesh_object(context) is not None:
-        row = menu.layout.row()
-        row.operator_context = 'INVOKE_REGION_WIN'
-        row.operator(OBJECT_OT_meldor_weighted.bl_idname, text=text(*OBJECT_OT_meldor_weighted.caption),
-                     translate=False)
 
 
 classes = (OBJECT_OT_meldor_weighted,)

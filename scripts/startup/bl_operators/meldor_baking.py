@@ -10,7 +10,7 @@ from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, St
 import meldor as m
 
 from .meldor_mesh_ui import (
-    VIEW3D_MT_meldor_mesh_tools, available, draw_fields, enum_items, mesh_object, text,
+    available, draw_fields, enum_items, mesh_object, text,
 )
 
 
@@ -325,20 +325,10 @@ class OBJECT_OT_meldor_bake_texture(bpy.types.Operator):
             strings[(_CONTEXT, label[0])] = label[1]
             strings[(_CONTEXT, hint[0])] = hint[1]
         bpy.app.translations.register(__name__, {"ja_JP": strings})
-        VIEW3D_MT_meldor_mesh_tools.append(draw_menu)
 
     @classmethod
     def unregister(cls):
-        VIEW3D_MT_meldor_mesh_tools.remove(draw_menu)
         bpy.app.translations.unregister(__name__)
-
-
-def draw_menu(menu, context):
-    if available(_FUNCTION) and _selected(context)[0] is not None:
-        row = menu.layout.row()
-        row.operator_context = 'INVOKE_REGION_WIN'
-        row.operator(OBJECT_OT_meldor_bake_texture.bl_idname,
-                     text=text(*OBJECT_OT_meldor_bake_texture.caption), translate=False)
 
 
 classes = (OBJECT_OT_meldor_bake_texture,)

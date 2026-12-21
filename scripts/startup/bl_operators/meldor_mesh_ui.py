@@ -9,20 +9,6 @@ import bpy
 import meldor as md
 
 _MODES = {'OBJECT', 'EDIT_MESH'}
-_OPERATORS = (
-    ("OBJECT_OT_meldor_mirror", "mirror_object"),
-    ("OBJECT_OT_meldor_array", "array_object"),
-    ("OBJECT_OT_meldor_solidify", "solidify_object"),
-    ("OBJECT_OT_meldor_split_edges", "split_edges_object"),
-    ("OBJECT_OT_meldor_inspect_mesh", "cleanup_object"),
-    ("OBJECT_OT_meldor_cleanup", "cleanup_object"),
-    ("OBJECT_OT_meldor_bake_material", "bake_material_object"),
-    ("OBJECT_OT_meldor_fillet", "bevel_object"),
-    ("OBJECT_OT_meldor_reduce", "reduce_object"),
-    ("OBJECT_OT_meldor_subdivide", "subdivide_object"),
-    ("OBJECT_OT_meldor_normals", "bake_object"),
-    ("OBJECT_OT_meldor_audit", "audit_mesh"),
-)
 _ERRORS = (ValueError, RuntimeError, TypeError, ReferenceError, AttributeError,
            ArithmeticError, KeyError, IndexError, OSError)
 
@@ -215,58 +201,61 @@ class MeshAction:
         return {'FINISHED'}
 
 
-def _tools():
-    ready = []
-    for class_name, function in _OPERATORS:
-        cls = getattr(bpy.types, class_name, None)
-        if cls is not None and available(function):
-            ready.append(cls)
-    return ready
+# Titles stay short in a menu. The search names keep the product prefix so
+# the copy operation can still be found alongside the built-in command.
+_COPY_ACTIONS = {
+    "mirror": ("Mirror a Copy", "複製をミラー反転"),
+    "array": ("Array on a Copy", "複製を配列"),
+    "solidify": ("Solidify a Copy", "複製に厚みを付ける"),
+    "split_edges": ("Split Edges on a Copy", "複製の辺を分離"),
+    "fillet": ("Bevel a Copy", "複製を面取り"),
+    "subdivide": ("Subdivide a Copy", "複製を細分割"),
+    "reduce": ("Reduce Mesh and Set Up LOD", "減面と距離別モデル"),
+    "remesh": ("Remesh a Copy", "複製をリメッシュ"),
+    "weighted": ("Weighted Normals on a Copy", "複製に重み付き法線を設定"),
+    "basic_edit": ("Edit a Copy", "複製を編集"),
+    "cleanup": ("Clean Up a Copy", "複製をクリーンアップ"),
+}
 
 
-def _draw_tools(layout):
-    layout.operator_context = 'INVOKE_REGION_WIN'
-    for operator in _tools():
-        layout.operator(operator.bl_idname, text=text(*operator.caption), translate=False)
+def draw_actions(layout, *keys, separate=False):
+    """Scope invocation to each item. Never change the host menu's context."""
+    for key in keys:
+        prefix = "MESH" if key == "basic_edit" else "OBJECT"
+        cls = getattr(bpy.types, f"{prefix}_OT_meldor_{key}", None)
+        if cls is None:
+            continue
+        if separate:
+            layout.separator()
+            separate = False
+        row = layout.row()
+        row.operator_context = 'INVOKE_REGION_WIN'
+        if key in _COPY_ACTIONS:
+            label = text(*_COPY_ACTIONS[key])
+        else:
+            label = bpy.app.translations.pgettext_iface(cls.bl_label, "Operator").removeprefix("Meldor ")
+        row.operator(cls.bl_idname, text=label, translate=False)
 
 
-class VIEW3D_MT_meldor_mesh_tools(bpy.types.Menu):
-    bl_label = "Mesh Tools"
+def draw_object_surface(layout, context):
+    if mesh_object(context) is not None:
+        draw_actions(layout, "weighted")
+        layout.menu(VIEW3D_MT_object_uv.__name__, text="UV", translate=False, icon='GROUP_UVS')
+        layout.menu(VIEW3D_MT_object_bake.__name__, text=text("Bake", "ベイク"), translate=False, icon='RENDER_STILL')
+
+
+class VIEW3D_MT_object_uv(bpy.types.Menu):
+    bl_label = "UV"
 
     def draw(self, _context):
-        _draw_tools(self.layout)
-
-    @classmethod
-    def register(cls):
-        bpy.app.translations.register(__name__, {"ja_JP": {("*", "Mesh Tools"): "メッシュツール"}})
-
-    @classmethod
-    def unregister(cls):
-        bpy.app.translations.unregister(__name__)
+        draw_actions(self.layout, "uv_unwrap", "uv_review")
 
 
-def draw_menu(self, context):
-    """Call from the 3D View header in Object and Mesh Edit Mode for F3."""
-    if mesh_object(context) is not None and _tools():
-        self.layout.menu(VIEW3D_MT_meldor_mesh_tools.__name__,
-                         text=text("Mesh Tools", "メッシュツール"), translate=False)
-
-
-class VIEW3D_PT_meldor_mesh_tools(bpy.types.Panel):
-    bl_label = "Mesh Tools"
-    bl_space_type = 'VIEW_3D'
-    bl_region_type = 'UI'
-    bl_category = "Meldor"
-
-    @classmethod
-    def poll(cls, context):
-        return mesh_object(context) is not None and bool(_tools())
+class VIEW3D_MT_object_bake(bpy.types.Menu):
+    bl_label = "Bake"
 
     def draw(self, _context):
-        _draw_tools(self.layout)
+        draw_actions(self.layout, "bake_material", "bake_texture", "normals")
 
 
-classes = (
-    VIEW3D_MT_meldor_mesh_tools,
-    VIEW3D_PT_meldor_mesh_tools,
-)
+classes = (VIEW3D_MT_object_uv, VIEW3D_MT_object_bake)

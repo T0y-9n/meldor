@@ -9,6 +9,7 @@ from bpy.types import (
     Panel,
     SurfaceCurve
 )
+from bl_operators import meldor_assembly, meldor_audit, meldor_mesh_ui
 from bl_ui.properties_paint_common import (
     UnifiedPaintPanel,
     brush_basic_texpaint_settings,
@@ -1233,16 +1234,8 @@ class VIEW3D_MT_editor_menus(Menu):
         }:
             layout.menu("VIEW3D_MT_select_" + mode_string.lower())
 
-        if mode_string in {'OBJECT', 'EDIT_MESH'} and obj and obj.type == 'MESH':
-            if hasattr(bpy.types, "VIEW3D_MT_meldor_mesh_tools"):
-                layout.menu("VIEW3D_MT_meldor_mesh_tools")
-
         if mode_string == 'OBJECT':
             layout.menu("VIEW3D_MT_add")
-            if hasattr(bpy.types, "VIEW3D_MT_meldor_assembly"):
-                layout.menu("VIEW3D_MT_meldor_assembly")
-            if hasattr(bpy.types, "VIEW3D_MT_meldor_shots"):
-                layout.menu("VIEW3D_MT_meldor_shots")
         elif mode_string == 'EDIT_MESH':
             layout.menu("VIEW3D_MT_mesh_add", text="Add", text_ctxt=i18n_contexts.operator_default)
         elif mode_string == 'EDIT_CURVE':
@@ -1606,6 +1599,8 @@ class VIEW3D_MT_view(Menu):
         )
         props.animation = True
         props.render_keyed_only = True
+        if bpy.ops.object.meldor_shots.poll():
+            meldor_mesh_ui.draw_actions(layout, "shots")
 
         layout.separator()
 
@@ -2899,6 +2894,7 @@ class VIEW3D_MT_add(Menu):
 
         layout.separator()
 
+        meldor_assembly.draw_add_menu(self, context)
         has_collections = bool(bpy.data.collections)
         col = layout.column()
         col.enabled = has_collections
@@ -2989,6 +2985,7 @@ class VIEW3D_MT_object(Menu):
 
         layout.menu("VIEW3D_MT_object_asset", icon='ASSET_MANAGER')
         layout.menu("VIEW3D_MT_object_collection")
+        meldor_assembly.draw_menu(self, context)
 
         layout.separator()
 
@@ -3006,6 +3003,7 @@ class VIEW3D_MT_object(Menu):
         if ob and ob.type in {'MESH', 'CURVE', 'FONT'}:
             layout.operator("object.shade_auto_smooth")
         layout.operator("object.shade_flat")
+        meldor_mesh_ui.draw_object_surface(layout, context)
 
         layout.separator()
 
@@ -3019,6 +3017,8 @@ class VIEW3D_MT_object(Menu):
         layout.separator()
 
         layout.menu("VIEW3D_MT_object_convert")
+        if meldor_mesh_ui.mesh_object(context):
+            meldor_mesh_ui.draw_actions(layout, "basic_edit", "remesh")
 
         layout.separator()
 
@@ -3535,6 +3535,10 @@ class VIEW3D_MT_object_modifiers(Menu):
 
         layout.operator("object.modifiers_clear")
 
+        if meldor_mesh_ui.mesh_object(_context):
+            meldor_mesh_ui.draw_actions(layout, "mirror", "array", "solidify", "split_edges",
+                                        "fillet", "subdivide", "reduce", separate=True)
+
 
 class VIEW3D_MT_object_quick_effects(Menu):
     bl_label = "Quick Effects"
@@ -3575,6 +3579,11 @@ class VIEW3D_MT_object_cleanup(Menu):
     def draw(self, _context):
         layout = self.layout
 
+        if meldor_mesh_ui.mesh_object(_context):
+            meldor_mesh_ui.draw_actions(layout, "inspect_mesh", "cleanup")
+        meldor_audit.draw_menu(self, _context)
+        if bpy.ops.object.meldor_audit.poll():
+            layout.separator()
         layout.operator("object.vertex_group_clean", text="Clean Vertex Group Weights").group_select_mode = 'ALL'
         layout.operator("object.vertex_group_limit_total", text="Limit Total Vertex Groups").group_select_mode = 'ALL'
 
@@ -4662,17 +4671,20 @@ class VIEW3D_MT_edit_mesh(Menu):
 
         layout.menu("VIEW3D_MT_transform")
         layout.menu("VIEW3D_MT_mirror")
+        meldor_mesh_ui.draw_actions(layout, "mirror")
         layout.menu("VIEW3D_MT_snap")
 
         layout.separator()
 
         layout.operator("mesh.duplicate_move", text="Duplicate", icon='DUPLICATE')
+        meldor_mesh_ui.draw_actions(layout, "array", "basic_edit")
         layout.menu("VIEW3D_MT_edit_mesh_extrude")
 
         layout.separator()
 
         layout.menu("VIEW3D_MT_edit_mesh_merge", text="Merge")
         layout.menu("VIEW3D_MT_edit_mesh_split", text="Split")
+        meldor_mesh_ui.draw_actions(layout, "split_edges")
         layout.operator_menu_enum("mesh.separate", "type")
 
         layout.separator()
@@ -5031,12 +5043,14 @@ class VIEW3D_MT_edit_mesh_edges(Menu):
 
         layout.operator("mesh.extrude_edges_move", text="Extrude Edges")
         layout.operator("mesh.bevel", text="Bevel Edges").affect = 'EDGES'
+        meldor_mesh_ui.draw_actions(layout, "fillet")
         layout.operator("mesh.bridge_edge_loops")
         layout.operator("mesh.screw")
 
         layout.separator()
 
         layout.operator("mesh.subdivide")
+        meldor_mesh_ui.draw_actions(layout, "subdivide")
         layout.operator("mesh.subdivide_edgering")
         layout.operator("mesh.unsubdivide")
 
@@ -5133,6 +5147,7 @@ class VIEW3D_MT_edit_mesh_faces(Menu):
         props.quad_method = props.ngon_method = 'BEAUTY'
         layout.operator("mesh.tris_convert_to_quads")
         layout.operator("mesh.solidify", text="Solidify Faces")
+        meldor_mesh_ui.draw_actions(layout, "solidify")
         layout.operator("mesh.wireframe")
 
         layout.separator()
@@ -5224,6 +5239,7 @@ class VIEW3D_MT_edit_mesh_normals(Menu):
         layout.separator()
 
         layout.operator("mesh.set_normals_from_faces", text="Set from Faces")
+        meldor_mesh_ui.draw_actions(layout, "weighted")
 
         layout.operator_context = 'INVOKE_REGION_WIN'
         layout.operator("transform.rotate_normal", text="Rotate...")
@@ -5293,6 +5309,7 @@ class VIEW3D_MT_edit_mesh_clean(Menu):
         layout.separator()
 
         layout.operator("mesh.decimate")
+        meldor_mesh_ui.draw_actions(layout, "reduce")
         layout.operator("mesh.dissolve_degenerate")
         layout.operator("mesh.dissolve_limited")
         layout.operator("mesh.face_make_planar")

@@ -79,7 +79,6 @@ _FIELD_HELP = {
 }
 _GRID_LIMITS = ("Grid Limits", "格子の上限")
 _GRID_HELP = ("Show point and memory limits for the grid", "格子点数とメモリの上限を表示します。")
-_menu = None
 
 
 def _field(key, prop, **kwargs):
@@ -346,7 +345,6 @@ class OBJECT_OT_meldor_remesh(bpy.types.Operator):
 
     @classmethod
     def register(cls):
-        global _menu
         bpy.app.translations.register(__name__, {"ja_JP": {
             ("Operator", _TITLE[0]): _TITLE[1],
             ("Operator", _DESCRIPTION[0]): _DESCRIPTION[1],
@@ -357,39 +355,10 @@ class OBJECT_OT_meldor_remesh(bpy.types.Operator):
             (_CONTEXT, _GRID_LIMITS[0]): _GRID_LIMITS[1],
             (_CONTEXT, _GRID_HELP[0]): _GRID_HELP[1],
         }})
-        _menu = getattr(bpy.types, "VIEW3D_MT_meldor_mesh_tools", None)
-        if _menu is None:
-            _menu = bpy.types.VIEW3D_MT_object
-        _menu.append(draw_menu)
 
     @classmethod
     def unregister(cls):
-        global _menu
-        if _menu is not None:
-            _menu.remove(draw_menu)
-            _menu = None
         bpy.app.translations.unregister(__name__)
 
 
-def draw_menu(menu, context):
-    if _source(context) is not None and available("remesh_object"):
-        menu.layout.operator_context = 'INVOKE_REGION_WIN'
-        menu.layout.operator(OBJECT_OT_meldor_remesh.bl_idname, text=text(*_TITLE), translate=False)
-
-
-class VIEW3D_PT_meldor_remesh(bpy.types.Panel):
-    bl_label = "Remesh"
-    bl_translation_context = _CONTEXT
-    bl_space_type = 'VIEW_3D'
-    bl_region_type = 'UI'
-    bl_category = "Meldor"
-
-    @classmethod
-    def poll(cls, context):
-        return _source(context) is not None and available("remesh_object")
-
-    def draw(self, context):
-        draw_menu(self, context)
-
-
-classes = (OBJECT_OT_meldor_remesh, VIEW3D_PT_meldor_remesh)
+classes = (OBJECT_OT_meldor_remesh,)

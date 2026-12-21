@@ -13,7 +13,6 @@ from .meldor_mesh_ui import _localized_error
 
 _CONTEXT = "Meldor UV Unwrap"
 _TITLE = ("Meldor UV Unwrap and Pack", "Meldor UV展開・配置")
-_PANEL = ("UV Unwrap and Pack", "UV展開・配置")
 _DESCRIPTION = (
     "Unwrap or pack the selected mesh and create a new object with the result",
     "選択メッシュのUVを展開または配置し、結果を新規オブジェクトに作成します",
@@ -81,7 +80,6 @@ _UV_ERRORS = {
     "response_layout": "UVの計算結果を読み取れませんでした。",
 }
 _JA = {}
-_menu_owner = None
 
 
 def _text(en, ja):
@@ -324,56 +322,18 @@ class OBJECT_OT_meldor_uv_unwrap(bpy.types.Operator):
         self.report({'WARNING'} if partial or warnings else {'INFO'}, message)
         return {'FINISHED'}
 
-
-def _button(layout):
-    layout.operator_context = 'INVOKE_REGION_WIN'
-    layout.operator(OBJECT_OT_meldor_uv_unwrap.bl_idname, text=_text(*_TITLE),
-                    translate=False, icon='UV')
-
-
-def draw_menu(menu, context):
-    """Expose the command to F3 from an Object Mode menu."""
-    if _selected_mesh(context) is not None:
-        _button(menu.layout)
-
-
-class VIEW3D_PT_meldor_uv_unwrap(bpy.types.Panel):
-    bl_label = _PANEL[0]
-    bl_translation_context = _CONTEXT
-    bl_space_type = 'VIEW_3D'
-    bl_region_type = 'UI'
-    bl_category = "Meldor"
-
-    def draw(self, context):
-        if _selected_mesh(context) is None:
-            self.layout.label(text=_text(*_SELECT), translate=False, icon='INFO')
-        else:
-            _button(self.layout)
-
     @classmethod
     def register(cls):
-        global _menu_owner
         bpy.app.translations.register(__name__, {"ja_JP": {
-            (_CONTEXT, _PANEL[0]): _PANEL[1],
             ("Operator", _TITLE[0]): _TITLE[1],
             ("Operator", _DESCRIPTION[0]): _DESCRIPTION[1],
             ("*", _DESCRIPTION[0]): _DESCRIPTION[1],
             **{(_CONTEXT, en): ja for en, ja in _JA.items()},
         }})
-        menu = getattr(bpy.types, "VIEW3D_MT_meldor_assembly", None)
-        if menu is None:
-            menu = getattr(bpy.types, "VIEW3D_MT_object", None)
-        if menu is not None:
-            menu.append(draw_menu)
-            _menu_owner = menu
 
     @classmethod
     def unregister(cls):
-        global _menu_owner
-        if _menu_owner is not None:
-            _menu_owner.remove(draw_menu)
-            _menu_owner = None
         bpy.app.translations.unregister(__name__)
 
 
-classes = (OBJECT_OT_meldor_uv_unwrap, VIEW3D_PT_meldor_uv_unwrap)
+classes = (OBJECT_OT_meldor_uv_unwrap,)

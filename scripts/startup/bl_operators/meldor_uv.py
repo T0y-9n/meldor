@@ -18,7 +18,6 @@ from .meldor_mesh_ui import _localized_error
 
 _CONTEXT = "Meldor UV Review"
 _TITLE = ("Meldor UV Review", "Meldor UV検品")
-_PANEL = ("UV Review", "UV検品")
 _DESCRIPTION = (
     "Save UV layout and grid images, with an optional normal-map preview",
     "UV配置図と格子画像を保存し、指定した法線画像の適用結果も確認します",
@@ -26,7 +25,6 @@ _DESCRIPTION = (
 _SELECT = ("Select a mesh in Object Mode.", "オブジェクトモードでメッシュを選択してください。")
 _ERRORS = (ValueError, RuntimeError, OSError, TypeError, KeyError, ReferenceError)
 _JA = {}
-_menu_owner = None
 
 
 def _text(en, ja):
@@ -248,57 +246,18 @@ class OBJECT_OT_meldor_uv_review(bpy.types.Operator):
                                         "UV検品画像を{count}枚保存しました。").format(count=count))
         return {'FINISHED'}
 
-
-def _button(layout):
-    layout.operator_context = 'INVOKE_REGION_WIN'
-    layout.operator(OBJECT_OT_meldor_uv_review.bl_idname, text=_text(*_TITLE),
-                    translate=False, icon='IMAGE_DATA')
-
-
-def draw_menu(menu, context):
-    """Add the command to a 3D View menu, making it visible to F3 search."""
-    if _selected_mesh(context) is not None:
-        _button(menu.layout)
-
-
-class VIEW3D_PT_meldor_uv(bpy.types.Panel):
-    bl_label = _PANEL[0]
-    bl_translation_context = _CONTEXT
-    bl_space_type = 'VIEW_3D'
-    bl_region_type = 'UI'
-    bl_category = "Meldor"
-
-    def draw(self, context):
-        if _selected_mesh(context) is None:
-            self.layout.label(text=_text(*_SELECT), translate=False, icon='INFO')
-        else:
-            _button(self.layout)
-
     @classmethod
     def register(cls):
-        global _menu_owner
         bpy.app.translations.register(__name__, {"ja_JP": {
-            (_CONTEXT, _PANEL[0]): _PANEL[1],
             ("Operator", _TITLE[0]): _TITLE[1],
             ("Operator", _DESCRIPTION[0]): _DESCRIPTION[1],
             ("*", _DESCRIPTION[0]): _DESCRIPTION[1],
             **{(_CONTEXT, en): ja for en, ja in _JA.items()},
         }})
-        # The assembly menu is already part of the Object-mode header.
-        menu = getattr(bpy.types, "VIEW3D_MT_meldor_assembly", None)
-        if menu is None:
-            menu = getattr(bpy.types, "VIEW3D_MT_object", None)
-        if menu is not None:
-            menu.append(draw_menu)
-            _menu_owner = menu
 
     @classmethod
     def unregister(cls):
-        global _menu_owner
-        if _menu_owner is not None:
-            _menu_owner.remove(draw_menu)
-            _menu_owner = None
         bpy.app.translations.unregister(__name__)
 
 
-classes = (OBJECT_OT_meldor_uv_review, VIEW3D_PT_meldor_uv)
+classes = (OBJECT_OT_meldor_uv_review,)

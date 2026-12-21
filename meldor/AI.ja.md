@@ -1,0 +1,79 @@
+# AIエージェントからMeldorを使う
+
+[English](AI.en.md) ・ [操作ガイド](GUIDE.ja.md)
+
+## 船体を45 mにして検査する
+
+次の例は同梱の船体を新しいシーンに作り、全長を45 mに変えます。変更案を計算してから反映し、設計とシーンの実物を検査します。両方が合格したときだけ、設計と履歴、編集用のBlend、GLBを一つのプロジェクトに保存します。
+
+Windows x64向けに[ビルド](GUIDE.ja.md#windows-でのビルド)したMeldorのPythonを使います。次のコードを `build_hull.py` として保存してください。
+
+```python
+import json
+import sys
+from pathlib import Path
+
+import bpy
+import meldor as m
+
+
+def build(output):
+    if not m.available or bpy.context.scene.unit_settings.scale_length != 1:
+        raise RuntimeError("Use a Meldor build with a scene unit scale of 1")
+    if output.suffix != ".pmz" or output.exists() or not output.parent.is_dir():
+        raise ValueError("Choose a new .pmz path in an existing folder")
+
+    group = m.create("@hull")
+    initial = m.history(group)["current"]
+    proposal = m.preview(group, length=45)
+    if proposal["blocked"]:
+        raise RuntimeError(f"Protected parts: {proposal['blocked']}")
+    change = m.apply(group, proposal)
+    result = m.inspect(group)
+    actual = result["actual"]
+    if not result["design"]["valid"] or not actual["valid"] or result["modified"]:
+        m.restore(group, initial)
+        raise RuntimeError(f"Inspection failed: {result}")
+
+    m.save(group, output)
+    print("MELDOR_RESULT", json.dumps({
+        "project": str(output),
+        "revision": change["current"],
+        "updated": change["changes"]["update"],
+        "triangles": actual["triangles"],
+        "contacts": actual["contacts"],
+        "declared": actual["declared"],
+    }))
+
+
+build(Path(sys.argv[sys.argv.index("--") + 1]).resolve())
+```
+
+書き込み可能な作業フォルダーで実行します。実行ファイルや台本の場所が異なる場合は、各ファイルへのパスを指定します。引数の最後は新しいファイル名です。
+
+```powershell
+.\meldor.exe --background --factory-startup --offline-mode --disable-autoexec --python-exit-code 7 --python build_hull.py -- demo.pmz
+```
+
+この例は初期設定を使った別のプロセスで動きます。すでに開いているシーンの選択状態には依存しません。
+
+## 判定とやり直し
+
+終了コードが0で、標準出力に `MELDOR_RESULT` で始まる行が一つあり、指定したプロジェクトが存在することを確認します。行の後半はJSONです。今回の例では履歴番号が1、変更された部品が `Skin`、三角形数が276でした。接合を指定しない単体の船体なので、接触数も宣言数も0です。
+
+- 新しい寸法を試すときは `m.preview` の `changes` で更新・追加・削除される部品を確認します。`blocked` に名前があれば、手で直した部品に変更が及びます。部品名を報告して止めます。
+- 提案後に別の操作が入ったら `m.history(group)` を読み、変更案を作り直します。計算済みの辞書を書き換えないでください。
+- `actual` の `interference` は部品どうしの干渉、`missing_joints_upper_bound_m` は接触を確認できなかった接合部の距離の上限です。設計が正しくても、実際の形に問題があれば保存を止めます。
+- `m.restore(group, initial)` でこの組み立ての履歴を戻せます。過去へ戻って別の変更を反映すると、その先の履歴は置き換わります。残したい版は別名で保存しておきます。
+- 同じ出力先を二度指定すると、この台本は終了コード7で止まります。最初のファイルを残し、新しい名前を選んでください。
+
+## ほかの作業を選ぶ
+
+| 目的 | 最初に使う関数 | 確認するもの |
+| --- | --- | --- |
+| 既存のメッシュを調べる | `m.audit_mesh(obj)` | `status`、`issue_codes`、自己交差の未検査理由 |
+| 画面での大きさに合わせて減面する | `m.auto_reduce(obj, pixels=120, error_px=2)` | 判定結果と輪郭の差。必要なら寸法にも上限を指定 |
+| 部品の名前を調べる | `m.objects(group)` | 設計内の部品名と実際のオブジェクト |
+| 保存したGLBを調べる | `m.check_glb(path.read_bytes(), compare_levels=False)` | 部品ごとの形状、材質、検査できなかった項目 |
+
+検査が途中で止まったときは、分かった範囲と未確認の箇所を分けて返します。形状の合格だけでは、材質の見え方やゲーム内での表示までは保証できません。
