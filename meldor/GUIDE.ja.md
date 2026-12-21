@@ -120,3 +120,22 @@ if r["passed"]:
 ```
 
 近距離は 0、中距離は 1、遠距離は 2 です。結果は設計だけの .pma か編集用の形状を含む .pmz で保存できます。計測後に元の設計や部品が変わった場合は書き出しを止めます。
+
+## 六方向から撮影して細部を確かめる
+
+オブジェクトモードでメッシュを選び、Meldor の「多方向撮影」を開きます。組み立て全体、部位、座標のいずれかを選び、保存先の親フォルダーと新しいフォルダー名を指定します。部位を選んだときは、その部品だけを写すこともできます。
+
+```python
+from pathlib import Path
+import meldor as m
+
+g = m.create("@cargo_pod")
+plan = m.shots.standard_plan((768, 768))
+part = next(iter(m.objects(g)))
+plan["shots"].append(dict(name="detail", view=(1, -2, 1), part=part, isolate=True))
+images = m.shots.render(g, Path.home() / "pod-views", plan)
+for image in images:
+    print(image["path"], image["exposure"], image["warnings"])
+```
+
+撮影には表示中のコレクションのメッシュを使います。隠した物体は写りません。座標で狙う場合は部品名の代わりに `center_m=(0, 0, 0), width_m=2.0` のように中心と横幅をメートルで指定します。白飛びや黒つぶれが残ったときは画像ごとに警告を返します。保存済みのフォルダーには上書きしません。

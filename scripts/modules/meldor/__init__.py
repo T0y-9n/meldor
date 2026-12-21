@@ -25,6 +25,7 @@ from .normal_image import bake_object, save_normal
 from . import measures
 from .audit_mesh import audit_mesh
 from . import lod
+from . import shots
 __version__ = VERSION
 _MAX_INPUT = 4 * 1024 * 1024
 

@@ -1,14 +1,14 @@
-# Meldor 0.8.0
+# Meldor 0.9.0
 
-[日本語の使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.8.0/meldor/GUIDE.ja.md) · [English guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.8.0/meldor/GUIDE.en.md)
+[日本語の使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.9.0/meldor/GUIDE.ja.md) · [English guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.9.0/meldor/GUIDE.en.md)
 
 Meldor はゲーム向けの 3D モデルを設計し、寸法を変えながら部品の収まりを確かめるためのソフトです。Blender 5.3.1 から派生し、形状の計算に Rattle を使います。
 
-近距離用の設計から中距離用と遠距離用のモデルを作ります。六方向から輪郭や開口部を比べ、三角形の数を確認してから書き出せます。
+前後、左右、上下の六方向や、指定した角度から透過PNGを作れます。部品だけの接写や座標を指定した撮影にも対応し、構図ごとに試し撮りして明るさを調整します。
 
 Meldor is a 3D modeling application for game assets. Change dimensions, inspect how the parts fit, and keep the result editable. Meldor is based on Blender 5.3.1 and uses Rattle for geometry calculations.
 
-Build medium and far versions of a station from its near design. Compare the silhouette and openings from six directions and check the triangle budget before export.
+Capture transparent PNGs from six sides or a custom angle. Frame a single part or a point in space. Each view gets its own lighting preview and exposure adjustment.
 
 Windows x64 向けのソース版です。組み立てた本体でそのまま使えます。  
 This is a source release for Windows x64. The tools are built into the application.

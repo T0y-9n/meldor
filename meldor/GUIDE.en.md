@@ -120,3 +120,22 @@ if r["passed"]:
 ```
 
 Use 0 for near, 1 for medium and 2 for far. Save a design as .pma or include editable geometry in a .pmz project. Export stops if the original design or its parts have changed since measurement.
+
+## Review views and close-ups
+
+Select a mesh in Object Mode and open Shots in the Meldor sidebar. Frame the whole collection, a part or a point. Pick a parent directory and name a new folder. For a part, choose whether to show the surrounding meshes.
+
+```python
+from pathlib import Path
+import meldor as m
+
+g = m.create("@cargo_pod")
+plan = m.shots.standard_plan((768, 768))
+part = next(iter(m.objects(g)))
+plan["shots"].append(dict(name="detail", view=(1, -2, 1), part=part, isolate=True))
+images = m.shots.render(g, Path.home() / "pod-views", plan)
+for image in images:
+    print(image["path"], image["exposure"], image["warnings"])
+```
+
+Only visible meshes in the collection are captured. To focus on a position, replace `part` and `isolate` with a center and frame width in meters, such as `center_m=(0, 0, 0), width_m=2.0`. Check each image’s warnings for clipped highlights or crushed shadows. An existing folder will never be overwritten.

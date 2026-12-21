@@ -40,6 +40,7 @@ _modules = [
     "meldor_normals",
     "meldor_audit",
     "meldor_lod",
+    "meldor_shots",
     "presets",
     "render",
     "rigidbody",

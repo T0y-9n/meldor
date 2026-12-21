@@ -1241,6 +1241,8 @@ class VIEW3D_MT_editor_menus(Menu):
             layout.menu("VIEW3D_MT_add")
             if hasattr(bpy.types, "VIEW3D_MT_meldor_assembly"):
                 layout.menu("VIEW3D_MT_meldor_assembly")
+            if hasattr(bpy.types, "VIEW3D_MT_meldor_shots"):
+                layout.menu("VIEW3D_MT_meldor_shots")
         elif mode_string == 'EDIT_MESH':
             layout.menu("VIEW3D_MT_mesh_add", text="Add", text_ctxt=i18n_contexts.operator_default)
         elif mode_string == 'EDIT_CURVE':
