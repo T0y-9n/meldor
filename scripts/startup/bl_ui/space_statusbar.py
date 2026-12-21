@@ -29,7 +29,7 @@ class STATUSBAR_HT_header(Header):
         row.alignment = 'RIGHT'
 
         if polaris_modeling.available:
-            row.label(text="Polaris " + polaris_modeling.version_string, translate=False)
+            row.label(text="Meldor " + polaris_modeling.version_string, translate=False)
 
         # Stats & Info
         layout.template_status_info()

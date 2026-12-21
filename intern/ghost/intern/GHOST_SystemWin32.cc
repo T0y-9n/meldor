@@ -6,6 +6,7 @@
  * \ingroup GHOST
  */
 
+#include "BKE_meldor_version.h"
 #include <limits>
 #include <map>
 
@@ -171,9 +172,9 @@ GHOST_SystemWin32::GHOST_SystemWin32() : has_performance_counter_(false), freq_(
   SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE);
 
   /* Set App Id for the process so our console will be grouped on the Task Bar. */
-  UTF16_ENCODE(BLENDER_WIN_APPID);
-  SetCurrentProcessExplicitAppUserModelID(BLENDER_WIN_APPID_16);
-  UTF16_UN_ENCODE(BLENDER_WIN_APPID);
+  UTF16_ENCODE(MELDOR_WIN_APPID);
+  SetCurrentProcessExplicitAppUserModelID(MELDOR_WIN_APPID_16);
+  UTF16_UN_ENCODE(MELDOR_WIN_APPID);
 
   /* Check if current keyboard layout uses AltGr and save keylayout ID for
    * specialized handling if keys like VK_OEM_*. I.e. french keylayout
@@ -2948,7 +2949,7 @@ static bool isStartedFromCommandPrompt()
     if (getProcessName(ppid, parent_name, sizeof(parent_name))) {
       char *filename = strrchr(parent_name, '\\');
       if (filename != nullptr) {
-        start_from_launcher = strstr(filename, "blender.exe") != nullptr;
+        start_from_launcher = strstr(filename, "meldor.exe") != nullptr;
       }
     }
 

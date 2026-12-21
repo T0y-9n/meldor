@@ -1,0 +1,237 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: 2D profile work for the hull loft (loft.rt).
+//
+// A Profile is one section's outline in its own plane, already checked,
+// oriented and rotated so that its seam (closed) or start (open) is
+// vertex 0. It keeps the original point number of every vertex, the
+// cumulative arc length at every vertex and the anchors (seam, corners,
+// landmarks, open ends) as (vertex, token) pairs in order along the
+// outline. Arc lengths use crate::numeric::root on scaled vectors, so
+// they neither overflow nor underflow.
+//
+// Helpers:
+// - length2: |b - a| in 2D.
+// - simple_chain: no two non-adjacent segments touch (closed or open),
+//   using a sweep over segments sorted by their lowest x.
+// - signed_area: shoelace area of a closed outline.
+// - point_at: the point at arc length s, returning a vertex exactly when
+//   s is exactly its arc length.
+// - segment_distance: distance from a point to a segment.
+
+use crate::numeric::root;
+
+pub const NONE: usize = 1_000_000_000_000;
+
+pub struct Profile {
+    pub pts: Vec<[f64; 2]>,
+    pub orig: Vec<usize>,
+    pub cum: Vec<f64>, // len = pts.len() + 1 when closed, pts.len() when open
+    pub total: f64,
+    pub closed: bool,
+    pub anchor_vertex: Vec<usize>,
+    pub anchor_token: Vec<u64>,
+}
+
+pub fn length2(a: [f64; 2], b: [f64; 2]) -> f64 {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let m = if dx.abs() > dy.abs() { dx.abs() } else { dy.abs() };
+    if !(m > 0.0) {
+        return 0.0;
+    }
+    let x = dx / m;
+    let y = dy / m;
+    m * root(x * x + y * y)
+}
+
+pub fn signed_area(pts: &Vec<[f64; 2]>) -> f64 {
+    let n = pts.len();
+    if n < 3 {
+        return 0.0;
+    }
+    let o = pts[0];
+    let mut s = 0.0;
+    for i in 1..(n - 1) {
+        let a = [pts[i][0] - o[0], pts[i][1] - o[1]];
+        let b = [pts[i + 1][0] - o[0], pts[i + 1][1] - o[1]];
+        s += a[0] * b[1] - a[1] * b[0];
+    }
+    0.5 * s
+}
+
+// Exact sign of the turn a -> b -> c (see loft_exact).
+fn orient(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    crate::loft_exact::orient2(a, b, c)
+}
+
+fn within(a: [f64; 2], b: [f64; 2], p: [f64; 2]) -> bool {
+    let lo_x = if a[0] < b[0] { a[0] } else { b[0] };
+    let hi_x = if a[0] < b[0] { b[0] } else { a[0] };
+    let lo_y = if a[1] < b[1] { a[1] } else { b[1] };
+    let hi_y = if a[1] < b[1] { b[1] } else { a[1] };
+    p[0] >= lo_x && p[0] <= hi_x && p[1] >= lo_y && p[1] <= hi_y
+}
+
+// Closed segments ab and cd share a point.
+pub fn touches(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
+    let o1 = orient(a, b, c);
+    let o2 = orient(a, b, d);
+    let o3 = orient(c, d, a);
+    let o4 = orient(c, d, b);
+    if ((o1 > 0.0 && o2 < 0.0) || (o1 < 0.0 && o2 > 0.0)) && ((o3 > 0.0 && o4 < 0.0) || (o3 < 0.0 && o4 > 0.0)) {
+        return true;
+    }
+    (o1 == 0.0 && within(a, b, c))
+        || (o2 == 0.0 && within(a, b, d))
+        || (o3 == 0.0 && within(c, d, a))
+        || (o4 == 0.0 && within(c, d, b))
+}
+
+// Returns NONE when the outline is simple, otherwise the first segment
+// (by start vertex) that touches a non-adjacent one. Adjacent segments
+// that fold back onto each other also count.
+pub fn simple_chain(pts: &Vec<[f64; 2]>, closed: bool) -> usize {
+    let n = pts.len();
+    let segs = if closed { n } else { n - 1 };
+    // Fold back: consecutive segments along one line in opposite ways.
+    for i in 0..segs {
+        let has_next = closed || i + 1 < segs;
+        if has_next {
+            let a = pts[i];
+            let b = pts[(i + 1) % n];
+            let c = pts[(i + 2) % n];
+            if orient(a, b, c) == 0.0 {
+                let d1 = [b[0] - a[0], b[1] - a[1]];
+                let d2 = [c[0] - b[0], c[1] - b[1]];
+                if d1[0] * d2[0] + d1[1] * d2[1] <= 0.0 {
+                    return i;
+                }
+            }
+        }
+    }
+    // Sort segments by lowest x (insertion into a merge order).
+    let mut lo: Vec<f64> = Vec::new();
+    let mut hi: Vec<f64> = Vec::new();
+    for i in 0..segs {
+        let a = pts[i][0];
+        let b = pts[(i + 1) % n][0];
+        lo.push(if a < b { a } else { b });
+        hi.push(if a < b { b } else { a });
+    }
+    let order = sort_by_value(&lo);
+    let mut first = NONE;
+    for oi in 0..segs {
+        let i = order[oi];
+        let mut oj = oi + 1;
+        while oj < segs && lo[order[oj]] <= hi[i] {
+            let j = order[oj];
+            let adjacent = (j + 1) % n == i || (i + 1) % n == j;
+            let wrap = closed && ((i == 0 && j == segs - 1) || (j == 0 && i == segs - 1));
+            if !adjacent && !wrap {
+                if touches(pts[i], pts[(i + 1) % n], pts[j], pts[(j + 1) % n]) {
+                    let s = if i < j { i } else { j };
+                    if first == NONE || s < first {
+                        first = s;
+                    }
+                }
+            }
+            oj += 1;
+        }
+    }
+    first
+}
+
+// Stable merge sort of indices by f64 value (no NaN expected).
+pub fn sort_by_value(v: &Vec<f64>) -> Vec<usize> {
+    let n = v.len();
+    let mut a: Vec<usize> = Vec::new();
+    for i in 0..n {
+        a.push(i);
+    }
+    let mut b = vec![0usize; n];
+    let mut width = 1;
+    while width < n {
+        let mut lo = 0;
+        while lo < n {
+            let mid = if lo + width < n { lo + width } else { n };
+            let hi = if lo + 2 * width < n { lo + 2 * width } else { n };
+            let mut i = lo;
+            let mut j = mid;
+            let mut k = lo;
+            while k < hi {
+                if i < mid && (j >= hi || !(v[a[j]] < v[a[i]])) {
+                    b[k] = a[i];
+                    i += 1;
+                } else {
+                    b[k] = a[j];
+                    j += 1;
+                }
+                k += 1;
+            }
+            lo = hi;
+        }
+        let held = a;
+        a = b;
+        b = held;
+        width *= 2;
+    }
+    a
+}
+
+// Cumulative arc length at each vertex (and back to vertex 0 if closed).
+pub fn cumulative(pts: &Vec<[f64; 2]>, closed: bool) -> Vec<f64> {
+    let n = pts.len();
+    let mut cum = vec![0.0];
+    let mut s = 0.0;
+    for i in 1..n {
+        s += length2(pts[i - 1], pts[i]);
+        cum.push(s);
+    }
+    if closed {
+        s += length2(pts[n - 1], pts[0]);
+        cum.push(s);
+    }
+    cum
+}
+
+// Point at arc length s in [cum[0], cum[last]]; `hint` is a segment index
+// to start the search from (sampling goes forward), updated in place.
+pub fn point_at(p: &Profile, s: f64, hint: &mut usize) -> [f64; 2] {
+    let n = p.pts.len();
+    let segs = p.cum.len() - 1;
+    let mut i = *hint;
+    while i + 1 < segs && p.cum[i + 1] <= s {
+        i += 1;
+    }
+    *hint = i;
+    let s0 = p.cum[i];
+    let s1 = p.cum[i + 1];
+    let a = p.pts[i];
+    let b = p.pts[(i + 1) % n];
+    if s == s0 {
+        return a;
+    }
+    if s == s1 {
+        return b;
+    }
+    let t = (s - s0) / (s1 - s0);
+    [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]
+}
+
+pub fn segment_distance(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let d = [b[0] - a[0], b[1] - a[1]];
+    let dd = d[0] * d[0] + d[1] * d[1];
+    let mut t = 0.0;
+    if dd > 0.0 {
+        t = ((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1]) / dd;
+        if t < 0.0 {
+            t = 0.0;
+        }
+        if t > 1.0 {
+            t = 1.0;
+        }
+    }
+    let q = [a[0] + t * d[0], a[1] + t * d[1]];
+    length2(p, q)
+}

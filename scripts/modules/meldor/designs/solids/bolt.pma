@@ -1,0 +1,14 @@
+{
+  "format": "Polaris.Model/1",
+  "materials": {"steel": [0.22, 0.31, 0.36, 0.73, 0.33, 0]},
+  "solids": [{
+    "name": "shape",
+    "material": "steel",
+    "steps": [
+      ["base", "shank", "cylinder", 0, 0, 0.75, 0, 0, 0, 0.25, 1.5, 0, 0, 32],
+      ["union", "head", "cylinder", 0, 0, 1.65, 0, 0, 0, 0.5, 0.3, 0, 0, 6],
+      ["difference", "head_slot", "box", 0, 0, 1.8, 0, 0, 0, 0.6, 0.08, 0.2, 0]
+    ]
+  }],
+  "layout": [["place", "part", "shape", 0, 0, 0, 0, 0]]
+}

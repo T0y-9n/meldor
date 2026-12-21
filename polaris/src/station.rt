@@ -1,0 +1,598 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Space station assembly. Derive the armor, posts, lights and pipes from the same levels.
+use crate::emit::*;
+use crate::mesh::*;
+use crate::sector::Sector;
+
+#[derive(Clone, Copy)]
+pub struct Level {
+    pub z: f64,
+    pub end: f64,
+    pub low: f64,
+    pub high: f64,
+    pub bays: usize,
+    pub style: usize,
+}
+impl Level {
+    pub fn at(&self, y: f64) -> f64 {
+        mix(self.low, self.high, y)
+    }
+    pub fn height(&self) -> f64 {
+        self.end - self.z
+    }
+}
+
+pub struct Station {
+    pub levels: Vec<Level>,
+    pub center: V,
+    pub thickness: f64,
+    pub gap: f64,
+    pub pitch: f64,
+    pub phase: f64,
+    pub steps: usize,
+    pub tube_segments: usize,
+    pub detail: usize,
+    pub base: bool,
+    pub fit: Fit,
+}
+// Overrides represent measured assembly drift, in m except for post rotation (rad).
+#[derive(Clone, Copy)]
+pub struct Fit {
+    pub layer: usize,
+    pub edge: f64,
+    pub post: f64,
+    pub pipe: f64,
+    pub lift: f64,
+}
+fn label(k: usize, s: &str) -> String {
+    format!("L{}_{}", k + 1, s)
+}
+fn id(s: &str, i: usize) -> String {
+    format!("{}.{}", s, i)
+}
+fn link(a: &str, b: &str, n: usize, why: &str) {
+    for i in 0..n {
+        contact(&id(a, i), &id(b, i), why);
+    }
+}
+fn on(z: f64) -> V {
+    [0.0, 0.0, z]
+}
+fn gap_width(m: &Mesh, pitch: f64) -> f64 {
+    // Measure developed gap at the lower outside edge (signed, metre).
+    let mut left = 0.0f64;
+    let mut right = 0.0f64;
+    let mut r = 0.0f64;
+    for v in &m.p {
+        if v[2] == 0.0 {
+            let a = angle(v[1], v[0]);
+            left = left.min(a);
+            right = right.max(a);
+            r = length(*v).max(r);
+        }
+    }
+    (pitch - (right - left)) * r
+}
+fn footprint(m: &Mesh, start: usize, n: usize) -> V {
+    let mut p = [0.0; 3];
+    for i in start..start + n {
+        p = add(p, m.p[i]);
+    }
+    scale(p, 1.0 / real(n))
+}
+
+impl Station {
+    // Cap the sampling density, never the number of fixtures or openings.
+    fn samples(&self, source: usize, medium: usize, far: usize) -> usize {
+        match self.detail {
+            0 => source,
+            1 => source.min(medium),
+            2 => source.min(far),
+            _ => panic!("invalid station detail"),
+        }
+    }
+
+    fn origin(&self, z: f64) -> V {
+        add(self.center, on(z))
+    }
+    pub fn make(&self) {
+        let t = self.thickness;
+        assert!(self.levels.len() >= 2 && self.levels.len() <= 64 && t > 0.0 && self.gap > 0.0);
+        assert!(self.fit.layer < self.levels.len());
+        let mut core = Vec::new();
+        for k in 0..self.levels.len() {
+            let l = self.levels[k];
+            let h = l.height();
+            assert!(l.low.min(l.high) > t * 4.0 && h > t && self.gap < 0.3 * l.low);
+            core.push([l.low - t * 1.55, l.z]);
+            core.push([l.at(0.10) - t * 0.91, l.z + h * 0.10]);
+            core.push([l.at(0.90) - t * 0.91, l.z + h * 0.90]);
+            core.push([l.high - t * 1.55, l.end]);
+            self.armor(k, l);
+            if k + 1 < self.levels.len() {
+                let next = self.levels[k + 1];
+                assert!(next.z - l.end > t * 0.65);
+                self.belt(k, l, next);
+            }
+        }
+        // The backing cylinder remains visible through the three panel gaps.
+        // At 48 sides a chord leaves daylight at both edges of the equator.
+        emit(
+            "Hull",
+            "graphite",
+            &Mesh::turn(&core, self.samples(144, 84, 60), false),
+        );
+        place("Hull", "Hull", self.center, 0.0, false);
+        if self.base {
+            self.terminals();
+        }
+    }
+    fn armor(&self, k: usize, l: Level) {
+        let t = self.thickness;
+        let h = l.height();
+        let mid = l.at(0.5);
+        let name = label(k, "Armor");
+        let b = t.min(h * 0.1) * 0.115;
+        let drift = if self.fit.layer == k {
+            self.fit.edge
+        } else {
+            0.0
+        };
+        let span = self.pitch - (self.gap - drift) / (l.low - b);
+        let mut crops = Vec::new();
+        let mut slots = Vec::new();
+        if l.style == 1 {
+            for a in [-0.50, 0.50] {
+                slots.push((a, 3.4f64.min(0.058 * mid), 0.54, "amber"));
+            }
+        } else if l.style == 2 {
+            slots.push((0.0, 16.0, 0.24, "ice"));
+            for a in [-0.71, -0.34, 0.34, 0.71] {
+                slots.push((a, 20.0, 0.32, "glass"));
+            }
+        } else if l.style == 3 {
+            for a in [-0.50, 0.50] {
+                slots.push((a, 16.0, 0.14, "ice"));
+            }
+        }
+        let notch = (t * 1.05 / (span * mid)).min(0.04);
+        let at = if l.style == 2 { 0.38 } else { 0.5 };
+        crops.push([at - notch, at + notch, 0.0, 0.078]);
+        for (i, (a, width, dy, material)) in slots.iter().enumerate() {
+            let x = 0.5 + *a * 0.5;
+            let sx = (*width / (span * mid)).min(0.115);
+            let y = 0.52;
+            let lo = y - 0.5 * dy;
+            let hi = y + 0.5 * dy;
+            crops.push([x - 0.5 * sx, x + 0.5 * sx, lo, hi]);
+            // Lens and recessed gasket sit inside a through cut. Each shares the
+            // angular reference of the shell, even after changing the radius.
+            let frame = format!("{}_well{}", name, i);
+            let light = format!("{}_lens{}", name, i);
+            for j in 0..2 {
+                let (tag, mat, frac, d, th) = if j == 0 {
+                    (&frame, "inset", 0.967, 0.48 * t, 0.69 * t)
+                } else {
+                    (&light, *material, 0.72, 0.27 * t, 0.24 * t)
+                };
+                let v0 = y - 0.5 * dy * frac;
+                let v1 = y + 0.5 * dy * frac;
+                let cut = Sector {
+                    r0: l.at(v0) - d,
+                    r1: l.at(v1) - d,
+                    h: h * (v1 - v0),
+                    span: sx * span * frac,
+                    thick: th,
+                    // The frame seats the lens on its face, not on its bevel.
+                    // A two-row strip must retain the full seating radius.
+                    bevel: if self.detail == 0 { 0.045 * t } else { 0.0 },
+                    steps: self.samples(8, 3, 2),
+                    cuts: Vec::new(),
+                };
+                emit(tag, mat, &cut.skin(self.detail == 0));
+                ring(
+                    tag,
+                    3,
+                    self.origin(l.z + h * v0),
+                    [0.0; 3],
+                    self.phase + (x - 0.5) * span,
+                );
+            }
+            for j in 0..3 {
+                contact(&id(&frame, j), "Hull", "rebate");
+            }
+            link(&frame, &light, 3, "lens");
+        }
+        let panel = Sector {
+            r0: l.low,
+            r1: l.high,
+            h,
+            span,
+            thick: t,
+            bevel: b,
+            steps: self.samples(self.steps, 26, 12),
+            cuts: crops,
+        };
+        let m = panel.skin(self.detail == 0);
+        let width = gap_width(&m, self.pitch);
+        measurement(
+            &name,
+            if width < 0.0 {
+                "armor_overlap"
+            } else {
+                "armor_gap"
+            },
+            width,
+            self.gap,
+            "m",
+        );
+        emit(&name, "ceramic", &m);
+        if self.detail > 0 {
+            let high = Sector {
+                steps: self.steps,
+                ..panel
+            }
+            .build();
+            crate::relief::transfer(&high, &m);
+        }
+        ring(&name, 3, self.origin(l.z), [0.0; 3], self.phase);
+        for i in 0..3 {
+            contact(&id(&name, i), "Hull", "rebate");
+        }
+    }
+    fn belt(&self, k: usize, l: Level, next: Level) {
+        let h = next.z - l.end;
+        let t = self.thickness;
+        let r0 = l.high;
+        let r1 = next.low;
+        let n = l.bays;
+        let wide = n > 0;
+        let count = if wide {
+            n
+        } else {
+            let mut v = 0usize;
+            while real(v + 1) <= r0 / t && v < 181 {
+                v += 1;
+            }
+            (v / 3 + 3) * 3
+        };
+        assert!(count >= 6 && count <= 180 && count % 3 == 0);
+        let pitch = TAU / real(count);
+        let datum = self.phase + pitch * 0.25;
+        let phase = datum + pitch * 0.5;
+        let lamp = label(k, "Strip");
+        let carrier = label(k, "Backplate");
+        let ylow = if wide { 0.34 } else { 0.38 };
+        let yhigh = 1.0 - ylow;
+        for j in 0..2 {
+            let (name, mat, lo, hi, length, setback, thick) = if j == 0 {
+                (&carrier, "steel", 0.115, 0.885, 0.94, 1.33 * t, 0.35 * t)
+            } else {
+                (
+                    &lamp,
+                    if wide { "amber" } else { "signal" },
+                    ylow,
+                    yhigh,
+                    if wide { 0.36 } else { 0.16 },
+                    1.20 * t,
+                    0.16 * t,
+                )
+            };
+            let piece = Sector {
+                r0: mix(r0, r1, lo) - setback,
+                r1: mix(r0, r1, hi) - setback,
+                h: (hi - lo) * h,
+                span: pitch * length,
+                thick,
+                bevel: 0.0,
+                steps: if wide {
+                    self.samples(8, 4, 2)
+                } else {
+                    self.samples(4, 2, if j == 0 { 2 } else { 1 })
+                },
+                cuts: Vec::new(),
+            }
+            .skin(self.detail == 0);
+            emit(name, mat, &piece);
+            ring(name, count, self.origin(l.end + h * lo), [0.0; 3], phase);
+        }
+        link(&carrier, &lamp, count, "lens");
+        for i in 0..count {
+            contact(&id(&carrier, i), "Hull", "rebate");
+        }
+        if !wide {
+            return;
+        }
+        let post = label(k, "Post");
+        let active = self.fit.layer == k;
+        let delta = if active { self.fit.post } else { 0.0 };
+        let lift = if active { self.fit.lift } else { 0.0 };
+        let w = t * 0.75;
+        let pivot = self.origin(l.end);
+        let depth = t * 0.54;
+        let mut spar = Mesh::new();
+        for (j, (z, flange)) in [
+            (-0.22 * t, 1.4),
+            (0.11 * h, 1.4),
+            (0.29 * h, 1.0),
+            (0.71 * h, 1.0),
+            (0.89 * h, 1.4),
+            (h + 0.22 * t, 1.4),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let y = (*z / h).clamp(0.0, 1.0);
+            let r = if *z < 0.0 {
+                l.at(1.0 + z / l.height())
+            } else if *z > h {
+                next.at((z - h) / next.height())
+            } else {
+                mix(r0, r1, y)
+            };
+            let x = r - t * 0.52;
+            let dy = w * flange;
+            let dx = depth * 0.5;
+            let b = 0.13 * t;
+            for q in [
+                [-dx, -dy + b],
+                [-dx + b, -dy],
+                [dx - b, -dy],
+                [dx, -dy + b],
+                [dx, dy - b],
+                [dx - b, dy],
+                [-dx + b, dy],
+                [-dx, dy - b],
+            ] {
+                spar.v([x + q[0], q[1], *z]);
+            }
+            if j > 0 {
+                spar.connect(8 * (j - 1), 8 * j, 8, false);
+            }
+        }
+        spar.cap(0, 8, true);
+        spar.cap(40, 8, false);
+        emit(&post, "titanium", &spar);
+        let mut anchors = Vec::new();
+        for i in 0..n {
+            let angle = datum + pitch * real(i);
+            let actual = angle + if i == 0 { delta } else { 0.0 };
+            let translation = on(if i == 0 { lift } else { 0.0 });
+            place(&id(&post, i), &post, add(pivot, translation), actual, false);
+            anchors.push(actual);
+            let off = rot(footprint(&spar, 0, 8), actual - angle);
+            if i == 0 {
+                measurement(
+                    &post,
+                    "post_phase",
+                    crate::numeric::angle(off[1], off[0]),
+                    0.0,
+                    "rad",
+                );
+            }
+            measurement(
+                &id(&post, i),
+                "post_shift",
+                crate::numeric::angle(off[1], off[0]) * length([off[0], off[1], 0.0]),
+                0.0,
+                "m",
+            );
+            measurement(
+                &id(&post, i),
+                "post_seat",
+                off[2] + translation[2],
+                -0.22 * t,
+                "m",
+            );
+            let index = ((i * 3 + n / 2) / n) % 3;
+            for side in 0..2 {
+                contact(&id(&post, i), &id(&label(k + side, "Armor"), index), "seat");
+            }
+        }
+        for lane in 0..2 {
+            let y = if lane == 0 { 0.30 } else { 0.70 };
+            let z = h * y;
+            let r = mix(r0, r1, y) - 0.52 * t;
+            let name = label(k, if lane == 0 { "Supply" } else { "Return" });
+            let radius = 0.102 * t;
+            let steps = self.samples(12, 7, 4);
+            let seat = (w - radius * 0.7) / r;
+            // The tube terminates inside the side faces of the posts.
+            let shift = if active && lane == 0 {
+                self.fit.pipe / r
+            } else {
+                0.0
+            };
+            let mut path = Vec::new();
+            for i in 0..=steps {
+                let f = real(i) / real(steps);
+                let a = mix(seat + shift, pitch - seat, f);
+                path.push(polar(r + 0.08 * t * sine(TAU * f), a, z));
+            }
+            let sides = self.samples(self.tube_segments, 6, 4);
+            assert!(sides >= 3 && sides <= 128);
+            let tube = Mesh::tube(&path, radius, sides);
+            let head = footprint(&tube, 0, sides);
+            if lane == 0 {
+                measurement(
+                    &name,
+                    "tube_trim",
+                    angle(head[1], head[0]) * r,
+                    seat * r,
+                    "m",
+                );
+            }
+            let tail = footprint(&tube, tube.p.len() - sides, sides);
+            emit(&name, if lane == 0 { "copper" } else { "steel" }, &tube);
+            ring(&name, n, pivot, [0.0; 3], datum);
+            for i in 0..n {
+                let j = (i + 1) % n;
+                let a = datum + pitch * real(i);
+                let end0 = rot(head, a - anchors[i]);
+                let end1 = rot(tail, a - anchors[j]);
+                let title = id(&name, i);
+                for (idx, p, sign, side) in [(i, end0, 1.0, "in"), (j, end1, -1.0, "out")] {
+                    let delta = [
+                        p[0] - r * cosine(seat),
+                        p[1] - sign * r * (sine(seat)),
+                        p[2] - z - if idx == 0 { lift } else { 0.0 },
+                    ];
+                    measurement(
+                        &format!("{}.{}", title, side),
+                        "pipe_end",
+                        length(delta),
+                        0.0,
+                        "m",
+                    );
+                    contact(&title, &id(&post, idx), "socket");
+                }
+            }
+        }
+    }
+    fn terminals(&self) {
+        let first = self.levels[0];
+        let last = self.levels[self.levels.len() - 1];
+        let t = self.thickness;
+        let a = first.low;
+        let r = last.high;
+        let z0 = first.z;
+        let z = last.end;
+        let stem = Mesh::turn(
+            &[
+                [a * 0.53, -a * 1.09],
+                [a * 0.61, -a * 1.02],
+                [a * 0.61, -a * 0.90],
+                [a * 0.54, -a * 0.86],
+                [a * 0.54, -a * 0.20],
+                [a * 0.75, -a * 0.04],
+                [a * 0.75, 0.10 * t],
+            ],
+            self.samples(72, 40, 24),
+            false,
+        );
+        emit("Spine", "graphite", &stem);
+        place("Spine", "Spine", self.origin(z0), 0.0, false);
+        contact("Spine", "Hull", "seat");
+        // Ships must fit between the flat sides, not just at the vertices.
+        // Preserve the inscribed radius of the original 96-sided opening.
+        let sides = self.samples(96, 48, 24);
+        let clearance = cosine(TAU / 192.0) / cosine(TAU / (2.0 * real(sides)));
+        emit(
+            "Dock",
+            "ceramic",
+            &Mesh::cylinder(0.66 * a, 0.16 * a, 0.46 * a * clearance, a * 0.023, sides),
+        );
+        place("Dock", "Dock", self.origin(z0 - a * 1.095), 0.0, false);
+        contact("Dock", "Spine", "seat");
+        emit(
+            "DockLight",
+            "ice",
+            &Mesh::cylinder(a * 0.48, a * 0.025, a * 0.44 * clearance, a * 0.005, sides),
+        );
+        place(
+            "DockLight",
+            "DockLight",
+            self.origin(z0 - a * 1.174),
+            0.0,
+            false,
+        );
+        contact("DockLight", "Dock", "lens");
+        emit(
+            "Halo",
+            "titanium",
+            &Mesh::cylinder(
+                a * 1.16,
+                a * 0.066,
+                a * 1.075,
+                a * 0.012,
+                self.samples(96, 48, 24),
+            ),
+        );
+        let zm = z0 - a * 0.53;
+        place("Halo", "Halo", self.origin(zm), 0.0, false);
+        emit(
+            "Tie",
+            "steel",
+            &Mesh::block(a * 0.655, a * 0.08, a * 0.115, a * 0.018),
+        );
+        ring(
+            "Tie",
+            4,
+            self.origin(zm),
+            [0.8425 * a, 0.0, 0.0],
+            self.phase,
+        );
+        for i in 0..4 {
+            contact(&id("Tie", i), "Halo", "seat");
+            contact(&id("Tie", i), "Spine", "seat");
+        }
+        emit(
+            "Crown",
+            "ceramic",
+            &Mesh::cylinder(
+                r - t * 1.68,
+                0.89 * t,
+                0.0,
+                0.14 * t,
+                self.samples(96, 48, 24),
+            ),
+        );
+        place("Crown", "Crown", self.origin(z + 0.39 * t), 0.0, false);
+        contact("Crown", "Hull", "seat");
+        let post = Mesh::turn(
+            &[
+                [r * 0.17, 0.7 * t],
+                [r * 0.17, 1.2 * t],
+                [r * 0.115, 1.4 * t],
+                [r * 0.115, 0.26 * r],
+                [r * 0.038, r * 0.29],
+                [r * 0.038, 0.51 * r],
+                [r * 0.015, 0.56 * r],
+                [r * 0.012, r * 1.14],
+            ],
+            self.samples(16, 12, 8),
+            false,
+        );
+        emit("Mast", "titanium", &post);
+        place("Mast", "Mast", self.origin(z), 0.0, false);
+        contact("Mast", "Crown", "seat");
+        emit(
+            "Beacon",
+            "red",
+            &Mesh::sphere(r * 0.019, self.samples(12, 8, 6)),
+        );
+        place("Beacon", "Beacon", self.origin(z + r * 1.144), 0.0, false);
+        contact("Beacon", "Mast", "lens");
+        emit(
+            "RadarBase",
+            "steel",
+            &Mesh::cylinder(0.12 * r, t * 1.3, 0.0, t * 0.075, self.samples(16, 12, 8)),
+        );
+        emit(
+            "Radar",
+            "ceramic",
+            &Mesh::sphere(r * 0.173, self.samples(24, 16, 10)),
+        );
+        for i in 0..3 {
+            let a = self.phase + real(i) * TAU / 3.0;
+            let p = polar(r * 0.585, a, z + 1.33 * t);
+            place(
+                &id("RadarBase", i),
+                "RadarBase",
+                add(self.center, p),
+                a,
+                false,
+            );
+            place(
+                &id("Radar", i),
+                "Radar",
+                add(self.center, add(p, on(t * 0.60 + r * 0.133))),
+                a,
+                false,
+            );
+            contact(&id("RadarBase", i), "Crown", "seat");
+        }
+        link("RadarBase", "Radar", 3, "seat");
+    }
+}

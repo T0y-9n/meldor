@@ -1,0 +1,163 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: clip triangles at an axis-aligned plane for section views.
+//
+// Keeps the side selected by `positive` (axis coordinate >= at, or <= at);
+// points on the plane belong to both sides. Fully kept triangles pass
+// through unchanged, fully removed ones are dropped, and crossing ones are
+// clipped to a triangle or a quad that is split into two triangles with the
+// original winding, in input face order. Caps are left to the caller.
+//
+// Every crossing edge is intersected from its endpoint with the lower axis
+// coordinate, and the axis component is set to `at` exactly, so a shared
+// edge gives bit-identical points from both faces. Vertices lying on the
+// plane are emitted as they are and never re-intersected, so no near
+// duplicates appear next to them.
+//
+// Input is validated before any output is built and is never modified.
+// Time is O(triangles); output holds at most two triangles per input face.
+
+const MAX_TRIANGLES: usize = 262_144;
+const MAX_COORD: f64 = 1_000_000.0;
+const AXES: usize = 3;
+
+// Side of a vertex relative to the kept half-space.
+const OUTSIDE: u8 = 0;
+const ON_PLANE: u8 = 1;
+const INSIDE: u8 = 2;
+
+pub fn cut(triangles: &[[[f64; 3]; 3]], axis: usize, at: f64, positive: bool) -> Option<Vec<[[f64; 3]; 3]>> {
+    if axis >= AXES || !valid(at) {
+        return None;
+    }
+    let count = triangles.len();
+    if count == 0 || count > MAX_TRIANGLES {
+        return None;
+    }
+    for f in 0..count {
+        let tri = &triangles[f];
+        for k in 0..3 {
+            for c in 0..AXES {
+                if !valid(tri[k][c]) {
+                    return None;
+                }
+            }
+        }
+        if !has_area(&tri[0], &tri[1], &tri[2]) {
+            return None;
+        }
+    }
+
+    let mut result: Vec<[[f64; 3]; 3]> = Vec::with_capacity(count);
+    for f in 0..count {
+        let tri = &triangles[f];
+        let mut side: [u8; 3] = [OUTSIDE; 3];
+        let mut kept = 0;
+        let mut inside = 0;
+        for k in 0..3 {
+            side[k] = classify(tri[k][axis], at, positive);
+            if side[k] != OUTSIDE {
+                kept += 1;
+            }
+            if side[k] == INSIDE {
+                inside += 1;
+            }
+        }
+        if kept == 3 {
+            result.push(*tri);
+            continue;
+        }
+        if inside == 0 {
+            // Nothing strictly inside: at most a point or an edge remains.
+            continue;
+        }
+
+        // Sutherland-Hodgman against one plane; at most four vertices.
+        let mut poly: [[f64; 3]; 4] = [[0.0; 3]; 4];
+        let mut n = 0;
+        for k in 0..3 {
+            let p = &tri[k];
+            let q = &tri[(k + 1) % 3];
+            let sp = side[k];
+            let sq = side[(k + 1) % 3];
+            if sp != OUTSIDE {
+                n = append(&mut poly, n, *p);
+            }
+            if (sp == INSIDE && sq == OUTSIDE) || (sp == OUTSIDE && sq == INSIDE) {
+                n = append(&mut poly, n, crossing(p, q, axis, at));
+            }
+        }
+        // Drop a closing duplicate as well as consecutive ones.
+        while n > 1 && same(&poly[n - 1], &poly[0]) {
+            n -= 1;
+        }
+        if n >= 3 {
+            emit(&mut result, &poly[0], &poly[1], &poly[2]);
+        }
+        if n == 4 {
+            emit(&mut result, &poly[0], &poly[2], &poly[3]);
+        }
+    }
+    Some(result)
+}
+
+fn valid(x: f64) -> bool {
+    x.is_finite() && x.abs() <= MAX_COORD
+}
+
+fn classify(value: f64, at: f64, positive: bool) -> u8 {
+    if value == at {
+        ON_PLANE
+    } else if (value > at) == positive {
+        INSIDE
+    } else {
+        OUTSIDE
+    }
+}
+
+// Appends unless the point repeats the previous one; returns the new count.
+fn append(poly: &mut [[f64; 3]; 4], n: usize, p: [f64; 3]) -> usize {
+    if n > 0 && same(&poly[n - 1], &p) {
+        return n;
+    }
+    poly[n] = p;
+    n + 1
+}
+
+// Intersection of edge p-q with the plane, computed from the endpoint with
+// the lower axis coordinate so both traversal directions agree exactly.
+fn crossing(p: &[f64; 3], q: &[f64; 3], axis: usize, at: f64) -> [f64; 3] {
+    let low = if p[axis] < q[axis] { p } else { q };
+    let high = if p[axis] < q[axis] { q } else { p };
+    let f = (at - low[axis]) / (high[axis] - low[axis]);
+    let mut x: [f64; 3] = [0.0; 3];
+    for c in 0..AXES {
+        x[c] = if c == axis { at } else { low[c] + (high[c] - low[c]) * f };
+    }
+    x
+}
+
+fn emit(out: &mut Vec<[[f64; 3]; 3]>, a: &[f64; 3], b: &[f64; 3], c: &[f64; 3]) {
+    // Rounding can leave a sliver with no area; that is a line, not a face.
+    if has_area(a, b, c) {
+        out.push([*a, *b, *c]);
+    }
+}
+
+fn same(a: &[f64; 3], b: &[f64; 3]) -> bool {
+    a[0] == b[0] && a[1] == b[1] && a[2] == b[2]
+}
+
+// True when (b - a) x (c - a) is not the zero vector.
+fn has_area(a: &[f64; 3], b: &[f64; 3], c: &[f64; 3]) -> bool {
+    let e0 = b[0] - a[0];
+    let e1 = b[1] - a[1];
+    let e2 = b[2] - a[2];
+    let f0 = c[0] - a[0];
+    let f1 = c[1] - a[1];
+    let f2 = c[2] - a[2];
+    let n0 = e1 * f2 - e2 * f1;
+    let n1 = e2 * f0 - e0 * f2;
+    let n2 = e0 * f1 - e1 * f0;
+    n0 != 0.0 || n1 != 0.0 || n2 != 0.0
+}

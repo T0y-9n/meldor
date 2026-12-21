@@ -1,0 +1,16 @@
+{
+  "format": "Polaris.Model/1",
+  "materials": {"steel": [0.22, 0.31, 0.36, 0.73, 0.33, 0]},
+  "solids": [{
+    "name": "shape",
+    "material": "steel",
+    "intent": {"components": 2},
+    "steps": [
+      ["base", "shell", "frustum", 0, 0, 0, 0, 0, 0, 1, 0.3, 1.5, 48],
+      ["union", "stem", "cylinder", 0, 0, -1.2, 0, 0, 0, 0.3, 1, 0, 0, 48],
+      ["difference", "hollow", "frustum", 0, 0, 0, 0, 0, 0, 0.9, 0.2, 1.52, 48],
+      ["difference", "bore", "cylinder", 0, 0, -1.2, 0, 0, 0, 0.2, 1.1, 0, 0, 48]
+    ]
+  }],
+  "layout": [["place", "part", "shape", 0, 0, 0, 0, 0]]
+}

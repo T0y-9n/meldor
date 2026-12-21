@@ -1,0 +1,17 @@
+{
+  "format": "Polaris.Model/1",
+  "materials": {"steel": [0.22, 0.31, 0.36, 0.73, 0.33, 0]},
+  "solids": [{
+    "name": "shape",
+    "material": "steel",
+    "steps": [
+      ["base", "base_ring", "cylinder", 0, 0, 0.1, 0, 0, 0, 0.65, 0.2, 0, 0, 96],
+      ["union", "skirt", "frustum", 0, 0, 0.45, 0, 0, 0, 0.55, 0.28, 0.5, 96],
+      ["union", "waist", "frustum", 0, 0, 1.05, 0, 0, 0, 0.28, 0.2, 0.7, 96],
+      ["union", "collar", "cylinder", 0, 0, 1.475, 0, 0, 0, 0.36, 0.15, 0, 0, 96],
+      ["union", "neck", "cylinder", 0, 0, 1.625, 0, 0, 0, 0.2, 0.15, 0, 0, 96],
+      ["union", "finial", "sphere", 0, 0, 2.02, 0, 0, 0, 0.38, 32]
+    ]
+  }],
+  "layout": [["place", "part", "shape", 0, 0, 0, 0, 0]]
+}

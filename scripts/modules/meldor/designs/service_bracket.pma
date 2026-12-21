@@ -1,0 +1,166 @@
+{
+  "format": "Polaris.Model/1",
+  "materials": {
+    "steel": [
+      0.22,
+      0.31,
+      0.36,
+      0.73,
+      0.33,
+      0
+    ]
+  },
+  "solids": [
+    {
+      "name": "service_bracket",
+      "material": "steel",
+      "steps": [
+        [
+          "base",
+          "floor",
+          "box",
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          4,
+          2.4,
+          0.6,
+          0
+        ],
+        [
+          "union",
+          "port_wall",
+          "box",
+          -1.7,
+          0,
+          1.1,
+          0,
+          0,
+          0,
+          0.6,
+          2.4,
+          1.8,
+          0
+        ],
+        [
+          "union",
+          "starboard_wall",
+          "box",
+          1.7,
+          0,
+          1.1,
+          0,
+          0,
+          0,
+          0.6,
+          2.4,
+          1.8,
+          0
+        ],
+        [
+          "union",
+          "bore_boss",
+          "cylinder",
+          0,
+          0,
+          1.35,
+          0,
+          0,
+          0,
+          0.6,
+          2.2,
+          0,
+          0,
+          128
+        ],
+        [
+          "difference",
+          "axial_bore",
+          "cylinder",
+          0,
+          0,
+          1.05,
+          0,
+          0,
+          0,
+          0.35,
+          3,
+          0,
+          0,
+          128
+        ]
+      ],
+      "intent": {
+        "components": 1,
+        "ports": [
+          {
+            "id": "inlet",
+            "at": [
+              0,
+              0,
+              -0.3
+            ],
+            "normal": [
+              0,
+              0,
+              -1
+            ],
+            "radius": 0.35,
+            "min_wall": 0.25
+          },
+          {
+            "id": "outlet",
+            "at": [
+              0,
+              0,
+              2.45
+            ],
+            "normal": [
+              0,
+              0,
+              1
+            ],
+            "radius": 0.35,
+            "min_wall": 0.2
+          }
+        ],
+        "routes": [
+          {
+            "from": "inlet",
+            "to": "outlet",
+            "via": [],
+            "radius": 0.34
+          }
+        ]
+      },
+      "surface": [
+        {
+          "op": "decimate",
+          "mode": "planar",
+          "angle_deg": 0.01,
+          "keep": [
+            {
+              "axis": "Z",
+              "radius": 0.35
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "layout": [
+    [
+      "place",
+      "part",
+      "service_bracket",
+      0,
+      0,
+      0,
+      0,
+      0
+    ]
+  ]
+}

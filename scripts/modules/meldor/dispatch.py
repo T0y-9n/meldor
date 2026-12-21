@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""The native Blender backend. A design cannot choose an executable to run."""
+
+from types import SimpleNamespace
+
+try:
+    from _bpy import polaris_evaluate as _evaluate
+except ImportError:
+    _evaluate = None
+
+available = _evaluate is not None
+KERNEL = object()
+
+
+def _call(payload):
+    if not available:
+        raise RuntimeError("This Blender build does not include the Polaris kernel")
+    if not isinstance(payload, str) or not payload.strip() or "\0" in payload:
+        raise ValueError("Expected a non-empty Polaris instruction stream")
+    result = _evaluate(payload)
+    if not result.endswith("end\n"):
+        raise ValueError("The geometry result is incomplete")
+    return result
+
+
+def query(line):
+    return _call(line).removesuffix("end\n").strip()
+
+
+def run(kernel, *, input, **_):
+    if kernel is not KERNEL:
+        raise ValueError("Only the built-in geometry kernel is supported")
+    return SimpleNamespace(returncode=0, stderr="", stdout=_call(input))

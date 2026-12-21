@@ -1,0 +1,508 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: the Decimate modifier. One entry point, three modes.
+//
+//   let out = decimate::decimate(&mesh, &settings);
+//
+// MODE_COLLAPSE      edge collapse by quadric error (decimate_collapse.rt),
+//                    built on quadrics, collapse_cost and collapse_guard
+// MODE_UNSUBDIVIDE   undo regular quad subdivision (decimate_unsubdivide.rt)
+// MODE_PLANAR        merge nearly coplanar faces (decimate_planar.rt)
+//
+// Input: a Mesh in metres with triangles and quads, per-face materials,
+// per-corner UVs, seam and sharp edges, a vertex group (weights), pinned
+// vertices and protected edges. The input is only read; the result is a
+// new Mesh in Output with:
+//   vertex_source[i]           original number of output vertex i
+//   face_sources[face_source_starts[f]..face_source_starts[f + 1]]
+//                              original faces that make up output face f
+//   faces/triangles before and after (a polygon of n corners counts as
+//   n - 2 triangles), the collapse target, the work done, and
+//   skipped[SKIP_*]            how often each kind of change was refused.
+//
+// status: STATUS_DONE when the request was met, STATUS_PARTIAL when a safe
+// result stopped short of it (stop says why; the mesh is still valid),
+// STATUS_INVALID when the input or settings are malformed (invalid says
+// which check failed; the mesh is empty). Protection always wins over the
+// target. The result is deterministic: it depends only on the input.
+//
+// Shared rules for every mode: pinned vertices keep their exact position,
+// ends of protected edges never move or disappear, protected edges are
+// never dissolved, open boundaries (holes, openings) keep their vertices
+// unless Planar finds them exactly in line with their neighbours within
+// the angle limit, and no mode creates a degenerate, duplicate or
+// non-manifold face or flips a face. Before returning, the output is
+// checked again; if that check ever failed the input would be returned
+// unchanged with STOP_SAFETY.
+
+use crate::decimate_collapse;
+use crate::decimate_mesh::{check_polygons, has_edge, sorted_edges, Work, CHECK_DEGENERATE, CHECK_DUPLICATE, CHECK_NON_MANIFOLD, CHECK_OK};
+use crate::decimate_planar;
+use crate::decimate_unsubdivide;
+use crate::numeric::{real, TAU};
+
+pub const MODE_COLLAPSE: usize = 0;
+pub const MODE_UNSUBDIVIDE: usize = 1;
+pub const MODE_PLANAR: usize = 2;
+
+pub const STATUS_DONE: usize = 0;
+pub const STATUS_PARTIAL: usize = 1;
+pub const STATUS_INVALID: usize = 2;
+
+pub const STOP_TARGET: usize = 0; // collapse reached the triangle target
+pub const STOP_BLOCKED: usize = 1; // no safe collapse left above the target
+pub const STOP_COMPLETE: usize = 2; // every requested pass / merge done
+pub const STOP_NO_GRID: usize = 3; // fewer un-subdivide passes than asked
+pub const STOP_INVALID: usize = 4;
+pub const STOP_SAFETY: usize = 5;
+
+pub const INVALID_NONE: usize = 0;
+pub const INVALID_SETTINGS: usize = 1;
+pub const INVALID_COUNT: usize = 2;
+pub const INVALID_COORDINATE: usize = 3;
+pub const INVALID_FACE: usize = 4;
+pub const INVALID_DEGENERATE: usize = 5;
+pub const INVALID_NON_MANIFOLD: usize = 6;
+pub const INVALID_DUPLICATE: usize = 7;
+pub const INVALID_ATTRIBUTE: usize = 8;
+pub const INVALID_EDGE_LIST: usize = 9;
+
+// Indices into Output::skipped.
+pub const SKIP_PROTECTED: usize = 0;
+pub const SKIP_ATTRIBUTE: usize = 1;
+pub const SKIP_MATERIAL: usize = 2;
+pub const SKIP_UV: usize = 3;
+pub const SKIP_OPEN: usize = 4;
+pub const SKIP_GUARD: usize = 5;
+pub const SKIP_SYMMETRY: usize = 6;
+pub const SKIP_LOCAL_LIMIT: usize = 7;
+pub const SKIP_COST: usize = 8;
+pub const SKIP_IRREGULAR: usize = 9;
+pub const SKIP_ANGLE: usize = 10;
+pub const SKIP_DELIMIT_NORMAL: usize = 11;
+pub const SKIP_DELIMIT_MATERIAL: usize = 12;
+pub const SKIP_DELIMIT_SEAM: usize = 13;
+pub const SKIP_DELIMIT_SHARP: usize = 14;
+pub const SKIP_DELIMIT_UV: usize = 15;
+pub const SKIP_HOLE: usize = 16;
+pub const SKIP_SELF_INTERSECT: usize = 17;
+pub const SKIP_UV_FOLD: usize = 18;
+pub const SKIP_COUNT: usize = 19;
+
+pub const MAX_VERTICES: usize = 262_144;
+pub const MAX_FACES: usize = 262_144;
+pub const MAX_EDGE_LIST: usize = 786_432;
+pub const MAX_ITERATIONS: usize = 32;
+pub const MAX_COORD: f64 = 1_000_000.0;
+
+pub struct Mesh {
+    pub positions: Vec<[f64; 3]>,
+    // Face f uses corners[face_starts[f]..face_starts[f + 1]], counter-
+    // clockwise seen from outside. Input faces have 3 or 4 corners.
+    pub face_starts: Vec<usize>,
+    pub corners: Vec<usize>,
+    pub materials: Vec<usize>,    // one per face, or empty (all 0)
+    pub uvs: Vec<[f64; 2]>,       // one per corner, or empty
+    pub seams: Vec<[usize; 2]>,   // UV seam edges
+    pub sharp: Vec<[usize; 2]>,   // sharp edges
+    pub weights: Vec<f64>,        // vertex group, one per vertex in [0, 1], or empty
+    pub pinned: Vec<bool>,        // one per vertex, or empty
+    pub protected_edges: Vec<[usize; 2]>,
+}
+
+pub struct Settings {
+    pub mode: usize,
+    // Collapse
+    pub ratio: f64,               // triangles to keep, 0..=1
+    pub triangulate: bool,        // false keeps untouched quads as quads
+    pub symmetry: bool,
+    pub symmetry_axis: usize,     // 0 = X, 1 = Y, 2 = Z (mirror plane through 0)
+    pub invert_group: bool,
+    pub group_strength: f64,      // 0..=1, influence of the vertex group
+    // Un-Subdivide
+    pub iterations: usize,        // 0..=32
+    // Planar
+    pub angle_limit: f64,         // radians, 0..=pi
+    pub dissolve_boundaries: bool,
+    pub delimit_normal: bool,
+    pub delimit_material: bool,
+    pub delimit_seam: bool,
+    pub delimit_sharp: bool,
+    pub delimit_uv: bool,
+}
+
+pub struct Output {
+    pub status: usize,
+    pub stop: usize,
+    pub invalid: usize,
+    pub mesh: Mesh,
+    pub vertex_source: Vec<usize>,
+    pub face_source_starts: Vec<usize>,
+    pub face_sources: Vec<usize>,
+    pub faces_before: usize,
+    pub triangles_before: usize,
+    pub faces_after: usize,
+    pub triangles_after: usize,
+    pub target_triangles: usize,
+    pub done: usize, // collapses, un-subdivide passes, or planar merges
+    pub skipped: Vec<usize>,
+}
+
+pub fn empty_mesh() -> Mesh {
+    Mesh {
+        positions: Vec::new(),
+        face_starts: vec![0],
+        corners: Vec::new(),
+        materials: Vec::new(),
+        uvs: Vec::new(),
+        seams: Vec::new(),
+        sharp: Vec::new(),
+        weights: Vec::new(),
+        pinned: Vec::new(),
+        protected_edges: Vec::new(),
+    }
+}
+
+// Blender's defaults for each mode: ratio 1, 0 iterations, 5 degrees,
+// delimit by normal, symmetry off on X, full group strength.
+pub fn settings(mode: usize) -> Settings {
+    Settings {
+        mode: mode,
+        ratio: 1.0,
+        triangulate: false,
+        symmetry: false,
+        symmetry_axis: 0,
+        invert_group: false,
+        group_strength: 1.0,
+        iterations: 0,
+        angle_limit: TAU / 72.0,
+        dissolve_boundaries: false,
+        delimit_normal: true,
+        delimit_material: false,
+        delimit_seam: false,
+        delimit_sharp: false,
+        delimit_uv: false,
+    }
+}
+
+// Triangles after triangulating every polygon (n corners -> n - 2).
+pub fn triangle_count(face_starts: &[usize]) -> usize {
+    let mut total = 0;
+    for f in 0..(face_starts.len() - 1) {
+        let n = face_starts[f + 1] - face_starts[f];
+        if n >= 3 {
+            total += n - 2;
+        }
+    }
+    total
+}
+
+pub fn decimate(mesh: &Mesh, settings: &Settings) -> Output {
+    let mut out = Output {
+        status: STATUS_INVALID,
+        stop: STOP_INVALID,
+        invalid: INVALID_NONE,
+        mesh: empty_mesh(),
+        vertex_source: Vec::new(),
+        face_source_starts: vec![0],
+        face_sources: Vec::new(),
+        faces_before: 0,
+        triangles_before: 0,
+        faces_after: 0,
+        triangles_after: 0,
+        target_triangles: 0,
+        done: 0,
+        skipped: vec![0; SKIP_COUNT],
+    };
+    let code = validate(mesh, settings);
+    if code != INVALID_NONE {
+        out.invalid = code;
+        return out;
+    }
+    out.faces_before = mesh.face_starts.len() - 1;
+    out.triangles_before = triangle_count(&mesh.face_starts);
+
+    let work = if settings.mode == MODE_COLLAPSE {
+        let target = keep_target(out.triangles_before, settings.ratio);
+        out.target_triangles = target;
+        decimate_collapse::run(mesh, settings, target)
+    } else if settings.mode == MODE_UNSUBDIVIDE {
+        out.target_triangles = out.triangles_before;
+        decimate_unsubdivide::run(mesh, settings)
+    } else {
+        out.target_triangles = out.triangles_before;
+        decimate_planar::run(mesh, settings)
+    };
+    finish(mesh, settings, work, &mut out);
+    out
+}
+
+// Largest k with k <= ratio * total, found without a float-to-int cast.
+fn keep_target(total: usize, ratio: f64) -> usize {
+    let limit = ratio * real(total);
+    let mut lo = 0;
+    let mut hi = total;
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        if real(mid) <= limit {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
+}
+
+fn validate(mesh: &Mesh, s: &Settings) -> usize {
+    if s.mode > MODE_PLANAR || s.symmetry_axis > 2 || s.iterations > MAX_ITERATIONS {
+        return INVALID_SETTINGS;
+    }
+    if !s.ratio.is_finite() || s.ratio < 0.0 || s.ratio > 1.0 {
+        return INVALID_SETTINGS;
+    }
+    if !s.group_strength.is_finite() || s.group_strength < 0.0 || s.group_strength > 1.0 {
+        return INVALID_SETTINGS;
+    }
+    if !s.angle_limit.is_finite() || s.angle_limit < 0.0 || s.angle_limit > TAU * 0.5 {
+        return INVALID_SETTINGS;
+    }
+    let count = mesh.positions.len();
+    if count == 0 || count > MAX_VERTICES {
+        return INVALID_COUNT;
+    }
+    if mesh.face_starts.len() < 2 || mesh.face_starts.len() > MAX_FACES + 1 {
+        return INVALID_COUNT;
+    }
+    for i in 0..count {
+        for c in 0..3 {
+            let x = mesh.positions[i][c];
+            if !x.is_finite() || x.abs() > MAX_COORD {
+                return INVALID_COORDINATE;
+            }
+        }
+    }
+    let faces = mesh.face_starts.len() - 1;
+    if mesh.face_starts[0] != 0 || mesh.face_starts[faces] != mesh.corners.len() {
+        return INVALID_FACE;
+    }
+    for f in 0..faces {
+        let s0 = mesh.face_starts[f];
+        let s1 = mesh.face_starts[f + 1];
+        if s1 < s0 || s1 - s0 < 3 || s1 - s0 > 4 {
+            return INVALID_FACE;
+        }
+    }
+    let code = check_polygons(&mesh.positions, &mesh.face_starts, &mesh.corners);
+    if code == CHECK_DEGENERATE {
+        return INVALID_DEGENERATE;
+    }
+    if code == CHECK_NON_MANIFOLD {
+        return INVALID_NON_MANIFOLD;
+    }
+    if code == CHECK_DUPLICATE {
+        return INVALID_DUPLICATE;
+    }
+    if code != CHECK_OK {
+        return INVALID_FACE;
+    }
+    if !mesh.materials.is_empty() && mesh.materials.len() != faces {
+        return INVALID_ATTRIBUTE;
+    }
+    if !mesh.uvs.is_empty() {
+        if mesh.uvs.len() != mesh.corners.len() {
+            return INVALID_ATTRIBUTE;
+        }
+        for k in 0..mesh.uvs.len() {
+            for c in 0..2 {
+                let x = mesh.uvs[k][c];
+                if !x.is_finite() || x.abs() > MAX_COORD {
+                    return INVALID_ATTRIBUTE;
+                }
+            }
+        }
+    }
+    if !mesh.weights.is_empty() {
+        if mesh.weights.len() != count {
+            return INVALID_ATTRIBUTE;
+        }
+        for i in 0..count {
+            let w = mesh.weights[i];
+            if !w.is_finite() || w < 0.0 || w > 1.0 {
+                return INVALID_ATTRIBUTE;
+            }
+        }
+    }
+    if !mesh.pinned.is_empty() && mesh.pinned.len() != count {
+        return INVALID_ATTRIBUTE;
+    }
+    if !edge_list_ok(&mesh.seams, count) || !edge_list_ok(&mesh.sharp, count) || !edge_list_ok(&mesh.protected_edges, count) {
+        return INVALID_EDGE_LIST;
+    }
+    INVALID_NONE
+}
+
+fn edge_list_ok(list: &Vec<[usize; 2]>, count: usize) -> bool {
+    if list.len() > MAX_EDGE_LIST {
+        return false;
+    }
+    for i in 0..list.len() {
+        let e = list[i];
+        if e[0] >= count || e[1] >= count || e[0] == e[1] {
+            return false;
+        }
+    }
+    true
+}
+
+// Compact the work result into out, or fall back to the input.
+fn finish(mesh: &Mesh, settings: &Settings, work: Work, out: &mut Output) {
+    let count = mesh.positions.len();
+    for k in 0..SKIP_COUNT {
+        out.skipped[k] = work.skipped[k];
+    }
+    out.done = work.done;
+    let faces = work.starts.len() - 1;
+    let safe = faces >= 1 && check_polygons(&work.positions, &work.starts, &work.corners) == CHECK_OK;
+    let mut used_before = vec![false; count];
+    for k in 0..mesh.corners.len() {
+        used_before[mesh.corners[k]] = true;
+    }
+    let mut used_after = vec![false; count];
+    for k in 0..work.corners.len() {
+        used_after[work.corners[k]] = true;
+    }
+    let mut keep = vec![false; count];
+    let mut lost_pin = false;
+    for v in 0..count {
+        keep[v] = !work.removed[v] && (used_after[v] || !used_before[v]);
+        let pinned = !mesh.pinned.is_empty() && mesh.pinned[v];
+        if pinned && (!keep[v] || work.positions[v] != mesh.positions[v]) {
+            lost_pin = true;
+        }
+    }
+    for i in 0..mesh.protected_edges.len() {
+        let e = mesh.protected_edges[i];
+        for k in 0..2 {
+            if !keep[e[k]] || work.positions[e[k]] != mesh.positions[e[k]] {
+                lost_pin = true;
+            }
+        }
+    }
+    if !safe || lost_pin {
+        copy_input(mesh, out);
+        out.status = STATUS_PARTIAL;
+        out.stop = STOP_SAFETY;
+        out.done = 0;
+        return;
+    }
+
+    let mut index = vec![0usize; count];
+    let mut m = crate::decimate::empty_mesh();
+    for v in 0..count {
+        if keep[v] {
+            index[v] = m.positions.len();
+            m.positions.push(work.positions[v]);
+            out.vertex_source.push(v);
+            if !mesh.weights.is_empty() {
+                m.weights.push(mesh.weights[v]);
+            }
+            if !mesh.pinned.is_empty() {
+                m.pinned.push(mesh.pinned[v]);
+            }
+        }
+    }
+    m.face_starts = work.starts.clone();
+    for k in 0..work.corners.len() {
+        m.corners.push(index[work.corners[k]]);
+    }
+    if !mesh.uvs.is_empty() {
+        m.uvs = work.uvs.clone();
+    }
+    if !mesh.materials.is_empty() {
+        m.materials = work.materials.clone();
+    }
+    // Edge attributes survive where the edge still exists.
+    let mut present: Vec<[usize; 2]> = Vec::new();
+    for f in 0..faces {
+        let s0 = work.starts[f];
+        let s1 = work.starts[f + 1];
+        for k in s0..s1 {
+            let next = if k + 1 < s1 { k + 1 } else { s0 };
+            present.push([work.corners[k], work.corners[next]]);
+        }
+    }
+    let present = sorted_edges(&present);
+    m.seams = remap_edges(&work.seams, &present, &index);
+    m.sharp = remap_edges(&work.sharp, &present, &index);
+    m.protected_edges = remap_edges(&mesh.protected_edges, &present, &index);
+    out.mesh = m;
+    out.face_source_starts = work.source_starts.clone();
+    out.face_sources = work.sources.clone();
+    out.faces_after = faces;
+    out.triangles_after = triangle_count(&work.starts);
+
+    if settings.mode == MODE_COLLAPSE {
+        if out.triangles_after <= out.target_triangles {
+            out.status = STATUS_DONE;
+            out.stop = STOP_TARGET;
+        } else {
+            out.status = STATUS_PARTIAL;
+            out.stop = STOP_BLOCKED;
+        }
+    } else if settings.mode == MODE_UNSUBDIVIDE {
+        if work.done >= settings.iterations {
+            out.status = STATUS_DONE;
+            out.stop = STOP_COMPLETE;
+        } else {
+            out.status = STATUS_PARTIAL;
+            out.stop = STOP_NO_GRID;
+        }
+    } else {
+        out.status = STATUS_DONE;
+        out.stop = STOP_COMPLETE;
+    }
+}
+
+fn remap_edges(list: &Vec<[usize; 2]>, present: &Vec<[usize; 2]>, index: &Vec<usize>) -> Vec<[usize; 2]> {
+    let mut kept: Vec<[usize; 2]> = Vec::new();
+    for i in 0..list.len() {
+        let e = list[i];
+        if has_edge(present, e[0], e[1]) {
+            kept.push(e);
+        }
+    }
+    let kept = sorted_edges(&kept);
+    let mut result = Vec::new();
+    for i in 0..kept.len() {
+        result.push([index[kept[i][0]], index[kept[i][1]]]);
+    }
+    result
+}
+
+fn copy_input(mesh: &Mesh, out: &mut Output) {
+    let mut m = empty_mesh();
+    m.positions = mesh.positions.clone();
+    m.face_starts = mesh.face_starts.clone();
+    m.corners = mesh.corners.clone();
+    m.materials = mesh.materials.clone();
+    m.uvs = mesh.uvs.clone();
+    m.seams = mesh.seams.clone();
+    m.sharp = mesh.sharp.clone();
+    m.weights = mesh.weights.clone();
+    m.pinned = mesh.pinned.clone();
+    m.protected_edges = mesh.protected_edges.clone();
+    out.mesh = m;
+    out.vertex_source.clear();
+    for v in 0..mesh.positions.len() {
+        out.vertex_source.push(v);
+    }
+    let faces = mesh.face_starts.len() - 1;
+    out.face_source_starts = vec![0];
+    out.face_sources.clear();
+    for f in 0..faces {
+        out.face_sources.push(f);
+        out.face_source_starts.push(f + 1);
+    }
+    out.faces_after = faces;
+    out.triangles_after = triangle_count(&mesh.face_starts);
+}

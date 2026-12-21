@@ -1,0 +1,25 @@
+{
+  "format": "Polaris.Model/1",
+  "materials": {"steel": [0.22, 0.31, 0.36, 0.73, 0.33, 0]},
+  "solids": [
+    {
+      "name": "z_ring", "material": "steel", "intent": {"components": 1},
+      "steps": [
+        ["base", "outer", "cylinder", 0, 0, 0, 0, 0, 0, 1.2, 0.4, 0, 0, 64],
+        ["difference", "bore", "cylinder", 0, 0, 0, 0, 0, 0, 0.8, 0.6, 0, 0, 64]
+      ]
+    },
+    {
+      "name": "y_ring", "material": "steel", "intent": {"components": 1},
+      "steps": [
+        ["base", "outer", "cylinder", 0, 0, 0, 90, 0, 0, 1.2, 0.4, 0, 0, 64],
+        ["difference", "bore", "cylinder", 0, 0, 0, 90, 0, 0, 0.8, 0.6, 0, 0, 64]
+      ]
+    }
+  ],
+  "layout": [
+    ["place", "z_link", "z_ring", 0, 0, 0, 0, 0],
+    ["place", "y_link", "y_ring", 1, 0, 0, 0, 0]
+  ],
+  "separate": [["z_link", "y_link"]]
+}

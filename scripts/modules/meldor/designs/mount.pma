@@ -1,0 +1,11 @@
+{
+  "format": "Polaris.Model/1",
+  "materials": {"nickel": [0.55,0.58,0.61,0.8,0.3,0]},
+  "meshes": [["lugShape","nickel","box",2,1,1,0.04]],
+  "layout": [
+    ["place","base","lugShape",0,0,0,0,0],
+    ["place","lug","lugShape",3,0,0,0,0]
+  ],
+  "joints": [["base","lug","mount"]],
+  "anchors": [[["base",1],["lug",0],[0.03,0,0]]]
+}

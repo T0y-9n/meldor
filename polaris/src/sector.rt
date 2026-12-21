@@ -1,0 +1,132 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Develop a curved space station panel from its two radii and the openings on its rim.
+use crate::mesh::{mix, polar, real, Mesh};
+
+// Sweep across a tapered hull. Open cells are removed from both skins;
+// their exposed edges get real return walls, sharing the corner indices.
+pub struct Sector {
+    pub r0: f64,
+    pub r1: f64,
+    pub h: f64,
+    pub span: f64,
+    pub thick: f64,
+    pub bevel: f64,
+    pub steps: usize,
+    // [left, right, bottom, top] in normalized surface coordinates
+    pub cuts: Vec<[f64; 4]>,
+}
+
+fn insert(a: &mut Vec<f64>, x: f64) {
+    for i in 0..a.len() {
+        if (a[i] - x).abs() < 1e-8 {
+            return;
+        }
+        if x < a[i] {
+            a.insert(i, x);
+            return;
+        }
+    }
+    a.push(x);
+}
+impl Sector {
+    pub fn build(&self) -> Mesh {
+        self.skin(true)
+    }
+
+    // The rim itself stays on the original datum at all distances.
+    // Only the extra pair of edge loops can be replaced by a normal map.
+    pub fn skin(&self, edge_loops: bool) -> Mesh {
+        let b = self.bevel;
+        assert!(
+            (self.steps >= 2 || (!edge_loops && self.steps == 1 && self.cuts.is_empty()))
+                && self.steps <= 4096
+                && self.thick > 2.0 * b
+                && self.r0 > self.thick
+                && self.r1 > self.thick
+                && self.h > 2.0 * b
+                && b >= 0.0
+                && self.span > 0.0
+                && self.span < 6.283185307179586
+        );
+        let mut xs = Vec::new();
+        for i in 0..=self.steps {
+            xs.push(real(i) / real(self.steps));
+        }
+        let mut ys = vec![0.0, 1.0];
+        if edge_loops && b > 0.0 {
+            insert(&mut ys, b / self.h);
+            insert(&mut ys, 1.0 - b / self.h);
+        }
+        for c in &self.cuts {
+            assert!(
+                c[0] >= 0.0
+                    && c[1] <= 1.0
+                    && c[0] < c[1]
+                    && c[2] >= 0.0
+                    && c[3] <= 1.0
+                    && c[2] < c[3]
+            );
+            insert(&mut xs, c[0]);
+            insert(&mut xs, c[1]);
+            insert(&mut ys, c[2]);
+            insert(&mut ys, c[3]);
+        }
+        let w = xs.len();
+        let h = ys.len();
+        assert!(w * h <= 200000);
+        let mut cells = vec![false; w * h];
+        for j in 0..h - 1 {
+            for i in 0..w - 1 {
+                let x = (xs[i] + xs[i + 1]) * 0.5;
+                let y = (ys[j] + ys[j + 1]) * 0.5;
+                cells[j * w + i] = !self
+                    .cuts
+                    .iter()
+                    .any(|c| x > c[0] && x < c[1] && y > c[2] && y < c[3]);
+            }
+        }
+        let mut m = Mesh::new();
+        let mut lookup = vec![usize::MAX; w * h];
+        for j in 0..h - 1 {
+            for i in 0..w - 1 {
+                let k = j * w + i;
+                if !cells[k] {
+                    continue;
+                }
+                let mut v = [0usize; 4];
+                for (id, p) in [k, k + 1, k + w + 1, k + w].iter().enumerate() {
+                    let s = *p;
+                    if lookup[s] == usize::MAX {
+                        let y = ys[s / w];
+                        let x = xs[s % w];
+                        let r = mix(self.r0, self.r1, y);
+                        let chamfer = if s / w == 0 || s / w == h - 1 { b } else { 0.0 };
+                        let a = (x - 0.5) * self.span;
+                        let z = self.h * y;
+                        lookup[s] = m.v(polar(r - chamfer, a, z));
+                        m.v(polar(r - self.thick, a, z));
+                    }
+                    v[id] = lookup[s];
+                }
+                m.face(&v, true);
+                m.face(&[v[3] + 1, v[2] + 1, v[1] + 1, v[0] + 1], true);
+                let exposed = [
+                    j == 0 || !cells[k - w],
+                    !cells[k + 1],
+                    !cells[k + w],
+                    i == 0 || !cells[k - 1],
+                ];
+                for e in 0..4 {
+                    if exposed[e] {
+                        let a = v[e];
+                        let b = v[(e + 1) % 4];
+                        m.face(&[a, a + 1, b + 1, b], false);
+                    }
+                }
+            }
+        }
+        assert!(!m.p.is_empty(), "all cells removed");
+        m
+    }
+}

@@ -220,14 +220,13 @@ void BKE_appdir_folder_caches(char *path, const size_t path_maxncpy)
   BLI_path_join(path,
                 path_maxncpy,
                 caches_root_path->c_str(),
-                "Blender Foundation",
-                "Blender",
+                "Meldor",
                 "Cache",
                 SEP_STR);
 #elif defined(__APPLE__)
-  BLI_path_join(path, path_maxncpy, caches_root_path->c_str(), "Blender", SEP_STR);
+  BLI_path_join(path, path_maxncpy, caches_root_path->c_str(), "Meldor", SEP_STR);
 #else /* __linux__ */
-  BLI_path_join(path, path_maxncpy, caches_root_path->c_str(), "blender", SEP_STR);
+  BLI_path_join(path, path_maxncpy, caches_root_path->c_str(), "meldor", SEP_STR);
 #endif
 }
 
@@ -503,11 +502,11 @@ static bool get_path_user_ex(char *targetpath,
   char user_path[FILE_MAX];
 
   /* Environment variable override. */
-  if (test_env_path(user_path, "BLENDER_USER_RESOURCES", check_is_dir)) {
+  if (test_env_path(user_path, "MELDOR_USER_RESOURCES", check_is_dir)) {
     /* Pass. */
   }
   /* Portable install, to store user files next to Blender executable. */
-  else if (get_path_local_ex(user_path, sizeof(user_path), "portable", nullptr, 0, true)) {
+  else if (get_path_local_ex(user_path, sizeof(user_path), "meldor-portable", nullptr, 0, true)) {
     /* Pass. */
   }
   else {
@@ -565,7 +564,7 @@ static bool get_path_system_ex(char *targetpath,
 {
   char system_path[FILE_MAX];
 
-  if (test_env_path(system_path, "BLENDER_SYSTEM_RESOURCES", check_is_dir)) {
+  if (test_env_path(system_path, "MELDOR_SYSTEM_RESOURCES", check_is_dir)) {
     /* Pass. */
   }
   else {
@@ -653,13 +652,13 @@ bool BKE_appdir_folder_id_ex(const int folder_id,
 {
   switch (folder_id) {
     case BLENDER_DATAFILES: /* general case */
-      if (get_path_environment(path, path_maxncpy, subfolder, "BLENDER_USER_DATAFILES")) {
+      if (get_path_environment(path, path_maxncpy, subfolder, "MELDOR_USER_DATAFILES")) {
         break;
       }
       if (get_path_user(path, path_maxncpy, "datafiles", subfolder)) {
         break;
       }
-      if (get_path_environment(path, path_maxncpy, subfolder, "BLENDER_SYSTEM_DATAFILES")) {
+      if (get_path_environment(path, path_maxncpy, subfolder, "MELDOR_SYSTEM_DATAFILES")) {
         break;
       }
       if (get_path_system(path, path_maxncpy, "datafiles", subfolder)) {
@@ -671,7 +670,7 @@ bool BKE_appdir_folder_id_ex(const int folder_id,
       return false;
 
     case BLENDER_USER_DATAFILES:
-      if (get_path_environment(path, path_maxncpy, subfolder, "BLENDER_USER_DATAFILES")) {
+      if (get_path_environment(path, path_maxncpy, subfolder, "MELDOR_USER_DATAFILES")) {
         break;
       }
       if (get_path_user(path, path_maxncpy, "datafiles", subfolder)) {
@@ -680,7 +679,7 @@ bool BKE_appdir_folder_id_ex(const int folder_id,
       return false;
 
     case BLENDER_SYSTEM_DATAFILES:
-      if (get_path_environment(path, path_maxncpy, subfolder, "BLENDER_SYSTEM_DATAFILES")) {
+      if (get_path_environment(path, path_maxncpy, subfolder, "MELDOR_SYSTEM_DATAFILES")) {
         break;
       }
       if (get_path_system(path, path_maxncpy, "datafiles", subfolder)) {
@@ -692,7 +691,7 @@ bool BKE_appdir_folder_id_ex(const int folder_id,
       return false;
 
     case BLENDER_USER_CONFIG:
-      if (get_path_environment(path, path_maxncpy, subfolder, "BLENDER_USER_CONFIG")) {
+      if (get_path_environment(path, path_maxncpy, subfolder, "MELDOR_USER_CONFIG")) {
         break;
       }
       if (get_path_user(path, path_maxncpy, "config", subfolder)) {
@@ -701,7 +700,7 @@ bool BKE_appdir_folder_id_ex(const int folder_id,
       return false;
 
     case BLENDER_USER_SCRIPTS:
-      if (get_path_environment(path, path_maxncpy, subfolder, "BLENDER_USER_SCRIPTS")) {
+      if (get_path_environment(path, path_maxncpy, subfolder, "MELDOR_USER_SCRIPTS")) {
         break;
       }
       if (get_path_user(path, path_maxncpy, "scripts", subfolder)) {
@@ -719,7 +718,7 @@ bool BKE_appdir_folder_id_ex(const int folder_id,
       return false;
 
     case BLENDER_USER_EXTENSIONS:
-      if (get_path_environment(path, path_maxncpy, subfolder, "BLENDER_USER_EXTENSIONS")) {
+      if (get_path_environment(path, path_maxncpy, subfolder, "MELDOR_USER_EXTENSIONS")) {
         break;
       }
       if (get_path_user(path, path_maxncpy, "extensions", subfolder)) {
@@ -728,7 +727,7 @@ bool BKE_appdir_folder_id_ex(const int folder_id,
       return false;
 
     case BLENDER_SYSTEM_EXTENSIONS:
-      if (get_path_environment(path, path_maxncpy, subfolder, "BLENDER_SYSTEM_EXTENSIONS")) {
+      if (get_path_environment(path, path_maxncpy, subfolder, "MELDOR_SYSTEM_EXTENSIONS")) {
         break;
       }
       if (get_path_system(path, path_maxncpy, "extensions", subfolder)) {
@@ -740,7 +739,7 @@ bool BKE_appdir_folder_id_ex(const int folder_id,
       return false;
 
     case BLENDER_SYSTEM_PYTHON:
-      if (get_path_environment(path, path_maxncpy, subfolder, "BLENDER_SYSTEM_PYTHON")) {
+      if (get_path_environment(path, path_maxncpy, subfolder, "MELDOR_SYSTEM_PYTHON")) {
         break;
       }
       if (get_path_system(path, path_maxncpy, "python", subfolder)) {
@@ -778,7 +777,7 @@ std::optional<std::string> BKE_appdir_folder_id_user_notest(const int folder_id,
   switch (folder_id) {
     case BLENDER_USER_DATAFILES:
       if (get_path_environment_ex(
-              path, sizeof(path), subfolder, "BLENDER_USER_DATAFILES", check_is_dir))
+              path, sizeof(path), subfolder, "MELDOR_USER_DATAFILES", check_is_dir))
       {
         break;
       }
@@ -786,7 +785,7 @@ std::optional<std::string> BKE_appdir_folder_id_user_notest(const int folder_id,
       break;
     case BLENDER_USER_CONFIG:
       if (get_path_environment_ex(
-              path, sizeof(path), subfolder, "BLENDER_USER_CONFIG", check_is_dir))
+              path, sizeof(path), subfolder, "MELDOR_USER_CONFIG", check_is_dir))
       {
         break;
       }
@@ -794,7 +793,7 @@ std::optional<std::string> BKE_appdir_folder_id_user_notest(const int folder_id,
       break;
     case BLENDER_USER_SCRIPTS:
       if (get_path_environment_ex(
-              path, sizeof(path), subfolder, "BLENDER_USER_SCRIPTS", check_is_dir))
+              path, sizeof(path), subfolder, "MELDOR_USER_SCRIPTS", check_is_dir))
       {
         break;
       }
@@ -802,7 +801,7 @@ std::optional<std::string> BKE_appdir_folder_id_user_notest(const int folder_id,
       break;
     case BLENDER_USER_EXTENSIONS:
       if (get_path_environment_ex(
-              path, sizeof(path), subfolder, "BLENDER_USER_EXTENSIONS", check_is_dir))
+              path, sizeof(path), subfolder, "MELDOR_USER_EXTENSIONS", check_is_dir))
       {
         break;
       }
@@ -1105,7 +1104,7 @@ static Vector<std::string> appdir_app_template_directories()
 
   /* Environment variable. */
   directories.extend(get_path_environment_multiple(
-      "startup" SEP_STR "bl_app_templates_system", "BLENDER_SYSTEM_SCRIPTS", true));
+      "startup" SEP_STR "bl_app_templates_system", "MELDOR_SYSTEM_SCRIPTS", true));
 
   /* Local or system directory. */
   if (BKE_appdir_folder_id_ex(BLENDER_SYSTEM_SCRIPTS,

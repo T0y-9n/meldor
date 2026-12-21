@@ -11,6 +11,7 @@
 #  ifdef WIN32_LEAN_AND_MEAN
 #    undef WIN32_LEAN_AND_MEAN
 #  endif
+#include "BKE_meldor_version.h"
 #  include <conio.h>
 #  include <shlwapi.h>
 #  include <stdio.h>
@@ -191,8 +192,8 @@ bool BLI_windows_register_blend_extension(const bool all_users)
   HKEY hkey = 0;
   LONG lresult;
   DWORD dwd = 0;
-  const char *prog_id = BLENDER_WIN_APPID;
-  const char *friendly_name = BLENDER_WIN_APPID_FRIENDLY_NAME;
+  const char *prog_id = MELDOR_WIN_APPID;
+  const char *friendly_name = MELDOR_WIN_APPID_FRIENDLY_NAME;
 
   GetModuleFileName(0, blender_path, sizeof(blender_path));
 
@@ -202,11 +203,11 @@ bool BLI_windows_register_blend_extension(const bool all_users)
   }
 
   /* Replace the actual app name with the wrapper. */
-  blender_app = strstr(blender_path, "blender.exe");
+  blender_app = strstr(blender_path, "meldor.exe");
   if (!blender_app) {
     return false;
   }
-  strcpy(blender_app, "blender-launcher.exe");
+  strcpy(blender_app, "meldor-launcher.exe");
 
   if (!open_registry_hive(all_users, &root)) {
     return false;
@@ -299,14 +300,14 @@ bool BLI_windows_unregister_blend_extension(const bool all_users)
 
   /* Don't stop on failure. We want to allow unregister after unregister. */
 
-  RegDeleteTree(root, BLENDER_WIN_APPID);
+  RegDeleteTree(root, MELDOR_WIN_APPID);
 
   lresult = RegOpenKeyEx(root, ".blend", 0, KEY_ALL_ACCESS, &hkey);
   if (lresult == ERROR_SUCCESS) {
     char buffer[256] = {0};
     DWORD size = sizeof(buffer);
     lresult = RegGetValueA(hkey, nullptr, nullptr, RRF_RT_REG_SZ, nullptr, &buffer, &size);
-    if (lresult == ERROR_SUCCESS && STREQ(buffer, BLENDER_WIN_APPID)) {
+    if (lresult == ERROR_SUCCESS && STREQ(buffer, MELDOR_WIN_APPID)) {
       RegSetValueEx(hkey, nullptr, 0, REG_SZ, 0, 0);
     }
   }
@@ -326,7 +327,7 @@ bool BLI_windows_unregister_blend_extension(const bool all_users)
 
   lresult = RegOpenKeyEx(hkey, "OpenWithProgids", 0, KEY_ALL_ACCESS, &hkey);
   if (lresult == ERROR_SUCCESS) {
-    RegDeleteValue(hkey, BLENDER_WIN_APPID);
+    RegDeleteValue(hkey, MELDOR_WIN_APPID);
   }
 
   RegCloseKey(root);

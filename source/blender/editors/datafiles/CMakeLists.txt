@@ -1083,7 +1083,15 @@ if(WITH_BLENDER)
     data_to_c_simple(../../../../release/datafiles/preview_grease_pencil.blend SRC)
 
     # Images.
-    data_to_c_simple(../../../../release/datafiles/splash.png SRC)
+    set(meldor_art "${CMAKE_SOURCE_DIR}/polaris/native")
+    set(meldor_splash "${CMAKE_CURRENT_BINARY_DIR}/splash.png")
+    add_custom_command(
+      OUTPUT "${meldor_splash}"
+      COMMAND "${PYTHON_EXECUTABLE}" -B "${meldor_art}/meldor_splash.py" "${meldor_splash}"
+      DEPENDS "${meldor_art}/meldor_splash.py" "${meldor_art}/meldor_icon.py"
+      VERBATIM
+    )
+    data_to_c("${meldor_splash}" "${meldor_splash}.c" SRC "")
 
     unset(SVG_CONTENTS_H)
     unset(SVG_CONTENTS_C)

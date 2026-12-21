@@ -35,6 +35,7 @@
 #include "BLO_writefile.hh"
 
 #include "BKE_blender.hh"
+#include "BKE_meldor_version.h"
 #include "BKE_blender_project.hh"
 #include "BKE_blendfile.hh"
 #include "BKE_callbacks.hh"
@@ -523,7 +524,7 @@ void WM_exit_ex(bContext *C, const bool do_python_exit, const bool do_user_exit_
   /* While nothing technically prevents saving user data in background mode,
    * don't do this as not typically useful and more likely to cause problems
    * if automated scripts happen to write changes to the preferences for example.
-   * Saving #BLENDER_QUIT_FILE is also not likely to be desired either. */
+   * Saving #MELDOR_QUIT_FILE is also not likely to be desired either. */
   BLI_assert(G.background ? (do_user_exit_actions == false) : true);
 
   if (C) {
@@ -538,12 +539,12 @@ void WM_exit_ex(bContext *C, const bool do_python_exit, const bool do_user_exit_
     if (do_user_exit_actions) {
       wm_exit_project_data_store(CTX_data_main(C));
 
-      /* Save quit.blend. */
+      /* Save the last Meldor session. */
       Main *bmain = CTX_data_main(C);
       char filepath[FILE_MAX];
       const int fileflags = G.fileflags | G_FILE_COMPRESS | G_FILE_RECOVER_WRITE;
 
-      BLI_path_join(filepath, sizeof(filepath), BKE_tempdir_base(), BLENDER_QUIT_FILE);
+      BLI_path_join(filepath, sizeof(filepath), BKE_tempdir_base(), MELDOR_QUIT_FILE);
 
       ED_editors_flush_edits(bmain);
       ED_image_internal_autosave_flush(bmain);

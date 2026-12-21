@@ -453,6 +453,8 @@ if(WITH_MEM_VALGRIND)
 endif()
 
 if(WIN32)
+  set_property(SOURCE intern/winstuff.cc intern/winstuff_registration.cc
+    APPEND PROPERTY INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/source/blender/blenkernel")
   if(WITH_BLENDER_THUMBNAILER)
     # Needed for querying the `thumbnailer .dll` in `winstuff.c`.
     add_definitions(-DWITH_BLENDER_THUMBNAILER)

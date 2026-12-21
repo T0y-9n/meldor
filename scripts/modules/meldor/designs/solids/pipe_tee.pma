@@ -1,0 +1,28 @@
+{
+  "format": "Polaris.Model/1",
+  "materials": {"steel": [0.22, 0.31, 0.36, 0.73, 0.33, 0]},
+  "solids": [{
+    "name": "shape",
+    "material": "steel",
+    "steps": [
+      ["base", "main", "cylinder", 0, 0, 0, 0, 90, 0, 0.6, 4, 0, 0, 96],
+      ["union", "branch", "cylinder", 0, 0, 1, 0, 0, 0, 0.5, 2, 0, 0, 96],
+      ["difference", "main_bore", "cylinder", 0, 0, 0, 0, 90, 0, 0.4, 4.2, 0, 0, 96],
+      ["difference", "branch_bore", "cylinder", 0, 0, 1.05, 0, 0, 0, 0.32, 2.1, 0, 0, 96]
+    ],
+    "intent": {
+      "components": 1,
+      "ports": [
+        {"id": "inlet", "at": [-2, 0, 0], "normal": [-1, 0, 0], "radius": 0.4, "min_wall": 0.19},
+        {"id": "outlet", "at": [2, 0, 0], "normal": [1, 0, 0], "radius": 0.4, "min_wall": 0.19},
+        {"id": "branch", "at": [0, 0, 2], "normal": [0, 0, 1], "radius": 0.32, "min_wall": 0.17}
+      ],
+      "routes": [
+        {"from": "inlet", "to": "outlet", "via": [], "radius": 0.38},
+        {"from": "inlet", "to": "branch", "via": [[0, 0, 0]], "radius": 0.30},
+        {"from": "outlet", "to": "branch", "via": [[0, 0, 0]], "radius": 0.30}
+      ]
+    }
+  }],
+  "layout": [["place", "part", "shape", 0, 0, 0, 0, 0]]
+}

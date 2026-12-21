@@ -1,0 +1,53 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Recover the meridian from the actual high and reduced armor meshes.
+// Sector emits an outer/inner pair for each corner, in rising rows. The
+// rim is rotationally symmetric, so every surviving sector has the same
+// radial cross-section even when a notch removes part of a row.
+use crate::mesh::{cross, length, unit, Mesh, V};
+use crate::normal_bake::to_tangent;
+
+fn meridian(m: &Mesh) -> Vec<V> {
+    let mut section = Vec::new();
+    let mut last = -1.0;
+    for i in 0..m.p.len() / 2 {
+        let p = m.p[2 * i];
+        if p[2] > last {
+            section.push([length([p[0], p[1], 0.0]), 0.0, p[2]]);
+            last = p[2];
+        }
+    }
+    assert!(section.len() >= 2 && section[0][2] == 0.0);
+    section
+}
+
+fn frame(curve: &[V], k: usize) -> [V; 3] {
+    let along = [0.0, 1.0, 0.0];
+    let up = unit(crate::mesh::sub(curve[k + 1], curve[k]));
+    [along, up, cross(along, up)]
+}
+
+pub fn transfer(high: &Mesh, low: &Mesh) {
+    let src = meridian(high);
+    let dst = meridian(low);
+    let height = src[src.len() - 1][2];
+    assert!(height == dst[dst.len() - 1][2]);
+    // The reduced mesh uses radial split normals based on the chord from
+    // lower to upper rim. This avoids a step where a cut adds an extra row.
+    let baseline = frame(&[dst[0], dst[dst.len() - 1]], 0);
+    for i in 0..src.len() - 1 {
+        let start = src[i][2];
+        let end = src[i + 1][2];
+        let n = frame(&src, i)[2];
+        let mapped =
+            to_tangent(baseline, &[n, n, n], [1.0, 0.0, 0.0]).expect("invalid armor tangent frame");
+        println!(
+            "relief {} {} {} {} {}",
+            start / height,
+            end / height,
+            mapped[0],
+            mapped[1],
+            mapped[2]
+        );
+    }
+}

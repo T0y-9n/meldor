@@ -1,0 +1,99 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: express an interpolated high-resolution normal in the tangent
+// space of a low-resolution face.
+//
+// frame is [tangent, bitangent, normal] of the low face, high_normals are
+// the normals at the three corners of the matching high-resolution face,
+// and barycentric gives the pixel's weights. The normals are interpolated
+// as w0 n0 + w1 n1 + w2 n2, normalized, and then projected on the frame
+// axes, returning [t, b, n] = [h . tangent, h . bitangent, h . normal].
+//
+// The frame must be unit and orthogonal within 1e-9: each axis length
+// within 1e-9 of 1 and each pairwise dot product within 1e-9 of 0. Either
+// handedness is accepted, so a mirrored UV island (bitangent flipped)
+// works. Weights must each lie in [0, 1] and sum to 1 within 1e-12.
+// High-resolution normals must be nonzero; like all inputs they must be
+// finite with components at most 1,000,000 in magnitude. Normalization
+// divides by the largest component first and uses crate::numeric::root.
+//
+// None for any violation above or a zero interpolated vector. Texture
+// coordinates, projection, face search and quantization are not done here.
+// Input is never modified; no allocation.
+
+use crate::numeric::root;
+
+const MAX_COORD: f64 = 1_000_000.0;
+const FRAME: f64 = 1.0e-9;
+const WEIGHT: f64 = 1.0e-12;
+
+pub fn to_tangent(
+    frame: [[f64; 3]; 3],
+    high_normals: &[[f64; 3]; 3],
+    barycentric: [f64; 3],
+) -> Option<[f64; 3]> {
+    for k in 0..3 {
+        for c in 0..3 {
+            if !valid(frame[k][c]) || !valid(high_normals[k][c]) {
+                return None;
+            }
+        }
+        let w = barycentric[k];
+        if !w.is_finite() || w < 0.0 || w > 1.0 {
+            return None;
+        }
+    }
+    let total = barycentric[0] + barycentric[1] + barycentric[2];
+    if !((total - 1.0).abs() <= WEIGHT) {
+        return None;
+    }
+    for k in 0..3 {
+        if largest(high_normals[k]) == 0.0 {
+            return None;
+        }
+        let length = root(dot(frame[k], frame[k]));
+        if !((length - 1.0).abs() <= FRAME) {
+            return None;
+        }
+        let other = frame[(k + 1) % 3];
+        if !(dot(frame[k], other).abs() <= FRAME) {
+            return None;
+        }
+    }
+    let mut h = [0.0; 3];
+    for c in 0..3 {
+        h[c] = barycentric[0] * high_normals[0][c]
+            + barycentric[1] * high_normals[1][c]
+            + barycentric[2] * high_normals[2][c];
+    }
+    let m = largest(h);
+    if !(m > 0.0) || !m.is_finite() {
+        return None;
+    }
+    let s = [h[0] / m, h[1] / m, h[2] / m];
+    let length = root(dot(s, s));
+    if !(length > 0.0) {
+        return None;
+    }
+    let n = [s[0] / length, s[1] / length, s[2] / length];
+    Some([dot(n, frame[0]), dot(n, frame[1]), dot(n, frame[2])])
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn largest(v: [f64; 3]) -> f64 {
+    let mut m = v[0].abs();
+    if v[1].abs() > m {
+        m = v[1].abs();
+    }
+    if v[2].abs() > m {
+        m = v[2].abs();
+    }
+    m
+}
+
+fn valid(x: f64) -> bool {
+    x.is_finite() && x.abs() <= MAX_COORD
+}

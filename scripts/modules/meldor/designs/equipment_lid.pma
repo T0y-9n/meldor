@@ -1,0 +1,61 @@
+{
+  "format": "Polaris.Model/1",
+  "materials": {
+    "steel": [
+      0.22,
+      0.31,
+      0.36,
+      0.73,
+      0.33,
+      0
+    ]
+  },
+  "solids": [
+    {
+      "name": "lid",
+      "material": "steel",
+      "steps": [
+        [
+          "base",
+          "blank",
+          "box",
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0.16,
+          0.12,
+          0.012,
+          0
+        ]
+      ],
+      "surface": [
+        {
+          "op": "bevel",
+          "amount": 0.003,
+          "segments": 4,
+          "select": [
+            {
+              "axis": "Z",
+              "at": "max"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "layout": [
+    [
+      "place",
+      "lid_instance",
+      "lid",
+      0,
+      0,
+      0,
+      0,
+      0
+    ]
+  ]
+}

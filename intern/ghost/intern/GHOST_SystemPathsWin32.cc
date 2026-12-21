@@ -6,6 +6,7 @@
  * \ingroup GHOST
  */
 
+#include "BKE_meldor_version.h"
 #include "GHOST_SystemPathsWin32.hh"
 #include "GHOST_Debug.hh"
 
@@ -32,7 +33,7 @@ const char *GHOST_SystemPathsWin32::getSystemDir(int, const char *versionstr) co
 
   if (hResult == S_OK) {
     conv_utf_16_to_8(knownpath_16, knownpath, MAX_PATH * 3);
-    strcat(knownpath, "\\Blender Foundation\\Blender\\");
+    strcat(knownpath, "\\Meldor\\");
     strcat(knownpath, versionstr);
     system_dir = knownpath;
   }
@@ -53,7 +54,7 @@ const char *GHOST_SystemPathsWin32::getUserDir(int, const char *versionstr) cons
 
   if (hResult == S_OK) {
     conv_utf_16_to_8(knownpath_16, knownpath, MAX_PATH * 3);
-    strcat(knownpath, "\\Blender Foundation\\Blender\\");
+    strcat(knownpath, "\\Meldor\\");
     strcat(knownpath, versionstr);
     user_dir = knownpath;
   }
@@ -130,7 +131,7 @@ const char *GHOST_SystemPathsWin32::getBinaryDir() const
 void GHOST_SystemPathsWin32::addToSystemRecentFiles(const char *filepath) const
 {
   UTF16_ENCODE(filepath);
-  UTF16_ENCODE(BLENDER_WIN_APPID);
+  UTF16_ENCODE(MELDOR_WIN_APPID);
   SHARDAPPIDINFO info;
   IShellItem *shell_item;
 
@@ -142,11 +143,11 @@ void GHOST_SystemPathsWin32::addToSystemRecentFiles(const char *filepath) const
   hr = SHCreateItemFromParsingName(filepath_16, nullptr, IID_PPV_ARGS(&shell_item));
   if (SUCCEEDED(hr)) {
     info.psi = shell_item;
-    info.pszAppID = BLENDER_WIN_APPID_16;
+    info.pszAppID = MELDOR_WIN_APPID_16;
     SHAddToRecentDocs(SHARD_APPIDINFO, &info);
   }
 
   CoUninitialize();
-  UTF16_UN_ENCODE(BLENDER_WIN_APPID);
+  UTF16_UN_ENCODE(MELDOR_WIN_APPID);
   UTF16_UN_ENCODE(filepath);
 }

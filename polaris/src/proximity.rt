@@ -1,0 +1,267 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Distances between the actual triangles, in local metres. Keep both witness
+// face indices so an editor can inspect the narrow spot after regeneration.
+use crate::mesh::{add, cross, dot, root, scale, sub, Mesh, V};
+
+type Triangle = [V; 3];
+
+fn triangle(m: &Mesh, k: usize) -> Triangle {
+    let f = &m.faces[k].ids;
+    assert!(f.len() == 3);
+    [m.p[f[0]], m.p[f[1]], m.p[f[2]]]
+}
+
+fn edge2(p: V, a: V, b: V) -> f64 {
+    let w = sub(p, a);
+    let d = sub(b, a);
+    let t = if dot(d, d) == 0.0 {
+        0.0
+    } else {
+        (dot(w, d) / dot(d, d)).max(0.0).min(1.0)
+    };
+    let v = sub(w, scale(d, t));
+    dot(v, v)
+}
+
+fn inside(p: V, t: &Triangle, n: V) -> bool {
+    for i in 0..3 {
+        if dot(cross(sub(t[(i + 1) % 3], t[i]), sub(p, t[i])), n) < -1.0e-12 * dot(n, n) {
+            return false;
+        }
+    }
+    true
+}
+
+fn normal(t: &Triangle) -> V {
+    cross(sub(t[1], t[0]), sub(t[2], t[0]))
+}
+
+fn point2(p: V, t: &Triangle) -> f64 {
+    let n = normal(t);
+    if dot(n, n) > 0.0 && inside(p, t, n) {
+        let h = dot(sub(p, t[0]), n);
+        return h * h / dot(n, n);
+    }
+    edge2(p, t[0], t[1])
+        .min(edge2(p, t[1], t[2]))
+        .min(edge2(p, t[2], t[0]))
+}
+
+fn pierces(a: &Triangle, b: &Triangle) -> bool {
+    let n = normal(b);
+    for i in 0..3 {
+        let p = a[i];
+        let q = a[(i + 1) % 3];
+        let d = dot(sub(p, b[0]), n);
+        let e = dot(sub(q, b[0]), n);
+        if d * e <= 0.0 && d != e && inside(add(p, scale(sub(q, p), d / (d - e))), b, n) {
+            return true;
+        }
+    }
+    false
+}
+
+// The closest pair is either a vertex and a face or two edge interiors.
+// If one triangle goes through the other, those candidates alone would miss it.
+fn gap2(a: &Triangle, b: &Triangle) -> f64 {
+    if pierces(a, b) || pierces(b, a) {
+        return 0.0;
+    }
+    let mut best = 1.0e60;
+    for i in 0..3 {
+        best = point2(a[i], b).min(best).min(point2(b[i], a));
+        let u = sub(a[(i + 1) % 3], a[i]);
+        for j in 0..3 {
+            let v = sub(b[(j + 1) % 3], b[j]);
+            let w = sub(b[j], a[i]);
+            let n = cross(u, v);
+            let d = dot(n, n);
+            if d > 0.0 {
+                let s = dot(cross(w, v), n);
+                let t = dot(cross(w, u), n);
+                if s >= 0.0 && s <= d && t >= 0.0 && t <= d {
+                    // Near parallel edges can lose the direction of the cross
+                    // product. Measure two points on the finite segments.
+                    let residual = sub(sub(scale(u, s / d), scale(v, t / d)), w);
+                    best = best.min(dot(residual, residual));
+                }
+            }
+        }
+    }
+    best
+}
+
+struct Bounds {
+    lo: V,
+    hi: V,
+}
+impl Bounds {
+    fn new(t: &Triangle) -> Bounds {
+        let mut b = Bounds { lo: t[0], hi: t[0] };
+        for p in t {
+            b.include(*p);
+        }
+        b
+    }
+    fn include(&mut self, p: V) {
+        for k in 0..3 {
+            self.lo[k] = self.lo[k].min(p[k]);
+            self.hi[k] = self.hi[k].max(p[k]);
+        }
+    }
+    fn gap(&self, b: &Bounds) -> f64 {
+        let mut d = 0.0;
+        for k in 0..3 {
+            let h = (self.lo[k] - b.hi[k]).max(b.lo[k] - self.hi[k]).max(0.0);
+            d += h * h;
+        }
+        d
+    }
+}
+
+// A flat tree stores the index after each subtree. Queries need no stack
+// and may skip a whole branch as soon as its bounding box is too far away.
+struct Node {
+    bounds: Bounds,
+    after: usize,
+    face: usize,
+}
+fn tree(m: &Mesh, ids: &[usize], nodes: &mut Vec<Node>, depth: usize) {
+    assert!(!ids.is_empty());
+    let mut bounds = Bounds::new(&triangle(m, ids[0]));
+    for &i in ids {
+        for p in triangle(m, i) {
+            bounds.include(p);
+        }
+    }
+    let k = nodes.len();
+    if ids.len() == 1 {
+        nodes.push(Node {
+            bounds,
+            after: k + 1,
+            face: ids[0],
+        });
+        return;
+    }
+    let extent = sub(bounds.hi, bounds.lo);
+    let mut axis = 0;
+    for i in 1..3 {
+        if extent[i] > extent[axis] {
+            axis = i;
+        }
+    }
+    let cut = (bounds.lo[axis] + bounds.hi[axis]) * 1.5;
+    nodes.push(Node {
+        bounds,
+        after: 0,
+        face: usize::MAX,
+    });
+    let mut left = Vec::new();
+    let mut right = Vec::new();
+    for &i in ids {
+        let t = triangle(m, i);
+        if t[0][axis] + t[1][axis] + t[2][axis] < cut {
+            left.push(i);
+        } else {
+            right.push(i);
+        }
+    }
+    if left.is_empty() || right.is_empty() || depth >= 24 {
+        tree(m, &ids[..ids.len() / 2], nodes, depth + 1);
+        tree(m, &ids[ids.len() / 2..], nodes, depth + 1);
+    } else {
+        tree(m, &left, nodes, depth + 1);
+        tree(m, &right, nodes, depth + 1);
+    }
+    nodes[k].after = nodes.len();
+}
+
+fn index(m: &Mesh) -> Vec<Node> {
+    let ids: Vec<usize> = (0..m.faces.len()).collect();
+    let mut nodes = Vec::new();
+    tree(m, &ids, &mut nodes, 0);
+    nodes
+}
+
+fn incident(m: &Mesh, a: usize, b: usize) -> bool {
+    for i in &m.faces[a].ids {
+        for j in &m.faces[b].ids {
+            if i == j {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn nearest(a: &Mesh, b: &Mesh, same: bool) -> (f64, usize, usize) {
+    let tree = index(b);
+    let mut best = if same { 1.0e-18 } else { 1.0e60 };
+    let mut pair = (usize::MAX, usize::MAX);
+    for i in 0..a.faces.len() {
+        let tri = triangle(a, i);
+        let bounds = Bounds::new(&tri);
+        let mut j = 0;
+        while j < tree.len() {
+            let n = &tree[j];
+            if bounds.gap(&n.bounds) > best {
+                j = n.after;
+                continue;
+            }
+            j += 1;
+            let k = n.face;
+            if k == usize::MAX || (same && (i >= k || incident(a, i, k))) {
+                continue;
+            }
+            let d = gap2(&tri, &triangle(b, k));
+            if d <= best {
+                if same || d == 0.0 {
+                    return (root(d), i, k);
+                }
+                best = d;
+                pair = (i, k);
+            }
+        }
+    }
+    (root(best), pair.0, pair.1)
+}
+
+fn search(p: V, target: &Mesh, nodes: &[Node]) -> f64 {
+    let bounds = Bounds { lo: p, hi: p };
+    let mut best = 1.0e60;
+    let mut j = 0;
+    while j < nodes.len() {
+        let node = &nodes[j];
+        if bounds.gap(&node.bounds) > best {
+            j = node.after;
+            continue;
+        }
+        j += 1;
+        if node.face != usize::MAX {
+            best = best.min(point2(p, &triangle(target, node.face)));
+            if best == 0.0 {
+                return 0.0;
+            }
+        }
+    }
+    best
+}
+
+// A sampled, directed distance, not a continuous Hausdorff bound.
+pub fn deviation(a: &Mesh, b: &Mesh) -> f64 {
+    let nodes = index(b);
+    let mut worst = 0.0f64;
+    for &p in &a.p {
+        worst = worst.max(search(p, b, &nodes));
+    }
+    for i in 0..a.faces.len() {
+        let t = triangle(a, i);
+        let center = scale(add(t[0], add(t[1], t[2])), 1.0 / 3.0);
+        worst = worst.max(search(center, b, &nodes));
+        for j in 0..3 {
+            worst = worst.max(search(scale(add(t[j], t[(j + 1) % 3]), 0.5), b, &nodes));
+        }
+    }
+    root(worst)
+}

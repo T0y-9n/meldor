@@ -1,18 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // ABI and precision conversion only. Rattle owns the Boolean and provenance.
 #![allow(dead_code)]
-mod boolean;
-mod boolean_cdt;
-mod boolean_check;
-mod boolean_classify;
-mod boolean_cut;
-mod loft_exact;
-mod numeric;
-mod panel;
-mod stack;
-
+use crate::{boolean, boolean_check, panel, stack};
 use std::{panic, ptr, slice};
-use boolean::{Mesh, NONE, STATUS_DONE};
+use crate::boolean::{Mesh, NONE, STATUS_DONE};
 
 #[repr(C)]
 pub struct Input {

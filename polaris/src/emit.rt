@@ -1,0 +1,62 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Emit each space station mesh once. Instances carry translation, rotation and reflection.
+use crate::mesh::{add, real, rot, scale, Mesh, TAU, V};
+
+// Compact line protocol. Meshes are emitted once. An instance is a transform,
+// never another copy of the vertex buffer.
+pub fn emit(name: &str, mat: &str, m: &Mesh) {
+    println!("M {} {}", name, mat);
+    for p in &m.p {
+        println!("v {} {} {}", p[0], p[1], p[2]);
+    }
+    for f in &m.faces {
+        let mut line = if f.smooth {
+            String::from("s")
+        } else {
+            String::from("f")
+        };
+        for k in &f.ids {
+            line.push_str(&format!(" {}", k));
+        }
+        println!("{}", line);
+    }
+}
+pub fn place(id: &str, mesh: &str, pos: V, angle: f64, mirror: bool) {
+    let sign = if mirror { -1 } else { 1 };
+    println!(
+        "i {} {} {} {} {} {} {}",
+        id, mesh, pos[0], pos[1], pos[2], angle, sign
+    );
+}
+pub fn ring(mesh: &str, n: usize, origin: V, offset: V, phase: f64) {
+    assert!(n > 0 && n <= 2048);
+    for i in 0..n {
+        let a = phase + TAU * real(i) / real(n);
+        place(
+            &format!("{}.{}", mesh, i),
+            mesh,
+            add(origin, rot(offset, a)),
+            a,
+            false,
+        );
+    }
+}
+pub fn row(mesh: &str, n: usize, start: V, step: V, angle: f64) {
+    assert!(n > 0 && n <= 2048);
+    for i in 0..n {
+        place(
+            &format!("{}.{}", mesh, i),
+            mesh,
+            add(start, scale(step, real(i))),
+            angle,
+            false,
+        );
+    }
+}
+pub fn contact(a: &str, b: &str, relation: &str) {
+    println!("j {} {} {}", a, b, relation);
+}
+pub fn measurement(id: &str, kind: &str, observed: f64, target: f64, unit: &str) {
+    println!("q {} {} {} {} {}", id, kind, observed, target, unit);
+}

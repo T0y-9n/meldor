@@ -1,0 +1,121 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: area-weighted quadric error matrices per vertex.
+//
+// For each triangle (a, b, c) the cross product c = (b - a) x (c - a)
+// gives the oriented normal and twice the area. To keep the length
+// computation away from overflow and underflow, c is first divided by its
+// largest component magnitude m, so the scaled vector s has length
+// between 1 and sqrt(3):
+//   n = s / |s|,  area = 0.5 * m * |s|,  d = -(n . a)
+// The plane p = [nx, ny, nz, d] contributes area * p * p^T to each of the
+// three vertices. Each vertex stores the ten upper-triangle components
+//   [xx, xy, xz, xw, yy, yz, yw, zz, zw, ww].
+// Vertices that no triangle uses keep the zero matrix.
+//
+// Square roots go through crate::numeric::root only. Input is never
+// modified. Time is O(vertices + triangles); the only allocation is the
+// result.
+
+use crate::numeric::root;
+
+const MAX_VERTICES: usize = 262_144;
+const MAX_TRIANGLES: usize = 524_288;
+const MAX_COORD: f64 = 1_000_000.0;
+
+pub fn accumulate(vertices: &[[f64; 3]], triangles: &[[usize; 3]]) -> Option<Vec<[f64; 10]>> {
+    let count = vertices.len();
+    if count == 0 || count > MAX_VERTICES {
+        return None;
+    }
+    if triangles.is_empty() || triangles.len() > MAX_TRIANGLES {
+        return None;
+    }
+    for index in 0..count {
+        let v = vertices[index];
+        if !valid(v[0]) || !valid(v[1]) || !valid(v[2]) {
+            return None;
+        }
+    }
+    let mut result = vec![[0.0; 10]; count];
+    for f in 0..triangles.len() {
+        let t = triangles[f];
+        let i = t[0];
+        let j = t[1];
+        let k = t[2];
+        if i >= count || j >= count || k >= count || i == j || j == k || i == k {
+            return None;
+        }
+        let a = vertices[i];
+        let b = vertices[j];
+        let c = vertices[k];
+        let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let cross = [
+            e1[1] * e2[2] - e1[2] * e2[1],
+            e1[2] * e2[0] - e1[0] * e2[2],
+            e1[0] * e2[1] - e1[1] * e2[0],
+        ];
+        let m = largest(cross);
+        if !(m > 0.0) || !m.is_finite() {
+            return None;
+        }
+        let s = [cross[0] / m, cross[1] / m, cross[2] / m];
+        let length = root(s[0] * s[0] + s[1] * s[1] + s[2] * s[2]);
+        if !(length > 0.0) {
+            return None;
+        }
+        let area = 0.5 * m * length;
+        if !(area > 0.0) || !area.is_finite() {
+            return None;
+        }
+        let n = [s[0] / length, s[1] / length, s[2] / length];
+        let d = -(n[0] * a[0] + n[1] * a[1] + n[2] * a[2]);
+        let p = [n[0], n[1], n[2], d];
+        let w = [area * p[0], area * p[1], area * p[2], area * p[3]];
+        let terms = [
+            w[0] * p[0],
+            w[0] * p[1],
+            w[0] * p[2],
+            w[0] * p[3],
+            w[1] * p[1],
+            w[1] * p[2],
+            w[1] * p[3],
+            w[2] * p[2],
+            w[2] * p[3],
+            w[3] * p[3],
+        ];
+        add(&mut result[i], terms);
+        add(&mut result[j], terms);
+        add(&mut result[k], terms);
+    }
+    for index in 0..count {
+        for c in 0..10 {
+            if !result[index][c].is_finite() {
+                return None;
+            }
+        }
+    }
+    Some(result)
+}
+
+fn add(target: &mut [f64; 10], terms: [f64; 10]) {
+    for index in 0..10 {
+        target[index] += terms[index];
+    }
+}
+
+fn largest(v: [f64; 3]) -> f64 {
+    let mut m = v[0].abs();
+    if v[1].abs() > m {
+        m = v[1].abs();
+    }
+    if v[2].abs() > m {
+        m = v[2].abs();
+    }
+    m
+}
+
+fn valid(x: f64) -> bool {
+    x.is_finite() && x.abs() <= MAX_COORD
+}

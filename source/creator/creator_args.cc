@@ -40,6 +40,7 @@
 #  include "BKE_blender.hh"
 #  include "BKE_blender_cli_command.hh"
 #  include "BKE_blender_version.h"
+#  include "BKE_meldor_version.h"
 #  include "BKE_blendfile.hh"
 #  include "BKE_context.hh"
 
@@ -604,7 +605,7 @@ static void arg_py_context_restore(bContext *C, BlendePyContextStore *c_py)
 
 static void print_version_full()
 {
-  printf("Blender %s\n", BKE_blender_version_string());
+  printf(MELDOR_DISPLAY "\nBlender %s\n", BKE_blender_version_string());
 #  ifdef BUILD_DATE
   printf("\tbuild date: %s\n", build_date);
   printf("\tbuild time: %s\n", build_time);
@@ -626,19 +627,19 @@ static void print_version_short()
 #  ifdef BUILD_DATE
   /* NOTE: We include built time since sometimes we need to tell broken from
    * working built of the same hash. */
-  printf("Blender %s (hash %s built %s %s)\n",
+  printf(MELDOR_DISPLAY "\nBlender %s (hash %s built %s %s)\n",
          BKE_blender_version_string(),
          build_hash,
          build_date,
          build_time);
 #  else
-  printf("Blender %s\n", BKE_blender_version_string());
+  printf(MELDOR_DISPLAY "\nBlender %s\n", BKE_blender_version_string());
 #  endif
 }
 
 static const char arg_handle_print_version_doc[] =
     "\n\t"
-    "Print Blender version and exit.";
+    "Print Meldor and Blender versions and exit.";
 static int arg_handle_print_version(int /*argc*/, const char ** /*argv*/, void * /*data*/)
 {
   print_version_full();
@@ -661,8 +662,8 @@ static void print_help(bArgs *ba, bool all)
 
 #  define PRINT(...) BLI_args_printf(ba, __VA_ARGS__)
 
-  PRINT("Blender %s\n", BKE_blender_version_string());
-  PRINT("Usage: blender [args ...] [file] [args ...]\n");
+  PRINT(MELDOR_DISPLAY "\nBlender %s\n", BKE_blender_version_string());
+  PRINT("Usage: meldor [args ...] [file] [args ...]\n");
   PRINT("\n");
 
   PRINT("Render Options:\n");
@@ -886,21 +887,21 @@ static void print_help(bArgs *ba, bool all)
   PRINT("\n");
 
   PRINT("Environment Variables:\n");
-  PRINT("  $BLENDER_USER_RESOURCES  Replace default directory of all user files.\n");
-  PRINT("                           Other 'BLENDER_USER_*' variables override when set.\n");
-  PRINT("  $BLENDER_USER_CONFIG     Directory for user configuration files.\n");
-  PRINT("  $BLENDER_USER_SCRIPTS    Directory for user scripts.\n");
-  PRINT("  $BLENDER_USER_EXTENSIONS Directory for user extensions.\n");
-  PRINT("  $BLENDER_USER_DATAFILES  Directory for user data files (icons, translations, ..).\n");
+  PRINT("  $MELDOR_USER_RESOURCES  Replace default directory of all user files.\n");
+  PRINT("                           Other 'MELDOR_USER_*' variables override when set.\n");
+  PRINT("  $MELDOR_USER_CONFIG     Directory for user configuration files.\n");
+  PRINT("  $MELDOR_USER_SCRIPTS    Directory for user scripts.\n");
+  PRINT("  $MELDOR_USER_EXTENSIONS Directory for user extensions.\n");
+  PRINT("  $MELDOR_USER_DATAFILES  Directory for user data files (icons, translations, ..).\n");
   PRINT("\n");
-  PRINT("  $BLENDER_SYSTEM_RESOURCES  Replace default directory of all bundled resource files.\n");
-  PRINT("  $BLENDER_SYSTEM_SCRIPTS    Directories to add extra scripts.\n");
-  PRINT("  $BLENDER_SYSTEM_EXTENSIONS Directory for system extensions repository.\n");
-  PRINT("  $BLENDER_SYSTEM_DATAFILES  Directory to replace bundled datafiles.\n");
-  PRINT("  $BLENDER_SYSTEM_PYTHON     Directory to replace bundled Python libraries.\n");
-  PRINT("  $BLENDER_CUSTOM_SPLASH     Full path to an image that replaces the splash screen.\n");
+  PRINT("  $MELDOR_SYSTEM_RESOURCES  Replace default directory of all bundled resource files.\n");
+  PRINT("  $MELDOR_SYSTEM_SCRIPTS    Directories to add extra scripts.\n");
+  PRINT("  $MELDOR_SYSTEM_EXTENSIONS Directory for system extensions repository.\n");
+  PRINT("  $MELDOR_SYSTEM_DATAFILES  Directory to replace bundled datafiles.\n");
+  PRINT("  $MELDOR_SYSTEM_PYTHON     Directory to replace bundled Python libraries.\n");
+  PRINT("  $MELDOR_CUSTOM_SPLASH     Full path to an image that replaces the splash screen.\n");
   PRINT(
-      "  $BLENDER_CUSTOM_SPLASH_BANNER Full path to an image to overlay on the splash screen.\n");
+      "  $MELDOR_CUSTOM_SPLASH_BANNER Full path to an image to overlay on the splash screen.\n");
 
   PRINT(
       "  $BLENDER_OCIO              Path to override the OpenColorIO configuration file.\n"
@@ -1373,7 +1374,7 @@ static const char arg_handle_debug_mode_set_doc[] =
 static int arg_handle_debug_mode_set(int /*argc*/, const char ** /*argv*/, void *data)
 {
   G.debug |= G_DEBUG;
-  printf("Blender %s\n", BKE_blender_version_string());
+  printf(MELDOR_DISPLAY "\nBlender %s\n", BKE_blender_version_string());
   MEM_set_memory_debug();
 #  ifndef NDEBUG
   BLI_mempool_set_memory_debug();
@@ -1953,23 +1954,23 @@ static int arg_handle_enable_event_simulate(int /*argc*/, const char ** /*argv*/
 
 static const char arg_handle_env_system_set_doc_datafiles[] =
     "\n\t"
-    "Set the " STRINGIFY_ARG(BLENDER_SYSTEM_DATAFILES) " environment variable.";
+    "Set the " STRINGIFY_ARG(MELDOR_SYSTEM_DATAFILES) " environment variable.";
 static const char arg_handle_env_system_set_doc_scripts[] =
     "\n\t"
-    "Set the " STRINGIFY_ARG(BLENDER_SYSTEM_SCRIPTS) " environment variable.";
+    "Set the " STRINGIFY_ARG(MELDOR_SYSTEM_SCRIPTS) " environment variable.";
 static const char arg_handle_env_system_set_doc_python[] =
     "\n\t"
-    "Set the " STRINGIFY_ARG(BLENDER_SYSTEM_PYTHON) " environment variable.";
+    "Set the " STRINGIFY_ARG(MELDOR_SYSTEM_PYTHON) " environment variable.";
 static const char arg_handle_env_system_set_doc_extensions[] =
     "\n\t"
-    "Set the " STRINGIFY_ARG(BLENDER_SYSTEM_EXTENSIONS) " environment variable.";
+    "Set the " STRINGIFY_ARG(MELDOR_SYSTEM_EXTENSIONS) " environment variable.";
 
 static int arg_handle_env_system_set(int argc, const char **argv, void * /*data*/)
 {
-  /* `--env-system-scripts` -> `BLENDER_SYSTEM_SCRIPTS` */
+  /* `--env-system-scripts` -> `MELDOR_SYSTEM_SCRIPTS` */
 
-  char env[64] = "BLENDER";
-  char *ch_dst = env + 7;           /* Skip `BLENDER`. */
+  char env[64] = "MELDOR";
+  char *ch_dst = env + 6;           /* Skip `MELDOR`. */
   const char *ch_src = argv[0] + 5; /* Skip `--env`. */
 
   if (argc < 2) {

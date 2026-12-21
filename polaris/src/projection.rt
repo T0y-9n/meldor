@@ -1,0 +1,135 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Binary orthographic coverage. Sample pixel centres with a half-open edge rule.
+// Geometry is submitted once per prototype, then placed with its measured transform.
+use crate::mesh::{cosine, dot, real, sine, Mesh, V};
+use crate::{count, num, v};
+
+pub struct Pose {
+    index: usize,
+    origin: V,
+    x: V,
+    y: V,
+}
+pub fn pose(a: &[&str]) -> Pose {
+    assert!(a.len() == 7 && (a[6] == "1" || a[6] == "-1"));
+    let c = cosine(num(a[5]));
+    let s = sine(num(a[5]));
+    let sign = num(a[6]);
+    Pose {
+        index: count(a[1]),
+        origin: v(a, 2),
+        x: [c, s, 0.0],
+        y: [-s * sign, c * sign, 0.0],
+    }
+}
+
+struct Frame {
+    w: usize,
+    h: usize,
+    mask: Vec<bool>,
+}
+
+// Return the first sample at or above a subpixel coordinate, clipped to the frame.
+fn start(value: f64, end: usize) -> usize {
+    let mut a = 0usize;
+    let mut b = end;
+    while a < b {
+        let k = (a + b) / 2;
+        if real(k) + 0.5 < value {
+            a = k + 1;
+        } else {
+            b = k;
+        }
+    }
+    a
+}
+
+type P = [f64; 2];
+
+impl Frame {
+    fn triangle(&mut self, p: [P; 3]) {
+        let lo = p[0][1].min(p[1][1]).min(p[2][1]);
+        let hi = p[0][1].max(p[1][1]).max(p[2][1]);
+        for y in start(lo, self.h)..start(hi, self.h) {
+            let row = real(y) + 0.5;
+            let mut left = real(self.w);
+            let mut right = 0.0f64;
+            for i in 0..3 {
+                let a = p[i];
+                let b = p[(i + 1) % 3];
+                let (u, v) = if a[1] < b[1] { (a, b) } else { (b, a) };
+                if u[1] <= row && row < v[1] {
+                    let x = u[0] + (v[0] - u[0]) * ((row - u[1]) / (v[1] - u[1]));
+                    left = left.min(x);
+                    right = right.max(x);
+                }
+            }
+            for x in start(left, self.w)..start(right, self.w) {
+                self.mask[y * self.w + x] = true;
+            }
+        }
+    }
+
+    fn write(&self) {
+        println!("frame {} {}", self.w, self.h);
+        for y in 0..self.h {
+            let mut x = 0usize;
+            while x < self.w {
+                if self.mask[y * self.w + x] {
+                    let begin = x;
+                    while x < self.w && self.mask[y * self.w + x] {
+                        x += 1;
+                    }
+                    println!("span {} {} {}", y, begin, x);
+                } else {
+                    x += 1;
+                }
+            }
+        }
+        println!("frame_end");
+    }
+}
+
+pub fn silhouette(a: &[&str], meshes: &[Mesh], poses: &[Pose]) {
+    assert!(a.len() == 12 && !poses.is_empty());
+    let w = count(a[1]);
+    let h = count(a[2]);
+    assert!(w > 0 && w <= 4096 && h > 0 && h <= 4096);
+    let right = v(a, 3);
+    let up = v(a, 6);
+    let zoom = num(a[11]);
+    assert!((dot(up, up) - 1.0).abs() <= 1e-9);
+    assert!((dot(right, right) - 1.0).abs() <= 1e-9 && dot(up, right).abs() <= 1e-9);
+    assert!(zoom > 0.0);
+    let mut frame = Frame {
+        w,
+        h,
+        mask: vec![false; w * h],
+    };
+    for obj in poses {
+        let m = &meshes[obj.index];
+        let u = [dot(right, obj.x), dot(right, obj.y), right[2]];
+        let v = [dot(up, obj.x), dot(up, obj.y), up[2]];
+        let tx = dot(right, obj.origin) - num(a[9]);
+        let ty = dot(up, obj.origin) - num(a[10]);
+        let mut points = Vec::new();
+        for p in &m.p {
+            let x = real(w) * 0.5 + (tx + dot(u, *p)) * zoom;
+            let y = real(h) * 0.5 - (ty + dot(v, *p)) * zoom;
+            assert!(
+                x > 0.0 && x < real(w) && y > 0.0 && y < real(h),
+                "clipped frame"
+            );
+            points.push([x, y]);
+        }
+        // Station faces are convex. Use the same fan order as section picking.
+        for face in &m.faces {
+            let ids = &face.ids;
+            for i in 2..ids.len() {
+                frame.triangle([points[ids[0]], points[ids[i - 1]], points[ids[i]]]);
+            }
+        }
+    }
+    frame.write();
+}

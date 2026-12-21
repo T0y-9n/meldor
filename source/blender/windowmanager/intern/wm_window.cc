@@ -48,6 +48,7 @@
 #include "BLT_translation.hh"
 
 #include "BKE_autoexec.hh"
+#include "BKE_meldor_version.h"
 #include "BKE_blender_version.h"
 #include "BKE_context.hh"
 #include "BKE_global.hh"
@@ -597,7 +598,7 @@ static void wm_window_title_text(wmWindowManager *wm,
       }
     }
     else {
-      win_title.append(StringRef("Blender"));
+      win_title.append(StringRef(MELDOR_DISPLAY));
     }
     return;
   }
@@ -691,8 +692,7 @@ static void wm_window_title_text(wmWindowManager *wm,
   /* If a project is active, display its name. */
   wm_window_title_project_append(win_title);
 
-  win_title.append(StringRef(" — Blender "));
-  win_title.append(StringRef(BKE_blender_version_string()));
+  win_title.append(StringRef(" — " MELDOR_DISPLAY));
 }
 
 static void wm_window_title_state_refresh(wmWindowManager *wm, wmWindow *win)

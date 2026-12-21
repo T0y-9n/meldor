@@ -8,6 +8,7 @@ if(WIN32 AND MSVC AND WITH_GMP AND NOT CMAKE_SYSTEM_PROCESSOR MATCHES "ARM64|aar
     set(POLARIS_DIR "${CMAKE_SOURCE_DIR}/polaris")
     set(POLARIS_OUT "${CMAKE_BINARY_DIR}/polaris")
     set(POLARIS_LIBRARY "${POLARIS_OUT}/polaris_boolean.lib")
+    file(GLOB POLARIS_MODULES CONFIGURE_DEPENDS "${POLARIS_DIR}/src/*.rt")
     add_custom_command(
       OUTPUT "${POLARIS_LIBRARY}"
       COMMAND "${PYTHON_EXECUTABLE}" -B "${POLARIS_DIR}/native/build_boolean.py"
@@ -17,14 +18,9 @@ if(WIN32 AND MSVC AND WITH_GMP AND NOT CMAKE_SYSTEM_PROCESSOR MATCHES "ARM64|aar
         "${POLARIS_DIR}/native/bridge.rs"
         "${POLARIS_DIR}/native/stack.rt"
         "${POLARIS_DIR}/native/panel.rt"
-        "${POLARIS_DIR}/src/boolean.rt"
-        "${POLARIS_DIR}/src/boolean_cdt.rt"
-        "${POLARIS_DIR}/src/boolean_check.rt"
-        "${POLARIS_DIR}/src/boolean_classify.rt"
-        "${POLARIS_DIR}/src/boolean_cut.rt"
-        "${POLARIS_DIR}/src/loft_exact.rt"
-        "${POLARIS_DIR}/src/numeric.rt"
-      COMMENT "Building the Polaris solid Boolean kernel"
+        "${POLARIS_DIR}/native/engine.rs"
+        ${POLARIS_MODULES}
+      COMMENT "Building the Polaris geometry kernel"
       VERBATIM
     )
     add_custom_target(polaris_boolean_kernel DEPENDS "${POLARIS_LIBRARY}")

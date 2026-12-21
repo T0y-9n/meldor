@@ -1,0 +1,111 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: Laplacian smoothing with pinned vertices.
+//
+// Each iteration reads only the positions from the previous one and updates
+// every vertex at once. A vertex that is not fixed and has incident edges
+// moves by factor * (mean of its neighbours - its position). Fixed vertices
+// and isolated ones are copied exactly in every iteration, and factor 0
+// copies the input. Edges are undirected; a duplicate edge counts once per
+// copy, both in the sum and in the degree.
+//
+// The edge list is scanned once per iteration to accumulate neighbour sums.
+// Degrees do not change, so they are counted once and turned into f64 with
+// crate::numeric::real; a degree is at most 2 * 524,288, inside real's bound
+// of 10,000,000. Means of finite inputs are finite, so outputs are finite; a
+// non-finite result would still be rejected.
+//
+// Input is validated first and never modified. Time is
+// O(iterations * (vertices + edges)). Temporary memory is two position
+// buffers and one sum buffer (24 bytes per vertex each) plus the degree
+// count and its f64 divisor (8 bytes per vertex each): about 88 bytes per
+// vertex, one of the position buffers being the result.
+
+use crate::numeric::real;
+
+const MAX_VERTICES: usize = 262_144;
+const MAX_EDGES: usize = 524_288;
+const MAX_ITERATIONS: usize = 16;
+const MAX_COORD: f64 = 1_000_000.0;
+const AXES: usize = 3;
+
+pub fn apply(vertices: &[[f64; 3]], edges: &[[usize; 2]], fixed: &[bool], iterations: usize, factor: f64) -> Option<Vec<[f64; 3]>> {
+    let count = vertices.len();
+    if count == 0 || count > MAX_VERTICES || fixed.len() != count {
+        return None;
+    }
+    if edges.len() > MAX_EDGES || iterations == 0 || iterations > MAX_ITERATIONS {
+        return None;
+    }
+    if !factor.is_finite() || factor < 0.0 || factor > 1.0 {
+        return None;
+    }
+    for i in 0..count {
+        for c in 0..AXES {
+            let x = vertices[i][c];
+            if !x.is_finite() || x.abs() > MAX_COORD {
+                return None;
+            }
+        }
+    }
+    let mut degree: Vec<usize> = Vec::with_capacity(count);
+    degree.resize(count, 0);
+    for e in 0..edges.len() {
+        let a = edges[e][0];
+        let b = edges[e][1];
+        if a >= count || b >= count || a == b {
+            return None;
+        }
+        degree[a] += 1;
+        degree[b] += 1;
+    }
+    if factor == 0.0 {
+        return Some(vertices.to_vec());
+    }
+
+    // divisor[i] is the degree as f64, or 0 for vertices that never move.
+    let mut divisor: Vec<f64> = Vec::with_capacity(count);
+    for i in 0..count {
+        if fixed[i] || degree[i] == 0 {
+            divisor.push(0.0);
+        } else {
+            divisor.push(real(degree[i]));
+        }
+    }
+
+    let mut current: Vec<[f64; 3]> = vertices.to_vec();
+    let mut next: Vec<[f64; 3]> = vertices.to_vec();
+    let mut sum: Vec<[f64; 3]> = Vec::with_capacity(count);
+    sum.resize(count, [0.0; 3]);
+    for _ in 0..iterations {
+        for i in 0..count {
+            sum[i] = [0.0; 3];
+        }
+        for e in 0..edges.len() {
+            let a = edges[e][0];
+            let b = edges[e][1];
+            for c in 0..AXES {
+                sum[a][c] += current[b][c];
+                sum[b][c] += current[a][c];
+            }
+        }
+        for i in 0..count {
+            if divisor[i] == 0.0 {
+                next[i] = current[i];
+                continue;
+            }
+            for c in 0..AXES {
+                let mean = sum[i][c] / divisor[i];
+                let moved = current[i][c] + factor * (mean - current[i][c]);
+                if !moved.is_finite() {
+                    return None;
+                }
+                next[i][c] = moved;
+            }
+        }
+        let swap = current;
+        current = next;
+        next = swap;
+    }
+    Some(current)
+}

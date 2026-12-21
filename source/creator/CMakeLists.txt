@@ -170,6 +170,19 @@ if(WIN32 AND NOT UNIX)
     -DBLEN_VER_RC_4=0
   )
 
+  set(meldor_ico "${CMAKE_CURRENT_BINARY_DIR}/meldor.ico")
+  set(meldor_icon_script "${CMAKE_SOURCE_DIR}/polaris/native/meldor_icon.py")
+  add_custom_command(
+    OUTPUT "${meldor_ico}"
+    COMMAND "${PYTHON_EXECUTABLE}" -B "${meldor_icon_script}" "${meldor_ico}"
+    DEPENDS "${meldor_icon_script}"
+    VERBATIM
+  )
+  add_custom_target(meldor_icon DEPENDS "${meldor_ico}")
+  set_source_files_properties(${CMAKE_SOURCE_DIR}/release/windows/icons/winblender.rc PROPERTIES
+    OBJECT_DEPENDS "${meldor_ico}"
+    COMPILE_DEFINITIONS "MELDOR_APP_ICON=\"${meldor_ico}\""
+  )
   list(APPEND SRC
     ${CMAKE_SOURCE_DIR}/release/windows/icons/winblender.rc
   )
@@ -358,7 +371,11 @@ else()
         ${CMAKE_BINARY_DIR}/blender.exe.manifest
       )
     endif()
-    target_compile_definitions(blender-launcher PRIVATE -D_UNICODE -DUNICODE)
+    add_dependencies(blender meldor_icon)
+    add_dependencies(blender-launcher meldor_icon)
+    set_target_properties(blender PROPERTIES OUTPUT_NAME meldor)
+    set_target_properties(blender-launcher PROPERTIES OUTPUT_NAME meldor-launcher)
+    target_compile_definitions(blender-launcher PRIVATE MELDOR_LAUNCHER -D_UNICODE -DUNICODE)
     target_link_libraries(blender-launcher Pathcch.lib)
   endif()
 endif()
@@ -1113,11 +1130,12 @@ elseif(WIN32)
     install(
       FILES ${CMAKE_BINARY_DIR}/blender.exe.manifest
       DESTINATION "."
+      RENAME meldor.exe.manifest
     )
     install(
       FILES ${CMAKE_BINARY_DIR}/blender.exe.manifest
       DESTINATION "."
-      RENAME blender-launcher.exe.manifest
+      RENAME meldor-launcher.exe.manifest
     )
   endif()
   windows_install_shared_manifest(
@@ -2233,7 +2251,7 @@ endif()
 # Setup launcher
 
 if(WIN32 AND NOT WITH_PYTHON_MODULE)
-  set(BLENDER_BIN "blender.exe")
+  set(BLENDER_BIN "meldor.exe")
   install(
     TARGETS blender blender-launcher
     COMPONENT Blender

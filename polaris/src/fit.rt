@@ -1,0 +1,257 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Measurements use the tessellated faces in world space. A common supporting
+// plane is insufficient: the actual footprints must share positive area.
+use crate::csg::{area, Plane};
+use crate::mesh::{add, cross, dot, length, real, scale, sub, unit, Mesh, V};
+use crate::{count, v};
+
+const EPS: f64 = 1.0e-9;
+
+pub fn read_body(row: &[&str]) -> Mesh {
+    let n = count(row[0]);
+    let f = count(row[1]);
+    assert!(n >= 4 && f >= 4 && n <= 1000000 && f <= 1000000);
+    let mut m = Mesh::new();
+    for k in 0..n {
+        m.v(v(row, 2 + 3 * k));
+    }
+    let mut i = 2 + 3 * n;
+    for _ in 0..f {
+        let corners = count(row[i]);
+        assert!(corners >= 3 && corners <= n);
+        i += 1;
+        let mut ids = Vec::new();
+        for _ in 0..corners {
+            let index = count(row[i]);
+            assert!(index < n);
+            ids.push(index);
+            i += 1;
+        }
+        m.face(&ids, false);
+    }
+    assert!(i == row.len());
+    m
+}
+
+fn interval(mesh: &Mesh, axis: V) -> [f64; 2] {
+    let mut lo = dot(mesh.p[0], axis);
+    let mut hi = lo;
+    for &p in &mesh.p {
+        let t = dot(p, axis);
+        lo = lo.min(t);
+        hi = hi.max(t);
+    }
+    [lo, hi]
+}
+
+// Only accept convex planar faces. A nonconvex patch can still be described
+// by separate convex faces. Never fill a hole by taking its convex hull.
+fn footprints(mesh: &Mesh, axis: V, h: f64) -> Vec<Vec<V>> {
+    let mut result = Vec::new();
+    for face in &mesh.faces {
+        let mut flat = true;
+        for &i in &face.ids {
+            if (dot(mesh.p[i], axis) - h).abs() > EPS {
+                flat = false;
+                break;
+            }
+        }
+        if !flat {
+            continue;
+        }
+        let mut poly: Vec<V> = face.ids.iter().map(|&i| mesh.p[i]).collect();
+        let signed = dot(area(&poly), axis);
+        if signed.abs() < 1.0e-15 {
+            continue;
+        }
+        if signed < 0.0 {
+            poly.reverse();
+        }
+        let mut valid = true;
+        for k in 0..poly.len() {
+            let edge = sub(poly[(k + 1) % poly.len()], poly[k]);
+            let inside = cross(axis, edge);
+            for &p in &poly {
+                if dot(inside, sub(p, poly[k])) < -EPS * length(edge) {
+                    valid = false;
+                    break;
+                }
+            }
+            if !valid {
+                break;
+            }
+        }
+        if valid {
+            result.push(poly);
+        }
+    }
+    result
+}
+
+fn overlap(a: &[V], b: &[V], axis: V) -> Vec<V> {
+    let mut region = b.to_vec();
+    for i in 0..a.len() {
+        let edge = sub(a[(i + 1) % a.len()], a[i]);
+        if length(edge) <= EPS {
+            return Vec::new();
+        }
+        let plane = Plane {
+            normal: unit(cross(edge, axis)),
+            origin: a[i],
+        };
+        region = plane.clip(&region, 1.0);
+        if region.len() < 3 {
+            return Vec::new();
+        }
+    }
+    region
+}
+
+pub fn gauge(a: &Mesh, b: &Mesh, normal: V, known: bool, target: f64, tol: f64) {
+    let axis = unit(normal);
+    let high = interval(a, axis)[1];
+    let low = interval(b, axis)[0];
+    let gap = low - high;
+    let reference = footprints(a, axis, high);
+    let moving = footprints(b, axis, low);
+    let mut total = 0.0;
+    let mut best = 0.0;
+    let mut witness = [0.0; 3];
+    for f in &reference {
+        for g in &moving {
+            let region = overlap(f, g, axis);
+            if region.len() < 3 {
+                continue;
+            }
+            let size = 0.5 * dot(area(&region), axis).abs();
+            if size < 1.0e-15 {
+                continue;
+            }
+            total += size;
+            let mut p = [0.0; 3];
+            for &q in &region {
+                p = add(p, q);
+            }
+            p = scale(p, 1.0 / real(region.len()));
+            if size > best {
+                best = size;
+                witness = p;
+            }
+        }
+    }
+    let decision = if best == 0.0 || !known {
+        "defer"
+    } else if gap >= -EPS && (gap - target).abs() <= tol + 1.0e-12 {
+        "keep"
+    } else {
+        "adjust"
+    };
+    println!(
+        "fit {} {} {} {} {} {}",
+        decision, gap, total, witness[0], witness[1], witness[2]
+    );
+}
+
+// Any separating plane proves the absence of positive-volume intersection.
+// For nonconvex bodies a failure to find one is conservative, never a proof
+// that material overlaps. Test cheap axes before considering edge pairs.
+fn separated_on(a: &Mesh, b: &Mesh, direction: V) -> bool {
+    let n = length(direction);
+    if n <= 1.0e-12 {
+        return false;
+    }
+    let axis = scale(direction, 1.0 / n);
+    let u = interval(a, axis);
+    let w = interval(b, axis);
+    u[1] <= w[0] + EPS || w[1] <= u[0] + EPS
+}
+
+fn face_axis(a: &Mesh, b: &Mesh) -> bool {
+    for face in &a.faces {
+        let points: Vec<V> = face.ids.iter().map(|&i| a.p[i]).collect();
+        if separated_on(a, b, area(&points)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn edges(m: &Mesh) -> Vec<V> {
+    let mut out = Vec::new();
+    for face in &m.faces {
+        let ids = &face.ids;
+        for k in 0..ids.len() {
+            let i = ids[k];
+            let j = ids[(k + 1) % ids.len()];
+            if i < j {
+                out.push(sub(m.p[j], m.p[i]));
+            }
+        }
+    }
+    out
+}
+
+pub fn separated(a: &Mesh, b: &Mesh) -> bool {
+    for i in 0..3 {
+        let mut axis = [0.0; 3];
+        axis[i] = 1.0;
+        if separated_on(a, b, axis) {
+            return true;
+        }
+    }
+    if face_axis(a, b) || face_axis(b, a) {
+        return true;
+    }
+    let u = edges(a);
+    let w = edges(b);
+    // Exceeding the search budget leaves the candidate unverified.
+    if u.len() * w.len() > 65536 {
+        return false;
+    }
+    for &x in &u {
+        for &y in &w {
+            if separated_on(a, b, cross(x, y)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// The caller sends only candidates that passed geometry and protection checks.
+// Costs are integers: number of changed parts, total travel in nanometres,
+// and added triangles. Equal costs with different purposes need a decision.
+pub fn choose(a: &[&str]) {
+    assert!(a.len() % 5 == 0);
+    let mut best = [usize::MAX; 3];
+    let mut winner = 0;
+    let mut purpose = 0;
+    let mut tied = false;
+    for i in 0..a.len() / 5 {
+        let k = i * 5;
+        let cost = [count(a[k + 2]), count(a[k + 3]), count(a[k + 4])];
+        let better = cost[0] < best[0]
+            || (cost[0] == best[0]
+                && (cost[1] < best[1] || (cost[1] == best[1] && cost[2] < best[2])));
+        if better {
+            winner = count(a[k]);
+            purpose = count(a[k + 1]);
+            best = cost;
+            tied = false;
+        } else if cost[0] == best[0]
+            && cost[1] == best[1]
+            && cost[2] == best[2]
+            && purpose != count(a[k + 1])
+        {
+            tied = true;
+        }
+    }
+    if a.is_empty() {
+        println!("choice none");
+    } else if tied {
+        println!("choice ambiguous");
+    } else {
+        println!("choice {}", winner);
+    }
+}

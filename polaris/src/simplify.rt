@@ -1,0 +1,152 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Remove redundant vertices from space station parts without moving any mounting plane.
+// A cut can leave vertices inside a face or on a straight crease. Collapse
+// only along an existing edge contained in every incident plane. The link
+// condition keeps holes and separate sheets intact. No surviving point moves.
+use crate::mesh::{cross, dot, length, sub, Mesh};
+
+fn neighbors(m: &Mesh, vertex: usize, incident: &[usize]) -> Vec<usize> {
+    let mut ring = Vec::new();
+    for &i in incident {
+        let a = &m.faces[i].ids;
+        for j in 0..3 {
+            if a[j] == vertex {
+                ring.push(a[(j + 1) % 3]);
+            }
+        }
+    }
+    ring
+}
+
+fn quality(m: &Mesh, a: usize, b: usize, incident: &[usize]) -> f64 {
+    let x = m.p[a];
+    let y = m.p[b];
+    let delta = sub(y, x);
+    let mut score = 1.0;
+    let mut shared = 0;
+    for &i in incident {
+        let f = &m.faces[i].ids;
+        let j = if f[0] == a {
+            0
+        } else if f[1] == a {
+            1
+        } else {
+            2
+        };
+        let u = f[(j + 1) % 3];
+        let v = f[(j + 2) % 3];
+        let p = m.p[u];
+        let q = m.p[v];
+        let n = cross(sub(p, x), sub(q, x));
+        let area = length(n);
+        if area < 1e-14 || dot(n, delta).abs() > area * 1e-10 {
+            return 0.0;
+        }
+        if u == b || v == b {
+            shared += 1;
+        } else {
+            let r = sub(p, y);
+            let s = sub(q, y);
+            let t = sub(q, p);
+            let next = cross(r, s);
+            if dot(n, next) <= area * 1e-10 {
+                return 0.0;
+            }
+            let value = length(next) / (dot(r, r) + dot(s, s) + dot(t, t));
+            if value < score {
+                score = value;
+            }
+        }
+    }
+    if shared == 2 {
+        score
+    } else {
+        0.0
+    }
+}
+
+fn candidate(m: &Mesh, a: usize, stars: &[Vec<usize>]) -> usize {
+    let ring = neighbors(m, a, &stars[a]);
+    let mut best = 0.0;
+    let mut target = a;
+    for &b in &ring {
+        let score = quality(m, a, b, &stars[a]);
+        if score > best {
+            let other = neighbors(m, b, &stars[b]);
+            let mut count = 0;
+            for &i in &ring {
+                for &j in &other {
+                    if i == j {
+                        count += 1;
+                    }
+                }
+            }
+            if count == 2 {
+                best = score;
+                target = b;
+            }
+        }
+    }
+    target
+}
+
+pub fn simplify(mut m: Mesh) -> Mesh {
+    for _ in 0..32 {
+        let n = m.p.len();
+        let mut stars = Vec::new();
+        let mut remap = Vec::new();
+        let mut locked = Vec::new();
+        for a in 0..n {
+            stars.push(Vec::new());
+            remap.push(a);
+            locked.push(false);
+        }
+        for j in 0..m.faces.len() {
+            for &a in &m.faces[j].ids {
+                stars[a].push(j);
+            }
+        }
+        let mut changed = false;
+        for a in 0..n {
+            if locked[a] {
+                continue;
+            }
+            let b = candidate(&m, a, &stars);
+            if b != a && !locked[b] {
+                remap[a] = b;
+                changed = true;
+                for &v in &[a, b] {
+                    locked[v] = true;
+                    for &j in &stars[v] {
+                        for &k in &m.faces[j].ids {
+                            locked[k] = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+        let mut result = Mesh::new();
+        let mut indices = Vec::new();
+        for a in 0..n {
+            if remap[a] == a {
+                indices.push(result.v(m.p[a]));
+            } else {
+                indices.push(n);
+            }
+        }
+        for f in &m.faces {
+            let a = indices[remap[f.ids[0]]];
+            let b = indices[remap[f.ids[1]]];
+            let c = indices[remap[f.ids[2]]];
+            if a != b && b != c && c != a {
+                result.face(&[a, b, c], f.smooth);
+            }
+        }
+        m = result;
+    }
+    m
+}

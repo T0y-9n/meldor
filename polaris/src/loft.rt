@@ -1,0 +1,864 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: loft a hull skin through ordered cross-sections.
+//
+//   let out = loft::loft(&sections, &settings);
+//
+// Each Section is a 2D profile (metres, local coordinates u, v) in its own
+// plane: origin + u * axis_u + v * axis_v, with axis_u and axis_v unit and
+// orthogonal within 1e-9. Stations must increase strictly; the section
+// normal axis_u x axis_v points towards the next section. Profiles may be
+// open chains or closed loops, with any start point, direction and point
+// count, and may be offset and rotated.
+//
+// Matching (all deterministic, from geometry only):
+// - Closed loops are turned counter-clockwise in (u, v). Open chains keep
+//   their direction, except that a chain whose ends line up better with
+//   the previous chain reversed is reversed.
+// - Anchors split each outline into spans that correspond across all
+//   sections: the open ends, landmarks (matched by id), corners (matched
+//   in order; every section needs the same count), and for closed loops
+//   the seam. The token sequence of anchors must be identical in every
+//   section, otherwise the loft is rejected and the first section that
+//   differs is named.
+// - The seam of a closed loop is the given seam, else the lowest-id
+//   landmark, else the corner (or, without corners, the vertex) whose
+//   start gives the ring closest to the previous section's ring (sum of
+//   squared distances of 64 arc-length samples). For the first section,
+//   or on an exact tie, the candidate with the highest v, then lowest u,
+//   wins. A cyclic shift or reversal of the input therefore gives the
+//   same skin.
+// - Within each span, when every section has the same number of own
+//   vertices there (and density is 1 and min_segments does not ask for
+//   more), the vertices themselves correspond one to one. Otherwise every
+//   section is sampled at the same normalised arc-length parameters: an
+//   even split into as many segments as the densest non-fixed section
+//   has there (times density, at least min_segments), merged with the
+//   exact vertex parameters of every fixed section. Anchors and fixed
+//   vertices are output exactly. Each section then moves a sample onto
+//   its own vertex when that vertex lies within a third of the sample
+//   spacing (the closer vertex wins), so sharp points of a section are
+//   kept without twisting the correspondence; samples stay in order and
+//   at least a third of a step apart. With keep_all, every section's own
+//   vertex parameters join the shared list (as fixed sections' always
+//   do), so every input vertex is output exactly and section_deviation is
+//   0, at the cost of a larger ring (the ring limit still applies). section_deviation[i] reports how far section i's original
+//   vertices are from its sampled ring (0 for fixed sections).
+// - With mirror, each profile is a half from the centreline (u = 0, the
+//   first point, and also the last point when closed) through u > 0. The
+//   half is sampled and mirrored, so the skin is exactly symmetric and
+//   centreline vertices are shared.
+//
+// Output: one vertex per ring sample, quads between consecutive rings
+// (counter-clockwise seen from outside), optional n-gon caps on closed
+// ends, per-corner UVs (u = arc length around the ring / ring length,
+// with the closed seam at 0 and 1; v = station / hull length), materials
+// from the section where a face starts, and the source of every vertex
+// and face. Open chains are never closed.
+//
+// Checks: malformed input gives STATUS_INVALID, a well-formed request that
+// cannot be built safely gives STATUS_REJECTED; both name the error, the
+// section (input order) and the point or edge. Rejections include
+// incompatible anchors, folds (a skin edge running backwards), skin
+// self-intersection (checked on every result over all triangle pairs
+// through a uniform grid; never skipped), caps cut by the skin, and sizes
+// over the limits below. All side-of-line and side-of-plane tests in
+// these checks use exact signs (loft_exact), so nearly flat or nearly
+// straight geometry is neither falsely rejected nor let through. Input is
+// never modified.
+//
+// Limits: 2..=1,024 sections, 2..=4,096 points per profile, 4,096 points
+// per ring, 262,144 vertices, 262,144 faces. Cost: O(points + rings x ring
+// size) for matching and sampling, plus seam search O(candidates x 64)
+// per section, plus the intersection check, about linear in faces for
+// well-spread meshes (each grid cell holds a few triangles); measured
+// about 50-80 ms for 128 sections x 64 points (16,256 vertices) on the
+// host test machine.
+
+use crate::loft_profile::{cumulative, point_at, segment_distance, signed_area, simple_chain, Profile, NONE};
+use crate::loft_skin;
+use crate::numeric::{real, root};
+
+pub const STATUS_OK: usize = 0;
+pub const STATUS_INVALID: usize = 1;
+pub const STATUS_REJECTED: usize = 2;
+
+pub const ERROR_NONE: usize = 0;
+pub const ERROR_SETTINGS: usize = 1;
+pub const ERROR_SECTION_COUNT: usize = 2;
+pub const ERROR_POINT_COUNT: usize = 3;
+pub const ERROR_NON_FINITE: usize = 4;
+pub const ERROR_RANGE: usize = 5;
+pub const ERROR_STATION_ORDER: usize = 6;
+pub const ERROR_FRAME: usize = 7;
+pub const ERROR_DUPLICATE_POINT: usize = 8;
+pub const ERROR_ZERO_AREA: usize = 9;
+pub const ERROR_SELF_INTERSECTION: usize = 10;
+pub const ERROR_INDEX: usize = 11;
+pub const ERROR_MIXED: usize = 12;
+pub const ERROR_CENTERLINE: usize = 13;
+pub const ERROR_ANCHORS: usize = 14;
+pub const ERROR_FOLD: usize = 15;
+pub const ERROR_SKIN_INTERSECTION: usize = 16;
+pub const ERROR_OVERSIZE: usize = 17;
+pub const ERROR_DEGENERATE_FACE: usize = 18;
+pub const ERROR_CAP: usize = 19;
+
+pub const NO_SEAM: usize = NONE;
+pub const FACE_SKIN: usize = 0;
+pub const FACE_CAP_START: usize = 1;
+pub const FACE_CAP_END: usize = 2;
+
+pub const MAX_SECTIONS: usize = 1_024;
+pub const MAX_POINTS: usize = 4_096;
+pub const MAX_RING: usize = 4_096;
+pub const MAX_VERTICES: usize = 262_144;
+pub const MAX_FACES: usize = 262_144;
+pub const MAX_COORD: f64 = 1_000_000.0;
+pub const MAX_LANDMARK: usize = 1_000_000;
+
+const TOKEN_START: u64 = 1 << 62;
+const TOKEN_END: u64 = (1 << 62) + 1;
+const TOKEN_SEAM: u64 = (1 << 62) + 2;
+const TOKEN_CORNER: u64 = (1 << 62) + 3;
+const PROBE: usize = 64;
+
+pub struct Section {
+    pub id: usize,
+    pub station: f64,
+    pub origin: [f64; 3],
+    pub axis_u: [f64; 3],
+    pub axis_v: [f64; 3],
+    pub points: Vec<[f64; 2]>,
+    pub closed: bool,
+    pub corners: Vec<usize>,
+    pub landmarks: Vec<[usize; 2]>, // [landmark id, point index]
+    pub seam: usize,                // point index, or NO_SEAM
+    pub fixed: bool,
+    pub material: usize,
+}
+
+pub struct Settings {
+    pub mirror: bool,
+    pub cap_start: bool,
+    pub cap_end: bool,
+    pub min_segments: usize, // per span, 1..=1,024
+    pub density: usize,      // 1..=16
+    pub keep_all: bool,      // sample at every section's own vertices
+}
+
+pub struct Output {
+    pub status: usize,
+    pub error: usize,
+    pub error_section: usize, // input order, or NONE
+    pub error_item: usize,    // point, sample or edge index, or NONE
+    pub error_faces: [usize; 2],
+    pub positions: Vec<[f64; 3]>,
+    pub face_starts: Vec<usize>,
+    pub corners: Vec<usize>,
+    pub uvs: Vec<[f64; 2]>,      // per corner
+    pub materials: Vec<usize>,   // per face
+    pub face_section: Vec<usize>, // section where the face starts (caps: their section)
+    pub face_kind: Vec<usize>,   // FACE_SKIN, FACE_CAP_START, FACE_CAP_END
+    pub vertex_section: Vec<usize>,
+    pub vertex_point: Vec<usize>, // original point index, or NONE for an inserted sample
+    pub vertex_mirrored: Vec<bool>,
+    pub rings: usize,
+    pub ring_size: usize,
+    pub ring_closed: bool,
+    pub faces: usize,
+    pub triangles: usize,
+    pub section_deviation: Vec<f64>,
+}
+
+pub fn settings() -> Settings {
+    Settings { mirror: false, cap_start: false, cap_end: false, min_segments: 1, density: 1, keep_all: false }
+}
+
+pub fn section(id: usize, station: f64, points: Vec<[f64; 2]>, closed: bool) -> Section {
+    Section {
+        id: id,
+        station: station,
+        origin: [station, 0.0, 0.0],
+        axis_u: [0.0, 1.0, 0.0],
+        axis_v: [0.0, 0.0, 1.0],
+        points: points,
+        closed: closed,
+        corners: Vec::new(),
+        landmarks: Vec::new(),
+        seam: NO_SEAM,
+        fixed: false,
+        material: 0,
+    }
+}
+
+fn blank() -> Output {
+    Output {
+        status: STATUS_OK,
+        error: ERROR_NONE,
+        error_section: NONE,
+        error_item: NONE,
+        error_faces: [NONE, NONE],
+        positions: Vec::new(),
+        face_starts: vec![0],
+        corners: Vec::new(),
+        uvs: Vec::new(),
+        materials: Vec::new(),
+        face_section: Vec::new(),
+        face_kind: Vec::new(),
+        vertex_section: Vec::new(),
+        vertex_point: Vec::new(),
+        vertex_mirrored: Vec::new(),
+        rings: 0,
+        ring_size: 0,
+        ring_closed: false,
+        faces: 0,
+        triangles: 0,
+        section_deviation: Vec::new(),
+    }
+}
+
+pub fn fail(out: &mut Output, status: usize, error: usize, section: usize, item: usize) {
+    out.status = status;
+    out.error = error;
+    out.error_section = section;
+    out.error_item = item;
+}
+
+pub fn loft(sections: &[Section], settings: &Settings) -> Output {
+    let mut out = blank();
+    let count = sections.len();
+    if settings.min_segments == 0 || settings.min_segments > 1_024 || settings.density == 0 || settings.density > 16 {
+        fail(&mut out, STATUS_INVALID, ERROR_SETTINGS, NONE, NONE);
+        return out;
+    }
+    if count < 2 || count > MAX_SECTIONS {
+        fail(&mut out, STATUS_INVALID, ERROR_SECTION_COUNT, NONE, NONE);
+        return out;
+    }
+    for i in 0..count {
+        let code = check_section(&sections[i], settings, &mut out, i);
+        if code != ERROR_NONE {
+            return out;
+        }
+        if i > 0 && !(sections[i].station > sections[i - 1].station) {
+            fail(&mut out, STATUS_INVALID, ERROR_STATION_ORDER, i, NONE);
+            return out;
+        }
+        if sections[i].closed != sections[0].closed {
+            fail(&mut out, STATUS_INVALID, ERROR_MIXED, i, NONE);
+            return out;
+        }
+    }
+    let closed = sections[0].closed;
+    if (settings.cap_start || settings.cap_end) && !closed {
+        fail(&mut out, STATUS_INVALID, ERROR_CAP, NONE, NONE);
+        return out;
+    }
+    let mut explicit = 0;
+    for i in 0..count {
+        if sections[i].seam != NO_SEAM {
+            explicit += 1;
+        }
+    }
+    if explicit != 0 && (explicit != count || !closed || settings.mirror) {
+        fail(&mut out, STATUS_INVALID, ERROR_INDEX, NONE, NONE);
+        return out;
+    }
+
+    // Profiles: oriented, seamed and with anchors.
+    let mut profiles: Vec<Profile> = Vec::new();
+    let mut probe_prev: Vec<[f64; 3]> = Vec::new();
+    for i in 0..count {
+        let p = prepare(&sections[i], settings, i, &profiles, &sections, &probe_prev);
+        probe_prev = probe(&sections[i], &p);
+        profiles.push(p);
+    }
+    // Same anchor tokens everywhere.
+    for i in 1..count {
+        let a = &profiles[0].anchor_token;
+        let b = &profiles[i].anchor_token;
+        let mut same = a.len() == b.len();
+        if same {
+            for k in 0..a.len() {
+                if a[k] != b[k] {
+                    same = false;
+                }
+            }
+        }
+        if !same {
+            fail(&mut out, STATUS_REJECTED, ERROR_ANCHORS, i, NONE);
+            return out;
+        }
+    }
+
+    // Parameters per span. In each span, sections with the same number of
+    // own vertices keep their vertices (vertex-to-vertex correspondence);
+    // otherwise all are sampled at shared arc-length parameters.
+    let open2d = !profiles[0].closed;
+    let spans = profiles[0].anchor_vertex.len() - if open2d { 1 } else { 0 };
+    let mut params: Vec<Vec<f64>> = Vec::new();
+    let mut own_mode: Vec<bool> = Vec::new();
+    for j in 0..spans {
+        let mut most = 0;
+        let mut fixed_params: Vec<f64> = Vec::new();
+        let first_count = span_params(&profiles[0], j).len();
+        let mut equal = settings.density == 1 && settings.min_segments <= first_count + 1;
+        for i in 0..count {
+            let own = span_params(&profiles[i], j);
+            if own.len() != first_count {
+                equal = false;
+            }
+            if sections[i].fixed || settings.keep_all {
+                for k in 0..own.len() {
+                    fixed_params.push(own[k]);
+                }
+            } else if own.len() + 1 > most {
+                most = own.len() + 1;
+            }
+        }
+        own_mode.push(equal);
+        if equal {
+            params.push(span_params(&profiles[0], j));
+        } else {
+            let mut n = most * settings.density;
+            if settings.keep_all {
+                // Every vertex is already a parameter; only the requested
+                // extra density is added on top.
+                n = settings.density;
+            }
+            if n < settings.min_segments {
+                n = settings.min_segments;
+            }
+            if n == 0 {
+                n = 1;
+            }
+            let mut list: Vec<f64> = Vec::new();
+            for k in 1..n {
+                list.push(real(k) / real(n));
+            }
+            for k in 0..fixed_params.len() {
+                list.push(fixed_params[k]);
+            }
+            let order = crate::loft_profile::sort_by_value(&list);
+            let mut merged: Vec<f64> = Vec::new();
+            for k in 0..order.len() {
+                let x = list[order[k]];
+                let m = merged.len();
+                if m == 0 || x - merged[m - 1] > 1e-12 {
+                    merged.push(x);
+                }
+            }
+            params.push(merged);
+        }
+    }
+    let mut half = 0;
+    for j in 0..spans {
+        half += params[j].len() + 1;
+    }
+    if open2d {
+        half += 1;
+    }
+    let ring = if settings.mirror {
+        if closed { 2 * half - 2 } else { 2 * half - 1 }
+    } else {
+        half
+    };
+    if ring > MAX_RING || ring * count > MAX_VERTICES {
+        fail(&mut out, STATUS_REJECTED, ERROR_OVERSIZE, NONE, ring);
+        return out;
+    }
+    let ring_closed = closed;
+
+    // Sample every section.
+    let mut rings2: Vec<Vec<[f64; 2]>> = Vec::new();
+    let mut rings_src: Vec<Vec<usize>> = Vec::new();
+    let mut rings_mirror: Vec<Vec<bool>> = Vec::new();
+    for i in 0..count {
+        let mut pts: Vec<[f64; 2]> = Vec::new();
+        let mut src: Vec<usize> = Vec::new();
+        let mut deviation: f64 = 0.0;
+        sample(&profiles[i], &params, &own_mode, open2d, &mut pts, &mut src, &mut deviation);
+        out.section_deviation.push(deviation);
+        let mut full: Vec<[f64; 2]> = Vec::new();
+        let mut fsrc: Vec<usize> = Vec::new();
+        let mut fmir: Vec<bool> = Vec::new();
+        if settings.mirror {
+            let m = pts.len();
+            if closed {
+                for k in 0..m {
+                    full.push(pts[k]);
+                    fsrc.push(src[k]);
+                    fmir.push(false);
+                }
+                let mut k = m - 2;
+                while k >= 1 {
+                    full.push([-pts[k][0], pts[k][1]]);
+                    fsrc.push(src[k]);
+                    fmir.push(true);
+                    k -= 1;
+                }
+            } else {
+                let mut k = m - 1;
+                while k >= 1 {
+                    full.push([-pts[k][0], pts[k][1]]);
+                    fsrc.push(src[k]);
+                    fmir.push(true);
+                    k -= 1;
+                }
+                for k in 0..m {
+                    full.push(pts[k]);
+                    fsrc.push(src[k]);
+                    fmir.push(false);
+                }
+            }
+        } else {
+            full = pts;
+            fsrc = src;
+            fmir = vec![false; full.len()];
+        }
+        rings2.push(full);
+        rings_src.push(fsrc);
+        rings_mirror.push(fmir);
+    }
+    loft_skin::build(sections, settings, &rings2, &rings_src, &rings_mirror, ring_closed, &mut out);
+    out
+}
+
+fn bad(x: f64) -> bool {
+    !x.is_finite()
+}
+
+fn check_section(s: &Section, settings: &Settings, out: &mut Output, i: usize) -> usize {
+    let n = s.points.len();
+    let need = if s.closed && !settings.mirror { 3 } else { 2 };
+    if n < need || n > MAX_POINTS {
+        fail(out, STATUS_INVALID, ERROR_POINT_COUNT, i, NONE);
+        return ERROR_POINT_COUNT;
+    }
+    if settings.mirror && s.closed && n < 3 {
+        fail(out, STATUS_INVALID, ERROR_POINT_COUNT, i, NONE);
+        return ERROR_POINT_COUNT;
+    }
+    let mut values = vec![s.station];
+    for c in 0..3 {
+        values.push(s.origin[c]);
+        values.push(s.axis_u[c]);
+        values.push(s.axis_v[c]);
+    }
+    for k in 0..values.len() {
+        if bad(values[k]) {
+            fail(out, STATUS_INVALID, ERROR_NON_FINITE, i, NONE);
+            return ERROR_NON_FINITE;
+        }
+    }
+    for k in 0..n {
+        if bad(s.points[k][0]) || bad(s.points[k][1]) {
+            fail(out, STATUS_INVALID, ERROR_NON_FINITE, i, k);
+            return ERROR_NON_FINITE;
+        }
+        if s.points[k][0].abs() > MAX_COORD || s.points[k][1].abs() > MAX_COORD {
+            fail(out, STATUS_INVALID, ERROR_RANGE, i, k);
+            return ERROR_RANGE;
+        }
+    }
+    if s.station.abs() > MAX_COORD || s.origin[0].abs() > MAX_COORD || s.origin[1].abs() > MAX_COORD || s.origin[2].abs() > MAX_COORD {
+        fail(out, STATUS_INVALID, ERROR_RANGE, i, NONE);
+        return ERROR_RANGE;
+    }
+    let uu = dot3(s.axis_u, s.axis_u);
+    let vv = dot3(s.axis_v, s.axis_v);
+    let uv = dot3(s.axis_u, s.axis_v);
+    if !((root(uu) - 1.0).abs() <= 1e-9) || !((root(vv) - 1.0).abs() <= 1e-9) || !(uv.abs() <= 1e-9) {
+        fail(out, STATUS_INVALID, ERROR_FRAME, i, NONE);
+        return ERROR_FRAME;
+    }
+    // Repeated consecutive points (and the closing pair of a loop).
+    let segs = if s.closed && !settings.mirror { n } else { n - 1 };
+    for k in 0..segs {
+        let a = s.points[k];
+        let b = s.points[(k + 1) % n];
+        if a[0] == b[0] && a[1] == b[1] {
+            fail(out, STATUS_INVALID, ERROR_DUPLICATE_POINT, i, (k + 1) % n);
+            return ERROR_DUPLICATE_POINT;
+        }
+    }
+    // Indices.
+    let mut used = vec![false; n];
+    for k in 0..s.corners.len() {
+        let c = s.corners[k];
+        if c >= n || used[c] {
+            fail(out, STATUS_INVALID, ERROR_INDEX, i, c);
+            return ERROR_INDEX;
+        }
+        used[c] = true;
+    }
+    let mut taken = vec![false; n];
+    for k in 0..s.landmarks.len() {
+        let l = s.landmarks[k];
+        if l[1] >= n || taken[l[1]] || l[0] > MAX_LANDMARK {
+            fail(out, STATUS_INVALID, ERROR_INDEX, i, l[1]);
+            return ERROR_INDEX;
+        }
+        taken[l[1]] = true;
+        for m in 0..k {
+            if s.landmarks[m][0] == l[0] {
+                fail(out, STATUS_INVALID, ERROR_INDEX, i, l[1]);
+                return ERROR_INDEX;
+            }
+        }
+    }
+    if s.seam != NO_SEAM && s.seam >= n {
+        fail(out, STATUS_INVALID, ERROR_INDEX, i, s.seam);
+        return ERROR_INDEX;
+    }
+    if settings.mirror {
+        // First point (and last when closed) on u = 0, the rest u > 0.
+        for k in 0..n {
+            let on = k == 0 || (s.closed && k == n - 1);
+            let u = s.points[k][0];
+            if (on && u != 0.0) || (!on && !(u > 0.0)) {
+                fail(out, STATUS_INVALID, ERROR_CENTERLINE, i, k);
+                return ERROR_CENTERLINE;
+            }
+        }
+    }
+    let area = if settings.mirror && s.closed {
+        signed_area(&s.points)
+    } else if s.closed {
+        signed_area(&s.points)
+    } else {
+        1.0
+    };
+    if area == 0.0 {
+        fail(out, STATUS_INVALID, ERROR_ZERO_AREA, i, NONE);
+        return ERROR_ZERO_AREA;
+    }
+    let bad_seg = simple_chain(&s.points, s.closed && !settings.mirror);
+    if bad_seg != NONE {
+        fail(out, STATUS_INVALID, ERROR_SELF_INTERSECTION, i, bad_seg);
+        return ERROR_SELF_INTERSECTION;
+    }
+    // Every placed point within range.
+    for k in 0..n {
+        let p = place(s, s.points[k]);
+        let q = place(s, [-s.points[k][0], s.points[k][1]]);
+        for c in 0..3 {
+            if !(p[c].abs() <= MAX_COORD) || !(q[c].abs() <= MAX_COORD) {
+                fail(out, STATUS_INVALID, ERROR_RANGE, i, k);
+                return ERROR_RANGE;
+            }
+        }
+    }
+    ERROR_NONE
+}
+
+pub fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+pub fn place(s: &Section, p: [f64; 2]) -> [f64; 3] {
+    [
+        s.origin[0] + p[0] * s.axis_u[0] + p[1] * s.axis_v[0],
+        s.origin[1] + p[0] * s.axis_u[1] + p[1] * s.axis_v[1],
+        s.origin[2] + p[0] * s.axis_u[2] + p[1] * s.axis_v[2],
+    ]
+}
+
+// Orient, choose the seam, rotate and collect anchors.
+fn prepare(s: &Section, settings: &Settings, i: usize, done: &Vec<Profile>, sections: &[Section], prev_probe: &Vec<[f64; 3]>) -> Profile {
+    let n = s.points.len();
+    let closed_loop = s.closed && !settings.mirror;
+    // Orientation as an index map from new position to original index.
+    let mut map: Vec<usize> = Vec::new();
+    for k in 0..n {
+        map.push(k);
+    }
+    if closed_loop && signed_area(&s.points) < 0.0 {
+        // Reverse, keeping vertex 0 first.
+        for k in 0..n {
+            map[k] = (n - k) % n;
+        }
+    } else if settings.mirror && s.closed && signed_area(&s.points) < 0.0 {
+        // Half loop the wrong way round: start from the other centreline end.
+        for k in 0..n {
+            map[k] = n - 1 - k;
+        }
+    } else if !s.closed && !settings.mirror && i > 0 {
+        let prev = &done[i - 1];
+        let ps = place(&sections[i - 1], prev.pts[0]);
+        let pe = place(&sections[i - 1], prev.pts[prev.pts.len() - 1]);
+        let cs = place(s, s.points[0]);
+        let ce = place(s, s.points[n - 1]);
+        let straight = dist3(cs, ps) + dist3(ce, pe);
+        let crossed = dist3(cs, pe) + dist3(ce, ps);
+        if crossed < straight {
+            for k in 0..n {
+                map[k] = n - 1 - k;
+            }
+        }
+    }
+    let mut corner = vec![false; n];
+    for k in 0..s.corners.len() {
+        corner[s.corners[k]] = true;
+    }
+    let mut mark = vec![NONE; n];
+    for k in 0..s.landmarks.len() {
+        mark[s.landmarks[k][1]] = s.landmarks[k][0];
+    }
+    // Seam (closed loops only): position in `map` order.
+    let mut start = 0;
+    if closed_loop {
+        if s.seam != NO_SEAM {
+            for k in 0..n {
+                if map[k] == s.seam {
+                    start = k;
+                }
+            }
+        } else {
+            let mut lowest = NONE;
+            for k in 0..n {
+                let m = mark[map[k]];
+                if m != NONE && (lowest == NONE || m < mark[map[lowest]]) {
+                    lowest = k;
+                }
+            }
+            if lowest != NONE {
+                start = lowest;
+            } else {
+                let any_corner = s.corners.len() > 0;
+                let mut best = NONE;
+                let mut best_cost = 0.0;
+                for k in 0..n {
+                    let candidate = !any_corner || corner[map[k]];
+                    if candidate {
+                        let cost = if i == 0 || prev_probe.is_empty() {
+                            0.0
+                        } else {
+                            let trial = rotated(s, &map, k, closed_loop);
+                            let pr = probe(s, &trial);
+                            let mut sum = 0.0;
+                            for q in 0..PROBE {
+                                let d = [pr[q][0] - prev_probe[q][0], pr[q][1] - prev_probe[q][1], pr[q][2] - prev_probe[q][2]];
+                                sum += dot3(d, d);
+                            }
+                            sum
+                        };
+                        let better = if best == NONE {
+                            true
+                        } else if cost < best_cost {
+                            true
+                        } else if cost == best_cost {
+                            let a = s.points[map[k]];
+                            let b = s.points[map[best]];
+                            a[1] > b[1] || (a[1] == b[1] && a[0] < b[0])
+                        } else {
+                            false
+                        };
+                        if better {
+                            best = k;
+                            best_cost = cost;
+                        }
+                    }
+                }
+                start = best;
+            }
+        }
+    }
+    let mut p = rotated(s, &map, start, closed_loop);
+    // Anchors in order.
+    let m = p.pts.len();
+    for k in 0..m {
+        let o = p.orig[k];
+        let mut token = NONE as u64;
+        if mark[o] != NONE {
+            token = mark[o] as u64;
+        } else if corner[o] {
+            token = TOKEN_CORNER;
+        }
+        if !p.closed && k == 0 {
+            token = TOKEN_START;
+        }
+        if !p.closed && k == m - 1 {
+            token = TOKEN_END;
+        }
+        if p.closed && k == 0 && token == NONE as u64 {
+            token = TOKEN_SEAM;
+        }
+        if token != NONE as u64 {
+            p.anchor_vertex.push(k);
+            p.anchor_token.push(token);
+        }
+    }
+    p
+}
+
+fn dist3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let d = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let m = {
+        let mut m = d[0].abs();
+        if d[1].abs() > m {
+            m = d[1].abs();
+        }
+        if d[2].abs() > m {
+            m = d[2].abs();
+        }
+        m
+    };
+    if !(m > 0.0) {
+        return 0.0;
+    }
+    let s = [d[0] / m, d[1] / m, d[2] / m];
+    m * root(dot3(s, s))
+}
+
+// The profile in `map` order starting at position `start`. A mirrored
+// half is an open chain in 2D even when the full section is closed.
+fn rotated(s: &Section, map: &Vec<usize>, start: usize, closed: bool) -> Profile {
+    let n = map.len();
+    let mut pts = Vec::new();
+    let mut orig = Vec::new();
+    for k in 0..n {
+        let o = map[(start + k) % n];
+        pts.push(s.points[o]);
+        orig.push(o);
+    }
+    let cum = cumulative(&pts, closed);
+    let total = cum[cum.len() - 1];
+    Profile { pts: pts, orig: orig, cum: cum, total: total, closed: closed, anchor_vertex: Vec::new(), anchor_token: Vec::new() }
+}
+
+// 64 points at equal arc length from vertex 0, placed in 3D.
+fn probe(s: &Section, p: &Profile) -> Vec<[f64; 3]> {
+    let mut out = Vec::new();
+    let mut hint = 0;
+    for k in 0..PROBE {
+        let t = if p.closed { real(k) / real(PROBE) } else { real(k) / real(PROBE - 1) };
+        let q = point_at(p, t * p.total, &mut hint);
+        out.push(place(s, q));
+    }
+    out
+}
+
+// Normalised parameters of a profile's own vertices inside span j.
+fn span_params(p: &Profile, j: usize) -> Vec<f64> {
+    let a = p.anchor_vertex[j];
+    let count = p.anchor_vertex.len();
+    let b = if j + 1 < count { p.anchor_vertex[j + 1] } else { p.pts.len() };
+    let s0 = p.cum[a];
+    let s1 = p.cum[b];
+    let mut list = Vec::new();
+    for v in (a + 1)..b {
+        list.push((p.cum[v] - s0) / (s1 - s0));
+    }
+    list
+}
+
+// For each shared sample parameter, the own vertex (index into own) that
+// replaces it, or NONE. A vertex within 1e-12 of a parameter always takes
+// it (so fixed sections are exact). Otherwise a vertex moves the nearest
+// sample onto itself when it lies within a third of the spacing to that
+// sample's neighbours (the span ends count as neighbours), so samples
+// stay in order and at least a third of a step apart; the closer vertex
+// wins a contested sample, the earlier one on a tie.
+fn snap(params: &Vec<f64>, own: &Vec<f64>) -> Vec<usize> {
+    let m = params.len();
+    let mut pick = vec![NONE; m];
+    let mut dist = vec![0.0; m];
+    let mut k = 0;
+    for o in 0..own.len() {
+        let t = own[o];
+        while k + 1 < m && params[k + 1] <= t {
+            k += 1;
+        }
+        // Nearest of params[k] and params[k + 1].
+        let mut best = NONE;
+        if m > 0 {
+            best = k;
+            if k + 1 < m && (params[k + 1] - t).abs() < (t - params[k]).abs() {
+                best = k + 1;
+            }
+        }
+        if best != NONE {
+            let d = (params[best] - t).abs();
+            let below = if best == 0 { params[0] } else { params[best] - params[best - 1] };
+            let above = if best + 1 < m { params[best + 1] - params[best] } else { 1.0 - params[best] };
+            let gap = if below < above { below } else { above };
+            let near = d <= 1e-12 || d * 3.0 <= gap;
+            if near && (pick[best] == NONE || d < dist[best]) {
+                pick[best] = o;
+                dist[best] = d;
+            }
+        }
+    }
+    pick
+}
+
+// Sample a profile at the span parameters; collect each sample's original
+// point (or NONE) and the largest distance from an original vertex to
+// the sampled outline.
+fn sample(p: &Profile, params: &Vec<Vec<f64>>, own_mode: &Vec<bool>, open2d: bool, pts: &mut Vec<[f64; 2]>, src: &mut Vec<usize>, deviation: &mut f64) {
+    let spans = params.len();
+    let count = p.anchor_vertex.len();
+    let mut hint = 0;
+    for j in 0..spans {
+        let a = p.anchor_vertex[j];
+        let b = if j + 1 < count { p.anchor_vertex[j + 1] } else { p.pts.len() };
+        let s0 = p.cum[a];
+        let s1 = p.cum[b];
+        let own = span_params(p, j);
+        // Anchor vertex exactly.
+        let first = pts.len();
+        pts.push(p.pts[a]);
+        src.push(p.orig[a]);
+        if own_mode[j] {
+            // Same vertex count in every section: keep the vertices.
+            for v in (a + 1)..b {
+                pts.push(p.pts[v]);
+                src.push(p.orig[v]);
+            }
+            if b < p.pts.len() {
+                hint = b;
+            }
+        } else {
+            let pick = snap(&params[j], &own);
+            let mut taus: Vec<f64> = vec![0.0];
+            for k in 0..params[j].len() {
+                let tau = params[j][k];
+                if pick[k] != NONE {
+                    let v = a + 1 + pick[k];
+                    pts.push(p.pts[v]);
+                    src.push(p.orig[v]);
+                    hint = v;
+                    taus.push(own[pick[k]]);
+                } else {
+                    let q = point_at(p, s0 + tau * (s1 - s0), &mut hint);
+                    pts.push(q);
+                    src.push(NONE);
+                    taus.push(tau);
+                }
+            }
+            taus.push(1.0);
+            // Deviation of own vertices that were not sampled.
+            let end_point = if b < p.pts.len() { p.pts[b] } else { p.pts[0] };
+            let mut k = 0;
+            for v in 0..own.len() {
+                let tau = own[v];
+                while k + 1 < taus.len() - 1 && taus[k + 1] <= tau {
+                    k += 1;
+                }
+                let lo = pts[first + k];
+                let hi = if first + k + 1 < pts.len() { pts[first + k + 1] } else { end_point };
+                let d = segment_distance(p.pts[a + 1 + v], lo, hi);
+                if d > *deviation {
+                    *deviation = d;
+                }
+            }
+        }
+    }
+    if open2d {
+        let last = p.pts.len() - 1;
+        pts.push(p.pts[last]);
+        src.push(p.orig[last]);
+    }
+}

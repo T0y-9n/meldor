@@ -1,0 +1,14 @@
+{
+  "format": "Polaris.Model/1",
+  "materials": {"steel": [0.22, 0.31, 0.36, 0.73, 0.33, 0]},
+  "solids": [{
+    "name": "shape",
+    "material": "steel",
+    "intent": {"components": 2},
+    "steps": [
+      ["base", "flat_link", "torus", 0, 0, 0, 0, 0, 0, 1, 0.2, 32, 16],
+      ["island", "upright_link", "torus", 1, 0, 0, 90, 0, 0, 1, 0.2, 32, 16]
+    ]
+  }],
+  "layout": [["place", "part", "shape", 0, 0, 0, 0, 0]]
+}

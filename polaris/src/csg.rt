@@ -1,0 +1,224 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ordered Boolean operations on convex tools. Partition each source face into
+// convex cells and compare solid occupancy on its two sides. Only a transition
+// is part of the boundary. Coplanar regions belong to the last touching tool.
+use crate::mesh::{add, cross, dot, length, rot, scale, sub, unit, Mesh, V};
+use crate::sew::Surface;
+const EPS: f64 = 1e-9;
+
+pub struct Plane {
+    pub normal: V,
+    pub origin: V,
+}
+pub fn turn(p: V, angles: V) -> V {
+    let a = rot([p[1], p[2], p[0]], angles[0]);
+    let b = rot([a[1], a[2], a[0]], angles[1]);
+    rot([b[1], b[2], b[0]], angles[2])
+}
+pub fn area(v: &[V]) -> V {
+    let mut sum = [0.0; 3];
+    for i in 2..v.len() {
+        sum = add(sum, cross(sub(v[i - 1], v[0]), sub(v[i], v[0])));
+    }
+    sum
+}
+impl Plane {
+    fn distance(&self, p: V) -> f64 {
+        dot(self.normal, sub(p, self.origin))
+    }
+    // Points in the tolerance band belong to the common boundary of both
+    // cells. Strict sign changes add exactly one intersection to each cell.
+    pub fn clip(&self, poly: &[V], sign: f64) -> Vec<V> {
+        let mut out = Vec::new();
+        let mut a = poly[poly.len() - 1];
+        let mut da = sign * self.distance(a);
+        for &b in poly {
+            let db = sign * self.distance(b);
+            if (da < -EPS && db > EPS) || (da > EPS && db < -EPS) {
+                out.push(add(a, scale(sub(b, a), da / (da - db))));
+            }
+            if db <= EPS {
+                out.push(b);
+            }
+            a = b;
+            da = db;
+        }
+        out
+    }
+}
+
+pub struct Tool {
+    rule: usize,
+    planes: Vec<Plane>,
+    mesh: Mesh,
+}
+impl Tool {
+    pub fn new(op: &str, mut mesh: Mesh, at: V, angles: V) -> Tool {
+        let rule = match op {
+            "base" | "union" => 0,
+            "difference" => 1,
+            "intersection" => 2,
+            _ => panic!("unknown boolean operation"),
+        };
+        for p in &mut mesh.p {
+            *p = add(at, turn(*p, angles));
+        }
+        let mut planes = Vec::new();
+        for face in &mesh.faces {
+            let v: Vec<V> = face.ids.iter().map(|&i| mesh.p[i]).collect();
+            planes.push(Plane {
+                normal: unit(area(&v)),
+                origin: v[0],
+            });
+        }
+        Tool { rule, planes, mesh }
+    }
+    fn apply(&self, before: bool, inside: bool) -> bool {
+        if self.rule == 0 {
+            before || inside
+        } else if self.rule == 1 {
+            before && !inside
+        } else {
+            before && inside
+        }
+    }
+}
+struct Cell {
+    v: Vec<V>,
+    back: bool,
+    front: bool,
+}
+fn keep(out: &mut Vec<Cell>, shape: &Tool, mut c: Cell, back: bool, front: bool, finalized: bool) {
+    c.back = shape.apply(c.back, back);
+    c.front = shape.apply(c.front, front);
+    if (!finalized || c.back != c.front) && c.v.len() > 2 && length(area(&c.v)) > 1e-14 {
+        out.push(c);
+        assert!(out.len() <= 65536, "surface subdivision limit");
+    }
+}
+
+// First compute the footprint. A plane that does not bound this footprint
+// must not cut the rest of the face into strips (notably near cylinder caps).
+fn partition(c: Cell, tool: &Tool, normal: V, later: bool, out: &mut Vec<Cell>) {
+    if !later && c.back == c.front && tool.apply(c.back, false) == tool.apply(c.back, true) {
+        out.push(c);
+        return;
+    }
+    let mut inside = c.v.clone();
+    let mut candidates = Vec::new();
+    let mut front = true;
+    let mut back = true;
+    for j in 0..tool.planes.len() {
+        let plane = &tool.planes[j];
+        let mut pos = false;
+        let mut neg = false;
+        for &p in &inside {
+            let d = plane.distance(p);
+            pos |= d > EPS;
+            neg |= d < -EPS;
+        }
+        if !neg && pos {
+            keep(out, tool, c, false, false, later);
+            return;
+        }
+        if !neg && !pos {
+            let d = dot(plane.normal, normal);
+            if d.abs() > 0.999999999 {
+                back = d > 0.0;
+                front = !back;
+            }
+        }
+        if pos {
+            inside = plane.clip(&inside, 1.0);
+            candidates.push(j);
+            if inside.len() < 3 || length(area(&inside)) <= 1e-14 {
+                keep(out, tool, c, false, false, later);
+                return;
+            }
+        }
+    }
+    if !candidates.is_empty() {
+        let mut rest = c.v;
+        for &j in &candidates {
+            let plane = &tool.planes[j];
+            let mut on = 0;
+            for &p in &inside {
+                if plane.distance(p).abs() <= EPS {
+                    on += 1;
+                }
+            }
+            if on < 2 {
+                continue;
+            }
+            let outside = plane.clip(&rest, -1.0);
+            keep(
+                out,
+                tool,
+                Cell {
+                    v: outside,
+                    back: c.back,
+                    front: c.front,
+                },
+                false,
+                false,
+                later,
+            );
+            rest = plane.clip(&rest, 1.0);
+        }
+    }
+    if !(later && front != back) {
+        keep(
+            out,
+            tool,
+            Cell {
+                v: inside,
+                back: c.back,
+                front: c.front,
+            },
+            back,
+            front,
+            later,
+        );
+    }
+}
+
+pub fn evaluate(tools: &[Tool]) -> Mesh {
+    assert!(!tools.is_empty() && tools.len() <= 128);
+    let mut surface = Surface::new();
+    for source in 0..tools.len() {
+        let t = &tools[source];
+        for k in 0..t.mesh.faces.len() {
+            let face = &t.mesh.faces[k];
+            let normal = t.planes[k].normal;
+            let v: Vec<V> = face.ids.iter().map(|&i| t.mesh.p[i]).collect();
+            let mut cells = Vec::new();
+            cells.push(Cell {
+                v,
+                back: false,
+                front: false,
+            });
+            for j in 0..tools.len() {
+                let mut next = Vec::new();
+                for c in cells {
+                    if j == source {
+                        keep(&mut next, &tools[j], c, true, false, true);
+                    } else {
+                        partition(c, &tools[j], normal, j > source, &mut next);
+                    }
+                }
+                cells = next;
+                if cells.is_empty() {
+                    break;
+                }
+            }
+            for mut c in cells {
+                if c.front {
+                    c.v.reverse();
+                }
+                surface.polygon(&c.v, face.smooth);
+            }
+        }
+    }
+    crate::simplify::simplify(surface.finish())
+}

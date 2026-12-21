@@ -1,0 +1,26 @@
+{
+  "format": "Polaris.Model/1",
+  "materials": {"steel": [0.22, 0.31, 0.36, 0.73, 0.33, 0]},
+  "solids": [{
+    "name": "shape",
+    "material": "steel",
+    "steps": [
+      ["base", "board", "box", 0, 0, 0, 0, 0, 0, 3, 2, 0.2, 0],
+      ["difference", "lower_hole_01", "cylinder", -1.2, -0.7, 0, 0, 0, 0, 0.08, 0.4, 0, 0, 16],
+      ["difference", "lower_hole_02", "cylinder", -0.7999999999999999, -0.7, 0, 0, 0, 0, 0.08, 0.4, 0, 0, 16],
+      ["difference", "lower_hole_03", "cylinder", -0.3999999999999999, -0.7, 0, 0, 0, 0, 0.08, 0.4, 0, 0, 16],
+      ["difference", "lower_hole_04", "cylinder", 2.220446049250313e-16, -0.7, 0, 0, 0, 0, 0.08, 0.4, 0, 0, 16],
+      ["difference", "lower_hole_05", "cylinder", 0.40000000000000013, -0.7, 0, 0, 0, 0, 0.08, 0.4, 0, 0, 16],
+      ["difference", "lower_hole_06", "cylinder", 0.8, -0.7, 0, 0, 0, 0, 0.08, 0.4, 0, 0, 16],
+      ["difference", "lower_hole_07", "cylinder", 1.2000000000000004, -0.7, 0, 0, 0, 0, 0.08, 0.4, 0, 0, 16],
+      ["difference", "upper_hole_01", "cylinder", -1.2, 0.7, 0, 0, 0, 0, 0.08, 0.4, 0, 0, 16],
+      ["difference", "upper_hole_02", "cylinder", -0.7999999999999999, 0.7, 0, 0, 0, 0, 0.08, 0.4, 0, 0, 16],
+      ["difference", "upper_hole_03", "cylinder", -0.3999999999999999, 0.7, 0, 0, 0, 0, 0.08, 0.4, 0, 0, 16],
+      ["difference", "upper_hole_04", "cylinder", 2.220446049250313e-16, 0.7, 0, 0, 0, 0, 0.08, 0.4, 0, 0, 16],
+      ["difference", "upper_hole_05", "cylinder", 0.40000000000000013, 0.7, 0, 0, 0, 0, 0.08, 0.4, 0, 0, 16],
+      ["difference", "upper_hole_06", "cylinder", 0.8, 0.7, 0, 0, 0, 0, 0.08, 0.4, 0, 0, 16],
+      ["difference", "upper_hole_07", "cylinder", 1.2000000000000004, 0.7, 0, 0, 0, 0, 0.08, 0.4, 0, 0, 16]
+    ]
+  }],
+  "layout": [["place", "part", "shape", 0, 0, 0, 0, 0]]
+}

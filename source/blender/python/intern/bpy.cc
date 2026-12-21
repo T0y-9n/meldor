@@ -683,6 +683,7 @@ static PyObject *bpy_wm_capabilities(PyObject *self)
 
 #ifdef WITH_POLARIS_BOOLEAN
 #  include "polaris_panel.hh"
+#  include "polaris_design.hh"
 #endif
 
 static PyMethodDef bpy_methods[] = {
@@ -691,6 +692,10 @@ static PyMethodDef bpy_methods[] = {
      reinterpret_cast<PyCFunction>(bpy_polaris_panel_plan),
      METH_VARARGS,
      "Measure the first wall and fit a panel cut to face-local triangles."},
+    {"polaris_evaluate",
+     reinterpret_cast<PyCFunction>(bpy_polaris_evaluate),
+     METH_O,
+     "Evaluate a validated Polaris model in memory."},
 #endif
     {"script_paths",
      reinterpret_cast<PyCFunction>(bpy_script_paths),

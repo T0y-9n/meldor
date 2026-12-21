@@ -1,0 +1,538 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: checks a bevel result before it is reported as done.
+//
+// 1. Every face has three or more different corners, a non-zero area,
+//    and is a simple polygon seen along its normal (no two non-adjacent
+//    sides touch).
+// 2. Every new or changed face faces the way the faces it replaces faced
+//    (its normal against the sum of their normals).
+// 3. Every edge is used by at most two faces, in opposite directions,
+//    and the result has as many boundary loops as the input (no hole was
+//    opened or closed).
+// 4. The faces are cut into triangles (ear clipping in the plane of each
+//    face); every triangle of a new or changed face is tested against
+//    every nearby triangle of another face. Triangles may share a corner
+//    or an edge, nothing else. Pairs come from a uniform grid; the
+//    orientation signs are exact (crate::loft_exact).
+//
+// Returns [error, vertex, face, face] (ERROR_NONE when all is well).
+
+use crate::bevel::{Mesh, ERROR_DEGENERATE, ERROR_FLIPPED, ERROR_INTERSECTION, ERROR_NONE, ERROR_TOPOLOGY, NONE};
+use crate::bevel_build::{dot, edge_list, length, newell, sort_keys, Built};
+use crate::loft_exact::{orient2, orient3};
+use crate::numeric::real;
+
+const GRID: usize = 128;
+
+pub fn verify(input: &Mesh, b: &Built) -> [usize; 4] {
+    let m = &b.mesh;
+    let faces = m.face_starts.len() - 1;
+    // 1, 2. Faces.
+    for f in 0..faces {
+        let ids = &m.corners[m.face_starts[f]..m.face_starts[f + 1]];
+        let len = ids.len();
+        if len < 3 {
+            return [ERROR_DEGENERATE, NONE, f, NONE];
+        }
+        for a in 0..len {
+            for c in (a + 1)..len {
+                if ids[a] == ids[c] {
+                    return [ERROR_DEGENERATE, ids[a], f, NONE];
+                }
+            }
+        }
+        let nrm = newell(&m.positions, ids);
+        if !(length(nrm) > 0.0) {
+            return [ERROR_DEGENERATE, ids[0], f, NONE];
+        }
+        if !simple(&m.positions, ids, nrm) {
+            return [ERROR_DEGENERATE, ids[0], f, NONE];
+        }
+        if b.changed[f] {
+            let want = b.facing[f];
+            if length(want) > 1e-9 && !(dot(nrm, want) > 0.0) {
+                return [ERROR_FLIPPED, ids[0], f, NONE];
+            }
+        }
+    }
+    // 3. Edges and boundary loops.
+    let e = edge_list(m);
+    for i in 0..e.len() {
+        if e[i].bad {
+            return [ERROR_TOPOLOGY, e[i].a, e[i].ab, e[i].ba];
+        }
+    }
+    if loops(m) != loops(input) {
+        return [ERROR_TOPOLOGY, NONE, NONE, NONE];
+    }
+    // 4. Crossings.
+    let mut tris: Vec<[usize; 3]> = Vec::new();
+    let mut owner: Vec<usize> = Vec::new();
+    for f in 0..faces {
+        let ids = &m.corners[m.face_starts[f]..m.face_starts[f + 1]];
+        let nrm = newell(&m.positions, ids);
+        let t = ears(&m.positions, ids, nrm);
+        for k in 0..t.len() {
+            tris.push(t[k]);
+            owner.push(f);
+        }
+    }
+    let hit = crossings(&m.positions, &tris, &owner, &b.changed);
+    if hit[0] != NONE {
+        return [ERROR_INTERSECTION, NONE, owner[hit[0]], owner[hit[1]]];
+    }
+    [ERROR_NONE, NONE, NONE, NONE]
+}
+
+fn axis_drop(n: [f64; 3]) -> usize {
+    let ax = n[0].abs();
+    let ay = n[1].abs();
+    let az = n[2].abs();
+    if ax >= ay && ax >= az {
+        0
+    } else if ay >= az {
+        1
+    } else {
+        2
+    }
+}
+
+// Projection keeping the orientation of a polygon whose normal is n.
+fn flat(p: [f64; 3], drop: usize, n: [f64; 3]) -> [f64; 2] {
+    let q = if drop == 0 { [p[1], p[2]] } else if drop == 1 { [p[2], p[0]] } else { [p[0], p[1]] };
+    if n[drop] < 0.0 {
+        [q[1], q[0]]
+    } else {
+        q
+    }
+}
+
+fn touches(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
+    let o1 = orient2(a, b, c);
+    let o2 = orient2(a, b, d);
+    let o3 = orient2(c, d, a);
+    let o4 = orient2(c, d, b);
+    if o1 * o2 < 0.0 && o3 * o4 < 0.0 {
+        return true;
+    }
+    (o1 == 0.0 && within(a, b, c)) || (o2 == 0.0 && within(a, b, d)) || (o3 == 0.0 && within(c, d, a)) || (o4 == 0.0 && within(c, d, b))
+}
+
+fn within(a: [f64; 2], b: [f64; 2], p: [f64; 2]) -> bool {
+    let lo_x = if a[0] < b[0] { a[0] } else { b[0] };
+    let hi_x = if a[0] < b[0] { b[0] } else { a[0] };
+    let lo_y = if a[1] < b[1] { a[1] } else { b[1] };
+    let hi_y = if a[1] < b[1] { b[1] } else { a[1] };
+    p[0] >= lo_x && p[0] <= hi_x && p[1] >= lo_y && p[1] <= hi_y
+}
+
+fn simple(p: &Vec<[f64; 3]>, ids: &[usize], n: [f64; 3]) -> bool {
+    let len = ids.len();
+    let drop = axis_drop(n);
+    let mut q: Vec<[f64; 2]> = Vec::new();
+    for k in 0..len {
+        q.push(flat(p[ids[k]], drop, n));
+    }
+    for i in 0..len {
+        for j in (i + 1)..len {
+            let adjacent = j == i + 1 || (i == 0 && j == len - 1);
+            if !adjacent && touches(q[i], q[(i + 1) % len], q[j], q[(j + 1) % len]) {
+                return false;
+            }
+        }
+        // A side folding back onto the next one.
+        let a = q[i];
+        let b = q[(i + 1) % len];
+        let c = q[(i + 2) % len];
+        if orient2(a, b, c) == 0.0 && (b[0] - a[0]) * (c[0] - b[0]) + (b[1] - a[1]) * (c[1] - b[1]) < 0.0 {
+            return false;
+        }
+    }
+    true
+}
+
+// Ear clipping of a simple polygon in its projection.
+pub fn ears(p: &Vec<[f64; 3]>, ids: &[usize], n: [f64; 3]) -> Vec<[usize; 3]> {
+    let drop = axis_drop(n);
+    let mut left: Vec<usize> = Vec::new();
+    for k in 0..ids.len() {
+        left.push(ids[k]);
+    }
+    let mut out: Vec<[usize; 3]> = Vec::new();
+    while left.len() > 3 {
+        let len = left.len();
+        let mut cut = NONE;
+        let mut flat_cut = NONE;
+        for i in 0..len {
+            if cut == NONE {
+                let a = flat(p[left[(i + len - 1) % len]], drop, n);
+                let b = flat(p[left[i]], drop, n);
+                let c = flat(p[left[(i + 1) % len]], drop, n);
+                let turn = orient2(a, b, c);
+                if turn > 0.0 {
+                    let mut clear = true;
+                    for j in 0..len {
+                        let id = left[j];
+                        if id != left[(i + len - 1) % len] && id != left[i] && id != left[(i + 1) % len] {
+                            let q = flat(p[id], drop, n);
+                            if orient2(a, b, q) >= 0.0 && orient2(b, c, q) >= 0.0 && orient2(c, a, q) >= 0.0 {
+                                clear = false;
+                            }
+                        }
+                    }
+                    if clear {
+                        cut = i;
+                    }
+                } else if turn == 0.0 && flat_cut == NONE {
+                    flat_cut = i;
+                }
+            }
+        }
+        if cut == NONE {
+            cut = if flat_cut != NONE { flat_cut } else { 0 };
+        }
+        out.push([left[(cut + len - 1) % len], left[cut], left[(cut + 1) % len]]);
+        left.remove(cut);
+    }
+    out.push([left[0], left[1], left[2]]);
+    out
+}
+
+fn cell_of(x: f64, h: f64, limit: usize) -> usize {
+    let mut lo = 0;
+    let mut hi = limit;
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        if real(mid) * h <= x {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
+}
+
+fn crossings(p: &Vec<[f64; 3]>, tris: &Vec<[usize; 3]>, owner: &Vec<usize>, changed: &Vec<bool>) -> [usize; 2] {
+    let t = tris.len();
+    if t < 2 {
+        return [NONE, NONE];
+    }
+    let mut lo = p[tris[0][0]];
+    let mut hi = lo;
+    let mut size: f64 = 0.0;
+    let mut tlo: Vec<[f64; 3]> = Vec::new();
+    let mut thi: Vec<[f64; 3]> = Vec::new();
+    for i in 0..t {
+        let mut a = p[tris[i][0]];
+        let mut b = a;
+        for k in 1..3 {
+            let q = p[tris[i][k]];
+            for c in 0..3 {
+                if q[c] < a[c] {
+                    a[c] = q[c];
+                }
+                if q[c] > b[c] {
+                    b[c] = q[c];
+                }
+            }
+        }
+        for c in 0..3 {
+            if a[c] < lo[c] {
+                lo[c] = a[c];
+            }
+            if b[c] > hi[c] {
+                hi[c] = b[c];
+            }
+            if b[c] - a[c] > size {
+                size = b[c] - a[c];
+            }
+        }
+        tlo.push(a);
+        thi.push(b);
+    }
+    let mut h = size;
+    for c in 0..3 {
+        let need = (hi[c] - lo[c]) / real(GRID);
+        if need > h {
+            h = need;
+        }
+    }
+    if !(h > 0.0) {
+        h = 1.0;
+    }
+    let mut dims = [0usize; 3];
+    for c in 0..3 {
+        dims[c] = cell_of(hi[c] - lo[c], h, GRID) + 1;
+    }
+    let mut keys: Vec<u64> = Vec::new();
+    let mut who: Vec<usize> = Vec::new();
+    let mut range: Vec<[usize; 6]> = Vec::new();
+    for i in 0..t {
+        let mut r = [0usize; 6];
+        for c in 0..3 {
+            r[c] = cell_of(tlo[i][c] - lo[c], h, dims[c] - 1);
+            r[c + 3] = cell_of(thi[i][c] - lo[c], h, dims[c] - 1);
+        }
+        for x in r[0]..(r[3] + 1) {
+            for y in r[1]..(r[4] + 1) {
+                for z in r[2]..(r[5] + 1) {
+                    keys.push(((x * dims[1] + y) * dims[2] + z) as u64);
+                    who.push(i);
+                }
+            }
+        }
+        range.push(r);
+    }
+    let order = sort_keys(&keys);
+    let mut s = 0;
+    while s < order.len() {
+        let mut e = s + 1;
+        while e < order.len() && keys[order[e]] == keys[order[s]] {
+            e += 1;
+        }
+        let key = keys[order[s]];
+        for x in s..e {
+            for y in (x + 1)..e {
+                let a = who[order[x]];
+                let b = who[order[y]];
+                if owner[a] != owner[b] && (changed[owner[a]] || changed[owner[b]]) {
+                    let ra = range[a];
+                    let rb = range[b];
+                    let cx = if ra[0] > rb[0] { ra[0] } else { rb[0] };
+                    let cy = if ra[1] > rb[1] { ra[1] } else { rb[1] };
+                    let cz = if ra[2] > rb[2] { ra[2] } else { rb[2] };
+                    let first = ((cx * dims[1] + cy) * dims[2] + cz) as u64;
+                    if first == key && pair_hits(p, tris[a], tris[b]) {
+                        return [a, b];
+                    }
+                }
+            }
+        }
+        s = e;
+    }
+    [NONE, NONE]
+}
+
+fn pair_hits(p: &Vec<[f64; 3]>, a: [usize; 3], b: [usize; 3]) -> bool {
+    let mut shared = 0;
+    let mut sa = [NONE; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            if a[i] == b[j] {
+                sa[shared] = a[i];
+                shared += 1;
+            }
+        }
+    }
+    let ta = [p[a[0]], p[a[1]], p[a[2]]];
+    let tb = [p[b[0]], p[b[1]], p[b[2]]];
+    if shared == 0 {
+        return triangles_meet(ta, tb);
+    }
+    if shared == 1 {
+        let v = sa[0];
+        let oa = others(a, v);
+        let ob = others(b, v);
+        return segment_meets(p[oa[0]], p[oa[1]], tb) || segment_meets(p[ob[0]], p[ob[1]], ta);
+    }
+    if shared == 2 {
+        let u = sa[0];
+        let w = sa[1];
+        let x = others3(a, u, w);
+        let y = others3(b, u, w);
+        if orient3(p[u], p[w], p[x], p[y]) != 0.0 {
+            return false;
+        }
+        let drop = flat_axis(p[u], p[w], p[x]);
+        let sx = orient2(project(p[u], drop), project(p[w], drop), project(p[x], drop));
+        let sy = orient2(project(p[u], drop), project(p[w], drop), project(p[y], drop));
+        return sx == sy;
+    }
+    true
+}
+
+fn others(t: [usize; 3], v: usize) -> [usize; 2] {
+    let mut r = [0usize; 2];
+    let mut k = 0;
+    for i in 0..3 {
+        if t[i] != v && k < 2 {
+            r[k] = t[i];
+            k += 1;
+        }
+    }
+    r
+}
+
+fn others3(t: [usize; 3], u: usize, w: usize) -> usize {
+    for i in 0..3 {
+        if t[i] != u && t[i] != w {
+            return t[i];
+        }
+    }
+    t[0]
+}
+
+fn project(x: [f64; 3], drop: usize) -> [f64; 2] {
+    if drop == 0 {
+        [x[1], x[2]]
+    } else if drop == 1 {
+        [x[2], x[0]]
+    } else {
+        [x[0], x[1]]
+    }
+}
+
+fn flat_axis(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> usize {
+    for k in 0..3 {
+        if orient2(project(a, k), project(b, k), project(c, k)) != 0.0 {
+            return k;
+        }
+    }
+    0
+}
+
+fn apart(a: &[[f64; 3]], b: &[[f64; 3]]) -> bool {
+    for c in 0..3 {
+        let mut alo = a[0][c];
+        let mut ahi = a[0][c];
+        for i in 1..a.len() {
+            if a[i][c] < alo {
+                alo = a[i][c];
+            }
+            if a[i][c] > ahi {
+                ahi = a[i][c];
+            }
+        }
+        let mut blo = b[0][c];
+        let mut bhi = b[0][c];
+        for i in 1..b.len() {
+            if b[i][c] < blo {
+                blo = b[i][c];
+            }
+            if b[i][c] > bhi {
+                bhi = b[i][c];
+            }
+        }
+        if ahi < blo || bhi < alo {
+            return true;
+        }
+    }
+    false
+}
+
+fn triangles_meet(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> bool {
+    if apart(&a, &b) {
+        return false;
+    }
+    let da = [orient3(b[0], b[1], b[2], a[0]), orient3(b[0], b[1], b[2], a[1]), orient3(b[0], b[1], b[2], a[2])];
+    if (da[0] > 0.0 && da[1] > 0.0 && da[2] > 0.0) || (da[0] < 0.0 && da[1] < 0.0 && da[2] < 0.0) {
+        return false;
+    }
+    let db = [orient3(a[0], a[1], a[2], b[0]), orient3(a[0], a[1], a[2], b[1]), orient3(a[0], a[1], a[2], b[2])];
+    if (db[0] > 0.0 && db[1] > 0.0 && db[2] > 0.0) || (db[0] < 0.0 && db[1] < 0.0 && db[2] < 0.0) {
+        return false;
+    }
+    if da[0] == 0.0 && da[1] == 0.0 && da[2] == 0.0 {
+        return coplanar_meet(a, b);
+    }
+    for k in 0..3 {
+        if segment_meets(a[k], a[(k + 1) % 3], b) || segment_meets(b[k], b[(k + 1) % 3], a) {
+            return true;
+        }
+    }
+    false
+}
+
+fn segment_meets(p: [f64; 3], q: [f64; 3], t: [[f64; 3]; 3]) -> bool {
+    if apart(&[p, q], &t) {
+        return false;
+    }
+    let sp = orient3(t[0], t[1], t[2], p);
+    let sq = orient3(t[0], t[1], t[2], q);
+    if (sp > 0.0 && sq > 0.0) || (sp < 0.0 && sq < 0.0) {
+        return false;
+    }
+    if sp == 0.0 && sq == 0.0 {
+        let drop = flat_axis(t[0], t[1], t[2]);
+        let pt = [project(t[0], drop), project(t[1], drop), project(t[2], drop)];
+        let pp = project(p, drop);
+        let pq = project(q, drop);
+        for k in 0..3 {
+            if touches(pp, pq, pt[k], pt[(k + 1) % 3]) {
+                return true;
+            }
+        }
+        return in_tri(pp, pt);
+    }
+    let e0 = orient3(p, q, t[0], t[1]);
+    let e1 = orient3(p, q, t[1], t[2]);
+    let e2 = orient3(p, q, t[2], t[0]);
+    (e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0) || (e0 <= 0.0 && e1 <= 0.0 && e2 <= 0.0)
+}
+
+fn coplanar_meet(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> bool {
+    let drop = flat_axis(a[0], a[1], a[2]);
+    let pa = [project(a[0], drop), project(a[1], drop), project(a[2], drop)];
+    let pb = [project(b[0], drop), project(b[1], drop), project(b[2], drop)];
+    for x in 0..3 {
+        for y in 0..3 {
+            if touches(pa[x], pa[(x + 1) % 3], pb[y], pb[(y + 1) % 3]) {
+                return true;
+            }
+        }
+    }
+    in_tri(pa[0], pb) || in_tri(pb[0], pa)
+}
+
+fn in_tri(p: [f64; 2], t: [[f64; 2]; 3]) -> bool {
+    let d0 = orient2(t[0], t[1], p);
+    let d1 = orient2(t[1], t[2], p);
+    let d2 = orient2(t[2], t[0], p);
+    (d0 >= 0.0 && d1 >= 0.0 && d2 >= 0.0) || (d0 <= 0.0 && d1 <= 0.0 && d2 <= 0.0)
+}
+
+// Boundary loops: boundary edges joined end to end.
+// Connected pieces of the boundary (edges with one face): the number of
+// boundary loops, also where one vertex has two loops passing through it.
+pub fn loops(m: &Mesh) -> usize {
+    let e = edge_list(m);
+    let n = m.positions.len();
+    let mut parent: Vec<usize> = Vec::new();
+    for v in 0..n {
+        parent.push(v);
+    }
+    let mut on = vec![false; n];
+    for i in 0..e.len() {
+        if (e[i].ab == NONE) != (e[i].ba == NONE) {
+            on[e[i].a] = true;
+            on[e[i].b] = true;
+            let ra = find(&mut parent, e[i].a);
+            let rb = find(&mut parent, e[i].b);
+            if ra != rb {
+                parent[ra] = rb;
+            }
+        }
+    }
+    let mut count = 0;
+    for v in 0..n {
+        if on[v] && find(&mut parent, v) == v {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn find(parent: &mut Vec<usize>, v: usize) -> usize {
+    let mut r = v;
+    while parent[r] != r {
+        r = parent[r];
+    }
+    let mut x = v;
+    while parent[x] != r {
+        let next = parent[x];
+        parent[x] = r;
+        x = next;
+    }
+    r
+}

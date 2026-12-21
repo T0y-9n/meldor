@@ -6,6 +6,7 @@
  * \ingroup GHOST
  */
 
+#include "BKE_meldor_version.h"
 #include <algorithm>
 
 #include "GHOST_ContextD3D.hh"
@@ -1230,9 +1231,9 @@ void GHOST_WindowWin32::registerWindowAppUserModelProperties()
   char blender_path[MAX_PATH];
   wchar_t shell_command[MAX_PATH];
 
-  /* Find the current executable, and see if it's blender.exe if not bail out. */
+  /* Find the current executable, and see if it's meldor.exe if not bail out. */
   GetModuleFileName(0, blender_path, sizeof(blender_path));
-  char *blender_app = strstr(blender_path, "blender.exe");
+  char *blender_app = strstr(blender_path, "meldor.exe");
   if (!blender_app) {
     return;
   }
@@ -1244,20 +1245,20 @@ void GHOST_WindowWin32::registerWindowAppUserModelProperties()
 
   /* Set the launcher as the shell command so the console window will not flash.
    * when people pin blender to the taskbar. */
-  strcpy(blender_app, "blender-launcher.exe");
+  strcpy(blender_app, "meldor-launcher.exe");
   wsprintfW(shell_command, L"\"%S\"", blender_path);
-  UTF16_ENCODE(BLENDER_WIN_APPID);
-  UTF16_ENCODE(BLENDER_WIN_APPID_FRIENDLY_NAME);
+  UTF16_ENCODE(MELDOR_WIN_APPID);
+  UTF16_ENCODE(MELDOR_WIN_APPID_FRIENDLY_NAME);
   PROPVARIANT propvar;
-  hr = InitPropVariantFromString(BLENDER_WIN_APPID_16, &propvar);
+  hr = InitPropVariantFromString(MELDOR_WIN_APPID_16, &propvar);
   hr = pstore->SetValue(PKEY_AppUserModel_ID, propvar);
   hr = InitPropVariantFromString(shell_command, &propvar);
   hr = pstore->SetValue(PKEY_AppUserModel_RelaunchCommand, propvar);
-  hr = InitPropVariantFromString(BLENDER_WIN_APPID_FRIENDLY_NAME_16, &propvar);
+  hr = InitPropVariantFromString(MELDOR_WIN_APPID_FRIENDLY_NAME_16, &propvar);
   hr = pstore->SetValue(PKEY_AppUserModel_RelaunchDisplayNameResource, propvar);
   pstore->Release();
-  UTF16_UN_ENCODE(BLENDER_WIN_APPID_FRIENDLY_NAME);
-  UTF16_UN_ENCODE(BLENDER_WIN_APPID);
+  UTF16_UN_ENCODE(MELDOR_WIN_APPID_FRIENDLY_NAME);
+  UTF16_UN_ENCODE(MELDOR_WIN_APPID);
 }
 
 /* as per MSDN: Any property not cleared before closing the window, will be leaked and NOT be

@@ -1,0 +1,520 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: bevel selected edges or vertices of a polygon mesh.
+//
+//   let out = bevel::bevel(&mesh, &settings);
+//
+// The input is an oriented manifold polygon mesh (every edge used by one
+// or two faces, by two in opposite directions), metres. It is never
+// modified. The result is a new mesh, where every vertex and face came
+// from, what was skipped and why, and the scale the widths were clamped
+// to.
+//
+// Edges (AFFECT_EDGES): each selected edge becomes a strip of `segments`
+// faces between the two faces that met there. At each end of the strip
+// a profile runs from the side point in one face to the side point in
+// the other:
+// - Side points: where two selected edges meet in a face, the
+//   intersection of their offset lines in that face (MITER_SHARP).
+//   Miters work as in Blender. miter_inner ARC (face angle under 180
+//   degrees): that point moves `spread` along each of the two edges and
+//   the two are joined by a circular profile through it. miter_outer
+//   (face angle over 180 degrees; only where three or more selected
+//   edges meet, at most one per vertex): the two ends slide along their
+//   edges from the meet point until level, across the edge, with the far
+//   side of their own strip; ARC joins them by a circular profile
+//   through the meet point, PATCH by two straight pieces through it.
+//   Next to an unselected edge, the point on that edge at the offset
+//   from the selected one; both selected neighbours of one unselected
+//   edge share one point on it (at the mean of their distances).
+// - Profile: Blender's superellipse x^r + y^r = 1, r = -ln 2 / ln sqrt p,
+//   from one side point to the other in the parallelogram with the
+//   control point (the point of the edge's line nearest the line through
+//   the side points): 0.25 straight, 0.5 a circular arc, 0.95 and over
+//   square, near 0 through the inner corner. Points are spaced by equal
+//   chords. Where the side points and the control point are nearly in
+//   line (faces in one plane), the control point moves to the vertex, or
+//   to where the selected neighbours' offset lines meet; still in line,
+//   the profile is straight and evenly divided (Blender's rules).
+// - Edges with one face (Blender skips them): the strip lies flat in that
+//   face, `amount` wide in every width mode, from the border to the
+//   offset line; the border and the outline stay. Two such edges meeting
+//   at one side point share a straight line to the vertex.
+// - Corners: where only one selected edge meets three faces, the third
+//   face takes the profile; at four or more faces (Blender's terminal
+//   edge) every other edge gets a point at the offset (times sqrt 2 for
+//   profiles under 0.25), the vertex goes, and a four-way corner is a fan
+//   of triangles from the point on the far edge. Where two selected edges
+//   run through one vertex they share one profile. Where the ring around
+//   the vertex is made of curves of `segments` pieces each (profiles,
+//   miter arcs and pieces, straight one-sided lines), it is filled with
+//   Blender's corner mesh (bevel_patch.rt): a subdivision patch for any
+//   number of sides, the octant surface at a three-way corner that
+//   passes Blender's test, the flat square layout for profile 1, the
+//   pipe's profile where two selected edges run on in one line; the
+//   strips end on the patch's own side points. Any other ring, and
+//   FILL_POLY, gives one polygon.
+//
+// At a boundary vertex the ring is closed through the vertex; each part
+// of it from the vertex back to the vertex is filled where it faces the
+// way the faces around it do (a flat sheet) and has area; where it would
+// lie across the opening (the rim corner of an open box), the opening's
+// corner is rounded instead.
+//
+// Vertices (AFFECT_VERTICES): each selected vertex is cut off. Every edge
+// at it gets a point at the offset along it, every face around it a
+// profile between its two points, bulging towards the vertex, and the
+// hole a patch (or one polygon). At a boundary vertex the cut corner is
+// left open.
+//
+// Widths (per selected edge, times its optional weight):
+// - WIDTH_OFFSET: from the old edge to each new edge, in the face.
+// - WIDTH_WIDTH: between the two new edges (the chord).
+// - WIDTH_DEPTH: from the old edge to the chord.
+// - WIDTH_PERCENT: the new points slide along the neighbouring edges by
+//   that percentage of their length; where two selected edges meet, the
+//   offset is that percentage of the shorter one.
+// - WIDTH_ABSOLUTE: the new points slide along the neighbouring edges by
+//   the amount; where two selected edges meet, the amount is the offset.
+// Vertex bevels take OFFSET / ABSOLUTE (along each edge) and PERCENT.
+//
+// Attributes: unselected faces keep their corners, UVs, materials, and
+// sharp and seam edges (shortened where their ends moved). Strip and
+// patch UVs come from the neighbouring faces' UVs (interpolated across
+// the strip unless the edge was a UV seam, then each half from its own
+// face); materials from the neighbouring faces or `material`.
+//
+// Results: STATUS_DONE only after every face was checked to be a simple,
+// non-degenerate polygon facing the way the faces it replaces faced,
+// every edge to be used at most twice in opposite directions, and no
+// triangle of a changed face to touch any other triangle except along
+// shared edges and corners. With `clamp`, the widths are scaled down
+// (Output::clamp < 1): first to just under the scale where new points on
+// one edge would meet, and if that does not pass, by bisection to the
+// largest scale found to pass (to 1e-7 of the scale); without clamp, an
+// overlap is STATUS_REJECTED. With `strict` false, selected elements the
+// bevel cannot handle are skipped (STATUS_PARTIAL, Output::skipped)
+// instead of rejecting the whole request.
+//
+// Limits: 1..=262,144 vertices and faces, |coordinates| <= 1,000,000,
+// 1..=64 segments, spread > 0. Unsupported (rejected or skipped, named):
+// vertices whose faces do not form one fan, a selected edge ending at a
+// closed vertex with only two edges.
+
+use crate::bevel_build::{build, Built};
+use crate::bevel_check::verify;
+
+pub const NONE: usize = 1_000_000_000_000;
+
+pub const AFFECT_EDGES: usize = 0;
+pub const AFFECT_VERTICES: usize = 1;
+
+pub const WIDTH_OFFSET: usize = 0;
+pub const WIDTH_WIDTH: usize = 1;
+pub const WIDTH_DEPTH: usize = 2;
+pub const WIDTH_PERCENT: usize = 3;
+pub const WIDTH_ABSOLUTE: usize = 4;
+
+pub const MITER_SHARP: usize = 0;
+pub const MITER_ARC: usize = 1;
+pub const MITER_PATCH: usize = 2; // outer miters only
+
+pub const FILL_GRID: usize = 0;
+pub const FILL_POLY: usize = 1;
+
+pub const STATUS_DONE: usize = 0; // built and verified
+pub const STATUS_PARTIAL: usize = 1; // built and verified, some selection skipped
+pub const STATUS_INVALID: usize = 2; // malformed input or settings
+pub const STATUS_REJECTED: usize = 3; // well-formed, but no verified result
+
+pub const ERROR_NONE: usize = 0;
+pub const ERROR_SETTINGS: usize = 1;
+pub const ERROR_COUNT: usize = 2;
+pub const ERROR_NON_FINITE: usize = 3;
+pub const ERROR_RANGE: usize = 4;
+pub const ERROR_INDEX: usize = 5;
+pub const ERROR_FACE: usize = 6; // fewer than 3 corners, repeated vertex, zero area
+pub const ERROR_NON_MANIFOLD: usize = 7; // edge in 3+ faces or same direction twice
+pub const ERROR_ATTRIBUTE: usize = 8; // materials, UVs, flags
+pub const ERROR_SELECTION: usize = 9; // not an edge, duplicate, bad weight
+pub const ERROR_UNSUPPORTED: usize = 10; // not one fan, valence
+pub const ERROR_GEOMETRY: usize = 11; // offsets cannot be placed (parallel, degenerate)
+pub const ERROR_OVERLAP: usize = 12; // new points cross (without clamp)
+pub const ERROR_DEGENERATE: usize = 13; // a face of the result is not a simple polygon
+pub const ERROR_FLIPPED: usize = 14; // a face of the result faces the wrong way
+pub const ERROR_TOPOLOGY: usize = 15; // an edge of the result used wrongly
+pub const ERROR_INTERSECTION: usize = 16; // the result crosses itself
+
+pub const KIND_ORIGINAL: usize = 0; // an input face (possibly with moved corners)
+pub const KIND_STRIP: usize = 1; // a face of an edge strip
+pub const KIND_PATCH: usize = 2; // a face of a vertex patch or polygon
+
+pub const MAX_ELEMENTS: usize = 262_144;
+pub const MAX_COORD: f64 = 1_000_000.0;
+pub const MAX_SEGMENTS: usize = 64;
+
+pub struct Mesh {
+    pub positions: Vec<[f64; 3]>,
+    pub face_starts: Vec<usize>, // face f is corners[face_starts[f]..face_starts[f + 1]]
+    pub corners: Vec<usize>,     // counter-clockwise seen from outside
+    pub materials: Vec<usize>,   // per face, or empty
+    pub uvs: Vec<[f64; 2]>,      // per corner, or empty
+    pub sharp: Vec<[usize; 2]>,  // edges
+    pub seams: Vec<[usize; 2]>,  // edges
+}
+
+pub struct Settings {
+    pub affect: usize,
+    pub edges: Vec<[usize; 2]>, // selected edges (AFFECT_EDGES)
+    pub vertices: Vec<usize>,   // selected vertices (AFFECT_VERTICES)
+    pub weights: Vec<f64>,      // per selected element, 0..=1, or empty
+    pub width_mode: usize,
+    pub amount: f64,
+    pub segments: usize,
+    pub profile: f64,
+    pub clamp: bool,
+    pub miter_outer: usize,
+    pub miter_inner: usize,
+    pub spread: f64, // inner arc: how far its ends move along the edges (metres)
+    pub fill: usize,
+    pub material: usize, // NONE: from the neighbouring faces
+    pub mark_seam: bool, // a beveled seam marks both long sides of its strip
+    pub mark_sharp: bool, // likewise for sharp edges
+    pub strict: bool,
+}
+
+pub struct Output {
+    pub status: usize,
+    pub error: usize,
+    pub error_item: usize,   // selected element (index into the selection), or NONE
+    pub error_vertex: usize, // input vertex (or output vertex for result checks), or NONE
+    pub error_faces: [usize; 2],
+    pub mesh: Mesh,
+    pub vertex_origin: Vec<usize>, // input vertex kept, or NONE for a new one
+    pub vertex_element: Vec<usize>, // input vertex a new vertex was made at, or NONE
+    pub face_origin: Vec<usize>,   // input face for KIND_ORIGINAL, else NONE
+    pub face_kind: Vec<usize>,
+    pub face_element: Vec<usize>, // input face / selected element / input vertex
+    pub clamp: f64,               // scale applied to the widths (1 = none)
+    pub skipped: Vec<[usize; 2]>, // [selected element, error]
+    pub beveled: usize,           // selected elements beveled
+    pub new_vertices: usize,
+    pub removed_vertices: usize,
+    pub strip_faces: usize,
+    pub patch_faces: usize,
+}
+
+pub fn empty_mesh() -> Mesh {
+    Mesh { positions: Vec::new(), face_starts: vec![0], corners: Vec::new(), materials: Vec::new(), uvs: Vec::new(), sharp: Vec::new(), seams: Vec::new() }
+}
+
+pub fn settings(affect: usize, amount: f64) -> Settings {
+    Settings {
+        affect: affect,
+        edges: Vec::new(),
+        vertices: Vec::new(),
+        weights: Vec::new(),
+        width_mode: WIDTH_OFFSET,
+        amount: amount,
+        segments: 1,
+        profile: 0.5,
+        clamp: true,
+        miter_outer: MITER_SHARP,
+        miter_inner: MITER_SHARP,
+        spread: 0.1,
+        fill: FILL_GRID,
+        material: NONE,
+        mark_seam: false,
+        mark_sharp: false,
+        strict: true,
+    }
+}
+
+fn empty_output() -> Output {
+    Output {
+        status: STATUS_INVALID,
+        error: ERROR_NONE,
+        error_item: NONE,
+        error_vertex: NONE,
+        error_faces: [NONE, NONE],
+        mesh: empty_mesh(),
+        vertex_origin: Vec::new(),
+        vertex_element: Vec::new(),
+        face_origin: Vec::new(),
+        face_kind: Vec::new(),
+        face_element: Vec::new(),
+        clamp: 1.0,
+        skipped: Vec::new(),
+        beveled: 0,
+        new_vertices: 0,
+        removed_vertices: 0,
+        strip_faces: 0,
+        patch_faces: 0,
+    }
+}
+
+fn fail(status: usize, error: usize, item: usize, vertex: usize) -> Output {
+    let mut out = empty_output();
+    out.status = status;
+    out.error = error;
+    out.error_item = item;
+    out.error_vertex = vertex;
+    out
+}
+
+pub fn bevel(mesh: &Mesh, s: &Settings) -> Output {
+    let check = validate(mesh, s);
+    if check.error != ERROR_NONE {
+        return check;
+    }
+    // Which selected elements can be beveled at all (topology only).
+    let mut skip: Vec<usize> = Vec::new();
+    let mut skipped: Vec<[usize; 2]> = Vec::new();
+    let count = if s.affect == AFFECT_EDGES { s.edges.len() } else { s.vertices.len() };
+    let support = crate::bevel_build::supported(mesh, s);
+    for i in 0..count {
+        if support[i][0] != ERROR_NONE {
+            if s.strict {
+                return fail(STATUS_REJECTED, support[i][0], i, support[i][1]);
+            }
+            skip.push(i);
+            skipped.push([i, support[i][0]]);
+        }
+    }
+    if skip.len() == count {
+        let mut out = fail(STATUS_REJECTED, ERROR_UNSUPPORTED, NONE, NONE);
+        out.skipped = skipped;
+        return out;
+    }
+    // Full widths first, then (with clamp) the largest verified scale.
+    let first = attempt(mesh, s, &skip, 1.0);
+    if first.error == ERROR_NONE {
+        return finish(first, 1.0, skipped);
+    }
+    let fixed = first.error == ERROR_SETTINGS || first.error == ERROR_GEOMETRY || first.error == ERROR_UNSUPPORTED;
+    if !s.clamp || fixed {
+        let mut out = fail(STATUS_REJECTED, first.error, first.item, first.vertex);
+        out.error_faces = first.faces;
+        out.skipped = skipped;
+        return out;
+    }
+    let mut lo = 0.0;
+    let mut hi = 1.0;
+    let mut best: Option<Attempt> = None;
+    let mut best_scale = 0.0;
+    // The linear limit on where new points meet, then bisection on the
+    // full check.
+    // Above that limit new points would cross, so a pass there is final.
+    if first.limit > 0.0 && first.limit < 1.0 {
+        let s0 = first.limit * (1.0 - 1e-6);
+        let tried = attempt(mesh, s, &skip, s0);
+        if tried.error == ERROR_NONE {
+            return finish(tried, s0, skipped);
+        }
+        hi = s0;
+    }
+    let mut step = 0;
+    while step < 24 && hi - lo > 1e-7 * hi {
+        let mid = 0.5 * (lo + hi);
+        let tried = attempt(mesh, s, &skip, mid);
+        if tried.error == ERROR_NONE {
+            lo = mid;
+            best_scale = mid;
+            best = Some(tried);
+        } else {
+            hi = mid;
+        }
+        step += 1;
+    }
+    match best {
+        Some(b) => finish(b, best_scale, skipped),
+        None => {
+            let mut out = fail(STATUS_REJECTED, first.error, first.item, first.vertex);
+            out.error_faces = first.faces;
+            out.skipped = skipped;
+            out
+        }
+    }
+}
+
+pub struct Attempt {
+    pub error: usize,
+    pub item: usize,
+    pub vertex: usize,
+    pub faces: [usize; 2],
+    pub limit: f64,
+    pub built: Built,
+}
+
+fn attempt(mesh: &Mesh, s: &Settings, skip: &Vec<usize>, scale: f64) -> Attempt {
+    let built = build(mesh, s, skip, scale);
+    if built.error != ERROR_NONE {
+        return Attempt { error: built.error, item: built.error_item, vertex: built.error_vertex, faces: [NONE, NONE], limit: built.limit, built: built };
+    }
+    let v = verify(mesh, &built);
+    Attempt { error: v[0], item: NONE, vertex: v[1], faces: [v[2], v[3]], limit: built.limit, built: built }
+}
+
+fn finish(a: Attempt, scale: f64, skipped: Vec<[usize; 2]>) -> Output {
+    let b = a.built;
+    let mut out = empty_output();
+    out.status = if skipped.is_empty() { STATUS_DONE } else { STATUS_PARTIAL };
+    out.clamp = scale;
+    out.skipped = skipped;
+    out.beveled = b.beveled;
+    out.new_vertices = b.new_vertices;
+    out.removed_vertices = b.removed_vertices;
+    for f in 0..b.face_kind.len() {
+        if b.face_kind[f] == KIND_STRIP {
+            out.strip_faces += 1;
+        }
+        if b.face_kind[f] == KIND_PATCH {
+            out.patch_faces += 1;
+        }
+    }
+    out.mesh = b.mesh;
+    out.vertex_origin = b.vertex_origin;
+    out.vertex_element = b.vertex_element;
+    out.face_origin = b.face_origin;
+    out.face_kind = b.face_kind;
+    out.face_element = b.face_element;
+    out
+}
+
+fn bad(x: f64) -> bool {
+    !x.is_finite()
+}
+
+// Input and settings checks. Returns an output whose error is NONE when
+// all is well.
+fn validate(m: &Mesh, s: &Settings) -> Output {
+    let n = m.positions.len();
+    if n == 0 || n > MAX_ELEMENTS || m.face_starts.is_empty() || m.face_starts[0] != 0 {
+        return fail(STATUS_INVALID, ERROR_COUNT, NONE, NONE);
+    }
+    let faces = m.face_starts.len() - 1;
+    if faces == 0 || faces > MAX_ELEMENTS || m.face_starts[faces] != m.corners.len() || m.corners.len() > 8 * MAX_ELEMENTS {
+        return fail(STATUS_INVALID, ERROR_COUNT, NONE, NONE);
+    }
+    for v in 0..n {
+        for c in 0..3 {
+            if bad(m.positions[v][c]) {
+                return fail(STATUS_INVALID, ERROR_NON_FINITE, NONE, v);
+            }
+            if m.positions[v][c].abs() > MAX_COORD {
+                return fail(STATUS_INVALID, ERROR_RANGE, NONE, v);
+            }
+        }
+    }
+    for f in 0..faces {
+        let s0 = m.face_starts[f];
+        let s1 = m.face_starts[f + 1];
+        if s1 < s0 + 3 {
+            return fail(STATUS_INVALID, ERROR_FACE, NONE, NONE);
+        }
+        for k in s0..s1 {
+            if m.corners[k] >= n {
+                return fail(STATUS_INVALID, ERROR_INDEX, NONE, NONE);
+            }
+            for j in (k + 1)..s1 {
+                if m.corners[j] == m.corners[k] {
+                    return fail(STATUS_INVALID, ERROR_FACE, NONE, m.corners[k]);
+                }
+            }
+        }
+        let nrm = crate::bevel_build::newell(&m.positions, &m.corners[s0..s1]);
+        if !(crate::bevel_build::length(nrm) > 0.0) {
+            return fail(STATUS_INVALID, ERROR_FACE, NONE, m.corners[s0]);
+        }
+    }
+    // Oriented manifold edges.
+    let e = crate::bevel_build::edge_list(m);
+    for i in 0..e.len() {
+        if e[i].bad {
+            return fail(STATUS_INVALID, ERROR_NON_MANIFOLD, NONE, e[i].a);
+        }
+    }
+    if !m.materials.is_empty() && m.materials.len() != faces {
+        return fail(STATUS_INVALID, ERROR_ATTRIBUTE, NONE, NONE);
+    }
+    if !m.uvs.is_empty() {
+        if m.uvs.len() != m.corners.len() {
+            return fail(STATUS_INVALID, ERROR_ATTRIBUTE, NONE, NONE);
+        }
+        for k in 0..m.uvs.len() {
+            if bad(m.uvs[k][0]) || bad(m.uvs[k][1]) || m.uvs[k][0].abs() > MAX_COORD || m.uvs[k][1].abs() > MAX_COORD {
+                return fail(STATUS_INVALID, ERROR_ATTRIBUTE, NONE, NONE);
+            }
+        }
+    }
+    for i in 0..m.sharp.len() {
+        if crate::bevel_build::find_edge(&e, m.sharp[i][0], m.sharp[i][1]) == NONE {
+            return fail(STATUS_INVALID, ERROR_ATTRIBUTE, NONE, NONE);
+        }
+    }
+    for i in 0..m.seams.len() {
+        if crate::bevel_build::find_edge(&e, m.seams[i][0], m.seams[i][1]) == NONE {
+            return fail(STATUS_INVALID, ERROR_ATTRIBUTE, NONE, NONE);
+        }
+    }
+    // Settings.
+    if s.affect > AFFECT_VERTICES || s.width_mode > WIDTH_ABSOLUTE || s.miter_outer > MITER_PATCH || s.miter_inner > MITER_ARC || s.fill > FILL_POLY {
+        return fail(STATUS_INVALID, ERROR_SETTINGS, NONE, NONE);
+    }
+    if s.segments < 1 || s.segments > MAX_SEGMENTS || bad(s.profile) || s.profile < 0.0 || s.profile > 1.0 {
+        return fail(STATUS_INVALID, ERROR_SETTINGS, NONE, NONE);
+    }
+    if bad(s.amount) || !(s.amount > 0.0) || s.amount > MAX_COORD {
+        return fail(STATUS_INVALID, ERROR_SETTINGS, NONE, NONE);
+    }
+    if bad(s.spread) || !(s.spread > 0.0) || s.spread > MAX_COORD {
+        return fail(STATUS_INVALID, ERROR_SETTINGS, NONE, NONE);
+    }
+    if s.width_mode == WIDTH_PERCENT && s.amount > 100.0 {
+        return fail(STATUS_INVALID, ERROR_SETTINGS, NONE, NONE);
+    }
+    if s.affect == AFFECT_VERTICES && (s.width_mode == WIDTH_WIDTH || s.width_mode == WIDTH_DEPTH) {
+        return fail(STATUS_INVALID, ERROR_SETTINGS, NONE, NONE);
+    }
+    let count = if s.affect == AFFECT_EDGES { s.edges.len() } else { s.vertices.len() };
+    if count == 0 || count > MAX_ELEMENTS {
+        return fail(STATUS_INVALID, ERROR_SELECTION, NONE, NONE);
+    }
+    if !s.weights.is_empty() {
+        if s.weights.len() != count {
+            return fail(STATUS_INVALID, ERROR_SELECTION, NONE, NONE);
+        }
+        for i in 0..count {
+            if bad(s.weights[i]) || !(s.weights[i] > 0.0) || s.weights[i] > 1.0 {
+                return fail(STATUS_INVALID, ERROR_SELECTION, i, NONE);
+            }
+        }
+    }
+    if s.affect == AFFECT_EDGES {
+        let mut used = vec![false; e.len()];
+        for i in 0..count {
+            let a = s.edges[i][0];
+            let b = s.edges[i][1];
+            if a >= n || b >= n {
+                return fail(STATUS_INVALID, ERROR_SELECTION, i, NONE);
+            }
+            let id = crate::bevel_build::find_edge(&e, a, b);
+            if id == NONE || used[id] {
+                return fail(STATUS_INVALID, ERROR_SELECTION, i, a);
+            }
+            used[id] = true;
+        }
+    } else {
+        let mut used = vec![false; n];
+        for i in 0..count {
+            let v = s.vertices[i];
+            if v >= n || used[v] {
+                return fail(STATUS_INVALID, ERROR_SELECTION, i, NONE);
+            }
+            used[v] = true;
+        }
+    }
+    let mut ok = empty_output();
+    ok.error = ERROR_NONE;
+    ok
+}

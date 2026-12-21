@@ -1,8 +1,19 @@
-# Polaris Blender 0.1.0
+# Meldor 0.2.0
 
-Blender 5.3.1 を土台にしたゲーム用の造形ツールです。ブーリアンの和・差・積に対応します。開口全体の厚さと裏の部品までの隙間を測り、板を切り抜けます。寸法を変えたら、保存した型をもう一度調整できます。
+[日本語の使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.2.0/meldor/GUIDE.ja.md) · [English guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.2.0/meldor/GUIDE.en.md)
 
-Polaris Blender is a modeling tool for game assets based on Blender 5.3.1. It supports Boolean union, difference and intersection. A panel cut measures the full opening and the clearance to selected parts behind it. The cutter stays editable when dimensions change.
+Meldor はゲーム向けの 3D モデルを設計し、寸法を変えながら部品の収まりを確かめるためのソフトです。Blender 5.3.1 から派生し、形状の計算に Rattle を使います。
+
+船体の長さを変えると、関連する部品の配置も変わります。変更する部品を先に確かめ、設計と履歴、編集用の形状、ゲーム用の GLB を一つのファイルに保存できます。
+
+Meldor is a 3D modeling application for game assets. Change dimensions, inspect how the parts fit, and keep the result editable. Meldor is based on Blender 5.3.1 and uses Rattle for geometry calculations.
+
+Change the length of a hull and its parts move with it. Preview the affected parts, then save the design, its history, editable geometry and a game-ready GLB in a single file.
+
+Windows x64 向けのソース版です。組み立てた本体でそのまま使えます。  
+This is a source release for Windows x64. The tools are built into the application.
+
+---
 
 <!--
 Keep this document short & concise,

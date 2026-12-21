@@ -1,0 +1,119 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Stitch the cut surfaces of space station parts before testing their edge incidence.
+// Neighboring convex cells can have different subdivisions along a shared
+// edge. Index the points once, insert T-junctions in order, then triangulate.
+use crate::mesh::{add, cross, dot, length, real, scale, sub, Mesh, V};
+const SNAP: f64 = 1e-8;
+
+pub struct Surface {
+    mesh: Mesh,
+}
+impl Surface {
+    pub fn new() -> Surface {
+        Surface { mesh: Mesh::new() }
+    }
+
+    fn index(&mut self, p: V) -> usize {
+        for j in 0..self.mesh.p.len() {
+            let q = self.mesh.p[j];
+            if (q[0] - p[0]).abs() <= SNAP
+                && (q[1] - p[1]).abs() <= SNAP
+                && (q[2] - p[2]).abs() <= SNAP
+            {
+                return j;
+            }
+        }
+        assert!(self.mesh.p.len() < 65536, "solid vertex limit");
+        self.mesh.v(p)
+    }
+    pub fn polygon(&mut self, v: &[V], smooth: bool) {
+        let mut ids = Vec::new();
+        for &p in v {
+            let i = self.index(p);
+            if ids.is_empty() || (ids[ids.len() - 1] != i && ids[0] != i) {
+                ids.push(i);
+            }
+        }
+        if ids.len() >= 3 {
+            self.mesh.face(&ids, smooth);
+        }
+    }
+    pub fn finish(self) -> Mesh {
+        let mut result = Mesh::new();
+        result.p = self.mesh.p;
+        let count = result.p.len();
+        for f in &self.mesh.faces {
+            let mut ring = Vec::new();
+            for j in 0..f.ids.len() {
+                let a = f.ids[j];
+                let b = f.ids[(j + 1) % f.ids.len()];
+                ring.push(a);
+                let start = ring.len();
+                let p = result.p[a];
+                let d = sub(result.p[b], p);
+                let len2 = dot(d, d);
+                for k in 0..count {
+                    if k == a || k == b {
+                        continue;
+                    }
+                    let x = sub(result.p[k], p);
+                    let u = dot(x, d);
+                    if u > 0.0 && u < len2 {
+                        let off = cross(x, d);
+                        if dot(off, off) <= SNAP * SNAP * len2 {
+                            let mut idx = ring.len();
+                            while idx > start && dot(sub(result.p[ring[idx - 1]], p), d) > u {
+                                idx -= 1;
+                            }
+                            ring.insert(idx, k);
+                        }
+                    }
+                }
+            }
+            triangles(&mut result, &ring, f.smooth);
+        }
+        assert!(!result.faces.is_empty(), "empty Boolean result");
+        result
+    }
+}
+// Pick the fan with the largest minimum area. A center point is needed only
+// when every possible fan would leave a zero-area triangle on a split edge.
+fn triangles(m: &mut Mesh, ids: &[usize], smooth: bool) {
+    let n = ids.len();
+    let mut best = 0.0;
+    let mut start = 0;
+    for j in 0..n {
+        let p = m.p[ids[j]];
+        let mut score = 1e50;
+        for k in 1..n - 1 {
+            let b = m.p[ids[(j + k) % n]];
+            let c = m.p[ids[(j + k + 1) % n]];
+            let area = length(cross(sub(b, p), sub(c, p)));
+            if area < score {
+                score = area;
+            }
+        }
+        if score > best {
+            best = score;
+            start = j;
+        }
+    }
+    if best > 1e-10 {
+        for k in 1..n - 1 {
+            m.face(
+                &[ids[start], ids[(start + k) % n], ids[(start + k + 1) % n]],
+                smooth,
+            );
+        }
+    } else {
+        let mut center = [0.0; 3];
+        for &i in ids {
+            center = add(center, m.p[i]);
+        }
+        let mid = m.v(scale(center, 1.0 / real(n)));
+        for j in 0..n {
+            m.face(&[mid, ids[j], ids[(j + 1) % n]], smooth);
+        }
+    }
+}

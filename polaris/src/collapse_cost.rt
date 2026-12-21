@@ -1,0 +1,169 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: position and quadric error of one edge-collapse candidate.
+//
+// The two endpoint quadrics are added component by component. Components
+// are [xx, xy, xz, xw, yy, yz, yw, zz, zw, ww] of a symmetric 4x4 matrix
+// Q, and the error of a point x is [x, 1]^T Q [x, 1]:
+//   xx x^2 + 2 xy x y + 2 xz x z + 2 xw x + yy y^2 + 2 yz y z
+//   + 2 yw y + zz z^2 + 2 zw z + ww
+// Candidates are tried in a fixed order: start a, end b, midpoint
+// (a + b) / 2, then the stationary point where the spatial 3x3 block A
+// solves A x = -[xw, yw, zw]. That system is solved by Gaussian
+// elimination with partial pivoting; with s the largest |A_ij|, a pivot
+// whose magnitude is at most 1e-12 * s (or s == 0) means the system is
+// treated as singular and the stationary point is skipped. A stationary
+// point that is not finite or lies outside the coordinate range is also
+// skipped.
+//
+// Each error is compared with tol = 1e-12 * max(1, sum of |term|) over the
+// ten terms of the form above. An error below -tol rejects the whole
+// input (the quadric is not positive semi-definite); an error in
+// [-tol, 0) is clamped to 0. The smallest error wins, and an equal error
+// keeps the earlier candidate. Input is never modified; no allocation.
+
+const MAX_COORD: f64 = 1_000_000.0;
+const MAX_COMPONENT: f64 = 1.0e32;
+const PIVOT: f64 = 1.0e-12;
+const NEGATIVE: f64 = 1.0e-12;
+
+pub fn evaluate(a: [f64; 3], b: [f64; 3], qa: [f64; 10], qb: [f64; 10]) -> Option<([f64; 3], f64)> {
+    for index in 0..3 {
+        if !valid(a[index]) || !valid(b[index]) {
+            return None;
+        }
+    }
+    let mut q = [0.0; 10];
+    for index in 0..10 {
+        if !component(qa[index]) || !component(qb[index]) {
+            return None;
+        }
+        q[index] = qa[index] + qb[index];
+    }
+    let mid = [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), 0.5 * (a[2] + b[2])];
+
+    let mut best = a;
+    let mut cost = error(&q, a);
+    let at_b = error(&q, b);
+    let at_mid = error(&q, mid);
+    if !(cost >= 0.0) || !(at_b >= 0.0) || !(at_mid >= 0.0) {
+        return None;
+    }
+    if at_b < cost {
+        best = b;
+        cost = at_b;
+    }
+    if at_mid < cost {
+        best = mid;
+        cost = at_mid;
+    }
+    let mut x = [0.0; 3];
+    if stationary(&q, &mut x) && valid(x[0]) && valid(x[1]) && valid(x[2]) {
+        let at_x = error(&q, x);
+        if !(at_x >= 0.0) {
+            return None;
+        }
+        if at_x < cost {
+            best = x;
+            cost = at_x;
+        }
+    }
+    Some((best, cost))
+}
+
+// Error at x, clamped near zero. NaN when it is not finite or clearly
+// negative, which the caller turns into a rejection.
+fn error(q: &[f64; 10], x: [f64; 3]) -> f64 {
+    let terms = [
+        q[0] * x[0] * x[0],
+        2.0 * q[1] * x[0] * x[1],
+        2.0 * q[2] * x[0] * x[2],
+        2.0 * q[3] * x[0],
+        q[4] * x[1] * x[1],
+        2.0 * q[5] * x[1] * x[2],
+        2.0 * q[6] * x[1],
+        q[7] * x[2] * x[2],
+        2.0 * q[8] * x[2],
+        q[9],
+    ];
+    let mut sum = 0.0;
+    let mut size = 0.0;
+    for index in 0..10 {
+        sum += terms[index];
+        size += terms[index].abs();
+    }
+    if !sum.is_finite() || !size.is_finite() {
+        return f64::NAN;
+    }
+    let scale = if size > 1.0 { size } else { 1.0 };
+    let tolerance = NEGATIVE * scale;
+    if sum < -tolerance {
+        return f64::NAN;
+    }
+    if sum < 0.0 {
+        return 0.0;
+    }
+    sum
+}
+
+// Solve A x = -[xw, yw, zw] with partial pivoting into x. Returns false
+// when the system is singular at the pivot threshold or x is not finite.
+fn stationary(q: &[f64; 10], x: &mut [f64; 3]) -> bool {
+    let mut m = [
+        [q[0], q[1], q[2], -q[3]],
+        [q[1], q[4], q[5], -q[6]],
+        [q[2], q[5], q[7], -q[8]],
+    ];
+    let mut scale = 0.0;
+    for row in 0..3 {
+        for col in 0..3 {
+            if m[row][col].abs() > scale {
+                scale = m[row][col].abs();
+            }
+        }
+    }
+    if !(scale > 0.0) {
+        return false;
+    }
+    let threshold = PIVOT * scale;
+    for col in 0..3 {
+        let mut pick = col;
+        for row in (col + 1)..3 {
+            if m[row][col].abs() > m[pick][col].abs() {
+                pick = row;
+            }
+        }
+        if !(m[pick][col].abs() > threshold) {
+            return false;
+        }
+        if pick != col {
+            let held = m[col];
+            m[col] = m[pick];
+            m[pick] = held;
+        }
+        for row in (col + 1)..3 {
+            let factor = m[row][col] / m[col][col];
+            for k in col..4 {
+                m[row][k] -= factor * m[col][k];
+            }
+        }
+    }
+    let mut row = 3;
+    while row > 0 {
+        row -= 1;
+        let mut value = m[row][3];
+        for k in (row + 1)..3 {
+            value -= m[row][k] * x[k];
+        }
+        x[row] = value / m[row][row];
+    }
+    x[0].is_finite() && x[1].is_finite() && x[2].is_finite()
+}
+
+fn valid(x: f64) -> bool {
+    x.is_finite() && x.abs() <= MAX_COORD
+}
+
+fn component(x: f64) -> bool {
+    x.is_finite() && x.abs() <= MAX_COMPONENT
+}

@@ -7,8 +7,6 @@ import subprocess
 import sys
 
 HERE = Path(__file__).resolve().parent
-MODULES = ("boolean", "boolean_cdt", "boolean_check", "boolean_classify",
-           "boolean_cut", "loft_exact", "numeric")
 
 
 def build(out, rustc="rustc"):
@@ -16,17 +14,18 @@ def build(out, rustc="rustc"):
         raise RuntimeError("This build target requires the Windows MSVC toolchain")
     out = Path(out).resolve()
     out.mkdir(parents=True, exist_ok=True)
-    inputs = [HERE.parent / "src" / (name + ".rt") for name in MODULES]
+    inputs = sorted((HERE.parent / "src").glob("*.rt"))
     for src in inputs + [HERE / "stack.rt", HERE / "panel.rt"]:
         first, sep, code = src.read_text(encoding="utf-8").partition("\n")
         if not sep or first != "#![dialect(Rust)]":
             raise ValueError(f"Expected the Rust dialect in {src.name}")
         (out / (src.stem + ".rs")).write_text(code, encoding="utf-8", newline="\n")
-    (out / "bridge.rs").write_bytes((HERE / "bridge.rs").read_bytes())
+    for name in ("bridge.rs", "engine.rs"):
+        (out / name).write_bytes((HERE / name).read_bytes())
     subprocess.run(
         [str(rustc), "--edition=2021", "--crate-type=staticlib", "--crate-name=polaris_boolean",
          "-C", "opt-level=2", "-C", "overflow-checks=yes", "--print", "native-static-libs",
-         "bridge.rs", "-o", "polaris_boolean.lib"],
+         "engine.rs", "-o", "polaris_boolean.lib"],
         cwd=out, check=True,
     )
     return out / "polaris_boolean.lib"

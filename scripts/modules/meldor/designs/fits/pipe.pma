@@ -1,0 +1,13 @@
+{
+  "format": "Polaris.Model/1",
+  "materials": {"Alloy":[0.22,0.27,0.32,0.84,0.32,0],"Coat":[0.68,0.74,0.76,0.55,0.26,0]},
+  "meshes": [
+    ["Socket","Alloy","cylinder",0.145,0.12,0.071,0.003,32],
+    ["Line","Coat","cylinder",0.106,0.4,0.072,0.002,24]
+  ],
+  "layout": [
+    ["place","Collar","Socket",0,0,-0.06,0,0],
+    ["place","Feed","Line",0,0,0.201,0,0],
+    ["place","Spare","Line",0.46,0,0.201,0,0]
+  ]
+}

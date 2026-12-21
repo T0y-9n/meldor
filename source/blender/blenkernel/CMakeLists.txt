@@ -359,6 +359,7 @@ set(SRC
   BKE_blender_undo.hh
   BKE_blender_user_menu.hh
   BKE_blender_version.h
+  BKE_meldor_version.h
   BKE_blendfile.hh
   BKE_blendfile_link_append.hh
   BKE_boids.h

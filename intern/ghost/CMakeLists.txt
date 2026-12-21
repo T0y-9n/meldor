@@ -568,6 +568,9 @@ elseif(UNIX)
   endif()
 
 elseif(WIN32)
+  set_property(SOURCE
+    intern/GHOST_SystemPathsWin32.cc intern/GHOST_SystemWin32.cc intern/GHOST_WindowWin32.cc
+    APPEND PROPERTY INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/source/blender/blenkernel")
   list(APPEND SRC
     intern/GHOST_SystemPathsWin32.cc
     intern/GHOST_SystemPathsWin32.hh

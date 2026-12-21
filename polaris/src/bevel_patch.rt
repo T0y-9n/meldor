@@ -1,0 +1,737 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: the patch that closes a beveled corner.
+//
+// The hole at a corner is a ring of k sides, each a curve of n segments
+// (a beveled edge's profile, a miter arc, or a straight piece) that runs
+// from one corner point of the ring to the next. The patch is laid out
+// the way Blender lays out its corner mesh: k quadrants of quads, each
+// quadrant the corner of the ring at one ring corner, meeting in a
+// centre vertex (n even) or a k-gon (n odd). Grid point (i, j, l) is in
+// quadrant i, j rows in from side i - 1 and l columns in from side i;
+// (i, 0, l) is point l of side i and (i, j, 0) point n - j of side i - 1.
+//
+// Where the points go (the same steps as Blender's bevel):
+// - In general (any k, any profile) a control net with n = 2 is made from
+//   the ring corners, the middle point of every side, and a centre
+//   point on the line from the corners' centroid towards the old vertex
+//   at Blender's `fullness` for the profile and segment count. It is
+//   refined by a step of Catmull-Clark subdivision at a time (boundary
+//   points smoothed by the cubic rule, the new side points of each step
+//   thinned from the profile sampled once at the power of two at or
+//   above the segment count; the centre by Sabin's rule for a k-valent
+//   point), until n reaches or passes the segment count, and then
+//   resampled to the segment count by the arc-length fractions of the
+//   sides.
+// - Three beveled edges meeting at a three-way vertex with equal offsets
+//   and roughly right angles (Blender's test): the same refinement from
+//   the octant's own start net, then every point moved along its ray from
+//   the frame origin onto the octant surface whose sections are the
+//   profiles (a sphere octant for profile 0.5).
+// - Profile 1 (square) at three or more beveled edges, n even: the old
+//   corner is rebuilt flat, with the new loops as straight lines parallel
+//   to the edges meeting in the old vertex (Blender's square layout); at
+//   a three-way corner with n odd, the three faces of the box corner.
+// As in Blender, the ring's points between its corners (the strip ends
+// and arc points) are then set to the patch's own side points (the
+// builder does this), and at a pipe the points are moved onto the pipe's
+// profile. The ring corners never move. UVs of inner points start from
+// the parallelogram rule in each quadrant and are relaxed with the
+// ring's UVs held.
+
+use crate::bevel_shape::{profile_points, shape, snap_octant, Patch, Shape, SQUARE};
+use crate::numeric::{cosine, real, root, TAU};
+
+pub const SIDE_PROFILE: usize = 0; // the bevel profile through o
+pub const SIDE_CIRCLE: usize = 1; // a miter arc: profile 0.5 through o
+pub const SIDE_LINE: usize = 2; // straight from a to b
+
+pub struct Side {
+    pub a: [f64; 3],
+    pub o: [f64; 3],
+    pub b: [f64; 3],
+    pub kind: usize,
+}
+
+pub fn side(a: [f64; 3], o: [f64; 3], b: [f64; 3], kind: usize) -> Side {
+    Side { a: a, o: o, b: b, kind: kind }
+}
+
+pub fn reversed(s: &Side) -> Side {
+    Side { a: s.b, o: s.o, b: s.a, kind: s.kind }
+}
+
+pub fn copy(s: &Side) -> Side {
+    Side { a: s.a, o: s.o, b: s.b, kind: s.kind }
+}
+
+// Profile shapes by segment count, made once per bevel.
+pub struct Shapes {
+    pub profile: f64,
+    pub seg: usize, // the bevel's segment count (0: sample every count anew)
+    counts: Vec<usize>,
+    prof: Vec<Shape>,
+    circle: Vec<Shape>,
+}
+
+pub fn shapes(profile: f64) -> Shapes {
+    Shapes { profile: profile, seg: 0, counts: Vec::new(), prof: Vec::new(), circle: Vec::new() }
+}
+
+fn slot(sh: &mut Shapes, n: usize) -> usize {
+    for i in 0..sh.counts.len() {
+        if sh.counts[i] == n {
+            return i;
+        }
+    }
+    sh.counts.push(n);
+    sh.prof.push(shape(sh.profile, n));
+    sh.circle.push(shape(0.5, n));
+    sh.counts.len() - 1
+}
+
+pub fn line_points(a: [f64; 3], b: [f64; 3], n: usize) -> Vec<[f64; 3]> {
+    let mut out: Vec<[f64; 3]> = vec![a];
+    let d = real(n);
+    for k in 1..n {
+        let f = real(k) / d;
+        out.push([a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f]);
+    }
+    out.push(b);
+    out
+}
+
+// The n + 1 points of a side. As in Blender, a count other than the
+// bevel's own (the subdivision steps, a power of two) takes every
+// (seg2 / n)-th point of the profile sampled once at seg2, the power of
+// two at or above the bevel's count (at least 4).
+pub fn side_points(sh: &mut Shapes, s: &Side, n: usize) -> Vec<[f64; 3]> {
+    if s.kind == SIDE_LINE {
+        return line_points(s.a, s.b, n);
+    }
+    if sh.seg > 0 && n != sh.seg {
+        let mut seg2 = 4;
+        while seg2 < sh.seg {
+            seg2 *= 2;
+        }
+        if n <= seg2 && seg2 % n == 0 {
+            let all = side_points_at(sh, s, seg2);
+            let step = seg2 / n;
+            let mut out: Vec<[f64; 3]> = Vec::new();
+            for k in 0..(n + 1) {
+                out.push(all[k * step]);
+            }
+            return out;
+        }
+    }
+    side_points_at(sh, s, n)
+}
+
+fn side_points_at(sh: &mut Shapes, s: &Side, n: usize) -> Vec<[f64; 3]> {
+    let i = slot(sh, n);
+    if s.kind == SIDE_CIRCLE {
+        profile_points(&sh.circle[i], s.a, s.o, s.b)
+    } else {
+        profile_points(&sh.prof[i], s.a, s.o, s.b)
+    }
+}
+
+pub fn profile_kind(sh: &mut Shapes, n: usize) -> usize {
+    let i = slot(sh, n);
+    sh.prof[i].kind
+}
+
+// ------------------------------------------------------------ grid
+
+pub struct Grid {
+    pub k: usize,
+    pub ns: usize,
+    pub pts: Vec<[f64; 3]>,
+}
+
+fn new_grid(k: usize, ns: usize) -> Grid {
+    Grid { k: k, ns: ns, pts: vec![[0.0; 3]; k * (ns + 1) * (ns + 1)] }
+}
+
+// The stored point that (i, j, l) is the same point as.
+pub fn canon(k: usize, ns: usize, i: usize, j: usize, l: usize) -> [usize; 3] {
+    let h = ns / 2;
+    let odd = ns % 2;
+    let i = i % k;
+    if odd == 0 && j == h && l == h {
+        return [0, h, h];
+    }
+    if j + 1 <= h + odd && l <= h {
+        return [i, j, l];
+    }
+    if l <= h {
+        return [(i + k - 1) % k, l, ns - j];
+    }
+    [(i + 1) % k, ns - l, j]
+}
+
+fn slot_of(g: &Grid, i: usize, j: usize, l: usize) -> usize {
+    let c = canon(g.k, g.ns, i, j, l);
+    (c[0] * (g.ns + 1) + c[1]) * (g.ns + 1) + c[2]
+}
+
+pub fn at(g: &Grid, i: usize, j: usize, l: usize) -> [f64; 3] {
+    g.pts[slot_of(g, i, j, l)]
+}
+
+fn put(g: &mut Grid, i: usize, j: usize, l: usize, p: [f64; 3]) {
+    let s = slot_of(g, i, j, l);
+    g.pts[s] = p;
+}
+
+fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn mul(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn dist(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let d = sub(a, b);
+    root(dot(d, d))
+}
+
+fn avg4(a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3]) -> [f64; 3] {
+    mul(add(add(a, b), add(c, d)), 0.25)
+}
+
+// The cubic boundary rule: p minus a sixth of its second difference.
+fn smooth(prev: [f64; 3], p: [f64; 3], next: [f64; 3]) -> [f64; 3] {
+    let acc = sub(add(prev, next), mul(p, 2.0));
+    sub(p, mul(acc, 1.0 / 6.0))
+}
+
+// Sabin's weight of the old centre point for a k-sided centre: gamma with
+// x the real root of x^3 + (4c^2 - 3) x - 2c = 0, c = cos(pi / k).
+pub fn sabin_gamma(k: usize) -> f64 {
+    if k < 3 {
+        return 0.0;
+    }
+    if k == 3 {
+        return 0.065247584;
+    }
+    if k == 4 {
+        return 0.25;
+    }
+    if k == 5 {
+        return 0.401983447;
+    }
+    if k == 6 {
+        return 0.523423277;
+    }
+    let c = cosine(TAU * 0.5 / real(k));
+    let c2 = c * c;
+    // Increasing in x (4c^2 - 3 > 0 for k >= 7): bisection on [0, 2].
+    let mut lo = 0.0;
+    let mut hi = 2.0;
+    for _ in 0..200 {
+        let x = 0.5 * (lo + hi);
+        let f = x * x * x + (4.0 * c2 - 3.0) * x - 2.0 * c;
+        if f > 0.0 {
+            hi = x;
+        } else {
+            lo = x;
+        }
+    }
+    let x = 0.5 * (lo + hi);
+    (c * x + 2.0 * c2 - 1.0) / (x * x * (c * x + 1.0))
+}
+
+// One step of subdivision: n -> 2n (n even).
+fn subdivide(g: &Grid, sides: &Vec<Side>, sh: &mut Shapes) -> Grid {
+    let k = g.k;
+    let ns_in = g.ns;
+    let h_in = ns_in / 2;
+    let ns_out = 2 * ns_in;
+    let mut gin = Grid { k: k, ns: ns_in, pts: g.pts.clone() };
+    let mut out = new_grid(k, ns_out);
+    // Boundary: old points smoothed, new ones from the sides, smoothed.
+    for i in 0..k {
+        put(&mut out, i, 0, 0, at(&gin, i, 0, 0));
+        for l in 1..ns_in {
+            let p = smooth(at(&gin, i, 0, l - 1), at(&gin, i, 0, l), at(&gin, i, 0, l + 1));
+            put(&mut out, i, 0, 2 * l, p);
+        }
+    }
+    for i in 0..k {
+        let pts = side_points(sh, &sides[i], ns_out);
+        let mut l = 1;
+        while l < ns_out {
+            let p = smooth(at(&out, i, 0, l - 1), pts[l], at(&out, i, 0, l + 1));
+            put(&mut out, i, 0, l, p);
+            l += 2;
+        }
+    }
+    for i in 0..k {
+        for l in 0..ns_in {
+            let p = at(&out, i, 0, 2 * l);
+            put(&mut gin, i, 0, l, p);
+        }
+    }
+    // Face points.
+    for i in 0..k {
+        for j in 0..h_in {
+            for l in 0..h_in {
+                let p = avg4(at(&gin, i, j, l), at(&gin, i, j, l + 1), at(&gin, i, j + 1, l), at(&gin, i, j + 1, l + 1));
+                put(&mut out, i, 2 * j + 1, 2 * l + 1, p);
+            }
+        }
+    }
+    // Edge points across the rows, then along them.
+    for i in 0..k {
+        for j in 0..h_in {
+            for l in 1..(h_in + 1) {
+                let p = avg4(at(&gin, i, j, l), at(&gin, i, j + 1, l), at(&out, i, 2 * j + 1, 2 * l - 1), at(&out, i, 2 * j + 1, 2 * l + 1));
+                put(&mut out, i, 2 * j + 1, 2 * l, p);
+            }
+        }
+    }
+    for i in 0..k {
+        for j in 1..h_in {
+            for l in 0..h_in {
+                let p = avg4(at(&gin, i, j, l), at(&gin, i, j, l + 1), at(&out, i, 2 * j - 1, 2 * l + 1), at(&out, i, 2 * j + 1, 2 * l + 1));
+                put(&mut out, i, 2 * j, 2 * l + 1, p);
+            }
+        }
+    }
+    // Old inner points (valence 4).
+    for i in 0..k {
+        for j in 1..h_in {
+            for l in 1..(h_in + 1) {
+                let e = avg4(at(&out, i, 2 * j, 2 * l - 1), at(&out, i, 2 * j, 2 * l + 1), at(&out, i, 2 * j - 1, 2 * l), at(&out, i, 2 * j + 1, 2 * l));
+                let f = avg4(at(&out, i, 2 * j - 1, 2 * l - 1), at(&out, i, 2 * j + 1, 2 * l - 1), at(&out, i, 2 * j - 1, 2 * l + 1), at(&out, i, 2 * j + 1, 2 * l + 1));
+                let p = add(sub(e, mul(f, 0.25)), mul(at(&gin, i, j, l), 0.25));
+                put(&mut out, i, 2 * j, 2 * l, p);
+            }
+        }
+    }
+    // The centre (valence k).
+    let gamma = sabin_gamma(k);
+    let mut e = [0.0; 3];
+    let mut f = [0.0; 3];
+    for i in 0..k {
+        e = add(e, at(&out, i, ns_in, ns_in - 1));
+        f = add(f, at(&out, i, ns_in - 1, ns_in - 1));
+        f = add(f, at(&out, i, ns_in - 1, ns_in + 1));
+    }
+    let kk = real(k);
+    let c = add(sub(mul(e, 1.0 / kk), mul(f, gamma / (2.0 * kk))), mul(at(&gin, 0, h_in, h_in), gamma));
+    put(&mut out, 0, ns_in, ns_in, c);
+    // The sides themselves.
+    for i in 0..k {
+        let pts = side_points(sh, &sides[i], ns_out);
+        for l in 0..(ns_out + 1) {
+            put(&mut out, i, 0, l, pts[l]);
+        }
+    }
+    out
+}
+
+fn fractions(p: &Vec<[f64; 3]>) -> Vec<f64> {
+    let n = p.len() - 1;
+    let mut out = vec![0.0];
+    let mut total = 0.0;
+    for k in 0..n {
+        total += dist(p[k], p[k + 1]);
+        out.push(total);
+    }
+    if total > 0.0 {
+        for k in 1..(n + 1) {
+            out[k] = out[k] / total;
+        }
+    } else {
+        out[n] = 1.0;
+    }
+    out
+}
+
+// [index, rest] with frac[index] <= f <= frac[index + 1].
+fn locate(frac: &Vec<f64>, n: usize, f: f64) -> (usize, f64) {
+    for i in 0..n {
+        if f <= frac[i + 1] {
+            let rest = f - frac[i];
+            let mut r = 0.0;
+            if rest != 0.0 {
+                r = rest / (frac[i + 1] - frac[i]);
+            }
+            if i == n - 1 && r == 1.0 {
+                return (n, 0.0);
+            }
+            return (i, r);
+        }
+    }
+    (n, 0.0)
+}
+
+const EPS: f64 = 1e-6;
+
+// Resample a grid of n_in (even) segments to n by the sides' arc-length
+// fractions, bilinear inside each source quad.
+fn resample(g: &Grid, sides: &Vec<Side>, sh: &mut Shapes, n: usize) -> Grid {
+    let k = g.k;
+    let ns_in = g.ns;
+    let h = n / 2;
+    let odd = n % 2;
+    let mut out = new_grid(k, n);
+    let mut fr_in: Vec<Vec<f64>> = Vec::new();
+    let mut fr_new: Vec<Vec<f64>> = Vec::new();
+    for i in 0..k {
+        let mut b: Vec<[f64; 3]> = Vec::new();
+        for l in 0..(ns_in + 1) {
+            b.push(at(g, i, 0, l));
+        }
+        fr_in.push(fractions(&b));
+        let p = side_points(sh, &sides[i], n);
+        fr_new.push(fractions(&p));
+    }
+    for i in 0..k {
+        let ip = (i + k - 1) % k;
+        for j in 0..(h + odd) {
+            for l in 0..(h + 1) {
+                let a = locate(&fr_in[i], ns_in, fr_new[i][l]);
+                let k_in = a.0;
+                let rest_k = a.1;
+                let b = locate(&fr_in[ip], ns_in, fr_new[ip][n - j]);
+                let mut j_in = ns_in - b.0;
+                let mut rest_j = -b.1;
+                if rest_j > -EPS {
+                    rest_j = 0.0;
+                } else {
+                    j_in -= 1;
+                    rest_j = 1.0 + rest_j;
+                }
+                let p;
+                if rest_j < EPS && rest_k < EPS {
+                    p = at(g, i, j_in, k_in);
+                } else {
+                    let jn = if rest_j < EPS || j_in == ns_in { 0 } else { 1 };
+                    let kn = if rest_k < EPS || k_in == ns_in { 0 } else { 1 };
+                    let q0 = at(g, i, j_in, k_in);
+                    let q1 = at(g, i, j_in, k_in + kn);
+                    let q2 = at(g, i, j_in + jn, k_in + kn);
+                    let q3 = at(g, i, j_in + jn, k_in);
+                    let lo = add(mul(q0, 1.0 - rest_k), mul(q1, rest_k));
+                    let hi = add(mul(q3, 1.0 - rest_k), mul(q2, rest_k));
+                    p = add(mul(lo, 1.0 - rest_j), mul(hi, rest_j));
+                }
+                put(&mut out, i, j, l, p);
+            }
+        }
+    }
+    if odd == 0 {
+        let c = at(g, 0, ns_in / 2, ns_in / 2);
+        put(&mut out, 0, h, h, c);
+    }
+    out
+}
+
+// Subdivide until at least n segments (at least once when `once`, as
+// Blender's general patch does), then resample to n.
+fn refine(g0: Grid, sides: &Vec<Side>, sh: &mut Shapes, n: usize, once: bool) -> Grid {
+    let mut g = g0;
+    if once {
+        g = subdivide(&g, sides, sh);
+    }
+    while g.ns < n {
+        g = subdivide(&g, sides, sh);
+    }
+    if g.ns != n {
+        g = resample(&g, sides, sh, n);
+    }
+    g
+}
+
+// Blender's fullness: where the start centre sits between the corners'
+// centroid (0) and the old vertex (1), fitted for the cube corner.
+pub fn fullness(profile: f64, n: usize) -> f64 {
+    let circle = [0.0, 0.559, 0.642, 0.551, 0.646, 0.624, 0.646, 0.619, 0.647, 0.639, 0.647];
+    if profile == 0.25 {
+        return 0.0;
+    }
+    if profile == 0.5 && n >= 1 && n <= 11 {
+        return circle[n - 1];
+    }
+    let m = real(n);
+    if n % 2 == 0 {
+        2.4506 * profile - 0.000003 * m - 0.6266
+    } else {
+        2.3635 * profile + 0.000152 * m - 0.6060
+    }
+}
+
+// The start net: corners, side middles, one centre point.
+fn start(sides: &Vec<Side>, sh: &mut Shapes, centre: [f64; 3]) -> Grid {
+    let k = sides.len();
+    let mut g = new_grid(k, 2);
+    for i in 0..k {
+        let pts = side_points(sh, &sides[i], 2);
+        put(&mut g, i, 0, 0, pts[0]);
+        put(&mut g, i, 0, 1, pts[1]);
+    }
+    put(&mut g, 0, 1, 1, centre);
+    g
+}
+
+// General patch (Blender's adj mesh): old vertex v, n segments.
+pub fn adj_grid(sides: &Vec<Side>, sh: &mut Shapes, v: [f64; 3], n: usize) -> Grid {
+    let k = sides.len();
+    let mut c = [0.0; 3];
+    for i in 0..k {
+        c = add(c, sides[i].a);
+    }
+    c = mul(c, 1.0 / real(k));
+    let dir = sub(v, c);
+    let mut centre = c;
+    if dot(dir, dir) > 1e-12 {
+        centre = add(c, mul(dir, fullness(sh.profile, n)));
+    }
+    let g = start(sides, sh, centre);
+    refine(g, sides, sh, n, true)
+}
+
+// Octant patch at a three-way corner: frame origin q, axes a0, a1, a2
+// (each side's start minus q).
+pub fn octant_grid(sides: &Vec<Side>, sh: &mut Shapes, q: [f64; 3], n: usize) -> Grid {
+    let a0 = sub(sides[0].a, q);
+    let a1 = sub(sides[1].a, q);
+    let a2 = sub(sides[2].a, q);
+    let p = sh.profile;
+    let mut f = 1.0;
+    if n > 2 {
+        // Blender's superellipse exponent r = -ln 2 / ln sqrt(p):
+        // r > 1.5 for p > 2^(-4/3), r < 0.75 for p < 2^(-8/3).
+        if p > 0.39685026299204984 {
+            f = 1.4;
+        } else if p < 0.15749013123685915 {
+            f = 0.6;
+        }
+    }
+    let s3 = f / root(3.0);
+    let centre = add(q, mul(add(add(a0, a1), a2), s3));
+    let g = start(sides, sh, centre);
+    let mut g = refine(g, sides, sh, n, false);
+    let kind = profile_kind(sh, n);
+    let i = slot(sh, n);
+    let mut patch = Patch { points: g.pts.clone(), uvs: Vec::new(), faces: Vec::new() };
+    snap_octant(&mut patch, &sh.prof[i], q, a0, a1, a2);
+    if kind != SQUARE {
+        g.pts = patch.points;
+    }
+    g
+}
+
+// Profile 1 at three or more edges, n even: straight loops parallel to
+// the edges, meeting in the old vertex v. sides[i].o is the point of
+// side i on its old edge.
+pub fn square_grid(sides: &Vec<Side>, sh: &mut Shapes, v: [f64; 3], n: usize) -> Grid {
+    let k = sides.len();
+    let h = n / 2;
+    let mut g = new_grid(k, n);
+    for i in 0..k {
+        let pts = side_points(sh, &sides[i], n);
+        for l in 0..(n + 1) {
+            put(&mut g, i, 0, l, pts[l]);
+        }
+    }
+    put(&mut g, 0, h, h, v);
+    let hh = real(h);
+    for i in 0..k {
+        let im = (i + k - 1) % k;
+        for j in 1..h {
+            for l in 1..(h + 1) {
+                // Line through side i's point l and the point l of the
+                // centre line of side i - 1; line through side i - 1's
+                // point (from this corner) j and point j of side i's.
+                let p1 = at(&g, i, 0, l);
+                let q1 = lerp(sides[im].o, v, real(l) / hh);
+                let p2 = at(&g, i, j, 0);
+                let q2 = lerp(sides[i].o, v, real(j) / hh);
+                put(&mut g, i, j, l, meet(p1, q1, p2, q2));
+            }
+        }
+    }
+    g
+}
+
+// Box corner at a three-way vertex, profile 1, n odd: the three faces of
+// the corner, at the sides' own fractions.
+pub fn box_grid(sides: &Vec<Side>, sh: &mut Shapes, q: [f64; 3], n: usize) -> Grid {
+    let h = n / 2;
+    let a = [sub(sides[0].a, q), sub(sides[1].a, q), sub(sides[2].a, q)];
+    let mut g = new_grid(3, n);
+    let mut frac: Vec<Vec<f64>> = Vec::new();
+    for i in 0..3 {
+        let pts = side_points(sh, &sides[i], n);
+        for l in 0..(n + 1) {
+            put(&mut g, i, 0, l, pts[l]);
+        }
+        // Fraction along the next axis of the first h points.
+        let next = a[(i + 1) % 3];
+        let mut f: Vec<f64> = Vec::new();
+        for l in 0..(h + 1) {
+            f.push(dot(sub(pts[l], sides[i].a), next) / dot(next, next));
+        }
+        frac.push(f);
+    }
+    for i in 0..3 {
+        let prev = (i + 2) % 3;
+        for j in 1..(h + 1) {
+            for l in 1..(h + 1) {
+                let p = add(add(add(q, a[i]), mul(a[(i + 1) % 3], frac[i][l])), mul(a[(i + 2) % 3], frac[prev][j]));
+                put(&mut g, i, j, l, p);
+            }
+        }
+    }
+    g
+}
+
+fn lerp(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
+    add(a, mul(sub(b, a), t))
+}
+
+// Closest approach of lines p1 q1 and p2 q2 (the middle of the shortest
+// segment between them).
+fn meet(p1: [f64; 3], q1: [f64; 3], p2: [f64; 3], q2: [f64; 3]) -> [f64; 3] {
+    let d1 = sub(q1, p1);
+    let d2 = sub(q2, p2);
+    let r = sub(p1, p2);
+    let a = dot(d1, d1);
+    let e = dot(d2, d2);
+    let b = dot(d1, d2);
+    let c = dot(d1, r);
+    let f = dot(d2, r);
+    let den = a * e - b * b;
+    if !(den > 1e-20 * a * e) {
+        return lerp(p1, q1, 0.5);
+    }
+    let s = (b * f - c * e) / den;
+    let t = (a * f - b * c) / den;
+    lerp(lerp(p1, q1, s), lerp(p2, q2, t), 0.5)
+}
+
+// ------------------------------------------------------------ to faces
+
+// The patch over a ring of k sides of n segments (side i from
+// ring[i n]): new inner points, UVs, and quads (and the centre k-gon for
+// odd n). Ids below ring_pos.len() are ring indices.
+pub fn to_patch(g: &Grid, ring_pos: &Vec<[f64; 3]>, ring_uv: &Vec<[f64; 2]>) -> Patch {
+    let k = g.k;
+    let n = g.ns;
+    let h = n / 2;
+    let odd = n % 2;
+    let r = ring_pos.len();
+    let total = k * (n + 1) * (n + 1);
+    let mut id = vec![usize::MAX; total];
+    let mut p = Patch { points: Vec::new(), uvs: Vec::new(), faces: Vec::new() };
+    let mut corner_uv: Vec<[f64; 2]> = Vec::new();
+    for i in 0..k {
+        corner_uv.push(ring_uv[(i * n) % r]);
+    }
+    for i in 0..k {
+        for j in 0..(h + 1) {
+            for l in 0..(h + 1) {
+                let c = canon(k, n, i, j, l);
+                let s = (c[0] * (n + 1) + c[1]) * (n + 1) + c[2];
+                if id[s] != usize::MAX {
+                    // already named
+                } else if c[1] == 0 {
+                    id[s] = (c[0] * n + c[2]) % r;
+                } else if c[2] == 0 {
+                    id[s] = (c[0] * n + r - c[1]) % r;
+                } else {
+                    id[s] = r + p.points.len();
+                    p.points.push(g.pts[s]);
+                    // Parallelogram rule in quadrant c[0].
+                    let qi = c[0];
+                    let u1 = ring_uv[(qi * n + c[2]) % r];
+                    let u2 = ring_uv[(qi * n + r - c[1]) % r];
+                    let u0 = corner_uv[qi];
+                    p.uvs.push([u1[0] + u2[0] - u0[0], u1[1] + u2[1] - u0[1]]);
+                }
+            }
+        }
+    }
+    for i in 0..k {
+        for j in 0..h {
+            for l in 0..(h + odd) {
+                let q = [slot_of(g, i, j, l), slot_of(g, i, j, l + 1), slot_of(g, i, j + 1, l + 1), slot_of(g, i, j + 1, l)];
+                p.faces.push(vec![id[q[0]], id[q[1]], id[q[2]], id[q[3]]]);
+            }
+        }
+    }
+    if odd == 1 {
+        let mut last: Vec<usize> = Vec::new();
+        for i in 0..k {
+            last.push(id[slot_of(g, i, h, h)]);
+        }
+        p.faces.push(last);
+    }
+    relax_uv(&mut p, r, ring_uv, 3 * n + 8);
+    p
+}
+
+// Inner UVs become the mean of their neighbours' (Jacobi), ring UVs held.
+fn relax_uv(p: &mut Patch, r: usize, ring_uv: &Vec<[f64; 2]>, rounds: usize) {
+    let m = p.points.len();
+    if m == 0 {
+        return;
+    }
+    let mut nb: Vec<Vec<usize>> = Vec::new();
+    for _ in 0..m {
+        nb.push(Vec::new());
+    }
+    for f in 0..p.faces.len() {
+        let len = p.faces[f].len();
+        for c in 0..len {
+            let a = p.faces[f][c];
+            let b = p.faces[f][(c + 1) % len];
+            if a >= r && !nb[a - r].contains(&b) {
+                nb[a - r].push(b);
+            }
+            if b >= r && !nb[b - r].contains(&a) {
+                nb[b - r].push(a);
+            }
+        }
+    }
+    for _ in 0..rounds {
+        let mut next: Vec<[f64; 2]> = Vec::new();
+        for i in 0..m {
+            if nb[i].is_empty() {
+                next.push(p.uvs[i]);
+            } else {
+                let mut t = [0.0; 2];
+                for x in 0..nb[i].len() {
+                    let j = nb[i][x];
+                    let u = if j < r { ring_uv[j] } else { p.uvs[j - r] };
+                    t[0] += u[0];
+                    t[1] += u[1];
+                }
+                let w = real(nb[i].len());
+                next.push([t[0] / w, t[1] / w]);
+            }
+        }
+        p.uvs = next;
+    }
+}
+
+pub fn normal_of(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> [f64; 3] {
+    cross(sub(b, a), sub(c, a))
+}

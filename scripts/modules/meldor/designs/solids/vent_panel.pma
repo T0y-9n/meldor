@@ -1,0 +1,24 @@
+{
+  "format": "Polaris.Model/1",
+  "materials": {
+    "steel": [0.22, 0.31, 0.36, 0.73, 0.33, 0]
+  },
+  "solids": [{
+    "name": "shape",
+    "material": "steel",
+    "steps": [
+      ["base","panel","box",0,0,0,0,0,0,3,1.6,0.1,0],
+      ["difference","slot_01","box",-1.125,0,0,0,0,0,0.1,1.2,0.4,0],
+      ["difference","slot_02","box",-0.875,0,0,0,0,0,0.1,1.2,0.4,0],
+      ["difference","slot_03","box",-0.625,0,0,0,0,0,0.1,1.2,0.4,0],
+      ["difference","slot_04","box",-0.375,0,0,0,0,0,0.1,1.2,0.4,0],
+      ["difference","slot_05","box",-0.125,0,0,0,0,0,0.1,1.2,0.4,0],
+      ["difference","slot_06","box",0.125,0,0,0,0,0,0.1,1.2,0.4,0],
+      ["difference","slot_07","box",0.375,0,0,0,0,0,0.1,1.2,0.4,0],
+      ["difference","slot_08","box",0.625,0,0,0,0,0,0.1,1.2,0.4,0],
+      ["difference","slot_09","box",0.875,0,0,0,0,0,0.1,1.2,0.4,0],
+      ["difference","slot_10","box",1.125,0,0,0,0,0,0.1,1.2,0.4,0]
+    ]
+  }],
+  "layout": [["place", "part", "shape", 0, 0, 0, 0, 0]]
+}

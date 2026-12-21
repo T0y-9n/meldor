@@ -1,0 +1,368 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: profile curves, miter arcs and vertex patches for the bevel.
+//
+// Unit profile: the curve from (1, 0) to (0, 1) in the frame whose origin
+// is the inner corner C = A + B - O of the parallelogram spanned by the
+// side points A, B and the control point O (O is (1, 1)). As in Blender,
+// it is the superellipse x^r + y^r = 1 with r = -ln 2 / ln sqrt p, which
+// passes through (sqrt p, sqrt p): r = 2 the circle (p = 0.5), r = 1 the
+// straight line (p = 0.25), r < 1 bent inwards. Like Blender, p >= 0.95
+// is the square corner through O, and r < 1e-4 the two straight pieces
+// through the inner corner. Samples are spaced by equal chords in the
+// unit frame, as Blender does, so a circular profile gets equal angles.
+//
+// Octant surface (used by bevel_patch.rt at a three-way corner): the
+// superellipsoid x^r + y^r + z^r = 1, whose sections in the three frame
+// planes are the profiles; a point is moved along its ray from the frame
+// origin onto it, as Blender's snap_to_superellipsoid does. A sphere
+// octant for the circular profile, the flat triangle for the straight
+// one.
+
+use crate::numeric::{cosine, root, sine, TAU};
+
+pub const SQUARE: usize = 0; // profile >= 0.95: through the control point
+pub const SUPER: usize = 1; // the superellipse with exponent r
+pub const INNER: usize = 3; // r < 1e-4: through the inner corner
+
+pub struct Shape {
+    pub kind: usize,
+    pub r: f64, // superellipse exponent
+    pub unit: Vec<[f64; 2]>, // n + 1 samples from (1, 0) to (0, 1)
+}
+
+const LN2: f64 = 0.693_147_180_559_945_3;
+
+// Natural logarithm (x > 0): x = m 2^e with m in [1, 2), then
+// ln m = 2 atanh((m - 1) / (m + 1)).
+pub fn ln(x: f64) -> f64 {
+    assert!(x > 0.0 && x.is_finite());
+    let bits = x.to_bits();
+    let mut e = ((bits >> 52) & 0x7ff) as i64 - 1023;
+    let mut m = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000);
+    if e == -1023 {
+        // subnormal: scale up first
+        let y = x * 4_503_599_627_370_496.0; // 2^52
+        let b = y.to_bits();
+        e = ((b >> 52) & 0x7ff) as i64 - 1023 - 52;
+        m = f64::from_bits((b & 0x000f_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000);
+    }
+    if m > 1.414_213_562_373_095 {
+        m *= 0.5;
+        e += 1;
+    }
+    let z = (m - 1.0) / (m + 1.0);
+    let z2 = z * z;
+    let mut term = z;
+    let mut sum = 0.0;
+    let mut k = 1.0;
+    for _ in 0..30 {
+        sum += term / k;
+        term *= z2;
+        k += 2.0;
+    }
+    let mut ef = 0.0;
+    let mut i = 0;
+    let neg = e < 0;
+    let n = if neg { -e } else { e };
+    while i < n {
+        ef += 1.0;
+        i += 1;
+    }
+    if neg {
+        ef = -ef;
+    }
+    2.0 * sum + ef * LN2
+}
+
+// e^x for |x| <= 700.
+pub fn exp(x: f64) -> f64 {
+    assert!(x.abs() <= 700.0);
+    // x = k ln 2 + f, |f| <= ln 2 / 2
+    let mut k: i64 = 0;
+    let mut f = x;
+    while f > 0.5 * LN2 {
+        f -= LN2;
+        k += 1;
+    }
+    while f < -0.5 * LN2 {
+        f += LN2;
+        k -= 1;
+    }
+    let mut term = 1.0;
+    let mut sum = 1.0;
+    let mut i = 1.0;
+    for _ in 0..25 {
+        term *= f / i;
+        sum += term;
+        i += 1.0;
+    }
+    while k > 0 {
+        sum *= 2.0;
+        k -= 1;
+    }
+    while k < 0 {
+        sum *= 0.5;
+        k += 1;
+    }
+    sum
+}
+
+// x^y for x >= 0.
+pub fn pow(x: f64, y: f64) -> f64 {
+    if x == 0.0 {
+        return 0.0;
+    }
+    let l = y * ln(x);
+    if l < -700.0 {
+        return 0.0;
+    }
+    exp(l)
+}
+
+pub fn shape(profile: f64, n: usize) -> Shape {
+    let mut s = Shape { kind: SUPER, r: 2.0, unit: Vec::new() };
+    if profile >= 0.95 {
+        s.kind = SQUARE;
+    } else if !(profile > 0.0) {
+        s.kind = INNER;
+    } else {
+        let r = -LN2 / (0.5 * ln(profile));
+        if (r - 2.0).abs() < 1e-4 {
+            s.r = 2.0;
+        } else if (r - 1.0).abs() < 1e-4 {
+            s.r = 1.0;
+        } else if r < 1e-4 {
+            s.kind = INNER;
+        } else {
+            s.r = r;
+        }
+    }
+    s.unit = equal_chords(&s, n);
+    s
+}
+
+// Point of the unit curve at parameter t in [0, 1] (angle t pi / 2:
+// x = cos^(2/r), y = sin^(2/r)).
+fn curve(s: &Shape, t: f64) -> [f64; 2] {
+    if s.kind == SQUARE {
+        if t <= 0.5 {
+            return [1.0, 2.0 * t];
+        }
+        return [2.0 - 2.0 * t, 1.0];
+    }
+    if s.kind == INNER {
+        if t <= 0.5 {
+            return [1.0 - 2.0 * t, 0.0];
+        }
+        return [0.0, 2.0 * t - 1.0];
+    }
+    if t <= 0.0 {
+        return [1.0, 0.0];
+    }
+    if t >= 1.0 {
+        return [0.0, 1.0];
+    }
+    let a = t * 0.25 * TAU;
+    let c = cosine(a);
+    let d = sine(a);
+    if s.r == 2.0 {
+        return [c, d];
+    }
+    if s.r == 1.0 {
+        return [c * c, d * d];
+    }
+    [pow(c, 2.0 / s.r), pow(d, 2.0 / s.r)]
+}
+
+fn dist2(a: [f64; 2], b: [f64; 2]) -> f64 {
+    let x = a[0] - b[0];
+    let y = a[1] - b[1];
+    root(x * x + y * y)
+}
+
+// Next parameter after t at chord length l, or 2.0 when the curve ends
+// first.
+fn next_at(s: &Shape, t: f64, l: f64) -> f64 {
+    let p = curve(s, t);
+    if dist2(p, curve(s, 1.0)) < l {
+        return 2.0;
+    }
+    let mut lo = t;
+    let mut hi = 1.0;
+    for _ in 0..60 {
+        let mid = 0.5 * (lo + hi);
+        if dist2(p, curve(s, mid)) < l {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+fn equal_chords(s: &Shape, n: usize) -> Vec<[f64; 2]> {
+    let mut out: Vec<[f64; 2]> = Vec::new();
+    out.push([1.0, 0.0]);
+    if n == 1 {
+        out.push([0.0, 1.0]);
+        return out;
+    }
+    // Chord length so that n chords end exactly at (0, 1).
+    let mut lo = 0.0;
+    let mut hi = 2.0;
+    for _ in 0..60 {
+        let l = 0.5 * (lo + hi);
+        let mut t = 0.0;
+        let mut k = 0;
+        while k < n - 1 && t <= 1.0 {
+            t = next_at(s, t, l);
+            k += 1;
+        }
+        // Too long if the curve ended early or the last chord is short.
+        if t > 1.0 || dist2(curve(s, t), curve(s, 1.0)) < l {
+            hi = l;
+        } else {
+            lo = l;
+        }
+    }
+    let l = 0.5 * (lo + hi);
+    let mut t = 0.0;
+    for _ in 0..(n - 1) {
+        t = next_at(s, t, l);
+        if t > 1.0 {
+            t = 1.0;
+        }
+        out.push(curve(s, t));
+    }
+    out.push([0.0, 1.0]);
+    out
+}
+
+// The profile from a to b with control point o: n + 1 points.
+pub fn profile_points(s: &Shape, a: [f64; 3], o: [f64; 3], b: [f64; 3]) -> Vec<[f64; 3]> {
+    let c = [a[0] + b[0] - o[0], a[1] + b[1] - o[1], a[2] + b[2] - o[2]];
+    let fa = [a[0] - c[0], a[1] - c[1], a[2] - c[2]];
+    let fb = [b[0] - c[0], b[1] - c[1], b[2] - c[2]];
+    let mut out: Vec<[f64; 3]> = Vec::new();
+    let n = s.unit.len();
+    for k in 0..n {
+        let x = s.unit[k][0];
+        let y = s.unit[k][1];
+        if k == 0 {
+            out.push(a);
+        } else if k + 1 == n {
+            out.push(b);
+        } else {
+            out.push([c[0] + x * fa[0] + y * fb[0], c[1] + x * fa[1] + y * fb[1], c[2] + x * fa[2] + y * fb[2]]);
+        }
+    }
+    out
+}
+
+pub struct Patch {
+    pub points: Vec<[f64; 3]>,   // new inner points
+    pub uvs: Vec<[f64; 2]>,      // their UVs (relaxed like the points)
+    pub faces: Vec<Vec<usize>>,  // ids: < ring.len() ring index, else ring.len() + inner index
+}
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+// Moves patch points onto the octant surface of the frame with origin q
+// and axes a0, a1, a2 (each the corner point of one face minus q).
+pub fn snap_octant(p: &mut Patch, s: &Shape, q: [f64; 3], a0: [f64; 3], a1: [f64; 3], a2: [f64; 3]) {
+    if s.kind != SUPER {
+        return;
+    }
+    let c12 = cross(a1, a2);
+    let c20 = cross(a2, a0);
+    let c01 = cross(a0, a1);
+    let det = dot(a0, c12);
+    let size = dot(a0, a0) + dot(a1, a1) + dot(a2, a2);
+    if !(det.abs() > 1e-12 * size * root(size)) {
+        return;
+    }
+    for i in 0..p.points.len() {
+        let d = sub(p.points[i], q);
+        let mut f = [dot(d, c12) / det, dot(d, c20) / det, dot(d, c01) / det];
+        for k in 0..3 {
+            if f[k] < 0.0 {
+                f[k] = 0.0;
+            }
+        }
+        let sum;
+        if s.r == 2.0 {
+            sum = root(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
+        } else if s.r == 1.0 {
+            sum = f[0] + f[1] + f[2];
+        } else {
+            sum = pow(pow(f[0], s.r) + pow(f[1], s.r) + pow(f[2], s.r), 1.0 / s.r);
+        }
+        if sum > 0.0 {
+            let x = [f[0] / sum, f[1] / sum, f[2] / sum];
+            p.points[i] = [q[0] + x[0] * a0[0] + x[1] * a1[0] + x[2] * a2[0], q[1] + x[0] * a0[1] + x[1] * a1[1] + x[2] * a2[1], q[2] + x[0] * a0[2] + x[1] * a1[2] + x[2] * a2[2]];
+        }
+    }
+}
+
+// Blender's snap_to_pipe_profile: co moved onto the profile (a, o, b) as
+// seen in the plane through co across the pipe direction t (unit): the
+// profile's points are carried along t into that plane and co is moved
+// along its ray from the inner corner onto the superellipse.
+pub fn snap_pipe(s: &Shape, co: [f64; 3], a: [f64; 3], o: [f64; 3], b: [f64; 3], t: [f64; 3]) -> [f64; 3] {
+    if s.kind != SUPER {
+        return co;
+    }
+    let pa = sub(a, scale(t, dot(sub(a, co), t)));
+    let pb = sub(b, scale(t, dot(sub(b, co), t)));
+    let po = sub(o, scale(t, dot(sub(o, co), t)));
+    let c = [pa[0] + pb[0] - po[0], pa[1] + pb[1] - po[1], pa[2] + pb[2] - po[2]];
+    let u = sub(pa, c);
+    let v = sub(pb, c);
+    let d = sub(co, c);
+    let uu = dot(u, u);
+    let vv = dot(v, v);
+    let uv = dot(u, v);
+    let den = uu * vv - uv * uv;
+    if !(den > 1e-24 * uu * vv) {
+        return co;
+    }
+    let du = dot(d, u);
+    let dv = dot(d, v);
+    let mut x = (du * vv - dv * uv) / den;
+    let mut y = (dv * uu - du * uv) / den;
+    if x < 0.0 {
+        x = 0.0;
+    }
+    if y < 0.0 {
+        y = 0.0;
+    }
+    let len;
+    if s.r == 2.0 {
+        len = root(x * x + y * y);
+    } else if s.r == 1.0 {
+        len = x + y;
+    } else {
+        len = pow(pow(x, s.r) + pow(y, s.r), 1.0 / s.r);
+    }
+    if !(len > 0.0) {
+        return co;
+    }
+    x /= len;
+    y /= len;
+    [c[0] + x * u[0] + y * v[0], c[1] + x * u[1] + y * v[1], c[2] + x * u[2] + y * v[2]]
+}
+
+fn scale(a: [f64; 3], f: f64) -> [f64; 3] {
+    [a[0] * f, a[1] * f, a[2] * f]
+}

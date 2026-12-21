@@ -1,0 +1,657 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: Decimate, Planar mode (limited dissolve).
+//
+// 1. Every edge shared by two faces is a candidate. Its angle is the angle
+//    between the two face normals (with the second normal reversed when
+//    the faces are wound against each other), from
+//    crate::numeric::angle(|n1 x n2|, n1 . n2). An edge stays when the
+//    angle is above the limit, when it is protected, or when a chosen
+//    delimiter separates the faces: normal (windings disagree), material
+//    (materials differ), seam, sharp, UV (the corner UVs at either end
+//    differ between the two faces). Such an edge stays a region border
+//    even if both its faces later join one region, so that merge is
+//    refused rather than leaving a slit.
+// 2. Candidates are dissolved in order of (angle, edge). Dissolving
+//    merges the two regions (sets of faces) on either side, but only if
+//    the merged region
+//    - has exactly one boundary loop that never visits a vertex twice, so
+//      a merge never bridges a hole, makes a ring or pinches;
+//    - keeps every face within the angle limit of the region's
+//      area-weighted mean normal. Blender compares only the two faces at
+//      each edge, so a gentle curve can drift into one large bent
+//      polygon; here every polygon stays flat within the limit;
+//    - keeps every pinned vertex and protected-edge end on its border.
+//    Merging faces wound the other way flips them (only possible without
+//    the normal delimiter).
+// 3. Each region becomes one polygon from its boundary loop, with the
+//    material of its first face (or its own, with the material
+//    delimiter), corner UVs from the face that owns each boundary corner,
+//    and all its faces as sources. A region whose polygon would cross
+//    itself in its own plane is returned as its original faces.
+// 4. Vertices left with exactly two edges are dissolved from their one or
+//    two polygons when the two edges are in line within the angle limit,
+//    or always with dissolve_boundaries. A vertex on an open boundary
+//    (holes, openings) is only dissolved when exactly in line, so no
+//    opening changes shape. Pinned vertices and ends of protected edges
+//    stay, both edges must carry the same seam and sharp flags, with the
+//    UV delimiter the UV must lie on the line too, and every changed
+//    polygon must stay simple and face the same way.
+// Inner vertices that end up inside a polygon are dropped.
+
+use crate::decimate::{Mesh, Settings, SKIP_ANGLE, SKIP_COUNT, SKIP_DELIMIT_MATERIAL, SKIP_DELIMIT_NORMAL, SKIP_DELIMIT_SEAM, SKIP_DELIMIT_SHARP, SKIP_DELIMIT_UV, SKIP_HOLE, SKIP_PROTECTED, SKIP_SELF_INTERSECT};
+use crate::decimate_mesh::{cross, dot, edge_key, find, has_edge, length, new_work, ordered, polygon_normal, same, scale, simple_polygon, sort_keys, sorted_edges, sub, unit, Work, NONE};
+use crate::numeric::{angle, cosine};
+
+const REGION_OK: usize = 0;
+const REGION_BENT: usize = 1;
+const REGION_LOOP: usize = 2;
+const REGION_PINNED: usize = 3;
+
+struct Regions {
+    parent: Vec<usize>,
+    members: Vec<Vec<usize>>,
+    flip: Vec<bool>,
+    material: Vec<usize>,
+    face_stamp: Vec<usize>,
+    vertex_stamp: Vec<usize>,
+    vertex_next: Vec<usize>,
+    stamp: usize,
+}
+
+pub fn run(mesh: &Mesh, settings: &Settings) -> Work {
+    let count = mesh.positions.len();
+    let faces = mesh.face_starts.len() - 1;
+    let has_uv = !mesh.uvs.is_empty();
+    let mut work = new_work(&mesh.positions, SKIP_COUNT);
+    let starts = &mesh.face_starts;
+    let corners = &mesh.corners;
+
+    let mut normal: Vec<[f64; 3]> = Vec::new();
+    let mut area: Vec<[f64; 3]> = Vec::new();
+    for f in 0..faces {
+        let raw = polygon_normal(&mesh.positions, &corners[starts[f]..starts[f + 1]]);
+        let mut n = [0.0; 3];
+        unit(raw, &mut n);
+        normal.push(n);
+        area.push(raw);
+    }
+    let mut pinned = vec![false; count];
+    for v in 0..count {
+        if !mesh.pinned.is_empty() && mesh.pinned[v] {
+            pinned[v] = true;
+        }
+    }
+    let protected = sorted_edges(&mesh.protected_edges);
+    for i in 0..protected.len() {
+        pinned[protected[i][0]] = true;
+        pinned[protected[i][1]] = true;
+    }
+    let seams = sorted_edges(&mesh.seams);
+    let sharp = sorted_edges(&mesh.sharp);
+
+    // Pair half-edges into edges.
+    let mut keys = Vec::new();
+    let mut owner: Vec<usize> = Vec::new(); // corner index of the half-edge start
+    let mut face_of = vec![0usize; corners.len()];
+    for f in 0..faces {
+        for k in starts[f]..starts[f + 1] {
+            face_of[k] = f;
+            let next = if k + 1 < starts[f + 1] { k + 1 } else { starts[f] };
+            keys.push(edge_key(corners[k], corners[next]));
+            owner.push(k);
+        }
+    }
+    let order = sort_keys(&keys);
+    let mut across = vec![NONE; corners.len()];
+    let mut edge_a: Vec<usize> = Vec::new();
+    let mut edge_b: Vec<usize> = Vec::new();
+    let mut i = 0;
+    while i < order.len() {
+        let mut j = i + 1;
+        while j < order.len() && same(keys[order[j]], keys[order[i]]) {
+            j += 1;
+        }
+        if j - i == 2 {
+            let ka = owner[order[i]];
+            let kb = owner[order[i + 1]];
+            across[ka] = kb;
+            across[kb] = ka;
+            edge_a.push(ka);
+            edge_b.push(kb);
+        }
+        i = j;
+    }
+
+    // Candidates. An edge that may not be dissolved is a cut: it stays a
+    // region border even when both of its faces end up in one region.
+    let mut cut = vec![false; corners.len()];
+    let mut cand_keys = Vec::new();
+    let mut cand: Vec<usize> = Vec::new();
+    for e in 0..edge_a.len() {
+        let ka = edge_a[e];
+        let kb = edge_b[e];
+        let fa = face_of[ka];
+        let fb = face_of[kb];
+        let u = corners[ka];
+        let v = corners[next_corner(starts, fa, ka)];
+        let consistent = corners[kb] == v;
+        let na = normal[fa];
+        let mut nb = normal[fb];
+        if !consistent {
+            nb = scale(nb, -1.0);
+        }
+        let c = cross(na, nb);
+        let ang = angle(length(c), dot(na, nb));
+        let ma = if mesh.materials.is_empty() { 0 } else { mesh.materials[fa] };
+        let mb = if mesh.materials.is_empty() { 0 } else { mesh.materials[fb] };
+        let why = if ang > settings.angle_limit {
+            SKIP_ANGLE
+        } else if has_edge(&protected, u, v) {
+            SKIP_PROTECTED
+        } else if settings.delimit_normal && !consistent {
+            SKIP_DELIMIT_NORMAL
+        } else if settings.delimit_material && ma != mb {
+            SKIP_DELIMIT_MATERIAL
+        } else if settings.delimit_seam && has_edge(&seams, u, v) {
+            SKIP_DELIMIT_SEAM
+        } else if settings.delimit_sharp && has_edge(&sharp, u, v) {
+            SKIP_DELIMIT_SHARP
+        } else if settings.delimit_uv && has_uv && !uv_continuous(mesh, starts, ka, kb, consistent) {
+            SKIP_DELIMIT_UV
+        } else {
+            NONE
+        };
+        if why != NONE {
+            work.skipped[why] += 1;
+            cut[ka] = true;
+            cut[kb] = true;
+        } else {
+            cand_keys.push([ordered(ang), e as u64, 0, 0]);
+            cand.push(e);
+        }
+    }
+    let cand_order = sort_keys(&cand_keys);
+
+    let mut r = Regions {
+        parent: Vec::new(),
+        members: Vec::new(),
+        flip: vec![false; faces],
+        material: Vec::new(),
+        face_stamp: vec![0; faces],
+        vertex_stamp: vec![0; count],
+        vertex_next: vec![0; count],
+        stamp: 0,
+    };
+    for f in 0..faces {
+        r.parent.push(f);
+        r.members.push(vec![f]);
+        r.material.push(if mesh.materials.is_empty() { 0 } else { mesh.materials[f] });
+    }
+    let mut loop_ids: Vec<usize> = Vec::new();
+    let mut loop_corner: Vec<usize> = Vec::new();
+    let flat_cos = cosine(settings.angle_limit);
+    for ci in 0..cand_order.len() {
+        let e = cand[cand_order[ci]];
+        let ka = edge_a[e];
+        let kb = edge_b[e];
+        let fa = face_of[ka];
+        let fb = face_of[kb];
+        let ra = find(&mut r.parent, fa);
+        let rb = find(&mut r.parent, fb);
+        if ra != rb {
+            let u = corners[ka];
+            let consistent = corners[kb] != u;
+            let effective = consistent != (r.flip[fa] != r.flip[fb]);
+            let toggle = !effective;
+            let ok = try_region(mesh, &normal, &area, &across, &cut, &pinned, &face_of, &mut r, ra, rb, toggle, flat_cos, &mut loop_ids, &mut loop_corner);
+            if ok != REGION_OK {
+                let why = if ok == REGION_BENT {
+                    SKIP_ANGLE
+                } else if ok == REGION_PINNED {
+                    SKIP_PROTECTED
+                } else {
+                    SKIP_HOLE
+                };
+                work.skipped[why] += 1;
+            } else {
+                // Keep the root with the lower face number.
+                let keep = if ra < rb { ra } else { rb };
+                let gone = if ra < rb { rb } else { ra };
+                if toggle {
+                    let list = r.members[rb].clone();
+                    for k in 0..list.len() {
+                        r.flip[list[k]] = !r.flip[list[k]];
+                    }
+                }
+                let moved = r.members[gone].clone();
+                for k in 0..moved.len() {
+                    r.members[keep].push(moved[k]);
+                }
+                r.members[gone] = Vec::new();
+                r.parent[gone] = keep;
+                work.done += 1;
+            }
+        }
+    }
+
+    // Polygons from regions, in order of each region's first face.
+    let mut polys: Vec<Vec<usize>> = Vec::new();
+    let mut poly_uv: Vec<Vec<[f64; 2]>> = Vec::new();
+    let mut poly_mat: Vec<usize> = Vec::new();
+    let mut poly_src: Vec<Vec<usize>> = Vec::new();
+    for f in 0..faces {
+        let root = find(&mut r.parent, f);
+        if root == f {
+            let list = sorted_list(&r.members[f]);
+            let mut emitted = false;
+            if list.len() > 1 {
+                let ok = boundary_loop(mesh, &across, &cut, &face_of, &mut r, &list, &mut loop_ids, &mut loop_corner);
+                let mut total = [0.0; 3];
+                for k in 0..list.len() {
+                    let g = list[k];
+                    let s = if r.flip[g] { -1.0 } else { 1.0 };
+                    for c in 0..3 {
+                        total[c] += s * area[g][c];
+                    }
+                }
+                if ok && simple_polygon(&mesh.positions, &loop_ids, total) {
+                    let mut uvs: Vec<[f64; 2]> = Vec::new();
+                    if has_uv {
+                        for k in 0..loop_corner.len() {
+                            uvs.push(mesh.uvs[loop_corner[k]]);
+                        }
+                    }
+                    polys.push(loop_ids.clone());
+                    poly_uv.push(uvs);
+                    poly_mat.push(r.material[f]);
+                    poly_src.push(list.clone());
+                    emitted = true;
+                } else {
+                    work.skipped[SKIP_SELF_INTERSECT] += 1;
+                }
+            }
+            if !emitted {
+                for k in 0..list.len() {
+                    let g = list[k];
+                    let mut ids: Vec<usize> = Vec::new();
+                    let mut uvs: Vec<[f64; 2]> = Vec::new();
+                    for c in starts[g]..starts[g + 1] {
+                        ids.push(corners[c]);
+                        if has_uv {
+                            uvs.push(mesh.uvs[c]);
+                        }
+                    }
+                    polys.push(ids);
+                    poly_uv.push(uvs);
+                    poly_mat.push(if mesh.materials.is_empty() { 0 } else { mesh.materials[g] });
+                    poly_src.push(vec![g]);
+                }
+            }
+        }
+    }
+
+    // Dissolve vertices with two edges.
+    let mut new_seams: Vec<[usize; 2]> = Vec::new();
+    let mut new_sharp: Vec<[usize; 2]> = Vec::new();
+    dissolve_vertices(mesh, settings, &pinned, &seams, &sharp, &mut polys, &mut poly_uv, &mut work, &mut new_seams, &mut new_sharp);
+
+    for p in 0..polys.len() {
+        crate::decimate_mesh::push_polygon(&mut work, &polys[p], &poly_uv[p], poly_mat[p], &poly_src[p]);
+    }
+    for k in 0..seams.len() {
+        new_seams.push(seams[k]);
+    }
+    for k in 0..sharp.len() {
+        new_sharp.push(sharp[k]);
+    }
+    work.seams = sorted_edges(&new_seams);
+    work.sharp = sorted_edges(&new_sharp);
+    work
+}
+
+fn next_corner(starts: &Vec<usize>, f: usize, k: usize) -> usize {
+    if k + 1 < starts[f + 1] {
+        k + 1
+    } else {
+        starts[f]
+    }
+}
+
+// Corner UV of vertex v in face f.
+fn uv_at(mesh: &Mesh, f: usize, v: usize) -> [f64; 2] {
+    for k in mesh.face_starts[f]..mesh.face_starts[f + 1] {
+        if mesh.corners[k] == v {
+            return mesh.uvs[k];
+        }
+    }
+    [0.0; 2]
+}
+
+fn face_with(mesh: &Mesh, k: usize) -> usize {
+    // Binary search the face that owns corner k.
+    let mut lo = 0;
+    let mut hi = mesh.face_starts.len() - 1;
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2;
+        if mesh.face_starts[mid] <= k {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+fn uv_continuous(mesh: &Mesh, starts: &Vec<usize>, ka: usize, kb: usize, consistent: bool) -> bool {
+    let fa = face_with(mesh, ka);
+    let fb = face_with(mesh, kb);
+    let u = mesh.corners[ka];
+    let v = mesh.corners[next_corner(starts, fa, ka)];
+    let _ = consistent;
+    uv_at(mesh, fa, u) == uv_at(mesh, fb, u) && uv_at(mesh, fa, v) == uv_at(mesh, fb, v)
+}
+
+// Would regions ra and rb (rb flipped when toggle) form one valid region?
+// REGION_BENT: a face leaves the angle limit of the mean normal;
+// REGION_LOOP: not one simple boundary loop (hole, ring or pinch).
+fn try_region(
+    mesh: &Mesh,
+    normal: &Vec<[f64; 3]>,
+    area: &Vec<[f64; 3]>,
+    across: &Vec<usize>,
+    cut: &Vec<bool>,
+    pinned: &Vec<bool>,
+    face_of: &Vec<usize>,
+    r: &mut Regions,
+    ra: usize,
+    rb: usize,
+    toggle: bool,
+    flat_cos: f64,
+    loop_ids: &mut Vec<usize>,
+    loop_corner: &mut Vec<usize>,
+) -> usize {
+    let mut list: Vec<usize> = Vec::new();
+    for k in 0..r.members[ra].len() {
+        list.push(r.members[ra][k]);
+    }
+    for k in 0..r.members[rb].len() {
+        list.push(r.members[rb][k]);
+    }
+    if toggle {
+        for k in 0..r.members[rb].len() {
+            let g = r.members[rb][k];
+            r.flip[g] = !r.flip[g];
+        }
+    }
+    let mut total = [0.0; 3];
+    for k in 0..list.len() {
+        let g = list[k];
+        let s = if r.flip[g] { -1.0 } else { 1.0 };
+        for c in 0..3 {
+            total[c] += s * area[g][c];
+        }
+    }
+    // Every face within the angle limit of the region's mean normal, so a
+    // gently curved surface is not flattened into one polygon.
+    let mut mean = [0.0; 3];
+    let mut ok = unit(total, &mut mean);
+    for k in 0..list.len() {
+        let g = list[k];
+        let s = if r.flip[g] { -1.0 } else { 1.0 };
+        let c = s * dot(normal[g], mean);
+        if !(c > 0.0) || c < flat_cos {
+            ok = false;
+        }
+    }
+    let mut code = if ok { REGION_OK } else { REGION_BENT };
+    if ok && !boundary_loop(mesh, across, cut, face_of, r, &list, loop_ids, loop_corner) {
+        code = REGION_LOOP;
+    }
+    if code == REGION_OK {
+        // A pinned vertex (or protected-edge end) must stay on the border.
+        for k in 0..list.len() {
+            let g = list[k];
+            for c in mesh.face_starts[g]..mesh.face_starts[g + 1] {
+                let v = mesh.corners[c];
+                if pinned[v] && r.vertex_stamp[v] != r.stamp {
+                    code = REGION_PINNED;
+                }
+            }
+        }
+    }
+    if toggle {
+        for k in 0..r.members[rb].len() {
+            let g = r.members[rb][k];
+            r.flip[g] = !r.flip[g];
+        }
+    }
+    code
+}
+
+// One boundary loop of the face set `list`, following each face's
+// effective winding. False if there is not exactly one loop or a vertex
+// repeats on it.
+fn boundary_loop(
+    mesh: &Mesh,
+    across: &Vec<usize>,
+    cut: &Vec<bool>,
+    face_of: &Vec<usize>,
+    r: &mut Regions,
+    list: &Vec<usize>,
+    loop_ids: &mut Vec<usize>,
+    loop_corner: &mut Vec<usize>,
+) -> bool {
+    r.stamp += 1;
+    let stamp = r.stamp;
+    for k in 0..list.len() {
+        r.face_stamp[list[k]] = stamp;
+    }
+    let starts = &mesh.face_starts;
+    let corners = &mesh.corners;
+    // Boundary half-edges as (from vertex, corner of from, to vertex).
+    let mut from: Vec<usize> = Vec::new();
+    let mut to: Vec<usize> = Vec::new();
+    let mut corner: Vec<usize> = Vec::new();
+    for k in 0..list.len() {
+        let g = list[k];
+        for c in starts[g]..starts[g + 1] {
+            let other = across[c];
+            let inside = other != NONE && !cut[c] && r.face_stamp[face_of[other]] == stamp;
+            if !inside {
+                let n = next_corner(starts, g, c);
+                if r.flip[g] {
+                    from.push(corners[n]);
+                    to.push(corners[c]);
+                    corner.push(n);
+                } else {
+                    from.push(corners[c]);
+                    to.push(corners[n]);
+                    corner.push(c);
+                }
+            }
+        }
+    }
+    let h = from.len();
+    if h < 3 {
+        return false;
+    }
+    for k in 0..h {
+        let v = from[k];
+        if r.vertex_stamp[v] == stamp {
+            return false; // two boundary edges leave v: pinch
+        }
+        r.vertex_stamp[v] = stamp;
+        r.vertex_next[v] = k;
+    }
+    loop_ids.clear();
+    loop_corner.clear();
+    let mut k = 0;
+    let mut steps = 0;
+    let mut going = true;
+    while going {
+        loop_ids.push(from[k]);
+        loop_corner.push(corner[k]);
+        steps += 1;
+        let v = to[k];
+        if r.vertex_stamp[v] != stamp {
+            return false;
+        }
+        k = r.vertex_next[v];
+        if k == 0 || steps > h {
+            going = false;
+        }
+    }
+    steps == h && k == 0
+}
+
+fn dissolve_vertices(
+    mesh: &Mesh,
+    settings: &Settings,
+    pinned: &Vec<bool>,
+    seams: &Vec<[usize; 2]>,
+    sharp: &Vec<[usize; 2]>,
+    polys: &mut Vec<Vec<usize>>,
+    poly_uv: &mut Vec<Vec<[f64; 2]>>,
+    work: &mut Work,
+    new_seams: &mut Vec<[usize; 2]>,
+    new_sharp: &mut Vec<[usize; 2]>,
+) {
+    let count = mesh.positions.len();
+    let has_uv = !mesh.uvs.is_empty();
+    let mut around: Vec<Vec<usize>> = Vec::new();
+    for _ in 0..count {
+        around.push(Vec::new());
+    }
+    for p in 0..polys.len() {
+        for k in 0..polys[p].len() {
+            around[polys[p][k]].push(p);
+        }
+    }
+    for v in 0..count {
+        let list = around[v].clone();
+        let n = list.len();
+        if !pinned[v] && (n == 1 || n == 2) {
+            // Neighbours of v in each polygon.
+            let mut ok = true;
+            let mut us = [NONE; 2];
+            let mut ws = [NONE; 2];
+            let mut at = [0usize; 2];
+            for i in 0..n {
+                let poly = &polys[list[i]];
+                let m = poly.len();
+                let mut k = NONE;
+                for j in 0..m {
+                    if poly[j] == v {
+                        k = j;
+                    }
+                }
+                at[i] = k;
+                us[i] = poly[(k + m - 1) % m];
+                ws[i] = poly[(k + 1) % m];
+                if m <= 3 {
+                    ok = false;
+                }
+            }
+            let u = us[0];
+            let w = ws[0];
+            if n == 2 && !(us[1] == w && ws[1] == u) {
+                ok = false;
+            }
+            if ok {
+                let pv = mesh.positions[v];
+                let d1 = sub(pv, mesh.positions[u]);
+                let d2 = sub(mesh.positions[w], pv);
+                let bend = angle(length(cross(d1, d2)), dot(d1, d2));
+                if n == 1 {
+                    let c = cross(d1, d2);
+                    ok = c[0] == 0.0 && c[1] == 0.0 && c[2] == 0.0 && dot(d1, d2) > 0.0;
+                } else {
+                    ok = settings.dissolve_boundaries || bend <= settings.angle_limit;
+                }
+                if !ok && n == 2 {
+                    // Only a bend; nothing to count.
+                }
+            }
+            if ok {
+                if has_edge(seams, u, v) != has_edge(seams, v, w) || has_edge(sharp, u, v) != has_edge(sharp, v, w) {
+                    ok = false;
+                }
+            }
+            if ok && settings.delimit_uv && has_uv {
+                for i in 0..n {
+                    let p = list[i];
+                    let m = polys[p].len();
+                    let k = at[i];
+                    let a = poly_uv[p][(k + m - 1) % m];
+                    let b = poly_uv[p][k];
+                    let c = poly_uv[p][(k + 1) % m];
+                    let side = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+                    let span = (c[0] - a[0]).abs() + (c[1] - a[1]).abs();
+                    if side.abs() > 1e-12 * (1.0 + span * span) {
+                        ok = false;
+                    }
+                }
+            }
+            if ok {
+                // Edge u-w must not exist already outside these polygons.
+                for i in 0..around[u].len() {
+                    let p = around[u][i];
+                    if p != list[0] && (n == 1 || p != list[1]) {
+                        let poly = &polys[p];
+                        let m = poly.len();
+                        for j in 0..m {
+                            let a = poly[j];
+                            let b = poly[(j + 1) % m];
+                            if (a == u && b == w) || (a == w && b == u) {
+                                ok = false;
+                            }
+                        }
+                    }
+                }
+            }
+            if ok {
+                for i in 0..n {
+                    let p = list[i];
+                    let mut ids = polys[p].clone();
+                    ids.remove(at[i]);
+                    let before = polygon_normal(&mesh.positions, &polys[p]);
+                    let after = polygon_normal(&mesh.positions, &ids);
+                    if !(dot(before, after) > 0.0) || !simple_polygon(&mesh.positions, &ids, after) {
+                        ok = false;
+                    }
+                }
+            }
+            if ok {
+                for i in 0..n {
+                    let p = list[i];
+                    polys[p].remove(at[i]);
+                    if has_uv {
+                        poly_uv[p].remove(at[i]);
+                    }
+                }
+                around[v] = Vec::new();
+                work.removed[v] = true;
+                if has_edge(seams, u, v) {
+                    new_seams.push([u, w]);
+                }
+                if has_edge(sharp, u, v) {
+                    new_sharp.push([u, w]);
+                }
+            }
+        }
+    }
+}
+
+fn sorted_list(list: &Vec<usize>) -> Vec<usize> {
+    let mut keys = Vec::new();
+    for k in 0..list.len() {
+        keys.push([list[k] as u64, 0, 0, 0]);
+    }
+    let order = sort_keys(&keys);
+    let mut out = Vec::new();
+    for k in 0..order.len() {
+        out.push(list[order[k]]);
+    }
+    out
+}

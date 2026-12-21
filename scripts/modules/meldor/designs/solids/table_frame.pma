@@ -1,0 +1,16 @@
+{
+  "format": "Polaris.Model/1",
+  "materials": {"steel": [0.22, 0.31, 0.36, 0.73, 0.33, 0]},
+  "solids": [{
+    "name": "shape",
+    "material": "steel",
+    "steps": [
+      ["base", "tabletop", "box", 0, 0, 0.94, 0, 0, 0, 2.4, 1.4, 0.12, 0],
+      ["union", "left_front_leg", "box", -1.04, -0.54, 0.44, 0, 0, 0, 0.12, 0.12, 0.88, 0],
+      ["union", "left_back_leg", "box", -1.04, 0.54, 0.44, 0, 0, 0, 0.12, 0.12, 0.88, 0],
+      ["union", "right_front_leg", "box", 1.04, -0.54, 0.44, 0, 0, 0, 0.12, 0.12, 0.88, 0],
+      ["union", "right_back_leg", "box", 1.04, 0.54, 0.44, 0, 0, 0, 0.12, 0.12, 0.88, 0]
+    ]
+  }],
+  "layout": [["place", "part", "shape", 0, 0, 0, 0, 0]]
+}

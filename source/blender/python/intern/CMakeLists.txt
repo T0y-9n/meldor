@@ -368,7 +368,9 @@ if(TARGET polaris_boolean_kernel)
   set_property(SOURCE bpy.cc APPEND PROPERTY
     INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/polaris/native")
   set_property(SOURCE bpy.cc APPEND PROPERTY
-    OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/polaris/native/polaris_panel.hh")
+    OBJECT_DEPENDS
+    "${CMAKE_SOURCE_DIR}/polaris/native/polaris_panel.hh"
+    "${CMAKE_SOURCE_DIR}/polaris/native/polaris_design.hh")
 endif()
 
 blender_add_lib(bf_python "${SRC}" "${INC}" "${INC_SYS}" "${LIB}")

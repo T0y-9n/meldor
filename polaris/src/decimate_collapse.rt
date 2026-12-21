@@ -1,0 +1,784 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: Decimate, Collapse mode.
+//
+// 1. Every face is split into triangles (a quad along its shorter
+//    diagonal, the other one when that would fold it).
+// 2. crate::quadrics::accumulate gives each vertex its quadric. Each edge
+//    gets a candidate from crate::collapse_cost::evaluate: position p and
+//    error. With a vertex group, as in Blender, the edge length times
+//    (2 - wa - wb) * strength is added to the error (w is the weight, or
+//    1 - weight when inverted), so low weights keep detail.
+// 3. Candidates sit in a binary heap ordered by (error, lower vertex,
+//    higher vertex). The cheapest one is popped; stale entries (an end
+//    changed since it was pushed) are dropped. A candidate is refused when
+//    an end is on an open boundary or a winding break, is pinned, ends a
+//    protected edge, ends a seam or sharp edge,
+//    lies on a material border or a UV seam (its corners disagree), or
+//    when crate::collapse_guard::check on the local patch (all triangles
+//    around both ends, at most 256 vertices and 1,024 triangles) returns
+//    Some(false) (flip, collapse, link condition, duplicate face) or None
+//    (open boundary or inconsistent winding: holes and openings are never
+//    touched). With UVs, a move that folds a face in UV space is refused.
+// 4. The higher-numbered end is merged into the lower one at p, its
+//    quadric is added, the moved corners get UVs interpolated along the
+//    edge, and the new edges around the survivor are pushed. This repeats
+//    until the triangle count is at or below the target, or nothing safe
+//    is left.
+// 5. With symmetry, the mesh must be an exact mirror across the plane
+//    through 0 on the chosen axis. Each collapse is paired with its mirror
+//    image at the mirrored position (the two neighbourhoods must not
+//    touch); an edge on or across the plane collapses onto the plane.
+//    Edges that cannot keep the mirror are refused.
+// 6. Untouched quads come back as the original quads unless triangulate
+//    is set; everything else is returned as triangles, in original face
+//    order.
+//
+// Large meshes are never rejected as a whole: the 256-vertex limit only
+// applies to each local check. Each step is O(local patch + log heap).
+
+use crate::collapse_cost;
+use crate::collapse_guard;
+use crate::decimate::{Mesh, Settings, SKIP_ATTRIBUTE, SKIP_COST, SKIP_COUNT, SKIP_GUARD, SKIP_LOCAL_LIMIT, SKIP_MATERIAL, SKIP_OPEN, SKIP_PROTECTED, SKIP_SYMMETRY, SKIP_UV, SKIP_UV_FOLD};
+use crate::decimate_mesh::{cross, dot, length, new_work, ordered, polygon_normal, sort_keys, sub, Work, NONE};
+use crate::quadrics;
+
+const PATCH_VERTICES: usize = 256;
+const PATCH_TRIANGLES: usize = 1_024;
+
+const FREE: usize = 0;
+const BLOCK_PROTECTED: usize = 1;
+const BLOCK_ATTRIBUTE: usize = 2;
+const BLOCK_MATERIAL: usize = 3;
+const BLOCK_UV: usize = 4;
+const BLOCK_OPEN: usize = 5;
+
+struct State {
+    positions: Vec<[f64; 3]>,
+    alive_vertex: Vec<bool>,
+    version: Vec<usize>,
+    quadric: Vec<[f64; 10]>,
+    weight: Vec<f64>,
+    block: Vec<usize>,
+    mirror: Vec<usize>,
+    tris: Vec<[usize; 3]>,
+    tri_face: Vec<usize>,
+    tri_uv: Vec<[[f64; 2]; 3]>,
+    alive: Vec<bool>,
+    modified: Vec<bool>,
+    adj: Vec<Vec<usize>>,
+    has_uv: bool,
+    // Scratch for local patches.
+    tri_stamp: Vec<usize>,
+    vertex_stamp: Vec<usize>,
+    local: Vec<usize>,
+    stamp: usize,
+    // Heap.
+    heap: Vec<usize>,
+    keys: Vec<[u64; 4]>,
+    entry_ends: Vec<[usize; 4]>,
+    entry_pos: Vec<[f64; 3]>,
+}
+
+pub fn run(mesh: &Mesh, settings: &Settings, target: usize) -> Work {
+    let count = mesh.positions.len();
+    let faces = mesh.face_starts.len() - 1;
+    let mut work = new_work(&mesh.positions, SKIP_COUNT);
+    let has_uv = !mesh.uvs.is_empty();
+    let mut s = State {
+        positions: mesh.positions.clone(),
+        alive_vertex: vec![true; count],
+        version: vec![0; count],
+        quadric: Vec::new(),
+        weight: vec![1.0; count],
+        block: vec![FREE; count],
+        mirror: vec![NONE; count],
+        tris: Vec::new(),
+        tri_face: Vec::new(),
+        tri_uv: Vec::new(),
+        alive: Vec::new(),
+        modified: Vec::new(),
+        adj: Vec::new(),
+        has_uv: has_uv,
+        tri_stamp: Vec::new(),
+        vertex_stamp: vec![0; count],
+        local: vec![0; count],
+        stamp: 0,
+        heap: Vec::new(),
+        keys: Vec::new(),
+        entry_ends: Vec::new(),
+        entry_pos: Vec::new(),
+    };
+    for f in 0..faces {
+        triangulate(mesh, f, &mut s);
+    }
+    for _ in 0..count {
+        s.adj.push(Vec::new());
+    }
+    for t in 0..s.tris.len() {
+        for k in 0..3 {
+            s.adj[s.tris[t][k]].push(t);
+        }
+    }
+    s.tri_stamp = vec![0; s.tris.len()];
+    let mut alive_tris = s.tris.len();
+
+    if alive_tris > target {
+        classify(mesh, &mut s);
+        if !mesh.weights.is_empty() {
+            for v in 0..count {
+                let w = mesh.weights[v];
+                s.weight[v] = if settings.invert_group { 1.0 - w } else { w };
+            }
+        }
+        let q = quadrics::accumulate(&s.positions, &s.tris);
+        let ok = q.is_some();
+        if ok {
+            s.quadric = q.unwrap();
+            if settings.symmetry {
+                mirror_map(&mut s, settings.symmetry_axis);
+            }
+            for t in 0..s.tris.len() {
+                for k in 0..3 {
+                    let u = s.tris[t][k];
+                    let v = s.tris[t][(k + 1) % 3];
+                    if u < v {
+                        push_edge(&mut s, settings, u, v, &mut work);
+                    }
+                }
+            }
+        }
+        while ok && alive_tris > target && !s.heap.is_empty() {
+            let id = pop(&mut s);
+            let ends = s.entry_ends[id];
+            let a = ends[0];
+            let b = ends[1];
+            if !s.alive_vertex[a] || !s.alive_vertex[b] || s.version[a] != ends[2] || s.version[b] != ends[3] {
+                // stale
+            } else if !adjacent(&s, a, b) {
+                // stale
+            } else if s.block[a] != FREE || s.block[b] != FREE {
+                let blk = if s.block[a] != FREE { s.block[a] } else { s.block[b] };
+                count_block(&mut work, blk);
+            } else {
+                let p = s.entry_pos[id];
+                let removed = attempt(&mut s, settings, a, b, p, &mut work);
+                if removed > 0 {
+                    alive_tris -= removed;
+                }
+            }
+        }
+    }
+
+    // Output faces in original face order.
+    let mut first = vec![NONE; faces];
+    let mut second = vec![NONE; faces];
+    for t in 0..s.tris.len() {
+        let f = s.tri_face[t];
+        if first[f] == NONE {
+            first[f] = t;
+        } else {
+            second[f] = t;
+        }
+    }
+    let mut ids: Vec<usize> = Vec::new();
+    let mut uvs: Vec<[f64; 2]> = Vec::new();
+    let mut src: Vec<usize> = Vec::new();
+    for f in 0..faces {
+        let material = if mesh.materials.is_empty() { 0 } else { mesh.materials[f] };
+        src.clear();
+        src.push(f);
+        let s0 = mesh.face_starts[f];
+        let s1 = mesh.face_starts[f + 1];
+        let quad = s1 - s0 == 4;
+        let t1 = first[f];
+        let t2 = second[f];
+        let intact = quad && s.alive[t1] && s.alive[t2] && !s.modified[t1] && !s.modified[t2];
+        if intact && !settings.triangulate {
+            ids.clear();
+            uvs.clear();
+            for k in s0..s1 {
+                ids.push(mesh.corners[k]);
+                if has_uv {
+                    uvs.push(mesh.uvs[k]);
+                }
+            }
+            crate::decimate_mesh::push_polygon(&mut work, &ids, &uvs, material, &src);
+        } else {
+            let pair = [t1, t2];
+            for k in 0..2 {
+                let t = pair[k];
+                if t != NONE && s.alive[t] {
+                    ids.clear();
+                    uvs.clear();
+                    for c in 0..3 {
+                        ids.push(s.tris[t][c]);
+                        if has_uv {
+                            uvs.push(s.tri_uv[t][c]);
+                        }
+                    }
+                    crate::decimate_mesh::push_polygon(&mut work, &ids, &uvs, material, &src);
+                }
+            }
+        }
+    }
+    for v in 0..count {
+        work.positions[v] = s.positions[v];
+        work.removed[v] = !s.alive_vertex[v];
+    }
+    work.seams = mesh.seams.clone();
+    work.sharp = mesh.sharp.clone();
+    work
+}
+
+fn triangulate(mesh: &Mesh, f: usize, s: &mut State) {
+    let s0 = mesh.face_starts[f];
+    let n = mesh.face_starts[f + 1] - s0;
+    let mut c = [0usize; 4];
+    let mut uv = [[0.0; 2]; 4];
+    for k in 0..n {
+        c[k] = mesh.corners[s0 + k];
+        if s.has_uv {
+            uv[k] = mesh.uvs[s0 + k];
+        }
+    }
+    if n == 3 {
+        add_tri(s, [c[0], c[1], c[2]], [uv[0], uv[1], uv[2]], f);
+        return;
+    }
+    let p = [s.positions[c[0]], s.positions[c[1]], s.positions[c[2]], s.positions[c[3]]];
+    let normal = polygon_normal(&mesh.positions, &mesh.corners[s0..(s0 + 4)]);
+    let d02 = sub(p[2], p[0]);
+    let d13 = sub(p[3], p[1]);
+    let short02 = dot(d02, d02) <= dot(d13, d13);
+    let ok02 = facing(p[0], p[1], p[2], normal) && facing(p[0], p[2], p[3], normal);
+    let ok13 = facing(p[1], p[2], p[3], normal) && facing(p[1], p[3], p[0], normal);
+    let use02 = if ok02 && ok13 { short02 } else { ok02 || !ok13 };
+    if use02 {
+        add_tri(s, [c[0], c[1], c[2]], [uv[0], uv[1], uv[2]], f);
+        add_tri(s, [c[0], c[2], c[3]], [uv[0], uv[2], uv[3]], f);
+    } else {
+        add_tri(s, [c[1], c[2], c[3]], [uv[1], uv[2], uv[3]], f);
+        add_tri(s, [c[1], c[3], c[0]], [uv[1], uv[3], uv[0]], f);
+    }
+}
+
+fn facing(a: [f64; 3], b: [f64; 3], c: [f64; 3], normal: [f64; 3]) -> bool {
+    dot(cross(sub(b, a), sub(c, a)), normal) > 0.0
+}
+
+fn add_tri(s: &mut State, t: [usize; 3], uv: [[f64; 2]; 3], f: usize) {
+    s.tris.push(t);
+    s.tri_uv.push(uv);
+    s.tri_face.push(f);
+    s.alive.push(true);
+    s.modified.push(false);
+}
+
+// Mark vertices that must not move or disappear.
+fn classify(mesh: &Mesh, s: &mut State) {
+    let count = mesh.positions.len();
+    for v in 0..count {
+        if !mesh.pinned.is_empty() && mesh.pinned[v] {
+            s.block[v] = BLOCK_PROTECTED;
+        }
+    }
+    for i in 0..mesh.protected_edges.len() {
+        let e = mesh.protected_edges[i];
+        s.block[e[0]] = BLOCK_PROTECTED;
+        s.block[e[1]] = BLOCK_PROTECTED;
+    }
+    for i in 0..mesh.seams.len() {
+        mark(s, mesh.seams[i][0], BLOCK_ATTRIBUTE);
+        mark(s, mesh.seams[i][1], BLOCK_ATTRIBUTE);
+    }
+    for i in 0..mesh.sharp.len() {
+        mark(s, mesh.sharp[i][0], BLOCK_ATTRIBUTE);
+        mark(s, mesh.sharp[i][1], BLOCK_ATTRIBUTE);
+    }
+    // Open-boundary vertices (an edge without its reverse) never move.
+    let mut keys = Vec::new();
+    for t in 0..s.tris.len() {
+        for k in 0..3 {
+            let u = s.tris[t][k] as u64;
+            let v = s.tris[t][(k + 1) % 3] as u64;
+            keys.push([u, v, 0, 0]);
+        }
+    }
+    let order = sort_keys(&keys);
+    let mut sorted: Vec<[u64; 4]> = Vec::new();
+    for k in 0..order.len() {
+        sorted.push(keys[order[k]]);
+    }
+    for k in 0..sorted.len() {
+        let e = sorted[k];
+        if !has_directed(&sorted, e[1], e[0]) {
+            mark(s, e[0] as usize, BLOCK_OPEN);
+            mark(s, e[1] as usize, BLOCK_OPEN);
+        }
+    }
+    let mut material = vec![NONE; count];
+    let mut uv = vec![[0.0; 2]; count];
+    let mut seen = vec![false; count];
+    for t in 0..s.tris.len() {
+        let m = if mesh.materials.is_empty() { 0 } else { mesh.materials[s.tri_face[t]] };
+        for k in 0..3 {
+            let v = s.tris[t][k];
+            if material[v] == NONE {
+                material[v] = m;
+            } else if material[v] != m {
+                mark(s, v, BLOCK_MATERIAL);
+            }
+            if s.has_uv {
+                let c = s.tri_uv[t][k];
+                if !seen[v] {
+                    seen[v] = true;
+                    uv[v] = c;
+                } else if uv[v][0] != c[0] || uv[v][1] != c[1] {
+                    mark(s, v, BLOCK_UV);
+                }
+            }
+        }
+    }
+}
+
+fn has_directed(sorted: &Vec<[u64; 4]>, u: u64, v: u64) -> bool {
+    let mut lo = 0;
+    let mut hi = sorted.len();
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let e = sorted[mid];
+        if e[0] == u && e[1] == v {
+            return true;
+        }
+        if e[0] < u || (e[0] == u && e[1] < v) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    false
+}
+
+fn mark(s: &mut State, v: usize, why: usize) {
+    if s.block[v] == FREE {
+        s.block[v] = why;
+    }
+}
+
+fn count_block(work: &mut Work, why: usize) {
+    let k = if why == BLOCK_PROTECTED {
+        SKIP_PROTECTED
+    } else if why == BLOCK_ATTRIBUTE {
+        SKIP_ATTRIBUTE
+    } else if why == BLOCK_MATERIAL {
+        SKIP_MATERIAL
+    } else if why == BLOCK_OPEN {
+        SKIP_OPEN
+    } else {
+        SKIP_UV
+    };
+    work.skipped[k] += 1;
+}
+
+// Exact mirror partner of each vertex across the plane coordinate = 0.
+fn mirror_map(s: &mut State, axis: usize) {
+    let count = s.positions.len();
+    let o1 = (axis + 1) % 3;
+    let o2 = (axis + 2) % 3;
+    let mut keys = Vec::new();
+    for v in 0..count {
+        let p = s.positions[v];
+        keys.push([ordered(p[axis].abs()), ordered(p[o1]), ordered(p[o2]), 0]);
+    }
+    let order = sort_keys(&keys);
+    let mut i = 0;
+    while i < count {
+        let mut j = i + 1;
+        while j < count && crate::decimate_mesh::same(keys[order[j]], keys[order[i]]) {
+            j += 1;
+        }
+        if j - i == 1 {
+            let v = order[i];
+            if s.positions[v][axis] == 0.0 {
+                s.mirror[v] = v;
+            }
+        } else if j - i == 2 {
+            let v = order[i];
+            let w = order[i + 1];
+            let pv = s.positions[v][axis];
+            let pw = s.positions[w][axis];
+            if (pv > 0.0 && pw < 0.0) || (pv < 0.0 && pw > 0.0) {
+                s.mirror[v] = w;
+                s.mirror[w] = v;
+            }
+        }
+        i = j;
+    }
+}
+
+fn adjacent(s: &State, a: usize, b: usize) -> bool {
+    let list = &s.adj[a];
+    for i in 0..list.len() {
+        let t = list[i];
+        if s.alive[t] && (s.tris[t][0] == b || s.tris[t][1] == b || s.tris[t][2] == b) {
+            return true;
+        }
+    }
+    false
+}
+
+fn push_edge(s: &mut State, settings: &Settings, u: usize, v: usize, work: &mut Work) {
+    let a = if u < v { u } else { v };
+    let b = if u < v { v } else { u };
+    if s.block[a] != FREE || s.block[b] != FREE {
+        // Refused once here instead of every time it would come back up.
+        if s.version[a] == 0 && s.version[b] == 0 {
+            let why = if s.block[a] != FREE { s.block[a] } else { s.block[b] };
+            count_block(work, why);
+        }
+        return;
+    }
+    let r = collapse_cost::evaluate(s.positions[a], s.positions[b], s.quadric[a], s.quadric[b]);
+    if r.is_none() {
+        work.skipped[SKIP_COST] += 1;
+        return;
+    }
+    let pair = r.unwrap();
+    let p = pair.0;
+    let mut cost = pair.1;
+    let penalty = 2.0 - s.weight[a] - s.weight[b];
+    if penalty > 0.0 && settings.group_strength > 0.0 {
+        cost += length(sub(s.positions[a], s.positions[b])) * penalty * settings.group_strength;
+    }
+    let id = s.keys.len();
+    s.keys.push([ordered(cost), a as u64, b as u64, 0]);
+    s.entry_ends.push([a, b, s.version[a], s.version[b]]);
+    s.entry_pos.push(p);
+    // Sift up.
+    s.heap.push(id);
+    let mut i = s.heap.len() - 1;
+    while i > 0 {
+        let parent = (i - 1) / 2;
+        if crate::decimate_mesh::less(s.keys[s.heap[i]], s.keys[s.heap[parent]]) {
+            let held = s.heap[i];
+            s.heap[i] = s.heap[parent];
+            s.heap[parent] = held;
+            i = parent;
+        } else {
+            i = 0;
+        }
+    }
+}
+
+fn pop(s: &mut State) -> usize {
+    let top = s.heap[0];
+    let last = s.heap.len() - 1;
+    s.heap[0] = s.heap[last];
+    s.heap.pop();
+    let n = s.heap.len();
+    let mut i = 0;
+    let mut going = true;
+    while going {
+        let l = 2 * i + 1;
+        let r = l + 1;
+        let mut best = i;
+        if l < n && crate::decimate_mesh::less(s.keys[s.heap[l]], s.keys[s.heap[best]]) {
+            best = l;
+        }
+        if r < n && crate::decimate_mesh::less(s.keys[s.heap[r]], s.keys[s.heap[best]]) {
+            best = r;
+        }
+        if best == i {
+            going = false;
+        } else {
+            let held = s.heap[i];
+            s.heap[i] = s.heap[best];
+            s.heap[best] = held;
+            i = best;
+        }
+    }
+    top
+}
+
+// Try the collapse of edge (a, b) to p, with its mirror image when
+// symmetry is on. Returns the number of triangles removed (0 if refused).
+fn attempt(s: &mut State, settings: &Settings, a: usize, b: usize, p: [f64; 3], work: &mut Work) -> usize {
+    let mut p = p;
+    let mut second = false;
+    let mut ma = NONE;
+    let mut mb = NONE;
+    let mut q = p;
+    if settings.symmetry {
+        let axis = settings.symmetry_axis;
+        ma = s.mirror[a];
+        mb = s.mirror[b];
+        if ma == NONE || mb == NONE {
+            work.skipped[SKIP_SYMMETRY] += 1;
+            return 0;
+        }
+        let self_pair = (ma == a && mb == b) || (ma == b && mb == a);
+        if self_pair {
+            p[axis] = 0.0;
+        } else if ma == a || mb == b {
+            work.skipped[SKIP_SYMMETRY] += 1;
+            return 0;
+        } else {
+            if !adjacent(s, ma, mb) || touching(s, a, b, ma, mb) {
+                work.skipped[SKIP_SYMMETRY] += 1;
+                return 0;
+            }
+            q[axis] = -p[axis];
+            second = true;
+        }
+    }
+    let uv1 = edge_uv(s, a, b, p);
+    if !check(s, a, b, p, uv1, work) {
+        return 0;
+    }
+    let mut uv2 = [0.0; 2];
+    if second {
+        uv2 = edge_uv(s, ma, mb, q);
+        if !check(s, ma, mb, q, uv2, work) {
+            return 0;
+        }
+    }
+    let mut removed = apply(s, a, b, p, uv1);
+    work.done += 1;
+    let keep = if a < b { a } else { b };
+    if second {
+        removed += apply(s, ma, mb, q, uv2);
+        work.done += 1;
+        let keep2 = if ma < mb { ma } else { mb };
+        s.mirror[keep] = keep2;
+        s.mirror[keep2] = keep;
+        refresh(s, settings, keep2, work);
+    } else if settings.symmetry {
+        s.mirror[keep] = keep;
+    }
+    refresh(s, settings, keep, work);
+    removed
+}
+
+// Do the one-rings of edge (a, b) and edge (c, d) share a vertex?
+fn touching(s: &mut State, a: usize, b: usize, c: usize, d: usize) -> bool {
+    s.stamp += 1;
+    let stamp = s.stamp;
+    let ends = [a, b];
+    for e in 0..2 {
+        let list = s.adj[ends[e]].clone();
+        for i in 0..list.len() {
+            let t = list[i];
+            if s.alive[t] {
+                for k in 0..3 {
+                    s.vertex_stamp[s.tris[t][k]] = stamp;
+                }
+            }
+        }
+    }
+    let other = [c, d];
+    for e in 0..2 {
+        let list = &s.adj[other[e]];
+        for i in 0..list.len() {
+            let t = list[i];
+            if s.alive[t] {
+                for k in 0..3 {
+                    if s.vertex_stamp[s.tris[t][k]] == stamp {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+// UV for the merged vertex: the corner UVs of a and b (each the same in
+// every face, as checked by classify) interpolated by where p falls along
+// the edge, clamped to the edge.
+fn edge_uv(s: &State, a: usize, b: usize, p: [f64; 3]) -> [f64; 2] {
+    if !s.has_uv {
+        return [0.0; 2];
+    }
+    let ua = corner_uv(s, a);
+    let ub = corner_uv(s, b);
+    let d = sub(s.positions[b], s.positions[a]);
+    let dd = dot(d, d);
+    let mut t = if dd > 0.0 { dot(sub(p, s.positions[a]), d) / dd } else { 0.5 };
+    if !(t >= 0.0) {
+        t = 0.0;
+    }
+    if t > 1.0 {
+        t = 1.0;
+    }
+    [ua[0] + t * (ub[0] - ua[0]), ua[1] + t * (ub[1] - ua[1])]
+}
+
+fn corner_uv(s: &State, v: usize) -> [f64; 2] {
+    let list = &s.adj[v];
+    for i in 0..list.len() {
+        let t = list[i];
+        if s.alive[t] {
+            for k in 0..3 {
+                if s.tris[t][k] == v {
+                    return s.tri_uv[t][k];
+                }
+            }
+        }
+    }
+    [0.0; 2]
+}
+
+// Local patch, collapse guard and UV fold test.
+fn check(s: &mut State, a: usize, b: usize, p: [f64; 3], uv: [f64; 2], work: &mut Work) -> bool {
+    s.stamp += 1;
+    let stamp = s.stamp;
+    let mut tris: Vec<usize> = Vec::new();
+    let ends = [a, b];
+    for e in 0..2 {
+        let list = s.adj[ends[e]].clone();
+        for i in 0..list.len() {
+            let t = list[i];
+            if s.alive[t] && s.tri_stamp[t] != stamp {
+                s.tri_stamp[t] = stamp;
+                tris.push(t);
+            }
+        }
+    }
+    if tris.len() > PATCH_TRIANGLES {
+        work.skipped[SKIP_LOCAL_LIMIT] += 1;
+        return false;
+    }
+    let mut verts: Vec<[f64; 3]> = Vec::new();
+    let mut faces: Vec<[usize; 3]> = Vec::new();
+    for i in 0..tris.len() {
+        let t = s.tris[tris[i]];
+        let mut f = [0usize; 3];
+        for k in 0..3 {
+            let v = t[k];
+            if s.vertex_stamp[v] != stamp {
+                s.vertex_stamp[v] = stamp;
+                s.local[v] = verts.len();
+                verts.push(s.positions[v]);
+            }
+            f[k] = s.local[v];
+        }
+        faces.push(f);
+    }
+    if verts.len() > PATCH_VERTICES {
+        work.skipped[SKIP_LOCAL_LIMIT] += 1;
+        return false;
+    }
+    let pins = vec![false; verts.len()];
+    let none: Vec<[usize; 2]> = Vec::new();
+    let r = collapse_guard::check(&verts, &faces, [s.local[a], s.local[b]], p, &pins, &none);
+    if r.is_none() {
+        work.skipped[SKIP_OPEN] += 1;
+        return false;
+    }
+    if !r.unwrap() {
+        work.skipped[SKIP_GUARD] += 1;
+        return false;
+    }
+    if s.has_uv {
+        for i in 0..tris.len() {
+            let t = tris[i];
+            let c = s.tris[t];
+            let has_a = c[0] == a || c[1] == a || c[2] == a;
+            let has_b = c[0] == b || c[1] == b || c[2] == b;
+            if has_a != has_b {
+                let old = s.tri_uv[t];
+                let mut new = old;
+                for k in 0..3 {
+                    if c[k] == a || c[k] == b {
+                        new[k] = uv;
+                    }
+                }
+                let before = uv_area(old);
+                let after = uv_area(new);
+                let flipped = (before > 0.0 && !(after > 0.0)) || (before < 0.0 && !(after < 0.0));
+                if flipped {
+                    work.skipped[SKIP_UV_FOLD] += 1;
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn uv_area(t: [[f64; 2]; 3]) -> f64 {
+    (t[1][0] - t[0][0]) * (t[2][1] - t[0][1]) - (t[1][1] - t[0][1]) * (t[2][0] - t[0][0])
+}
+
+// Merge the higher-numbered end into the lower one at p.
+fn apply(s: &mut State, a: usize, b: usize, p: [f64; 3], uv: [f64; 2]) -> usize {
+    let keep = if a < b { a } else { b };
+    let gone = if a < b { b } else { a };
+    let mut removed = 0;
+    let list = s.adj[gone].clone();
+    for i in 0..list.len() {
+        let t = list[i];
+        if s.alive[t] {
+            let c = s.tris[t];
+            if c[0] == keep || c[1] == keep || c[2] == keep {
+                s.alive[t] = false;
+                removed += 1;
+            } else {
+                for k in 0..3 {
+                    if s.tris[t][k] == gone {
+                        s.tris[t][k] = keep;
+                    }
+                }
+                s.adj[keep].push(t);
+            }
+        }
+    }
+    let mut fresh: Vec<usize> = Vec::new();
+    let list = s.adj[keep].clone();
+    for i in 0..list.len() {
+        let t = list[i];
+        if s.alive[t] {
+            fresh.push(t);
+            s.modified[t] = true;
+            for k in 0..3 {
+                if s.tris[t][k] == keep && s.has_uv {
+                    s.tri_uv[t][k] = uv;
+                }
+            }
+        }
+    }
+    s.adj[keep] = fresh;
+    s.adj[gone] = Vec::new();
+    s.positions[keep] = p;
+    for c in 0..10 {
+        s.quadric[keep][c] += s.quadric[gone][c];
+    }
+    if s.weight[gone] < s.weight[keep] {
+        s.weight[keep] = s.weight[gone];
+    }
+    s.alive_vertex[gone] = false;
+    s.version[keep] += 1;
+    s.version[gone] += 1;
+    removed
+}
+
+// Push the edges around a survivor again.
+fn refresh(s: &mut State, settings: &Settings, v: usize, work: &mut Work) {
+    s.stamp += 1;
+    let stamp = s.stamp;
+    s.vertex_stamp[v] = stamp;
+    let list = s.adj[v].clone();
+    for i in 0..list.len() {
+        let t = list[i];
+        if s.alive[t] {
+            for k in 0..3 {
+                let w = s.tris[t][k];
+                if s.vertex_stamp[w] != stamp {
+                    s.vertex_stamp[w] = stamp;
+                    push_edge(s, settings, v, w, work);
+                }
+            }
+        }
+    }
+}

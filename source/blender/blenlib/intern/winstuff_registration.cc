@@ -10,6 +10,7 @@
 #  ifdef WIN32_LEAN_AND_MEAN
 #    undef WIN32_LEAN_AND_MEAN
 #  endif
+#include "BKE_meldor_version.h"
 #  include <Windows.h>
 
 #  include <KnownFolders.h>
@@ -31,7 +32,7 @@ namespace blender {
 /**
  * Pinning: Windows allows people to pin an application to their taskbar, when a user pins
  * blender, the data we set in `GHOST_WindowWin32::registerWindowAppUserModelProperties` is used
- * which includes the path to the `blender-launcher.exe`. Now once that shortcut is created on
+ * which includes the path to the `meldor-launcher.exe`. Now once that shortcut is created on
  * the taskbar, this will never be updated, if people remove blender and install it again to a
  * different path (happens often when using nightly builds) this leads to the situation where the
  * shortcut on the taskbar points to a no longer existing blender installation. Now you may think,
@@ -92,17 +93,17 @@ bool BLI_windows_update_pinned_launcher(const char *launcher_path)
       continue;
     }
 
-    UTF16_ENCODE(BLENDER_WIN_APPID);
+    UTF16_ENCODE(MELDOR_WIN_APPID);
     PROPVARIANT app_model;
     PropVariantInit(&app_model);
     if (property_store->GetValue(PKEY_AppUserModel_ID, &app_model) == S_OK) {
-      if (app_model.vt == VT_LPWSTR && std::wstring(BLENDER_WIN_APPID_16) == app_model.pwszVal) {
+      if (app_model.vt == VT_LPWSTR && std::wstring(MELDOR_WIN_APPID_16) == app_model.pwszVal) {
         shell_link->SetPath(launcher_path_w);
         persist_file->Save(nullptr, TRUE);
       }
     }
     PropVariantClear(&app_model);
-    UTF16_UN_ENCODE(BLENDER_WIN_APPID);
+    UTF16_UN_ENCODE(MELDOR_WIN_APPID);
   }
   return true;
 }

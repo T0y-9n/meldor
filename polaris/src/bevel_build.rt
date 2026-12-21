@@ -1,0 +1,1905 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: builds the beveled mesh for one width scale (see bevel.rt for
+// the rules). Every new point is computed from the input positions, so
+// the result for a scale does not depend on earlier attempts.
+//
+// Around each vertex that is beveled, the faces form a fan: face k runs
+// x(k+1) -> v -> x(k), so edge k = (v, x(k)) lies between faces k-1 and
+// k. Each face corner at v becomes a chain of points, listed from edge k
+// to edge k+1; the face itself takes the chain reversed. The ring around
+// v (chains joined by the profile points of the beveled edges between
+// them) is the boundary of the hole that the patch or polygon fills.
+
+use crate::bevel::{
+    Mesh, Settings, AFFECT_EDGES, ERROR_GEOMETRY, ERROR_NONE, ERROR_OVERLAP, ERROR_UNSUPPORTED, FILL_GRID, KIND_ORIGINAL, KIND_PATCH, KIND_STRIP, MITER_SHARP,
+    MITER_ARC, NONE, WIDTH_ABSOLUTE, WIDTH_DEPTH, WIDTH_PERCENT, WIDTH_WIDTH,
+};
+use crate::bevel_patch::{adj_grid, at, box_grid, copy, line_points, octant_grid, reversed, shapes, side, square_grid, to_patch, Side, SIDE_CIRCLE, SIDE_LINE, SIDE_PROFILE};
+use crate::bevel_shape::{profile_points, shape, snap_pipe, Shape, INNER, SQUARE, SUPER};
+use crate::numeric::{angle, real, root, TAU};
+
+// ------------------------------------------------------------ vectors
+
+pub fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+pub fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+pub fn scale3(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+pub fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+pub fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+pub fn length(a: [f64; 3]) -> f64 {
+    root(dot(a, a))
+}
+
+pub fn unit(a: [f64; 3]) -> [f64; 3] {
+    let l = length(a);
+    if l > 0.0 {
+        [a[0] / l, a[1] / l, a[2] / l]
+    } else {
+        [0.0, 0.0, 0.0]
+    }
+}
+
+pub fn newell(p: &[[f64; 3]], ids: &[usize]) -> [f64; 3] {
+    let n = ids.len();
+    let mut s = [0.0; 3];
+    for k in 0..n {
+        let a = p[ids[k]];
+        let b = p[ids[(k + 1) % n]];
+        s[0] += (a[1] - b[1]) * (a[2] + b[2]);
+        s[1] += (a[2] - b[2]) * (a[0] + b[0]);
+        s[2] += (a[0] - b[0]) * (a[1] + b[1]);
+    }
+    s
+}
+
+// ------------------------------------------------------------ edges
+
+pub struct EdgeInfo {
+    pub a: usize,  // a < b
+    pub b: usize,
+    pub ab: usize, // face that runs a -> b, or NONE
+    pub ba: usize, // face that runs b -> a, or NONE
+    pub bad: bool, // used by three faces or twice the same way
+}
+
+pub fn sort_keys(keys: &Vec<u64>) -> Vec<usize> {
+    let n = keys.len();
+    let mut a: Vec<usize> = Vec::new();
+    for i in 0..n {
+        a.push(i);
+    }
+    let mut b = a.clone();
+    let mut width = 1;
+    while width < n {
+        let mut lo = 0;
+        while lo < n {
+            let mid = if lo + width < n { lo + width } else { n };
+            let hi = if lo + 2 * width < n { lo + 2 * width } else { n };
+            let mut i = lo;
+            let mut j = mid;
+            for k in lo..hi {
+                if i < mid && (j >= hi || keys[a[i]] <= keys[a[j]]) {
+                    b[k] = a[i];
+                    i += 1;
+                } else {
+                    b[k] = a[j];
+                    j += 1;
+                }
+            }
+            lo = hi;
+        }
+        let held = a;
+        a = b;
+        b = held;
+        width *= 2;
+    }
+    a
+}
+
+pub fn edge_list(m: &Mesh) -> Vec<EdgeInfo> {
+    let n = m.positions.len() as u64;
+    let faces = m.face_starts.len() - 1;
+    let mut keys: Vec<u64> = Vec::new();
+    let mut info: Vec<[usize; 2]> = Vec::new(); // [face, forward 1/0]
+    for f in 0..faces {
+        let s0 = m.face_starts[f];
+        let s1 = m.face_starts[f + 1];
+        for k in s0..s1 {
+            let u = m.corners[k];
+            let w = m.corners[if k + 1 < s1 { k + 1 } else { s0 }];
+            let lo = if u < w { u } else { w };
+            let hi = if u < w { w } else { u };
+            keys.push(lo as u64 * n + hi as u64);
+            info.push([f, if u < w { 1 } else { 0 }]);
+        }
+    }
+    let order = sort_keys(&keys);
+    let mut out: Vec<EdgeInfo> = Vec::new();
+    let mut i = 0;
+    while i < order.len() {
+        let mut j = i + 1;
+        while j < order.len() && keys[order[j]] == keys[order[i]] {
+            j += 1;
+        }
+        let key = keys[order[i]];
+        let a = (key / n) as usize;
+        let b = (key % n) as usize;
+        let mut e = EdgeInfo { a: a, b: b, ab: NONE, ba: NONE, bad: j - i > 2 };
+        for k in i..j {
+            let d = info[order[k]];
+            if d[1] == 1 {
+                if e.ab != NONE {
+                    e.bad = true;
+                }
+                e.ab = d[0];
+            } else {
+                if e.ba != NONE {
+                    e.bad = true;
+                }
+                e.ba = d[0];
+            }
+        }
+        out.push(e);
+        i = j;
+    }
+    out
+}
+
+pub fn find_edge(e: &Vec<EdgeInfo>, u: usize, w: usize) -> usize {
+    let a = if u < w { u } else { w };
+    let b = if u < w { w } else { u };
+    let mut lo = 0;
+    let mut hi = e.len();
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if e[mid].a < a || (e[mid].a == a && e[mid].b < b) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo < e.len() && e[lo].a == a && e[lo].b == b {
+        lo
+    } else {
+        NONE
+    }
+}
+
+// ------------------------------------------------------------ fans
+
+pub struct Fan {
+    pub faces: Vec<usize>,
+    pub corner: Vec<usize>, // corner index of v in each face
+    pub x: Vec<usize>,      // edge ends: faces.len() (closed) or + 1 (open)
+    pub closed: bool,
+    pub ok: bool,
+}
+
+pub fn corner_faces(m: &Mesh) -> Vec<usize> {
+    let faces = m.face_starts.len() - 1;
+    let mut cf = vec![0usize; m.corners.len()];
+    for f in 0..faces {
+        for k in m.face_starts[f]..m.face_starts[f + 1] {
+            cf[k] = f;
+        }
+    }
+    cf
+}
+
+pub fn around(m: &Mesh) -> Vec<Vec<usize>> {
+    let mut a: Vec<Vec<usize>> = Vec::new();
+    for _ in 0..m.positions.len() {
+        a.push(Vec::new());
+    }
+    for k in 0..m.corners.len() {
+        a[m.corners[k]].push(k);
+    }
+    a
+}
+
+fn next_corner(m: &Mesh, f: usize, k: usize) -> usize {
+    if k + 1 < m.face_starts[f + 1] {
+        k + 1
+    } else {
+        m.face_starts[f]
+    }
+}
+
+fn prev_corner(m: &Mesh, f: usize, k: usize) -> usize {
+    if k > m.face_starts[f] {
+        k - 1
+    } else {
+        m.face_starts[f + 1] - 1
+    }
+}
+
+pub fn fan(m: &Mesh, cf: &Vec<usize>, list: &Vec<usize>) -> Fan {
+    let n = list.len();
+    let mut out = Fan { faces: Vec::new(), corner: Vec::new(), x: Vec::new(), closed: false, ok: false };
+    if n == 0 {
+        return out;
+    }
+    let mut after: Vec<usize> = Vec::new();
+    let mut before: Vec<usize> = Vec::new();
+    for i in 0..n {
+        let k = list[i];
+        let f = cf[k];
+        after.push(m.corners[next_corner(m, f, k)]);
+        before.push(m.corners[prev_corner(m, f, k)]);
+    }
+    let mut start = NONE;
+    let mut open_starts = 0;
+    for i in 0..n {
+        let mut linked = false;
+        for j in 0..n {
+            if j != i && before[j] == after[i] {
+                linked = true;
+            }
+        }
+        if !linked {
+            open_starts += 1;
+            start = i;
+        }
+    }
+    if open_starts > 1 {
+        return out;
+    }
+    out.closed = open_starts == 0;
+    if out.closed {
+        start = 0;
+        for i in 1..n {
+            if cf[list[i]] < cf[list[start]] {
+                start = i;
+            }
+        }
+    }
+    let mut used = vec![false; n];
+    let mut cur = start;
+    for step in 0..n {
+        if used[cur] {
+            return out;
+        }
+        used[cur] = true;
+        out.faces.push(cf[list[cur]]);
+        out.corner.push(list[cur]);
+        out.x.push(after[cur]);
+        let mut found = NONE;
+        for j in 0..n {
+            if !used[j] && after[j] == before[cur] {
+                found = j;
+            }
+        }
+        if found == NONE {
+            if step + 1 != n {
+                return out;
+            }
+            if out.closed {
+                if before[cur] != after[start] {
+                    return out;
+                }
+            } else {
+                out.x.push(before[cur]);
+            }
+        } else {
+            cur = found;
+        }
+    }
+    out.ok = true;
+    out
+}
+
+// [error, vertex] per selected element: whether the topology allows it.
+pub fn supported(m: &Mesh, s: &Settings) -> Vec<[usize; 2]> {
+    let e = edge_list(m);
+    let cf = corner_faces(m);
+    let ar = around(m);
+    let mut out: Vec<[usize; 2]> = Vec::new();
+    if s.affect == AFFECT_EDGES {
+        for i in 0..s.edges.len() {
+            let id = find_edge(&e, s.edges[i][0], s.edges[i][1]);
+            let mut r = [ERROR_NONE, NONE];
+            let ends = [e[id].a, e[id].b];
+            for k in 0..2 {
+                let f = fan(m, &cf, &ar[ends[k]]);
+                if r[0] == ERROR_NONE && (!f.ok || f.x.len() < 2 || (f.closed && f.x.len() < 3)) {
+                    r = [ERROR_UNSUPPORTED, ends[k]];
+                }
+            }
+            out.push(r);
+        }
+    } else {
+        for i in 0..s.vertices.len() {
+            let v = s.vertices[i];
+            let f = fan(m, &cf, &ar[v]);
+            if !f.ok || f.x.len() < 2 || (f.closed && f.x.len() < 3) {
+                out.push([ERROR_UNSUPPORTED, v]);
+            } else {
+                out.push([ERROR_NONE, NONE]);
+            }
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------ result
+
+pub struct Built {
+    pub error: usize,
+    pub error_item: usize,
+    pub error_vertex: usize,
+    pub limit: f64, // scale at which new points would meet (or more)
+    pub mesh: Mesh,
+    pub vertex_origin: Vec<usize>,
+    pub vertex_element: Vec<usize>,
+    pub face_origin: Vec<usize>,
+    pub face_kind: Vec<usize>,
+    pub face_element: Vec<usize>,
+    pub changed: Vec<bool>,      // per face: new or with moved corners
+    pub facing: Vec<[f64; 3]>,   // per face: the direction it should face
+    pub beveled: usize,
+    pub new_vertices: usize,
+    pub removed_vertices: usize,
+}
+
+fn empty_built() -> Built {
+    Built {
+        error: ERROR_NONE,
+        error_item: NONE,
+        error_vertex: NONE,
+        limit: 1e300,
+        mesh: crate::bevel::empty_mesh(),
+        vertex_origin: Vec::new(),
+        vertex_element: Vec::new(),
+        face_origin: Vec::new(),
+        face_kind: Vec::new(),
+        face_element: Vec::new(),
+        changed: Vec::new(),
+        facing: Vec::new(),
+        beveled: 0,
+        new_vertices: 0,
+        removed_vertices: 0,
+    }
+}
+
+fn failed(error: usize, item: usize, vertex: usize, limit: f64) -> Built {
+    let mut b = empty_built();
+    b.error = error;
+    b.error_item = item;
+    b.error_vertex = vertex;
+    b.limit = limit;
+    b
+}
+
+// Per beveled vertex.
+struct Corner {
+    v: usize,
+    fan: Fan,
+    edge: Vec<usize>,       // edge id of edge k
+    chain: Vec<Vec<usize>>, // per fan face
+    cat: Vec<Vec<usize>>,   // per chain: positions of its ring corners
+    cside: Vec<Vec<Side>>,  // per chain: the side after each corner but the last
+    cok: Vec<Vec<bool>>,    // whether that side is a known curve
+    beveled: usize,         // beveled edges here
+    terminal: bool,         // one beveled edge, three faces: third face takes the profile
+    shared: bool,           // two beveled edges sharing one profile
+    tri: bool,              // three beveled edges, three faces
+    frame: [f64; 3],        // tri: frame origin
+}
+
+struct Work {
+    pos: Vec<[f64; 3]>,
+    origin: Vec<usize>,
+    element: Vec<usize>,
+}
+
+fn new_point(w: &mut Work, p: [f64; 3], at: usize) -> usize {
+    w.pos.push(p);
+    w.origin.push(NONE);
+    w.element.push(at);
+    w.pos.len() - 1
+}
+
+// The ring around a corner as corner points and the sides between them.
+struct Ring {
+    cid: Vec<usize>,
+    cuv: Vec<[f64; 2]>,
+    gid: Vec<Vec<usize>>,
+    guv: Vec<Vec<[f64; 2]>>,
+    gside: Vec<Side>,
+    gok: Vec<bool>,
+}
+
+fn dummy_side() -> Side {
+    side([0.0; 3], [0.0; 3], [0.0; 3], SIDE_LINE)
+}
+
+fn ring_corner(r: &mut Ring, id: usize, uv: [f64; 2]) {
+    let n = r.cid.len();
+    if n > 0 && r.cid[n - 1] == id && r.gid[n - 1].is_empty() && !r.gok[n - 1] {
+        return;
+    }
+    r.cid.push(id);
+    r.cuv.push(uv);
+    r.gid.push(Vec::new());
+    r.guv.push(Vec::new());
+    r.gside.push(dummy_side());
+    r.gok.push(false);
+}
+
+fn ring_side(r: &mut Ring, ids: Vec<usize>, uvs: Vec<[f64; 2]>, sd: Side) {
+    let n = r.cid.len();
+    if n == 0 {
+        return;
+    }
+    if !r.gid[n - 1].is_empty() || r.gok[n - 1] {
+        // Two curves with no corner between them: not a grid ring.
+        for i in 0..ids.len() {
+            r.gid[n - 1].push(ids[i]);
+            r.guv[n - 1].push(uvs[i]);
+        }
+        r.gok[n - 1] = false;
+        return;
+    }
+    r.gid[n - 1] = ids;
+    r.guv[n - 1] = uvs;
+    r.gside[n - 1] = sd;
+    r.gok[n - 1] = true;
+}
+
+// Point on the line from a to b, n + 1 points with both ends.
+fn line_ids(w: &mut Work, a: usize, b: usize, n: usize, at: usize) -> Vec<usize> {
+    let pts = line_points(w.pos[a], w.pos[b], n);
+    let mut ids: Vec<usize> = vec![a];
+    for k in 1..n {
+        ids.push(new_point(w, pts[k], at));
+    }
+    ids.push(b);
+    ids
+}
+
+// Blender's test for the octant patch at a three-way corner: no flat or
+// nearly folded edge, the three edge angles adding up to about three
+// right angles, and the same offset on every side.
+fn octant_ok(m: &Mesh, normal: &Vec<[f64; 3]>, c: &Corner, w: &Work, square: bool) -> bool {
+    let pv = m.positions[c.v];
+    let half = TAU * 0.5;
+    let mut total = 0.0;
+    for j in 0..3 {
+        let n1 = normal[c.fan.faces[(j + 2) % 3]];
+        let n2 = normal[c.fan.faces[j]];
+        let ang = angle(length(cross(n1, n2)), dot(n1, n2));
+        if ang <= half * 0.25 || ang >= half * 0.75 {
+            return false;
+        }
+        let convex = dot(n1, sub(m.positions[c.fan.x[(j + 1) % 3]], pv)) < 0.0;
+        total += if convex { ang } else { -ang };
+    }
+    let diff = (total.abs() - 1.5 * half).abs();
+    if diff > half * 0.25 || (square && diff > half / 16.0) {
+        return false;
+    }
+    let mut lo = 1e300;
+    let mut hi = 0.0;
+    for j in 0..3 {
+        let t = unit(sub(m.positions[c.fan.x[j]], pv));
+        let sides = [c.chain[(j + 2) % 3][0], c.chain[j][0]];
+        for a in 0..2 {
+            let d = length(cross(sub(w.pos[sides[a]], pv), t));
+            if d < lo {
+                lo = d;
+            }
+            if d > hi {
+                hi = d;
+            }
+        }
+    }
+    hi - lo <= 1e-6 * hi
+}
+
+// Blender's pipe_test at corner c: three beveled edges in a row around
+// the vertex, the first and the third in one line (within 2 degrees),
+// three or four beveled in all, and every face's normal across that line.
+// The fan position of the first, or NONE.
+fn find_pipe(m: &Mesh, normal: &Vec<[f64; 3]>, c: &Corner, bev: &Vec<usize>) -> usize {
+    let ne = c.fan.x.len();
+    if !c.fan.closed || c.beveled < 3 || c.beveled > 4 || ne < 3 {
+        return NONE;
+    }
+    let pv = m.positions[c.v];
+    let mut found = NONE;
+    for j in 0..ne {
+        let j2 = (j + 1) % ne;
+        let j3 = (j + 2) % ne;
+        if found == NONE && bev[c.edge[j]] != NONE && bev[c.edge[j2]] != NONE && bev[c.edge[j3]] != NONE {
+            let d1 = unit(sub(pv, m.positions[c.fan.x[j]]));
+            let d3 = unit(sub(m.positions[c.fan.x[j3]], pv));
+            if dot(d1, d3) > 0.0 && !(length(cross(d1, d3)) >= 0.034_899_496_702_500_97) {
+                found = j;
+            }
+        }
+    }
+    if found == NONE {
+        return NONE;
+    }
+    let d1 = unit(sub(pv, m.positions[c.fan.x[found]]));
+    for f in 0..c.fan.faces.len() {
+        let n = unit(normal[c.fan.faces[f]]);
+        if dot(d1, n).abs() > 1e-4 {
+            return NONE;
+        }
+    }
+    found
+}
+
+// Blender's nearly_parallel: the directions are within 2 degrees of one
+// line (either way), or one is zero.
+fn nearly_parallel(a: [f64; 3], b: [f64; 3]) -> bool {
+    let la = length(a);
+    let lb = length(b);
+    if !(la > 0.0) || !(lb > 0.0) {
+        return true;
+    }
+    length(cross(a, b)) < 0.034_899_496_702_500_97 * la * lb
+}
+
+// UV of point p by the UVs of face f (fan triangles from its first
+// corner; outside the face, the nearest triangle extended).
+pub fn face_uv(m: &Mesh, normal: [f64; 3], f: usize, p: [f64; 3]) -> [f64; 2] {
+    let s0 = m.face_starts[f];
+    let s1 = m.face_starts[f + 1];
+    let ax = normal[0].abs();
+    let ay = normal[1].abs();
+    let az = normal[2].abs();
+    let i = if ax >= ay && ax >= az { 1 } else { 0 };
+    let j = if ax >= ay && ax >= az { 2 } else if ay >= az { 2 } else { 1 };
+    let q = [p[i], p[j]];
+    let mut best = [0.0; 3];
+    let mut best_tri = s0 + 1;
+    let mut best_score = -1e300;
+    for k in (s0 + 1)..(s1 - 1) {
+        let a = m.positions[m.corners[s0]];
+        let b = m.positions[m.corners[k]];
+        let c = m.positions[m.corners[k + 1]];
+        let pa = [a[i], a[j]];
+        let pb = [b[i], b[j]];
+        let pc = [c[i], c[j]];
+        let area = (pb[0] - pa[0]) * (pc[1] - pa[1]) - (pb[1] - pa[1]) * (pc[0] - pa[0]);
+        if area != 0.0 {
+            let la = ((pb[0] - q[0]) * (pc[1] - q[1]) - (pb[1] - q[1]) * (pc[0] - q[0])) / area;
+            let lb = ((pc[0] - q[0]) * (pa[1] - q[1]) - (pc[1] - q[1]) * (pa[0] - q[0])) / area;
+            let lc = 1.0 - la - lb;
+            let mut score = la;
+            if lb < score {
+                score = lb;
+            }
+            if lc < score {
+                score = lc;
+            }
+            if score > best_score {
+                best_score = score;
+                best = [la, lb, lc];
+                best_tri = k;
+            }
+        }
+    }
+    let ua = m.uvs[s0];
+    let ub = m.uvs[best_tri];
+    let uc = m.uvs[best_tri + 1];
+    [best[0] * ua[0] + best[1] * ub[0] + best[2] * uc[0], best[0] * ua[1] + best[1] * ub[1] + best[2] * uc[1]]
+}
+
+fn uv_of_corner(m: &Mesh, f: usize, v: usize) -> [f64; 2] {
+    for k in m.face_starts[f]..m.face_starts[f + 1] {
+        if m.corners[k] == v {
+            return m.uvs[k];
+        }
+    }
+    m.uvs[m.face_starts[f]]
+}
+
+fn has_flag(list: &Vec<[usize; 2]>, a: usize, b: usize) -> bool {
+    for i in 0..list.len() {
+        if (list[i][0] == a && list[i][1] == b) || (list[i][0] == b && list[i][1] == a) {
+            return true;
+        }
+    }
+    false
+}
+
+fn push_unique(list: &mut Vec<usize>, id: usize) {
+    let n = list.len();
+    if n == 0 || list[n - 1] != id {
+        list.push(id);
+    }
+}
+
+pub fn build(m: &Mesh, s: &Settings, skip: &Vec<usize>, scale: f64) -> Built {
+    let n = m.positions.len();
+    let faces = m.face_starts.len() - 1;
+    let segs = s.segments;
+    let shp: Shape = shape(s.profile, segs);
+    let arc: Shape = shape(0.5, segs);
+    let mut sh = shapes(s.profile);
+    sh.seg = segs;
+    let edges = edge_list(m);
+    let cf = corner_faces(m);
+    let ar = around(m);
+    let has_uv = !m.uvs.is_empty();
+    let mut normal: Vec<[f64; 3]> = Vec::new();
+    for f in 0..faces {
+        normal.push(unit(newell(&m.positions, &m.corners[m.face_starts[f]..m.face_starts[f + 1]])));
+    }
+    let mut skipped = vec![false; if s.affect == AFFECT_EDGES { s.edges.len() } else { s.vertices.len() }];
+    for i in 0..skip.len() {
+        skipped[skip[i]] = true;
+    }
+    let mut out = empty_built();
+    // Selection.
+    let mut bev = vec![NONE; edges.len()]; // selection index of a beveled edge
+    let mut picked = vec![NONE; n]; // selection index of a beveled vertex
+    let mut is_bv = vec![false; n];
+    if s.affect == AFFECT_EDGES {
+        for i in 0..s.edges.len() {
+            if !skipped[i] {
+                let id = find_edge(&edges, s.edges[i][0], s.edges[i][1]);
+                bev[id] = i;
+                is_bv[edges[id].a] = true;
+                is_bv[edges[id].b] = true;
+                out.beveled += 1;
+            }
+        }
+    } else {
+        for i in 0..s.vertices.len() {
+            if !skipped[i] {
+                picked[s.vertices[i]] = i;
+                is_bv[s.vertices[i]] = true;
+                out.beveled += 1;
+            }
+        }
+    }
+    // Edge offsets (OFFSET, WIDTH, DEPTH; ABSOLUTE uses the amount). An
+    // edge with one face has its strip flat in that face: every mode
+    // gives the amount as the strip's width.
+    let mut offset = vec![0.0; edges.len()];
+    if s.affect == AFFECT_EDGES {
+        for e in 0..edges.len() {
+            if bev[e] != NONE {
+                let amount = s.amount * weight_of(s, bev[e]) * scale;
+                let mut d = amount;
+                if edges[e].ab != NONE && edges[e].ba != NONE {
+                    let t = unit(sub(m.positions[edges[e].b], m.positions[edges[e].a]));
+                    let ng = cross(normal[edges[e].ab], t);
+                    let nh = cross(normal[edges[e].ba], scale3(t, -1.0));
+                    let c = dot(ng, nh);
+                    if s.width_mode == WIDTH_WIDTH {
+                        let half_sin = root(if c < 1.0 { (1.0 - c) * 0.5 } else { 0.0 });
+                        if !(half_sin > 1e-9) {
+                            return failed(ERROR_GEOMETRY, bev[e], edges[e].a, 1e300);
+                        }
+                        d = amount / (2.0 * half_sin);
+                    } else if s.width_mode == WIDTH_DEPTH {
+                        let half_cos = root(if c > -1.0 { (1.0 + c) * 0.5 } else { 0.0 });
+                        if !(half_cos > 1e-9) {
+                            return failed(ERROR_GEOMETRY, bev[e], edges[e].a, 1e300);
+                        }
+                        d = amount / half_cos;
+                    }
+                }
+                offset[e] = d;
+            }
+        }
+    }
+    let pct = s.amount / 100.0 * scale;
+    let mut w = Work { pos: m.positions.clone(), origin: Vec::new(), element: Vec::new() };
+    for v in 0..n {
+        w.origin.push(v);
+        w.element.push(NONE);
+    }
+    let mut limit: f64 = 1e300;
+    // Slide distance of each edge end: [from a, from b].
+    let mut slid = vec![[0.0f64; 2]; edges.len()];
+    let mut slid_by = vec![NONE; edges.len()];
+    let mut corners: Vec<Corner> = Vec::new();
+    let mut corner_of = vec![NONE; n];
+    for v in 0..n {
+        if is_bv[v] {
+            let fanv = fan(m, &cf, &ar[v]);
+            if !fanv.ok {
+                return failed(ERROR_UNSUPPORTED, NONE, v, 1e300);
+            }
+            let ne = fanv.x.len();
+            let nf = fanv.faces.len();
+            let closed = fanv.closed;
+            let pv = m.positions[v];
+            let mut eid: Vec<usize> = Vec::new();
+            let mut t: Vec<[f64; 3]> = Vec::new();
+            let mut len: Vec<f64> = Vec::new();
+            for k in 0..ne {
+                eid.push(find_edge(&edges, v, fanv.x[k]));
+                let d = sub(m.positions[fanv.x[k]], pv);
+                len.push(length(d));
+                t.push(unit(d));
+            }
+            let mut on = vec![false; ne];
+            let mut count = 0;
+            for k in 0..ne {
+                on[k] = s.affect == AFFECT_EDGES && bev[eid[k]] != NONE;
+                if on[k] {
+                    count += 1;
+                }
+            }
+            // Inward perpendiculars in face k of its two edges.
+            let mut nplus: Vec<[f64; 3]> = Vec::new();
+            let mut nminus: Vec<[f64; 3]> = Vec::new();
+            for k in 0..nf {
+                let k1 = (k + 1) % ne;
+                let nk = normal[fanv.faces[k]];
+                nplus.push(unit(cross(nk, t[k])));
+                nminus.push(unit(cross(t[k1], nk)));
+            }
+            let mut chain: Vec<Vec<usize>> = Vec::new();
+            let mut cat: Vec<Vec<usize>> = Vec::new();
+            let mut cside: Vec<Vec<Side>> = Vec::new();
+            let mut cok: Vec<Vec<bool>> = Vec::new();
+            if s.affect == AFFECT_EDGES {
+                // Slide points on unbeveled edges next to beveled ones.
+                let mut slide = vec![NONE; ne];
+                for j in 0..ne {
+                    if !on[j] {
+                        let mut total = 0.0;
+                        let mut parts = 0;
+                        let mut item = NONE;
+                        // From face j-1, where edge j-1 is beveled.
+                        let has_prev = closed || j > 0;
+                        if has_prev {
+                            let f = (j + nf - 1) % nf;
+                            let b = (j + ne - 1) % ne;
+                            if on[b] && (closed || j - 1 < nf) {
+                                let den = dot(t[j], nplus[f]);
+                                let mut dist = offset[eid[b]] / den;
+                                if s.width_mode == WIDTH_ABSOLUTE {
+                                    dist = s.amount * weight_of(s, bev[eid[b]]) * scale;
+                                } else if s.width_mode == WIDTH_PERCENT {
+                                    dist = pct * weight_of(s, bev[eid[b]]) * len[j];
+                                } else if !(den > 1e-9) {
+                                    return failed(ERROR_GEOMETRY, bev[eid[b]], v, 1e300);
+                                }
+                                total += dist;
+                                parts += 1;
+                                item = bev[eid[b]];
+                            }
+                        }
+                        if j < nf {
+                            let b = (j + 1) % ne;
+                            if on[b] {
+                                let den = dot(t[j], nminus[j]);
+                                let mut dist = offset[eid[b]] / den;
+                                if s.width_mode == WIDTH_ABSOLUTE {
+                                    dist = s.amount * weight_of(s, bev[eid[b]]) * scale;
+                                } else if s.width_mode == WIDTH_PERCENT {
+                                    dist = pct * weight_of(s, bev[eid[b]]) * len[j];
+                                } else if !(den > 1e-9) {
+                                    return failed(ERROR_GEOMETRY, bev[eid[b]], v, 1e300);
+                                }
+                                total += dist;
+                                parts += 1;
+                                item = bev[eid[b]];
+                            }
+                        }
+                        if parts > 0 {
+                            let dist = total / real(parts);
+                            slide[j] = new_point(&mut w, add(pv, scale3(t[j], dist)), v);
+                            let e = eid[j];
+                            let end = if edges[e].a == v { 0 } else { 1 };
+                            slid[e][end] = dist;
+                            slid_by[e] = item;
+                        }
+                    }
+                }
+                // A lone beveled edge at a vertex of four or more edges
+                // (Blender's terminal edge): every other edge gets a point
+                // at the offset along it, and the vertex itself goes.
+                let lone = closed && count == 1 && ne >= 4;
+                if lone {
+                    let mut b = 0;
+                    for j in 0..ne {
+                        if on[j] {
+                            b = j;
+                        }
+                    }
+                    for j in 0..ne {
+                        if !on[j] && slide[j] == NONE {
+                            let mut dist = offset[eid[b]];
+                            if s.width_mode == WIDTH_ABSOLUTE {
+                                dist = s.amount * weight_of(s, bev[eid[b]]) * scale;
+                            } else if s.width_mode == WIDTH_PERCENT {
+                                dist = pct * weight_of(s, bev[eid[b]]) * len[j];
+                            }
+                            if s.profile < 0.25 {
+                                dist = dist * root(2.0);
+                            }
+                            slide[j] = new_point(&mut w, add(pv, scale3(t[j], dist)), v);
+                            let e = eid[j];
+                            let end = if edges[e].a == v { 0 } else { 1 };
+                            slid[e][end] = dist;
+                            slid_by[e] = bev[eid[b]];
+                        }
+                    }
+                }
+                // The outer miter (at most one per vertex, as in Blender,
+                // and only with three or more beveled edges): its face and
+                // the sharp meet point, finished once all chains are known.
+                let mut outer = NONE;
+                let mut outer_meet = [0.0; 3];
+                for k in 0..nf {
+                    let k1 = (k + 1) % ne;
+                    let mut c: Vec<usize> = Vec::new();
+                    let mut at: Vec<usize> = Vec::new();
+                    let mut sd: Vec<Side> = Vec::new();
+                    let mut ok: Vec<bool> = Vec::new();
+                    if on[k] && on[k1] {
+                        let mut dk = offset[eid[k]];
+                        let mut dk1 = offset[eid[k1]];
+                        if s.width_mode == WIDTH_PERCENT {
+                            let short = if len[k] < len[k1] { len[k] } else { len[k1] };
+                            dk = pct * weight_of(s, bev[eid[k]]) * short;
+                            dk1 = pct * weight_of(s, bev[eid[k1]]) * short;
+                        } else if s.width_mode == WIDTH_ABSOLUTE {
+                            dk = s.amount * weight_of(s, bev[eid[k]]) * scale;
+                            dk1 = s.amount * weight_of(s, bev[eid[k1]]) * scale;
+                        }
+                        let lean = dot(t[k1], nplus[k]);
+                        if lean.abs() <= 1e-9 {
+                            if dot(t[k], t[k1]) < 0.0 {
+                                let d = 0.5 * (dk + dk1);
+                                c.push(new_point(&mut w, add(pv, scale3(nplus[k], d)), v));
+                                at.push(0);
+                            } else {
+                                return failed(ERROR_GEOMETRY, bev[eid[k]], v, 1e300);
+                            }
+                        } else {
+                            let y = dk / lean;
+                            let x = dk1 / dot(t[k], nminus[k]);
+                            let meet = add(pv, add(scale3(t[k], x), scale3(t[k1], y)));
+                            if lean > 0.0 && s.miter_inner == MITER_ARC {
+                                // Inner arc (Blender's): the meet point
+                                // spread along both edges by `spread`, the
+                                // two joined by a circular profile through
+                                // the meet point.
+                                let a = add(meet, scale3(t[k], s.spread));
+                                let b = add(meet, scale3(t[k1], s.spread));
+                                let pts = profile_points(&arc, a, meet, b);
+                                for p in 0..pts.len() {
+                                    c.push(new_point(&mut w, pts[p], v));
+                                }
+                                at.push(0);
+                                at.push(segs);
+                                sd.push(side(a, meet, b, SIDE_CIRCLE));
+                                ok.push(true);
+                            } else if lean < 0.0 && s.miter_outer != MITER_SHARP && count >= 3 && outer == NONE {
+                                outer = k;
+                                outer_meet = meet;
+                            } else {
+                                c.push(new_point(&mut w, meet, v));
+                                at.push(0);
+                            }
+                        }
+                    } else if on[k] {
+                        c.push(slide[k1]);
+                        at.push(0);
+                    } else if on[k1] {
+                        c.push(slide[k]);
+                        at.push(0);
+                    } else {
+                        if slide[k] != NONE {
+                            c.push(slide[k]);
+                        }
+                        if !lone {
+                            c.push(v);
+                        }
+                        if slide[k1] != NONE {
+                            c.push(slide[k1]);
+                        }
+                        for a in 0..c.len() {
+                            at.push(a);
+                            if a + 1 < c.len() {
+                                sd.push(dummy_side());
+                                ok.push(false);
+                            }
+                        }
+                    }
+                    chain.push(c);
+                    cat.push(at);
+                    cside.push(sd);
+                    cok.push(ok);
+                }
+                if outer != NONE {
+                    // Blender's outer miter: the two ends slide along their
+                    // edges from the meet point until level (across the
+                    // edge) with the far side of their own strip; ARC joins
+                    // them by a circular profile through the meet point,
+                    // PATCH by two straight pieces through it.
+                    let k = outer;
+                    let k1 = (k + 1) % ne;
+                    let meet = outer_meet;
+                    let before = if closed || k > 0 {
+                        let ch = &chain[(k + nf - 1) % nf];
+                        w.pos[ch[ch.len() - 1]]
+                    } else {
+                        pv
+                    };
+                    let after = if k1 < nf { w.pos[chain[k1][0]] } else { pv };
+                    let d1 = scale3(t[k], -1.0);
+                    let d3 = scale3(t[k1], -1.0);
+                    let co1 = add(meet, scale3(d1, dot(sub(before, meet), d1)));
+                    let co3 = add(meet, scale3(d3, dot(sub(after, meet), d3)));
+                    let mut c: Vec<usize> = Vec::new();
+                    let mut at: Vec<usize> = Vec::new();
+                    let mut sd: Vec<Side> = Vec::new();
+                    let mut ok: Vec<bool> = Vec::new();
+                    if s.miter_outer == MITER_ARC {
+                        let pts = profile_points(&arc, co1, meet, co3);
+                        for p in 0..pts.len() {
+                            c.push(new_point(&mut w, pts[p], v));
+                        }
+                        at.push(0);
+                        at.push(segs);
+                        sd.push(side(co1, meet, co3, SIDE_CIRCLE));
+                        ok.push(true);
+                    } else {
+                        let p1 = line_points(co1, meet, segs);
+                        let p2 = line_points(meet, co3, segs);
+                        for p in 0..p1.len() {
+                            c.push(new_point(&mut w, p1[p], v));
+                        }
+                        for p in 1..p2.len() {
+                            c.push(new_point(&mut w, p2[p], v));
+                        }
+                        at.push(0);
+                        at.push(segs);
+                        at.push(2 * segs);
+                        sd.push(side(co1, meet, meet, SIDE_LINE));
+                        sd.push(side(meet, meet, co3, SIDE_LINE));
+                        ok.push(true);
+                        ok.push(true);
+                    }
+                    chain[k] = c;
+                    cat[k] = at;
+                    cside[k] = sd;
+                    cok[k] = ok;
+                }
+            } else {
+                // Vertex bevel: a point on every edge, a profile in every face.
+                let item = picked[v];
+                let mut point = vec![NONE; ne];
+                for j in 0..ne {
+                    let mut dist = s.amount * weight_of(s, item) * scale;
+                    if s.width_mode == WIDTH_PERCENT {
+                        dist = pct * weight_of(s, item) * len[j];
+                    }
+                    point[j] = new_point(&mut w, add(pv, scale3(t[j], dist)), v);
+                    let e = eid[j];
+                    let end = if edges[e].a == v { 0 } else { 1 };
+                    slid[e][end] = dist;
+                    slid_by[e] = item;
+                }
+                for k in 0..nf {
+                    let k1 = (k + 1) % ne;
+                    let mut c: Vec<usize> = vec![point[k]];
+                    let pts = profile_points(&shp, w.pos[point[k]], pv, w.pos[point[k1]]);
+                    for a in 1..(pts.len() - 1) {
+                        c.push(new_point(&mut w, pts[a], v));
+                    }
+                    c.push(point[k1]);
+                    cat.push(vec![0, c.len() - 1]);
+                    cside.push(vec![side(w.pos[point[k]], pv, w.pos[point[k1]], SIDE_PROFILE)]);
+                    cok.push(vec![true]);
+                    chain.push(c);
+                }
+            }
+            // Classification (edge bevel).
+            let mut singles = true;
+            for k in 0..nf {
+                if chain[k].len() != 1 {
+                    singles = false;
+                }
+            }
+            let mut distinct: Vec<usize> = Vec::new();
+            for k in 0..nf {
+                for a in 0..chain[k].len() {
+                    push_unique(&mut distinct, chain[k][a]);
+                }
+            }
+            if distinct.len() > 1 && distinct[0] == distinct[distinct.len() - 1] {
+                distinct.pop();
+            }
+            let edge_mode = s.affect == AFFECT_EDGES;
+            let terminal = edge_mode && closed && ne == 3 && count == 1;
+            let shared = edge_mode && closed && count == 2 && singles && distinct.len() == 2;
+            let tri = edge_mode && closed && ne == 3 && count == 3 && singles;
+            let mut frame = [0.0; 3];
+            if tri {
+                let c0 = w.pos[chain[0][0]];
+                let c1 = w.pos[chain[1][0]];
+                let c2 = w.pos[chain[2][0]];
+                frame = scale3(sub(add(add(c0, c1), c2), pv), 0.5);
+            }
+            corner_of[v] = corners.len();
+            corners.push(Corner { v: v, fan: fanv, edge: eid, chain: chain, cat: cat, cside: cside, cok: cok, beveled: count, terminal: terminal, shared: shared, tri: tri, frame: frame });
+        }
+    }
+    // Linear limits: slide points on one edge must not meet.
+    for e in 0..edges.len() {
+        let total = slid[e][0] + slid[e][1];
+        if total > 0.0 {
+            let l = length(sub(m.positions[edges[e].b], m.positions[edges[e].a]));
+            let ratio = l / total;
+            if ratio * scale < limit {
+                limit = ratio * scale;
+            }
+            if ratio <= 1.0 + 1e-12 && !s.clamp {
+                return failed(ERROR_OVERLAP, slid_by[e], edges[e].a, limit);
+            }
+        }
+    }
+    // Profiles of beveled edges at both ends, from the face running
+    // a -> b (g) to the other (h). On an edge with one face, the missing
+    // face's side point is the vertex itself and the profile is straight.
+    let mut prof: Vec<[Vec<usize>; 2]> = Vec::new();
+    let mut pside: Vec<[Side; 2]> = Vec::new();
+    let mut in_ring: Vec<[bool; 2]> = Vec::new();
+    for _ in 0..edges.len() {
+        prof.push([Vec::new(), Vec::new()]);
+        pside.push([dummy_side(), dummy_side()]);
+        in_ring.push([true, true]);
+    }
+    if s.affect == AFFECT_EDGES {
+        for ci in 0..corners.len() {
+            let v = corners[ci].v;
+            let ne = corners[ci].fan.x.len();
+            let nf = corners[ci].fan.faces.len();
+            let closed = corners[ci].fan.closed;
+            let mut first_shared = NONE;
+            let mut lines: Vec<usize> = Vec::new(); // boundary edges done here
+            for j in 0..ne {
+                let e = corners[ci].edge[j];
+                if bev[e] != NONE {
+                    let side_prev = if closed || j > 0 {
+                        let ch = &corners[ci].chain[(j + nf - 1) % nf];
+                        ch[ch.len() - 1]
+                    } else {
+                        v
+                    };
+                    let side_next = if j < nf { corners[ci].chain[j][0] } else { v };
+                    let at_b = edges[e].b == v;
+                    // g runs a -> b: at b it has the edge as prev.
+                    let sg = if at_b { side_prev } else { side_next };
+                    let sh_ = if at_b { side_next } else { side_prev };
+                    let end = if at_b { 1 } else { 0 };
+                    let boundary = edges[e].ab == NONE || edges[e].ba == NONE;
+                    let mut ids: Vec<usize> = Vec::new();
+                    let sd;
+                    if corners[ci].shared && first_shared != NONE {
+                        let oend = if edges[first_shared].b == v { 1 } else { 0 };
+                        let other = &prof[first_shared][oend];
+                        let len = other.len();
+                        if other[0] == sh_ && other[len - 1] == sg {
+                            for a in 0..len {
+                                ids.push(other[len - 1 - a]);
+                            }
+                            sd = reversed(&pside[first_shared][oend]);
+                        } else {
+                            for a in 0..len {
+                                ids.push(other[a]);
+                            }
+                            sd = copy(&pside[first_shared][oend]);
+                        }
+                    } else if boundary {
+                        // A flat strip: straight from the face's side point
+                        // to the vertex. Two boundary edges meeting at the
+                        // same side point share the line (and leave no
+                        // hole between them).
+                        let mut reuse = NONE;
+                        for x in 0..lines.len() {
+                            let o = lines[x];
+                            let oend = if edges[o].b == v { 1 } else { 0 };
+                            let p = &prof[o][oend];
+                            let a0 = p[0];
+                            let a1 = p[p.len() - 1];
+                            if (a0 == sg && a1 == sh_) || (a0 == sh_ && a1 == sg) {
+                                reuse = o;
+                            }
+                        }
+                        if reuse != NONE {
+                            let oend = if edges[reuse].b == v { 1 } else { 0 };
+                            let other = prof[reuse][oend].clone();
+                            let len = other.len();
+                            if other[0] == sg {
+                                ids = other;
+                                sd = copy(&pside[reuse][oend]);
+                            } else {
+                                for a in 0..len {
+                                    ids.push(other[len - 1 - a]);
+                                }
+                                sd = reversed(&pside[reuse][oend]);
+                            }
+                            in_ring[reuse][oend] = false;
+                            in_ring[e][end] = false;
+                        } else {
+                            ids = line_ids(&mut w, sg, sh_, segs, v);
+                            sd = side(w.pos[sg], w.pos[sg], w.pos[sh_], SIDE_LINE);
+                        }
+                        lines.push(e);
+                    } else {
+                        let pa = w.pos[sg];
+                        let pb = w.pos[sh_];
+                        let pvv = m.positions[v];
+                        let mut o = pvv;
+                        if !(corners[ci].terminal || corners[ci].shared) {
+                            // As Blender's project_to_edge: the point of the
+                            // edge's line nearest the line through pa and pb.
+                            let tt = unit(sub(m.positions[corners[ci].fan.x[j]], pvv));
+                            let mid = scale3(add(pa, pb), 0.5);
+                            o = add(pvv, scale3(tt, dot(sub(mid, pvv), tt)));
+                            let d = sub(pb, pa);
+                            let dd = dot(d, d);
+                            let td = dot(tt, d);
+                            let den = dd - td * td;
+                            if den > 1e-12 * dd {
+                                let r = sub(pvv, pa);
+                                let sv = (td * dot(d, r) - dd * dot(tt, r)) / den;
+                                o = add(pvv, scale3(tt, sv));
+                            }
+                        }
+                        // Blender's set_profile_params: when the ends and the
+                        // control point are (nearly) on one line (an edge
+                        // between faces in one plane), the control point
+                        // moves to the vertex, or to where the neighbours'
+                        // offset lines meet when both are beveled; if that
+                        // is still on the line, the profile is straight and
+                        // evenly divided.
+                        let mut linear = false;
+                        if !(corners[ci].terminal || corners[ci].shared) && nearly_parallel(sub(o, pa), sub(o, pb)) {
+                            o = pvv;
+                            let jp = (j + ne - 1) % ne;
+                            let jn = (j + 1) % ne;
+                            if closed && corners[ci].beveled >= 3 && bev[corners[ci].edge[jp]] != NONE && bev[corners[ci].edge[jn]] != NONE {
+                                let d3 = unit(sub(m.positions[corners[ci].fan.x[jp]], pvv));
+                                let d4 = unit(sub(m.positions[corners[ci].fan.x[jn]], pvv));
+                                if nearly_parallel(d3, d4) {
+                                    linear = true;
+                                } else {
+                                    let p3 = w.pos[side_prev];
+                                    let p4 = w.pos[side_next];
+                                    let r = sub(p3, p4);
+                                    let b34 = dot(d3, d4);
+                                    let den = 1.0 - b34 * b34;
+                                    if den > 1e-12 {
+                                        let s3 = (b34 * dot(d4, r) - dot(d3, r)) / den;
+                                        o = add(p3, scale3(d3, s3));
+                                    } else {
+                                        linear = true;
+                                    }
+                                }
+                            }
+                            if nearly_parallel(sub(o, pa), sub(o, pb)) {
+                                linear = true;
+                            }
+                        }
+                        let pts = if linear { line_points(pa, pb, segs) } else { profile_points(&shp, pa, o, pb) };
+                        ids.push(sg);
+                        for a in 1..(pts.len() - 1) {
+                            ids.push(new_point(&mut w, pts[a], v));
+                        }
+                        ids.push(sh_);
+                        sd = if linear { side(pa, pa, pb, SIDE_LINE) } else { side(pa, o, pb, SIDE_PROFILE) };
+                        if corners[ci].shared {
+                            first_shared = e;
+                        }
+                    }
+                    prof[e][end] = ids;
+                    pside[e][end] = sd;
+                }
+            }
+            // A boundary edge's line that runs along an unbeveled edge into
+            // a face that still has the vertex: that face takes the line's
+            // points between its side point and the vertex.
+            if !closed {
+                for x in 0..lines.len() {
+                    let e = lines[x];
+                    let end = if edges[e].b == v { 1 } else { 0 };
+                    if in_ring[e][end] {
+                        let p = prof[e][end].clone();
+                        let len = p.len();
+                        let far = if p[0] == v { p[len - 1] } else { p[0] };
+                        let mut done = false;
+                        for k in 0..nf {
+                            if !done {
+                                let ch = corners[ci].chain[k].clone();
+                                for a in 0..(ch.len() - 1) {
+                                    if !done && ((ch[a] == far && ch[a + 1] == v) || (ch[a] == v && ch[a + 1] == far)) {
+                                        // Points from ch[a] towards ch[a + 1].
+                                        let mut mid: Vec<usize> = Vec::new();
+                                        let forward = p[0] == ch[a];
+                                        for b in 1..(len - 1) {
+                                            mid.push(if forward { p[b] } else { p[len - 1 - b] });
+                                        }
+                                        let mut c2: Vec<usize> = Vec::new();
+                                        for b in 0..(a + 1) {
+                                            c2.push(ch[b]);
+                                        }
+                                        for b in 0..mid.len() {
+                                            c2.push(mid[b]);
+                                        }
+                                        for b in (a + 1)..ch.len() {
+                                            c2.push(ch[b]);
+                                        }
+                                        // Corners after a move by the new points;
+                                        // the piece a..a+1 becomes a straight side.
+                                        let shift = mid.len();
+                                        let old_at = corners[ci].cat[k].clone();
+                                        let mut at: Vec<usize> = Vec::new();
+                                        let mut gap = NONE;
+                                        for q in 0..old_at.len() {
+                                            if old_at[q] == a {
+                                                gap = q;
+                                            }
+                                            at.push(if old_at[q] > a { old_at[q] + shift } else { old_at[q] });
+                                        }
+                                        corners[ci].chain[k] = c2;
+                                        corners[ci].cat[k] = at;
+                                        if gap != NONE && gap < corners[ci].cok[k].len() {
+                                            corners[ci].cok[k][gap] = true;
+                                            corners[ci].cside[k][gap] = side(w.pos[ch[a]], w.pos[ch[a]], w.pos[ch[a + 1]], SIDE_LINE);
+                                        }
+                                        in_ring[e][end] = false;
+                                        done = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // The third face takes the profile of a lone edge.
+            if corners[ci].terminal {
+                let mut b = 0;
+                for j in 0..ne {
+                    if bev[corners[ci].edge[j]] != NONE {
+                        b = j;
+                    }
+                }
+                let o = (b + 1) % ne; // face between the two unbeveled edges
+                let e = corners[ci].edge[b];
+                let p = prof[e][if edges[e].b == v { 1 } else { 0 }].clone();
+                let start = corners[ci].chain[b][0]; // slide on edge b+1
+                let finish = corners[ci].chain[(b + nf - 1) % nf][0]; // slide on edge b-1
+                let mut c: Vec<usize> = vec![start];
+                let len = p.len();
+                if p[0] == start {
+                    for a in 1..(len - 1) {
+                        c.push(p[a]);
+                    }
+                } else {
+                    for a in 1..(len - 1) {
+                        c.push(p[len - 1 - a]);
+                    }
+                }
+                c.push(finish);
+                corners[ci].cat[o] = vec![0, c.len() - 1];
+                corners[ci].cside[o] = vec![dummy_side()];
+                corners[ci].cok[o] = vec![false];
+                corners[ci].chain[o] = c;
+            }
+        }
+        // Side points must not cross along a beveled edge.
+        for e in 0..edges.len() {
+            if bev[e] != NONE {
+                let a = m.positions[edges[e].a];
+                let b = m.positions[edges[e].b];
+                let l = length(sub(b, a));
+                let t = unit(sub(b, a));
+                for side_ in 0..2 {
+                    let pa = prof[e][0][if side_ == 0 { 0 } else { prof[e][0].len() - 1 }];
+                    let pb = prof[e][1][if side_ == 0 { 0 } else { prof[e][1].len() - 1 }];
+                    let total = dot(sub(w.pos[pa], a), t) + dot(sub(b, w.pos[pb]), t);
+                    if total > 0.0 {
+                        let ratio = l / total;
+                        if ratio * scale < limit {
+                            limit = ratio * scale;
+                        }
+                        if ratio <= 1.0 + 1e-12 && !s.clamp {
+                            return failed(ERROR_OVERLAP, bev[e], edges[e].a, limit);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out.limit = limit;
+
+    // ------------------------------------------------------- faces
+    let mut fs: Vec<usize> = vec![0];
+    let mut corners_out: Vec<usize> = Vec::new();
+    let mut uvs: Vec<[f64; 2]> = Vec::new();
+    let mut mats: Vec<usize> = Vec::new();
+    let mut sharp: Vec<[usize; 2]> = Vec::new();
+    let mut seams: Vec<[usize; 2]> = Vec::new();
+    // Original faces.
+    for f in 0..faces {
+        let s0 = m.face_starts[f];
+        let s1 = m.face_starts[f + 1];
+        let mut ids: Vec<usize> = Vec::new();
+        let mut firsts: Vec<usize> = Vec::new();
+        let mut lasts: Vec<usize> = Vec::new();
+        let mut changed = false;
+        for k in s0..s1 {
+            let v = m.corners[k];
+            let before = ids.len();
+            if is_bv[v] {
+                let c = &corners[corner_of[v]];
+                let mut at = NONE;
+                for i in 0..c.fan.faces.len() {
+                    if c.fan.corner[i] == k {
+                        at = i;
+                    }
+                }
+                let ch = &c.chain[at];
+                for a in 0..ch.len() {
+                    let id = ch[ch.len() - 1 - a];
+                    if ids.is_empty() || ids[ids.len() - 1] != id {
+                        ids.push(id);
+                    }
+                    if id != v {
+                        changed = true;
+                    }
+                }
+            } else {
+                ids.push(v);
+            }
+            firsts.push(if ids.len() > before { ids[before] } else { ids[ids.len() - 1] });
+            lasts.push(ids[ids.len() - 1]);
+        }
+        if ids.len() > 1 && ids[0] == ids[ids.len() - 1] {
+            ids.pop();
+        }
+        for a in 0..ids.len() {
+            corners_out.push(ids[a]);
+            if has_uv {
+                if ids[a] < n {
+                    uvs.push(uv_of_corner(m, f, ids[a]));
+                } else {
+                    uvs.push(face_uv(m, normal[f], f, w.pos[ids[a]]));
+                }
+            }
+        }
+        fs.push(corners_out.len());
+        mats.push(if m.materials.is_empty() { 0 } else { m.materials[f] });
+        out.face_origin.push(f);
+        out.face_kind.push(KIND_ORIGINAL);
+        out.face_element.push(f);
+        out.changed.push(changed);
+        out.facing.push(normal[f]);
+        // Flags of unbeveled edges, with moved ends.
+        let len = s1 - s0;
+        for k in 0..len {
+            let a = m.corners[s0 + k];
+            let b = m.corners[s0 + (k + 1) % len];
+            let e = find_edge(&edges, a, b);
+            if bev[e] == NONE {
+                let na = lasts[k];
+                let nb = firsts[(k + 1) % len];
+                if has_flag(&m.sharp, a, b) && !has_flag(&sharp, na, nb) {
+                    sharp.push([na, nb]);
+                }
+                if has_flag(&m.seams, a, b) && !has_flag(&seams, na, nb) {
+                    seams.push([na, nb]);
+                }
+            }
+        }
+    }
+    // Strips.
+    let mut strip_uv: Vec<[Vec<[f64; 2]>; 2]> = Vec::new();
+    for _ in 0..edges.len() {
+        strip_uv.push([Vec::new(), Vec::new()]);
+    }
+    if s.affect == AFFECT_EDGES {
+        for e in 0..edges.len() {
+            if bev[e] != NONE {
+                let g = edges[e].ab;
+                let h = edges[e].ba;
+                let one = if g == NONE { h } else if h == NONE { g } else { NONE }; // the only face
+                let pa = prof[e][0].clone();
+                let pb = prof[e][1].clone();
+                let cnt = pa.len();
+                let segs_here = cnt - 1;
+                let first = if g != NONE { g } else { h };
+                let mg = if m.materials.is_empty() { 0 } else { m.materials[first] };
+                let material = if s.material != NONE { s.material } else { mg };
+                let a = edges[e].a;
+                let b = edges[e].b;
+                let mut seam = false;
+                let mut lerp_a: Vec<[f64; 2]> = Vec::new();
+                let mut lerp_b: Vec<[f64; 2]> = Vec::new();
+                if has_uv {
+                    if one != NONE {
+                        // Flat in its face: that face's own UVs throughout.
+                        let mut ua: Vec<[f64; 2]> = Vec::new();
+                        let mut ub: Vec<[f64; 2]> = Vec::new();
+                        for k in 0..cnt {
+                            ua.push(if pa[k] < n { uv_of_corner(m, one, pa[k]) } else { face_uv(m, normal[one], one, w.pos[pa[k]]) });
+                            ub.push(if pb[k] < n { uv_of_corner(m, one, pb[k]) } else { face_uv(m, normal[one], one, w.pos[pb[k]]) });
+                        }
+                        lerp_a = ua;
+                        lerp_b = ub;
+                    } else {
+                        seam = uv_of_corner(m, g, a) != uv_of_corner(m, h, a) || uv_of_corner(m, g, b) != uv_of_corner(m, h, b);
+                        let ends = [&pa, &pb];
+                        for end in 0..2 {
+                            let p = ends[end];
+                            let ug = face_uv(m, normal[g], g, w.pos[p[0]]);
+                            let uh = face_uv(m, normal[h], h, w.pos[p[cnt - 1]]);
+                            let mut total = 0.0;
+                            let mut cum: Vec<f64> = vec![0.0];
+                            for k in 1..cnt {
+                                total += length(sub(w.pos[p[k]], w.pos[p[k - 1]]));
+                                cum.push(total);
+                            }
+                            let mut list: Vec<[f64; 2]> = Vec::new();
+                            for k in 0..cnt {
+                                let f = if total > 0.0 { cum[k] / total } else { 0.0 };
+                                list.push([ug[0] + (uh[0] - ug[0]) * f, ug[1] + (uh[1] - ug[1]) * f]);
+                            }
+                            if end == 0 {
+                                lerp_a = list;
+                            } else {
+                                lerp_b = list;
+                            }
+                        }
+                    }
+                    strip_uv[e] = [lerp_a.clone(), lerp_b.clone()];
+                }
+                for k in 0..segs_here {
+                    let quad = [pb[k], pa[k], pa[k + 1], pb[k + 1]];
+                    for c in 0..4 {
+                        corners_out.push(quad[c]);
+                    }
+                    if has_uv {
+                        let use_g = 2 * k + 1 < segs_here || segs_here == 1;
+                        for c in 0..4 {
+                            if seam {
+                                let f = if use_g { g } else { h };
+                                uvs.push(face_uv(m, normal[f], f, w.pos[quad[c]]));
+                            } else {
+                                let list = if c == 0 || c == 3 { &lerp_b } else { &lerp_a };
+                                let idx = if c == 0 || c == 1 { k } else { k + 1 };
+                                uvs.push(list[idx]);
+                            }
+                        }
+                    }
+                    fs.push(corners_out.len());
+                    mats.push(material);
+                    out.face_origin.push(NONE);
+                    out.face_kind.push(KIND_STRIP);
+                    out.face_element.push(bev[e]);
+                    out.changed.push(true);
+                    out.facing.push(if one != NONE { normal[one] } else { add(normal[g], normal[h]) });
+                }
+                if s.mark_sharp && has_flag(&m.sharp, a, b) {
+                    sharp.push([pa[0], pb[0]]);
+                    sharp.push([pa[cnt - 1], pb[cnt - 1]]);
+                }
+                if s.mark_seam && has_flag(&m.seams, a, b) {
+                    seams.push([pa[0], pb[0]]);
+                    seams.push([pa[cnt - 1], pb[cnt - 1]]);
+                }
+            }
+        }
+    }
+    // Patches and polygons over the holes.
+    for ci in 0..corners.len() {
+        let c = &corners[ci];
+        let v = c.v;
+        let nf = c.fan.faces.len();
+        let ne = c.fan.x.len();
+        if c.terminal || c.shared {
+            // Covered by the faces and strips.
+        } else if !c.fan.closed && s.affect != AFFECT_EDGES {
+            // A vertex bevel on a boundary leaves the corner open.
+        } else {
+            // The ring: each face's chain, then the profile of the edge
+            // after it; at a boundary vertex, then the vertex and the
+            // profile of the first edge.
+            let mut ring = Ring { cid: Vec::new(), cuv: Vec::new(), gid: Vec::new(), guv: Vec::new(), gside: Vec::new(), gok: Vec::new() };
+            for k in 0..nf {
+                let f = c.fan.faces[k];
+                let ch = &c.chain[k];
+                let at = &c.cat[k];
+                for q in 0..at.len() {
+                    let id = ch[at[q]];
+                    let uv = if !has_uv { [0.0, 0.0] } else if id == v { uv_of_corner(m, f, v) } else { face_uv(m, normal[f], f, w.pos[id]) };
+                    ring_corner(&mut ring, id, uv);
+                    if q + 1 < at.len() {
+                        let mut ids: Vec<usize> = Vec::new();
+                        let mut us: Vec<[f64; 2]> = Vec::new();
+                        for a in (at[q] + 1)..at[q + 1] {
+                            ids.push(ch[a]);
+                            us.push(if has_uv { face_uv(m, normal[f], f, w.pos[ch[a]]) } else { [0.0, 0.0] });
+                        }
+                        if c.cok[k][q] {
+                            ring_side(&mut ring, ids, us, copy(&c.cside[k][q]));
+                        } else {
+                            let nr = ring.cid.len();
+                            ring.gid[nr - 1] = ids;
+                            ring.guv[nr - 1] = us;
+                            ring.gok[nr - 1] = false;
+                        }
+                    }
+                }
+                let j = (k + 1) % ne;
+                let has_next = c.fan.closed || k + 1 < ne;
+                if has_next && s.affect == AFFECT_EDGES && bev[c.edge[j]] != NONE {
+                    let e = c.edge[j];
+                    let end = if edges[e].b == v { 1 } else { 0 };
+                    if in_ring[e][end] {
+                        let p = &prof[e][end];
+                        let len = p.len();
+                        let forward = edges[e].b == v; // face k is g at b
+                        let mut ids: Vec<usize> = Vec::new();
+                        let mut us: Vec<[f64; 2]> = Vec::new();
+                        for a in 1..(len - 1) {
+                            let idx = if forward { a } else { len - 1 - a };
+                            ids.push(p[idx]);
+                            us.push(if has_uv && !strip_uv[e][end].is_empty() { strip_uv[e][end][idx] } else { [0.0, 0.0] });
+                        }
+                        let sd = if forward { copy(&pside[e][end]) } else { reversed(&pside[e][end]) };
+                        ring_side(&mut ring, ids, us, sd);
+                    }
+                }
+            }
+            if !c.fan.closed {
+                ring_corner(&mut ring, v, if has_uv { uv_of_corner(m, c.fan.faces[0], v) } else { [0.0, 0.0] });
+                let e = c.edge[0];
+                if s.affect == AFFECT_EDGES && bev[e] != NONE {
+                    let end = if edges[e].b == v { 1 } else { 0 };
+                    if in_ring[e][end] {
+                        let p = &prof[e][end];
+                        let len = p.len();
+                        let forward = p[0] == v;
+                        let mut ids: Vec<usize> = Vec::new();
+                        let mut us: Vec<[f64; 2]> = Vec::new();
+                        for a in 1..(len - 1) {
+                            let idx = if forward { a } else { len - 1 - a };
+                            ids.push(p[idx]);
+                            us.push(if has_uv && !strip_uv[e][end].is_empty() { strip_uv[e][end][idx] } else { [0.0, 0.0] });
+                        }
+                        let sd = if forward { copy(&pside[e][end]) } else { reversed(&pside[e][end]) };
+                        ring_side(&mut ring, ids, us, sd);
+                    }
+                }
+            }
+            let nc = ring.cid.len();
+            if nc > 1 && ring.cid[0] == ring.cid[nc - 1] && ring.gid[nc - 1].is_empty() && !ring.gok[nc - 1] {
+                ring.cid.pop();
+                ring.cuv.pop();
+                ring.gid.pop();
+                ring.guv.pop();
+                ring.gside.pop();
+                ring.gok.pop();
+            }
+            let nc = ring.cid.len();
+            let mut facing = [0.0; 3];
+            for k in 0..nf {
+                facing = add(facing, normal[c.fan.faces[k]]);
+            }
+            // Material: the most common around the vertex (lowest on a tie).
+            let mut count_mat: Vec<[usize; 2]> = Vec::new();
+            for k in 0..nf {
+                let mat = if m.materials.is_empty() { 0 } else { m.materials[c.fan.faces[k]] };
+                let mut found = false;
+                for x in 0..count_mat.len() {
+                    if count_mat[x][0] == mat {
+                        count_mat[x][1] += 1;
+                        found = true;
+                    }
+                }
+                if !found {
+                    count_mat.push([mat, 1]);
+                }
+            }
+            let mut material = count_mat[0][0];
+            let mut best = count_mat[0][1];
+            for x in 1..count_mat.len() {
+                if count_mat[x][1] > best || (count_mat[x][1] == best && count_mat[x][0] < material) {
+                    material = count_mat[x][0];
+                    best = count_mat[x][1];
+                }
+            }
+            if s.material != NONE {
+                material = s.material;
+            }
+            // UV seam around v: use one face's UVs for the whole patch.
+            let mut uv_face = NONE;
+            if has_uv {
+                let base = uv_of_corner(m, c.fan.faces[0], v);
+                let mut seam = false;
+                for k in 0..nf {
+                    if uv_of_corner(m, c.fan.faces[k], v) != base {
+                        seam = true;
+                    }
+                }
+                if s.affect == AFFECT_EDGES {
+                    for k in 0..ne {
+                        let e = c.edge[k];
+                        if bev[e] != NONE && strip_uv[e][0].is_empty() {
+                            seam = true;
+                        }
+                        if bev[e] != NONE && has_flag(&m.seams, edges[e].a, edges[e].b) {
+                            seam = true;
+                        }
+                    }
+                }
+                if seam {
+                    let mut best_dot = -1e300;
+                    for k in 0..nf {
+                        let d = dot(normal[c.fan.faces[k]], facing);
+                        if d > best_dot {
+                            best_dot = d;
+                            uv_face = c.fan.faces[k];
+                        }
+                    }
+                }
+            }
+            // At a boundary vertex the ring may pass the vertex more than
+            // once: each stretch from the vertex back to it is a hole of
+            // its own.
+            let mut starts: Vec<usize> = Vec::new();
+            if !c.fan.closed {
+                for q in 0..nc {
+                    if ring.cid[q] == v {
+                        starts.push(q);
+                    }
+                }
+            }
+            if starts.is_empty() {
+                starts.push(0);
+            }
+            for piece in 0..starts.len() {
+                let s0 = starts[piece];
+                let count = if starts.len() == 1 { nc } else { (starts[(piece + 1) % starts.len()] + nc - s0 - 1) % nc + 1 };
+                let mut ids: Vec<usize> = Vec::new();
+                let mut ids_uv: Vec<[f64; 2]> = Vec::new();
+                let mut sides: Vec<Side> = Vec::new();
+                let mut gridable = count >= 3;
+                for q in 0..count {
+                    let x = (s0 + q) % nc;
+                    ids.push(ring.cid[x]);
+                    ids_uv.push(ring.cuv[x]);
+                    for a in 0..ring.gid[x].len() {
+                        ids.push(ring.gid[x][a]);
+                        ids_uv.push(ring.guv[x][a]);
+                    }
+                    if !ring.gok[x] || ring.gid[x].len() + 1 != segs {
+                        gridable = false;
+                    }
+                    sides.push(copy(&ring.gside[x]));
+                }
+                let mut keep = ids.len() >= 3;
+                if keep {
+                    let cap = newell(&w.pos, &ids);
+                    let mut per = 0.0;
+                    for a in 0..ids.len() {
+                        per += length(sub(w.pos[ids[(a + 1) % ids.len()]], w.pos[ids[a]]));
+                    }
+                    // Zero area at a boundary vertex: the strips and faces
+                    // close it already.
+                    if !c.fan.closed {
+                        keep = length(cap) > 1e-12 * per * per;
+                    }
+                    // At a boundary vertex, the corner polygon is surface only
+                    // if it faces the way the faces around it face; otherwise
+                    // it would lie across the opening, and the ring is the new
+                    // rim.
+                    if keep && !c.fan.closed && !(dot(cap, facing) > 1e-9 * length(cap) * length(facing)) {
+                        keep = false;
+                    }
+                }
+                if keep {
+                    let grid = s.fill == FILL_GRID && segs >= 2 && gridable;
+                    if grid {
+                        let mut rp: Vec<[f64; 3]> = Vec::new();
+                        for a in 0..ids.len() {
+                            rp.push(w.pos[ids[a]]);
+                        }
+                        let pv = m.positions[v];
+                        let mut all_profiles = true;
+                        for a in 0..sides.len() {
+                            if sides[a].kind != SIDE_PROFILE {
+                                all_profiles = false;
+                            }
+                        }
+                        let edge_mode = s.affect == AFFECT_EDGES;
+                        let square = shp.kind == SQUARE;
+                        let mut g;
+                        if edge_mode && c.fan.closed && square && segs % 2 == 0 && all_profiles && c.beveled >= 3 {
+                            g = square_grid(&sides, &mut sh, pv, segs);
+                        } else if c.tri && count == 3 && octant_ok(m, &normal, c, &w, square) && shp.kind != INNER {
+                            if square {
+                                g = box_grid(&sides, &mut sh, c.frame, segs);
+                            } else {
+                                g = octant_grid(&sides, &mut sh, c.frame, segs);
+                            }
+                        } else {
+                            g = adj_grid(&sides, &mut sh, pv, segs);
+                        }
+                        // Blender's pipe: two beveled edges in one line with a
+                        // beveled edge between them, every face along the
+                        // line: the patch lies on the pipe's profile.
+                        let jp = if count == 3 || count == 4 { find_pipe(m, &normal, c, &bev) } else { NONE };
+                        if jp != NONE && edge_mode && shp.kind == SUPER {
+                            let e = c.edge[jp];
+                            let end = if edges[e].b == v { 1 } else { 0 };
+                            let ps = &pside[e][end];
+                            let t = unit(sub(m.positions[c.fan.x[jp]], pv));
+                            for a in 0..g.pts.len() {
+                                g.pts[a] = snap_pipe(&shp, g.pts[a], ps.a, ps.o, ps.b, t);
+                            }
+                        }
+                        // As in Blender, the strips end on the patch's own
+                        // side points (for an odd or other count that is
+                        // not a power of two these are resampled from the
+                        // subdivided patch, not the evenly spaced profile).
+                        for a in 0..count {
+                            if sides[a].kind == SIDE_PROFILE || sides[a].kind == SIDE_CIRCLE {
+                                for l in 1..segs {
+                                    w.pos[ids[(a * segs + l) % ids.len()]] = at(&g, a, 0, l);
+                                }
+                            }
+                        }
+                        let patch = to_patch(&g, &rp, &ids_uv);
+                        let base = w.pos.len();
+                        for a in 0..patch.points.len() {
+                            new_point(&mut w, patch.points[a], v);
+                        }
+                        let r = ids.len();
+                        for f in 0..patch.faces.len() {
+                            let face = &patch.faces[f];
+                            for a in 0..face.len() {
+                                let id = if face[a] < r { ids[face[a]] } else { base + face[a] - r };
+                                corners_out.push(id);
+                                if has_uv {
+                                    if uv_face != NONE {
+                                        uvs.push(face_uv(m, normal[uv_face], uv_face, w.pos[id]));
+                                    } else if face[a] < r {
+                                        uvs.push(ids_uv[face[a]]);
+                                    } else {
+                                        uvs.push(patch.uvs[face[a] - r]);
+                                    }
+                                }
+                            }
+                            fs.push(corners_out.len());
+                            mats.push(material);
+                            out.face_origin.push(NONE);
+                            out.face_kind.push(KIND_PATCH);
+                            out.face_element.push(v);
+                            out.changed.push(true);
+                            out.facing.push(facing);
+                        }
+                    } else {
+                        // One polygon; for a lone edge at a four-way vertex a
+                        // fan of triangles from the point on the far edge
+                        // (Blender's terminal-edge fan).
+                        let mut polys: Vec<Vec<usize>> = Vec::new(); // positions in ids
+                        let mut far = NONE;
+                        if s.affect == AFFECT_EDGES && c.fan.closed && c.beveled == 1 && ne == 4 && segs >= 2 {
+                            let mut b = 0;
+                            for j in 0..ne {
+                                if bev[c.edge[j]] != NONE {
+                                    b = j;
+                                }
+                            }
+                            let ch = &c.chain[(b + 1) % nf];
+                            let id = ch[ch.len() - 1];
+                            for a in 0..ids.len() {
+                                if ids[a] == id {
+                                    far = a;
+                                }
+                            }
+                        }
+                        if far != NONE {
+                            let r = ids.len();
+                            for a in 1..(r - 1) {
+                                polys.push(vec![far, (far + a) % r, (far + a + 1) % r]);
+                            }
+                        } else {
+                            let mut all: Vec<usize> = Vec::new();
+                            for a in 0..ids.len() {
+                                all.push(a);
+                            }
+                            polys.push(all);
+                        }
+                        for q in 0..polys.len() {
+                            for x in 0..polys[q].len() {
+                                let a = polys[q][x];
+                                corners_out.push(ids[a]);
+                                if has_uv {
+                                    if uv_face != NONE {
+                                        uvs.push(face_uv(m, normal[uv_face], uv_face, w.pos[ids[a]]));
+                                    } else {
+                                        uvs.push(ids_uv[a]);
+                                    }
+                                }
+                            }
+                            fs.push(corners_out.len());
+                            mats.push(material);
+                            out.face_origin.push(NONE);
+                            out.face_kind.push(KIND_PATCH);
+                            out.face_element.push(v);
+                            out.changed.push(true);
+                            out.facing.push(facing);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Keep only used vertices, in order.
+    let total = w.pos.len();
+    let mut used = vec![false; total];
+    for a in 0..corners_out.len() {
+        used[corners_out[a]] = true;
+    }
+    let mut map = vec![NONE; total];
+    let mut mesh = crate::bevel::empty_mesh();
+    for i in 0..total {
+        if used[i] {
+            map[i] = mesh.positions.len();
+            mesh.positions.push(w.pos[i]);
+            out.vertex_origin.push(w.origin[i]);
+            out.vertex_element.push(w.element[i]);
+            if i >= n {
+                out.new_vertices += 1;
+            }
+        } else if i < n {
+            out.removed_vertices += 1;
+        }
+    }
+    for a in 0..corners_out.len() {
+        mesh.corners.push(map[corners_out[a]]);
+    }
+    mesh.face_starts = fs;
+    mesh.uvs = uvs;
+    mesh.materials = mats;
+    for i in 0..sharp.len() {
+        mesh.sharp.push([map[sharp[i][0]], map[sharp[i][1]]]);
+    }
+    for i in 0..seams.len() {
+        mesh.seams.push([map[seams[i][0]], map[seams[i][1]]]);
+    }
+    out.mesh = mesh;
+    out
+}
+
+fn weight_of(s: &Settings, i: usize) -> f64 {
+    if s.weights.is_empty() {
+        1.0
+    } else {
+        s.weights[i]
+    }
+}

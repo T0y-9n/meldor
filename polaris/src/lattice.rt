@@ -1,0 +1,96 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: deform a mesh with an eight-corner lattice (trilinear cage).
+//
+// source_min and source_max bound the source box. A vertex inside it,
+// boundary included, gets normalized coordinates t = (p - min) / (max - min)
+// per axis and maps to the trilinear sum of the eight cage corners. Corner k
+// is on the high side of X when k & 1, of Y when k & 2 and of Z when k & 4,
+// and its weight is the product of t or 1 - t per axis. Vertices outside the
+// box are copied exactly.
+//
+// On a box face the weights of the far corners are exactly zero, so moving
+// one corner never moves the opposite face. The weights are in [0, 1] and
+// add up to one, so outputs stay within the cage's range and are finite; a
+// non-finite result would still be rejected. Input is validated first and
+// never modified. Time is O(vertices); the only allocation is the result.
+
+const MAX_VERTICES: usize = 262_144;
+const MAX_COORD: f64 = 1_000_000.0;
+const MIN_EXTENT: f64 = 0.000001;
+const AXES: usize = 3;
+const CORNERS: usize = 8;
+
+pub fn apply(vertices: &[[f64; 3]], source_min: [f64; 3], source_max: [f64; 3], cage: &[[f64; 3]; 8]) -> Option<Vec<[f64; 3]>> {
+    let mut extent: [f64; 3] = [0.0; 3];
+    for c in 0..AXES {
+        if !valid(source_min[c]) || !valid(source_max[c]) {
+            return None;
+        }
+        extent[c] = source_max[c] - source_min[c];
+        if !(extent[c] >= MIN_EXTENT) {
+            return None;
+        }
+    }
+    for k in 0..CORNERS {
+        for c in 0..AXES {
+            if !valid(cage[k][c]) {
+                return None;
+            }
+        }
+    }
+    let count = vertices.len();
+    if count == 0 || count > MAX_VERTICES {
+        return None;
+    }
+    for i in 0..count {
+        for c in 0..AXES {
+            if !valid(vertices[i][c]) {
+                return None;
+            }
+        }
+    }
+
+    let mut result: Vec<[f64; 3]> = Vec::with_capacity(count);
+    for i in 0..count {
+        let p = vertices[i];
+        let mut inside = true;
+        for c in 0..AXES {
+            if p[c] < source_min[c] || p[c] > source_max[c] {
+                inside = false;
+            }
+        }
+        if !inside {
+            result.push(p);
+            continue;
+        }
+        // high[c] is the weight of the high side on axis c, low[c] of the low side.
+        let mut high: [f64; 3] = [0.0; 3];
+        let mut low: [f64; 3] = [0.0; 3];
+        for c in 0..AXES {
+            high[c] = (p[c] - source_min[c]) / extent[c];
+            low[c] = 1.0 - high[c];
+        }
+        let mut q: [f64; 3] = [0.0; 3];
+        for k in 0..CORNERS {
+            let wx = if k & 1 != 0 { high[0] } else { low[0] };
+            let wy = if k & 2 != 0 { high[1] } else { low[1] };
+            let wz = if k & 4 != 0 { high[2] } else { low[2] };
+            let w = wx * wy * wz;
+            for c in 0..AXES {
+                q[c] += w * cage[k][c];
+            }
+        }
+        for c in 0..AXES {
+            if !q[c].is_finite() {
+                return None;
+            }
+        }
+        result.push(q);
+    }
+    Some(result)
+}
+
+fn valid(x: f64) -> bool {
+    x.is_finite() && x.abs() <= MAX_COORD
+}

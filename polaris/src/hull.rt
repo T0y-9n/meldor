@@ -1,0 +1,95 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Read the named YZ sections of a hull. Source indices in the stream
+// start at one, leaving zero for vertices inserted during resampling.
+use crate::loft;
+use crate::loft_profile::NONE;
+use crate::{count, num};
+
+fn source(i: usize) -> usize {
+    if i == NONE { 0 } else { i + 1 }
+}
+
+pub fn build(a: &[&str]) {
+    let mut options = loft::settings();
+    options.mirror = a[3] == "1";
+    options.cap_start = true;
+    options.cap_end = true;
+    let mut sections = Vec::new();
+    let mut ids = Vec::new();
+    let mut p = 5;
+    let n = count(a[4]);
+    assert!(n >= 2 && n <= loft::MAX_SECTIONS);
+    for i in 0..n {
+        ids.push(a[p]);
+        let x = num(a[p + 1]);
+        let fixed = a[p + 2] == "1";
+        let width = num(a[p + 3]);
+        let size = count(a[p + 4]);
+        assert!(width > 0.0 && size <= loft::MAX_POINTS);
+        p += 5;
+        let mut points = Vec::new();
+        for _ in 0..size {
+            points.push([num(a[p]) * width, num(a[p + 1])]);
+            p += 2;
+        }
+        let mut s = loft::section(i, x, points, true);
+        s.fixed = fixed;
+        let corners = count(a[p]);
+        p += 1;
+        for _ in 0..corners {
+            s.corners.push(count(a[p]));
+            p += 1;
+        }
+        let seam = count(a[p]);
+        if seam > 0 {
+            s.seam = seam - 1;
+        }
+        let marks = count(a[p + 1]);
+        p += 2;
+        for _ in 0..marks {
+            s.landmarks.push([count(a[p]), count(a[p + 1])]);
+            p += 2;
+        }
+        sections.push(s);
+    }
+    assert!(p == a.len());
+    let out = loft::loft(&sections, &options);
+    if out.status != loft::STATUS_OK {
+        let id = if out.error_section < n { ids[out.error_section] } else { "-" };
+        println!(
+            "hull_error {} {} {} {} {} {}",
+            a[1], id, out.error, source(out.error_item),
+            source(out.error_faces[0]), source(out.error_faces[1])
+        );
+        return;
+    }
+
+    println!("M {} {}", a[1], a[2]);
+    for i in 0..out.rings {
+        println!("ring {} {} {}", ids[sections[i].id], out.ring_size, out.section_deviation[i]);
+        for j in 0..out.ring_size {
+            let v = i * out.ring_size + j;
+            let point = out.positions[v];
+            let side = if out.vertex_mirrored[v] { -1 } else { 1 };
+            println!(
+                "hv {} {} {} {} {}",
+                point[0], point[1], point[2], source(out.vertex_point[v]), side
+            );
+        }
+    }
+    for f in 0..out.faces {
+        let mut face = if out.face_kind[f] == loft::FACE_SKIN {
+            String::from("s")
+        } else {
+            String::from("f")
+        };
+        let mut uv = String::from("uv");
+        for k in out.face_starts[f]..out.face_starts[f + 1] {
+            face.push_str(&format!(" {}", out.corners[k]));
+            uv.push_str(&format!(" {} {}", out.uvs[k][0], out.uvs[k][1]));
+        }
+        println!("{}", face);
+        println!("{}", uv);
+    }
+}

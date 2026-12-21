@@ -1,0 +1,510 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: shared mesh helpers for the Decimate modifier (decimate.rt).
+//
+// Everything here is plain f64 arithmetic, integer work, Vec and loops.
+// Square roots go through crate::numeric::root. Nothing allocates more
+// than O(vertices + corners) at a time.
+//
+// - Work: the in-progress result a mode hands back to decimate.rt. It
+//   keeps original vertex numbers; decimate.rt compacts them.
+// - sort_keys: stable merge sort of indices by [u64; 4] keys, so the
+//   result never depends on input order beyond the keys themselves.
+// - ordered: maps an f64 to a u64 whose unsigned order is numeric order
+//   (with -0.0 folded into 0.0).
+// - polygon_normal: Newell's normal of a polygon given by corner indices.
+// - simple_polygon: true when a polygon projected on the plane of
+//   `normal` has positive area, no repeated vertex, no fold back and no
+//   two non-adjacent edges that touch or cross.
+// - check_polygons: manifold check used both on input and on output:
+//   every polygon has 3+ distinct in-range corners and a non-zero
+//   normal, no edge is used by more than two polygons, and no two
+//   polygons use the same vertex set.
+
+use crate::numeric::root;
+
+pub const NONE: usize = 1_000_000_000_000;
+
+pub struct Work {
+    pub positions: Vec<[f64; 3]>,
+    pub removed: Vec<bool>,
+    pub starts: Vec<usize>,
+    pub corners: Vec<usize>,
+    pub uvs: Vec<[f64; 2]>,
+    pub materials: Vec<usize>,
+    pub source_starts: Vec<usize>,
+    pub sources: Vec<usize>,
+    pub seams: Vec<[usize; 2]>,
+    pub sharp: Vec<[usize; 2]>,
+    pub done: usize,
+    pub complete: bool,
+    pub skipped: Vec<usize>,
+}
+
+pub fn new_work(positions: &[[f64; 3]], skips: usize) -> Work {
+    let mut p = Vec::new();
+    let mut removed = Vec::new();
+    for i in 0..positions.len() {
+        p.push(positions[i]);
+        removed.push(false);
+    }
+    Work {
+        positions: p,
+        removed: removed,
+        starts: vec![0],
+        corners: Vec::new(),
+        uvs: Vec::new(),
+        materials: Vec::new(),
+        source_starts: vec![0],
+        sources: Vec::new(),
+        seams: Vec::new(),
+        sharp: Vec::new(),
+        done: 0,
+        complete: true,
+        skipped: vec![0; skips],
+    }
+}
+
+// ------------------------------------------------------------ vectors
+
+pub fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+pub fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+pub fn scale(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+pub fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+pub fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+pub fn largest(v: [f64; 3]) -> f64 {
+    let mut m = v[0].abs();
+    if v[1].abs() > m {
+        m = v[1].abs();
+    }
+    if v[2].abs() > m {
+        m = v[2].abs();
+    }
+    m
+}
+
+// v / |v| into out; false when v is zero or not finite.
+pub fn unit(v: [f64; 3], out: &mut [f64; 3]) -> bool {
+    let m = largest(v);
+    if !(m > 0.0) || !m.is_finite() {
+        return false;
+    }
+    let s = [v[0] / m, v[1] / m, v[2] / m];
+    let length = root(dot(s, s));
+    if !(length > 0.0) {
+        return false;
+    }
+    out[0] = s[0] / length;
+    out[1] = s[1] / length;
+    out[2] = s[2] / length;
+    true
+}
+
+// |v| without overflow or underflow.
+pub fn length(v: [f64; 3]) -> f64 {
+    let m = largest(v);
+    if !(m > 0.0) {
+        return 0.0;
+    }
+    let s = [v[0] / m, v[1] / m, v[2] / m];
+    m * root(dot(s, s))
+}
+
+// Newell normal (twice the area vector) of the polygon `ids`.
+pub fn polygon_normal(positions: &[[f64; 3]], ids: &[usize]) -> [f64; 3] {
+    let n = ids.len();
+    let mut sum = [0.0; 3];
+    if n < 3 {
+        return sum;
+    }
+    // Relative to the first corner, which keeps the terms small.
+    let o = positions[ids[0]];
+    for k in 1..(n - 1) {
+        let a = sub(positions[ids[k]], o);
+        let b = sub(positions[ids[k + 1]], o);
+        let c = cross(a, b);
+        sum[0] += c[0];
+        sum[1] += c[1];
+        sum[2] += c[2];
+    }
+    sum
+}
+
+// ------------------------------------------------------------ ordering
+
+pub fn ordered(x: f64) -> u64 {
+    let bits = (x + 0.0).to_bits();
+    if bits >> 63 == 1 {
+        !bits
+    } else {
+        bits | (1u64 << 63)
+    }
+}
+
+pub fn less(a: [u64; 4], b: [u64; 4]) -> bool {
+    for k in 0..4 {
+        if a[k] < b[k] {
+            return true;
+        }
+        if a[k] > b[k] {
+            return false;
+        }
+    }
+    false
+}
+
+pub fn same(a: [u64; 4], b: [u64; 4]) -> bool {
+    a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3]
+}
+
+// Stable bottom-up merge sort; returns indices of `keys` in order.
+pub fn sort_keys(keys: &Vec<[u64; 4]>) -> Vec<usize> {
+    let n = keys.len();
+    let mut a = Vec::new();
+    for i in 0..n {
+        a.push(i);
+    }
+    let mut b = vec![0usize; n];
+    let mut width = 1;
+    while width < n {
+        let mut lo = 0;
+        while lo < n {
+            let mid = if lo + width < n { lo + width } else { n };
+            let hi = if lo + 2 * width < n { lo + 2 * width } else { n };
+            let mut i = lo;
+            let mut j = mid;
+            let mut k = lo;
+            while k < hi {
+                if i < mid && (j >= hi || !less(keys[a[j]], keys[a[i]])) {
+                    b[k] = a[i];
+                    i += 1;
+                } else {
+                    b[k] = a[j];
+                    j += 1;
+                }
+                k += 1;
+            }
+            lo = hi;
+        }
+        let held = a;
+        a = b;
+        b = held;
+        width *= 2;
+    }
+    a
+}
+
+pub fn edge_key(u: usize, v: usize) -> [u64; 4] {
+    if u < v {
+        [u as u64, v as u64, 0, 0]
+    } else {
+        [v as u64, u as u64, 0, 0]
+    }
+}
+
+// Sorted undirected edge list [u, v] with u < v, without repeats.
+pub fn sorted_edges(edges: &Vec<[usize; 2]>) -> Vec<[usize; 2]> {
+    let mut keys = Vec::new();
+    for i in 0..edges.len() {
+        keys.push(edge_key(edges[i][0], edges[i][1]));
+    }
+    let order = sort_keys(&keys);
+    let mut result: Vec<[usize; 2]> = Vec::new();
+    for k in 0..order.len() {
+        let e = keys[order[k]];
+        let pair = [e[0] as usize, e[1] as usize];
+        let n = result.len();
+        if n == 0 || result[n - 1][0] != pair[0] || result[n - 1][1] != pair[1] {
+            result.push(pair);
+        }
+    }
+    result
+}
+
+// Binary search in a list from sorted_edges.
+pub fn has_edge(list: &Vec<[usize; 2]>, u: usize, v: usize) -> bool {
+    let a = if u < v { u } else { v };
+    let b = if u < v { v } else { u };
+    let mut lo = 0;
+    let mut hi = list.len();
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let e = list[mid];
+        if e[0] == a && e[1] == b {
+            return true;
+        }
+        if e[0] < a || (e[0] == a && e[1] < b) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    false
+}
+
+// ------------------------------------------------------------ union-find
+
+pub fn find(parent: &mut Vec<usize>, x: usize) -> usize {
+    let mut r = x;
+    while parent[r] != r {
+        r = parent[r];
+    }
+    let mut y = x;
+    while parent[y] != r {
+        let next = parent[y];
+        parent[y] = r;
+        y = next;
+    }
+    r
+}
+
+// ------------------------------------------------------------ polygons
+
+// Codes returned by check_polygons.
+pub const CHECK_OK: usize = 0;
+pub const CHECK_INDEX: usize = 1;
+pub const CHECK_DEGENERATE: usize = 2;
+pub const CHECK_NON_MANIFOLD: usize = 3;
+pub const CHECK_DUPLICATE: usize = 4;
+
+pub fn check_polygons(positions: &[[f64; 3]], starts: &[usize], corners: &[usize]) -> usize {
+    let count = positions.len();
+    let faces = starts.len() - 1;
+    let mut edge_keys = Vec::new();
+    let mut face_keys = Vec::new();
+    let mut scratch: Vec<usize> = Vec::new();
+    for f in 0..faces {
+        let s = starts[f];
+        let e = starts[f + 1];
+        if e < s + 3 || e > corners.len() {
+            return CHECK_INDEX;
+        }
+        scratch.clear();
+        for k in s..e {
+            if corners[k] >= count {
+                return CHECK_INDEX;
+            }
+            scratch.push(corners[k]);
+        }
+        // Sorted copy for the repeat test and the face key.
+        let n = scratch.len();
+        for i in 1..n {
+            let mut j = i;
+            while j > 0 && scratch[j - 1] > scratch[j] {
+                let held = scratch[j - 1];
+                scratch[j - 1] = scratch[j];
+                scratch[j] = held;
+                j -= 1;
+            }
+        }
+        for i in 1..n {
+            if scratch[i] == scratch[i - 1] {
+                return CHECK_INDEX;
+            }
+        }
+        let normal = polygon_normal(positions, &corners[s..e]);
+        if !(largest(normal) > 0.0) {
+            return CHECK_DEGENERATE;
+        }
+        // Size, then up to the three smallest vertices; equal keys are
+        // compared in full below.
+        face_keys.push([n as u64, scratch[0] as u64, scratch[1] as u64, scratch[2] as u64]);
+        for k in s..e {
+            let next = if k + 1 < e { k + 1 } else { s };
+            edge_keys.push(edge_key(corners[k], corners[next]));
+        }
+    }
+    let order = sort_keys(&edge_keys);
+    let mut run = 1;
+    for k in 1..order.len() {
+        if same(edge_keys[order[k]], edge_keys[order[k - 1]]) {
+            run += 1;
+            if run > 2 {
+                return CHECK_NON_MANIFOLD;
+            }
+        } else {
+            run = 1;
+        }
+    }
+    let order = sort_keys(&face_keys);
+    let mut a: Vec<usize> = Vec::new();
+    let mut b: Vec<usize> = Vec::new();
+    for k in 1..order.len() {
+        let f = order[k - 1];
+        let g = order[k];
+        if same(face_keys[f], face_keys[g]) {
+            sorted_corners(corners, starts[f], starts[f + 1], &mut a);
+            sorted_corners(corners, starts[g], starts[g + 1], &mut b);
+            let mut equal = true;
+            for i in 0..a.len() {
+                if a[i] != b[i] {
+                    equal = false;
+                }
+            }
+            if equal {
+                return CHECK_DUPLICATE;
+            }
+        }
+    }
+    CHECK_OK
+}
+
+fn sorted_corners(corners: &[usize], s: usize, e: usize, out: &mut Vec<usize>) {
+    out.clear();
+    for k in s..e {
+        out.push(corners[k]);
+    }
+    let n = out.len();
+    for i in 1..n {
+        let mut j = i;
+        while j > 0 && out[j - 1] > out[j] {
+            let held = out[j - 1];
+            out[j - 1] = out[j];
+            out[j] = held;
+            j -= 1;
+        }
+    }
+}
+
+// Projected simple-polygon test. `ids` are vertex indices in order.
+pub fn simple_polygon(positions: &[[f64; 3]], ids: &Vec<usize>, normal: [f64; 3]) -> bool {
+    let n = ids.len();
+    if n < 3 {
+        return false;
+    }
+    let mut nn = [0.0; 3];
+    if !unit(normal, &mut nn) {
+        return false;
+    }
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if ids[i] == ids[j] {
+                return false;
+            }
+        }
+    }
+    // Basis (u, w) of the plane.
+    let mut axis = [0.0; 3];
+    let ax = nn[0].abs();
+    let ay = nn[1].abs();
+    let az = nn[2].abs();
+    if ax <= ay && ax <= az {
+        axis[0] = 1.0;
+    } else if ay <= az {
+        axis[1] = 1.0;
+    } else {
+        axis[2] = 1.0;
+    }
+    let mut u = [0.0; 3];
+    if !unit(cross(nn, axis), &mut u) {
+        return false;
+    }
+    let w = cross(nn, u);
+    let o = positions[ids[0]];
+    let mut pts: Vec<[f64; 2]> = Vec::new();
+    for i in 0..n {
+        let d = sub(positions[ids[i]], o);
+        pts.push([dot(d, u), dot(d, w)]);
+    }
+    let mut area = 0.0;
+    for i in 0..n {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        area += a[0] * b[1] - a[1] * b[0];
+    }
+    if !(area > 0.0) {
+        return false;
+    }
+    // No fold back: consecutive edges must not reverse along one line.
+    for i in 0..n {
+        let a = pts[(i + n - 1) % n];
+        let b = pts[i];
+        let c = pts[(i + 1) % n];
+        let o2 = orient(a, b, c);
+        if o2 == 0.0 {
+            let d1 = [b[0] - a[0], b[1] - a[1]];
+            let d2 = [c[0] - b[0], c[1] - b[1]];
+            if d1[0] * d2[0] + d1[1] * d2[1] <= 0.0 {
+                return false;
+            }
+        }
+    }
+    if n == 3 {
+        return true;
+    }
+    for i in 0..n {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        for j in (i + 2)..n {
+            let c = pts[j];
+            let d = pts[(j + 1) % n];
+            let neighbours = i == 0 && j == n - 1;
+            if !neighbours && touches(a, b, c, d) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn orient(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+fn within(a: [f64; 2], b: [f64; 2], p: [f64; 2]) -> bool {
+    let lo_x = if a[0] < b[0] { a[0] } else { b[0] };
+    let hi_x = if a[0] < b[0] { b[0] } else { a[0] };
+    let lo_y = if a[1] < b[1] { a[1] } else { b[1] };
+    let hi_y = if a[1] < b[1] { b[1] } else { a[1] };
+    p[0] >= lo_x && p[0] <= hi_x && p[1] >= lo_y && p[1] <= hi_y
+}
+
+// Closed segments ab and cd share at least one point.
+fn touches(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
+    let o1 = orient(a, b, c);
+    let o2 = orient(a, b, d);
+    let o3 = orient(c, d, a);
+    let o4 = orient(c, d, b);
+    if ((o1 > 0.0 && o2 < 0.0) || (o1 < 0.0 && o2 > 0.0)) && ((o3 > 0.0 && o4 < 0.0) || (o3 < 0.0 && o4 > 0.0)) {
+        return true;
+    }
+    (o1 == 0.0 && within(a, b, c))
+        || (o2 == 0.0 && within(a, b, d))
+        || (o3 == 0.0 && within(c, d, a))
+        || (o4 == 0.0 && within(c, d, b))
+}
+
+// Appends one polygon to a Work result.
+pub fn push_polygon(work: &mut Work, ids: &Vec<usize>, uvs: &Vec<[f64; 2]>, material: usize, sources: &Vec<usize>) {
+    for k in 0..ids.len() {
+        work.corners.push(ids[k]);
+    }
+    for k in 0..uvs.len() {
+        work.uvs.push(uvs[k]);
+    }
+    work.starts.push(work.corners.len());
+    work.materials.push(material);
+    for k in 0..sources.len() {
+        work.sources.push(sources[k]);
+    }
+    work.source_starts.push(work.sources.len());
+}

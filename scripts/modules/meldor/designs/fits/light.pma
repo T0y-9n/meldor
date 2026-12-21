@@ -1,0 +1,10 @@
+{
+  "format": "Polaris.Model/1",
+  "materials": {"Alloy":[0.22,0.27,0.32,0.84,0.32,0],"Lens":[0.46,0.95,1,0.12,0.29,5.5]},
+  "meshes": [["Frame","Alloy","box",0.085,0.22,0.66,0.005],["Pane","Lens","box",0.032,0.137,0.58,0.002]],
+  "layout": [
+    ["place","Recess","Frame",0,0,0,30,0],
+    ["place","Lamp","Pane",0.05152851152517409,0.02975,0,30,0],
+    ["place","Standby","Pane",0.52,0,0,30,0]
+  ]
+}

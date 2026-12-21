@@ -1,0 +1,78 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Attribute-preserving interchange for polygon meshes in metres. An empty
+// intersection is an answer, while a failed check has no output geometry.
+use crate::boolean::{self, Mesh};
+use crate::{count, num, v};
+
+pub fn read(a: &[&str]) -> Mesh {
+    let mut mesh = boolean::empty_mesh();
+    let n = count(a[0]);
+    let faces = count(a[1]);
+    let materials = count(a[2]);
+    let uvs = count(a[3]);
+    let mut k = 4;
+    for _ in 0..n {
+        mesh.positions.push(v(a, k));
+        k += 3;
+    }
+    for _ in 0..faces {
+        let size = count(a[k]);
+        k += 1;
+        for _ in 0..size {
+            mesh.corners.push(count(a[k]));
+            k += 1;
+        }
+        mesh.face_starts.push(mesh.corners.len());
+    }
+    for _ in 0..materials {
+        mesh.materials.push(count(a[k]));
+        k += 1;
+    }
+    for _ in 0..uvs {
+        mesh.uvs.push([num(a[k]), num(a[k + 1])]);
+        k += 2;
+    }
+    assert!(k == a.len());
+    mesh
+}
+
+pub fn combine(a: &Mesh, b: &Mesh, op: &str) {
+    let kind = match op {
+        "union" => boolean::OP_UNION,
+        "difference" => boolean::OP_DIFFERENCE,
+        "intersection" => boolean::OP_INTERSECTION,
+        _ => panic!("unknown boolean operation"),
+    };
+    let out = boolean::boolean(a, b, &boolean::settings(kind));
+    if out.status != boolean::STATUS_DONE {
+        println!(
+            "rejected {} {} {} {}",
+            out.error, out.error_mesh, out.error_face, out.error_vertex
+        );
+        return;
+    }
+    let m = &out.mesh;
+    println!(
+        "result {} {} {} {} {} {} {} {} {} {}",
+        out.relation, out.components, out.openings, out.volume[2],
+        out.point_contacts, out.edge_contacts, m.positions.len(),
+        m.face_starts.len() - 1, m.materials.len(), m.uvs.len()
+    );
+    for p in &m.positions {
+        println!("v {} {} {}", p[0], p[1], p[2]);
+    }
+    for i in 0..out.face_origin.len() {
+        let mut line = format!("f {} {}", out.face_mesh[i], out.face_origin[i]);
+        if !m.materials.is_empty() {
+            line.push_str(&format!(" {}", m.materials[i]));
+        }
+        for k in m.face_starts[i]..m.face_starts[i + 1] {
+            line.push_str(&format!(" {}", m.corners[k]));
+        }
+        println!("{}", line);
+    }
+    for uv in &m.uvs {
+        println!("uv {} {}", uv[0], uv[1]);
+    }
+}

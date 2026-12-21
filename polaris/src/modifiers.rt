@@ -1,0 +1,86 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// A modifier acts on a complete, triangulated prototype in local metres.
+// The evaluation order in the design is the order in which these run.
+use crate::mesh::Mesh;
+use crate::{bend, cast, clip_plane, count, lattice, num, smooth, swell, taper, twist, v};
+
+fn relax(
+    m: &Mesh,
+    axis: usize,
+    lo: f64,
+    hi: f64,
+    factor: f64,
+    rounds: usize,
+) -> Option<Vec<[f64; 3]>> {
+    assert!(axis < 3 && hi > lo);
+    let mut locked = Vec::with_capacity(m.p.len());
+    for p in &m.p {
+        locked.push(p[axis] <= lo || p[axis] >= hi);
+    }
+    // Each edge on a closed, oriented boundary is traversed in both
+    // directions. Keep exactly one of those two half-edges.
+    let mut edges = Vec::new();
+    for face in &m.faces {
+        let ids = &face.ids;
+        for i in 0..ids.len() {
+            let a = ids[i];
+            let b = ids[(i + 1) % ids.len()];
+            if a < b {
+                edges.push([a, b]);
+            }
+        }
+    }
+    smooth::apply(&m.p, &edges, &locked, rounds, factor)
+}
+
+pub fn apply(m: &mut Mesh, row: &[&str]) {
+    m.p = match row[0] {
+        "lattice" => {
+            assert!(row.len() == 31);
+            let mut cage = [[0.0; 3]; 8];
+            for k in 0..8 {
+                cage[k] = v(row, 7 + 3 * k);
+            }
+            lattice::apply(&m.p, v(row, 1), v(row, 4), &cage)
+        }
+        "cast" => {
+            assert!(row.len() == 6);
+            cast::apply(&m.p, v(row, 1), num(row[4]), num(row[5]))
+        }
+        _ => {
+            let axis = count(row[1]);
+            let lo = num(row[2]);
+            let hi = num(row[3]);
+            let value = num(row[4]);
+            match row[0] {
+                "twist" => twist::apply(&m.p, axis, lo, hi, value),
+                "taper" => taper::apply(&m.p, axis, lo, hi, value),
+                "bend" => bend::apply(&m.p, axis, lo, hi, value),
+                "swell" => swell::apply(&m.p, axis, lo, hi, value, count(row[5])),
+                "smooth" => relax(m, axis, lo, hi, value, count(row[5])),
+                _ => panic!("unknown deformation"),
+            }
+        }
+    }
+    .expect("invalid modifier or inside fold");
+}
+
+// An inspection slice is open. It must never replace the production mesh.
+pub fn section(m: &Mesh, axis: usize, at: f64, positive: bool) {
+    let mut source = Vec::new();
+    for face in &m.faces {
+        let f = &face.ids;
+        for j in 2..f.len() {
+            source.push([m.p[f[0]], m.p[f[j - 1]], m.p[f[j]]]);
+        }
+    }
+    let result = clip_plane::cut(&source, axis, at, positive).expect("invalid section input");
+    println!("triangles {}", result.len());
+    for t in &result {
+        println!(
+            "{} {} {} {} {} {} {} {} {}",
+            t[0][0], t[0][1], t[0][2], t[1][0], t[1][1], t[1][2], t[2][0], t[2][1], t[2][2]
+        );
+    }
+}

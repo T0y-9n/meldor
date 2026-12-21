@@ -1,0 +1,636 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: Decimate, Un-Subdivide mode.
+//
+// Each pass undoes half a level of quad subdivision, as Blender's
+// Un-Subdivide iteration does: a 4 x 4 grid of quads becomes 8 quads
+// turned 45 degrees, the next pass gives the 2 x 2 grid. On a box with
+// 4 x 4 quads per side the face count goes 96, 48, 24, 12, 6.
+//
+// 1. Vertices with the edges of a regular fan are coloured alternately
+//    along edges, walking from a corner-like vertex (inside with other
+//    than four edges, or a bend or end of the outline; lowest index
+//    first), so the corners of the coarse mesh keep their colour. An
+//    edge whose ends get the same colour (an odd cycle: triangles or an
+//    irregular patch) marks both ends; they stay.
+// 2. A vertex of the second colour is dissolved when it has a regular
+//    fan: four faces inside, or two faces on a boundary (three edges).
+//    Every face around it loses the corner at that vertex (a quad is cut
+//    along the diagonal between its two neighbours); the cut-off corners
+//    join into one polygon through the neighbours, which is a quad inside
+//    and a triangle on a boundary. What is left of a face stays when it
+//    still has three corners, so where the grid is broken a triangle
+//    remains and no T-junction appears.
+// 3. A vertex stays when it is pinned or on a protected edge; when the
+//    outline turns by more than 30 degrees at it (Blender would cut that
+//    corner of the outline or of an opening off); when the faces around
+//    it have different materials, an edge from it is a seam or sharp, its
+//    corner UVs differ between its faces or a neighbour's UVs differ
+//    across an edge from it; or when the new polygon or a remaining piece
+//    of a cut face would not be simple or would face the other way
+//    (repeated until no such case is left).
+// 4. New polygons take each corner's UV and the faces' material, and list
+//    all their source faces. The pass count (Output::done) is how many
+//    passes dissolved at least one vertex; asking for more than the mesh
+//    allows ends with STOP_NO_GRID.
+
+use crate::decimate::{Mesh, Settings, SKIP_ATTRIBUTE, SKIP_COUNT, SKIP_GUARD, SKIP_IRREGULAR, SKIP_MATERIAL, SKIP_PROTECTED, SKIP_UV};
+use crate::decimate_mesh::{dot, edge_key, has_edge, new_work, polygon_normal, same, simple_polygon, sort_keys, sorted_edges, Work, NONE};
+
+struct Poly {
+    starts: Vec<usize>,
+    corners: Vec<usize>,
+    uvs: Vec<[f64; 2]>,
+    materials: Vec<usize>,
+    source_starts: Vec<usize>,
+    sources: Vec<usize>,
+}
+
+pub fn run(mesh: &Mesh, settings: &Settings) -> Work {
+    let count = mesh.positions.len();
+    let faces = mesh.face_starts.len() - 1;
+    let has_uv = !mesh.uvs.is_empty();
+    let mut work = new_work(&mesh.positions, SKIP_COUNT);
+    let mut poly = Poly {
+        starts: mesh.face_starts.clone(),
+        corners: mesh.corners.clone(),
+        uvs: mesh.uvs.clone(),
+        materials: Vec::new(),
+        source_starts: Vec::new(),
+        sources: Vec::new(),
+    };
+    for f in 0..faces {
+        poly.materials.push(if mesh.materials.is_empty() { 0 } else { mesh.materials[f] });
+        poly.source_starts.push(f);
+        poly.sources.push(f);
+    }
+    poly.source_starts.push(faces);
+    let mut seams = sorted_edges(&mesh.seams);
+    let mut sharp = sorted_edges(&mesh.sharp);
+    let mut guarded = vec![false; count];
+    for v in 0..count {
+        if !mesh.pinned.is_empty() && mesh.pinned[v] {
+            guarded[v] = true;
+        }
+    }
+    for i in 0..mesh.protected_edges.len() {
+        guarded[mesh.protected_edges[i][0]] = true;
+        guarded[mesh.protected_edges[i][1]] = true;
+    }
+    let mut removed = vec![false; count];
+    let mut passes = 0;
+    let mut going = passes < settings.iterations;
+    while going {
+        let merged = pass(mesh, &mut poly, &mut seams, &mut sharp, &guarded, &mut removed, has_uv, &mut work);
+        if merged == 0 {
+            going = false;
+        } else {
+            passes += 1;
+            going = passes < settings.iterations;
+        }
+    }
+    let n = poly.starts.len() - 1;
+    let mut ids: Vec<usize> = Vec::new();
+    let mut uvs: Vec<[f64; 2]> = Vec::new();
+    let mut src: Vec<usize> = Vec::new();
+    for f in 0..n {
+        ids.clear();
+        uvs.clear();
+        src.clear();
+        for k in poly.starts[f]..poly.starts[f + 1] {
+            ids.push(poly.corners[k]);
+            if has_uv {
+                uvs.push(poly.uvs[k]);
+            }
+        }
+        for k in poly.source_starts[f]..poly.source_starts[f + 1] {
+            src.push(poly.sources[k]);
+        }
+        crate::decimate_mesh::push_polygon(&mut work, &ids, &uvs, poly.materials[f], &src);
+    }
+    work.removed = removed;
+    work.seams = seams;
+    work.sharp = sharp;
+    work.done = passes;
+    work
+}
+
+// One pass. Returns the number of dissolved vertices.
+fn pass(
+    mesh: &Mesh,
+    poly: &mut Poly,
+    seams: &mut Vec<[usize; 2]>,
+    sharp: &mut Vec<[usize; 2]>,
+    guarded: &Vec<bool>,
+    removed: &mut Vec<bool>,
+    has_uv: bool,
+    work: &mut Work,
+) -> usize {
+    let count = mesh.positions.len();
+    let faces = poly.starts.len() - 1;
+    let mut around: Vec<Vec<usize>> = Vec::new();
+    for _ in 0..count {
+        around.push(Vec::new());
+    }
+    let mut keys = Vec::new();
+    for f in 0..faces {
+        let s0 = poly.starts[f];
+        let s1 = poly.starts[f + 1];
+        for k in s0..s1 {
+            around[poly.corners[k]].push(f);
+            let next = if k + 1 < s1 { k + 1 } else { s0 };
+            keys.push(edge_key(poly.corners[k], poly.corners[next]));
+        }
+    }
+    // Distinct edges: neighbours, and whether each vertex lies on a
+    // boundary (an edge used by one face) or a non-manifold edge.
+    let order = sort_keys(&keys);
+    let mut neighbours: Vec<Vec<usize>> = Vec::new();
+    let mut open_edges = vec![0usize; count];
+    let mut bad_edges = vec![false; count];
+    for _ in 0..count {
+        neighbours.push(Vec::new());
+    }
+    let mut i = 0;
+    while i < order.len() {
+        let mut j = i + 1;
+        while j < order.len() && same(keys[order[j]], keys[order[i]]) {
+            j += 1;
+        }
+        let e = keys[order[i]];
+        let a = e[0] as usize;
+        let b = e[1] as usize;
+        neighbours[a].push(b);
+        neighbours[b].push(a);
+        if j - i == 1 {
+            open_edges[a] += 1;
+            open_edges[b] += 1;
+        } else if j - i > 2 {
+            bad_edges[a] = true;
+            bad_edges[b] = true;
+        }
+        i = j;
+    }
+
+    // Walkable vertices have the edges of a regular fan: four inside (or
+    // three, at a corner of a closed coarse mesh), or three on a boundary
+    // of which two are boundary edges. Colours spread only through them,
+    // alternately: 0 stays, 1 is dissolved. Each walk starts at a
+    // corner-like vertex (lowest index), so the coarse mesh's corners
+    // stay; an edge between two walkable vertices of one colour (an odd
+    // cycle: not a subdivided grid there) marks both ends, which stay.
+    let mut walkable = vec![false; count];
+    for v in 0..count {
+        let nb = neighbours[v].len();
+        walkable[v] = !bad_edges[v] && !around[v].is_empty() && ((open_edges[v] == 0 && (nb == 4 || nb == 3)) || (open_edges[v] == 2 && nb == 3));
+        if walkable[v] && open_edges[v] == 2 {
+            // A sharp bend of the outline always stays (see gentle), so it
+            // neither passes colours on nor clashes.
+            let ends = boundary_ends(poly, &neighbours[v], &around[v]);
+            walkable[v] = ends.len() == 2 && gentle(mesh.positions[ends[0]], mesh.positions[v], mesh.positions[ends[1]]);
+        }
+    }
+    let mut colour = vec![NONE; count];
+    let mut clash = vec![false; count];
+    let mut queue: Vec<usize> = Vec::new();
+    let mut by_corner = 0;
+    let mut by_walk = 0;
+    let mut going = true;
+    while going {
+        let mut seed = NONE;
+        while seed == NONE && by_corner < count {
+            let v = by_corner;
+            if colour[v] == NONE && !around[v].is_empty() && corner_like(mesh, v, &neighbours[v], open_edges[v], &around[v], poly) {
+                let mut reach = walkable[v];
+                for k in 0..neighbours[v].len() {
+                    let w = neighbours[v][k];
+                    if colour[w] == NONE && walkable[w] {
+                        reach = true;
+                    }
+                }
+                if reach {
+                    seed = v;
+                }
+            }
+            if seed == NONE {
+                by_corner += 1;
+            }
+        }
+        while seed == NONE && by_walk < count {
+            if colour[by_walk] == NONE && walkable[by_walk] {
+                seed = by_walk;
+            } else {
+                by_walk += 1;
+            }
+        }
+        if seed == NONE {
+            going = false;
+        } else {
+            colour[seed] = 0;
+            queue.clear();
+            queue.push(seed);
+            let mut head = 0;
+            while head < queue.len() {
+                let v = queue[head];
+                head += 1;
+                for k in 0..neighbours[v].len() {
+                    let w = neighbours[v][k];
+                    if colour[w] == NONE {
+                        colour[w] = 1 - colour[v];
+                        if walkable[w] {
+                            queue.push(w);
+                        }
+                    } else if colour[w] == colour[v] && walkable[w] && walkable[v] {
+                        clash[v] = true;
+                        clash[w] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Candidates: colour 1 with a regular fan (four faces inside, or two
+    // faces on a boundary), nothing that must stay, consistent attributes.
+    let mut fan_faces: Vec<Vec<usize>> = Vec::new();
+    let mut fan_ring: Vec<Vec<usize>> = Vec::new();
+    let mut candidate: Vec<usize> = Vec::new();
+    let mut accepted = vec![false; count];
+    for v in 0..count {
+        if colour[v] == 1 && walkable[v] {
+            let mut ff: Vec<usize> = Vec::new();
+            let mut ring: Vec<usize> = Vec::new();
+            let inner = open_edges[v] == 0 && neighbours[v].len() == 4 && around[v].len() == 4;
+            let edge = open_edges[v] == 2 && neighbours[v].len() == 3 && around[v].len() == 2;
+            let why = if clash[v] || bad_edges[v] || !(inner || edge) || !order_fan(poly, v, &around[v], inner, &mut ff, &mut ring) {
+                SKIP_IRREGULAR
+            } else if edge && !gentle(mesh.positions[ring[0]], mesh.positions[v], mesh.positions[ring[2]]) {
+                SKIP_GUARD
+            } else {
+                refuse(poly, v, &ff, &ring, seams, sharp, guarded, has_uv)
+            };
+            if why != NONE {
+                work.skipped[why] += 1;
+            } else {
+                accepted[v] = true;
+                candidate.push(v);
+            }
+            fan_faces.push(ff);
+            fan_ring.push(ring);
+        } else {
+            fan_faces.push(Vec::new());
+            fan_ring.push(Vec::new());
+        }
+    }
+
+    // Shape guard, repeated until stable: every new polygon and every
+    // remaining piece of a cut face must be simple and face the same way.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for ci in 0..candidate.len() {
+            let v = candidate[ci];
+            if accepted[v] {
+                let mut total = [0.0; 3];
+                for k in 0..fan_faces[v].len() {
+                    let g = fan_faces[v][k];
+                    let n = polygon_normal(&mesh.positions, &poly.corners[poly.starts[g]..poly.starts[g + 1]]);
+                    for c in 0..3 {
+                        total[c] += n[c];
+                    }
+                }
+                let merged = polygon_normal(&mesh.positions, &fan_ring[v]);
+                if !(dot(merged, total) > 0.0) || !simple_polygon(&mesh.positions, &fan_ring[v], total) {
+                    accepted[v] = false;
+                    work.skipped[SKIP_GUARD] += 1;
+                    changed = true;
+                }
+            }
+        }
+        for f in 0..faces {
+            let mut cuts = 0;
+            let mut rest: Vec<usize> = Vec::new();
+            for k in poly.starts[f]..poly.starts[f + 1] {
+                if accepted[poly.corners[k]] {
+                    cuts += 1;
+                } else {
+                    rest.push(poly.corners[k]);
+                }
+            }
+            if cuts > 0 && rest.len() >= 3 {
+                let n = polygon_normal(&mesh.positions, &poly.corners[poly.starts[f]..poly.starts[f + 1]]);
+                let m = polygon_normal(&mesh.positions, &rest);
+                if !(dot(m, n) > 0.0) || !simple_polygon(&mesh.positions, &rest, n) {
+                    for k in poly.starts[f]..poly.starts[f + 1] {
+                        if accepted[poly.corners[k]] {
+                            accepted[poly.corners[k]] = false;
+                            work.skipped[SKIP_GUARD] += 1;
+                        }
+                    }
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    // Rebuild: cut faces keep their remaining corners (if three or more),
+    // then one polygon per dissolved vertex through its ring.
+    let mut next = Poly {
+        starts: vec![0],
+        corners: Vec::new(),
+        uvs: Vec::new(),
+        materials: Vec::new(),
+        source_starts: vec![0],
+        sources: Vec::new(),
+    };
+    let mut dissolved = 0;
+    for f in 0..faces {
+        let mut kept = 0;
+        for k in poly.starts[f]..poly.starts[f + 1] {
+            if !accepted[poly.corners[k]] {
+                kept += 1;
+            }
+        }
+        if kept >= 3 {
+            for k in poly.starts[f]..poly.starts[f + 1] {
+                if !accepted[poly.corners[k]] {
+                    next.corners.push(poly.corners[k]);
+                    if has_uv {
+                        next.uvs.push(poly.uvs[k]);
+                    }
+                }
+            }
+            next.starts.push(next.corners.len());
+            next.materials.push(poly.materials[f]);
+            for i in poly.source_starts[f]..poly.source_starts[f + 1] {
+                next.sources.push(poly.sources[i]);
+            }
+            next.source_starts.push(next.sources.len());
+        }
+    }
+    for v in 0..count {
+        if accepted[v] {
+            dissolved += 1;
+            removed[v] = true;
+            let ff = &fan_faces[v];
+            let ring = &fan_ring[v];
+            for k in 0..ring.len() {
+                next.corners.push(ring[k]);
+                if has_uv {
+                    // Corner k comes from fan face k (the last ring point of
+                    // an open fan from the last face).
+                    let g = if k < ff.len() { ff[k] } else { ff[ff.len() - 1] };
+                    let s0 = poly.starts[g];
+                    let mut uv = poly.uvs[s0];
+                    for c in s0..poly.starts[g + 1] {
+                        if poly.corners[c] == ring[k] {
+                            uv = poly.uvs[c];
+                        }
+                    }
+                    next.uvs.push(uv);
+                }
+            }
+            next.starts.push(next.corners.len());
+            next.materials.push(poly.materials[ff[0]]);
+            let mut list: Vec<usize> = Vec::new();
+            for k in 0..ff.len() {
+                let g = ff[k];
+                for i in poly.source_starts[g]..poly.source_starts[g + 1] {
+                    list.push(poly.sources[i]);
+                }
+            }
+            sort_small(&mut list);
+            let mut last = NONE;
+            for i in 0..list.len() {
+                if list[i] != last {
+                    next.sources.push(list[i]);
+                    last = list[i];
+                }
+            }
+            next.source_starts.push(next.sources.len());
+        }
+    }
+    if dissolved > 0 {
+        *poly = next;
+    }
+    dissolved
+}
+
+// A vertex that looks like a corner of the coarse mesh: inside with other
+// than four edges, or on a boundary where it is not a straight-through
+// point of a quad grid (other than three edges, or a bend in the outline).
+fn corner_like(mesh: &Mesh, v: usize, nb: &Vec<usize>, open: usize, faces: &Vec<usize>, poly: &Poly) -> bool {
+    if open == 0 {
+        return nb.len() != 4;
+    }
+    if nb.len() != 3 || open != 2 || faces.len() != 2 {
+        return true;
+    }
+    let ends = boundary_ends(poly, nb, faces);
+    if ends.len() != 2 {
+        return true;
+    }
+    let p = mesh.positions[v];
+    let a = mesh.positions[ends[0]];
+    let b = mesh.positions[ends[1]];
+    let u = [a[0] - p[0], a[1] - p[1], a[2] - p[2]];
+    let w = [b[0] - p[0], b[1] - p[1], b[2] - p[2]];
+    let c = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+    let size = dot(u, u) * dot(w, w);
+    // Bent by more than about 1e-6 radians, or folded back.
+    dot(c, c) > 1e-12 * size || !(dot(u, w) < 0.0)
+}
+
+// The neighbours of a boundary vertex with two faces that only one of
+// the faces uses: the two ends of its boundary edges.
+fn boundary_ends(poly: &Poly, nb: &Vec<usize>, faces: &Vec<usize>) -> Vec<usize> {
+    let mut ends: Vec<usize> = Vec::new();
+    for k in 0..nb.len() {
+        let w = nb[k];
+        let mut uses = 0;
+        for i in 0..faces.len() {
+            let g = faces[i];
+            for c in poly.starts[g]..poly.starts[g + 1] {
+                if poly.corners[c] == w {
+                    uses += 1;
+                }
+            }
+        }
+        if uses == 1 {
+            ends.push(w);
+        }
+    }
+    ends
+}
+
+// The outline a -> v -> b turns by at most 30 degrees at v, so removing
+// v does not cut a corner of the outline or of an opening.
+fn gentle(a: [f64; 3], v: [f64; 3], b: [f64; 3]) -> bool {
+    let d1 = [v[0] - a[0], v[1] - a[1], v[2] - a[2]];
+    let d2 = [b[0] - v[0], b[1] - v[1], b[2] - v[2]];
+    let c = dot(d1, d2);
+    // cos(turn) >= cos 30 degrees, compared squared (cos^2 30 = 0.75).
+    c > 0.0 && c * c >= 0.75 * dot(d1, d1) * dot(d2, d2)
+}
+
+// Orders the faces around v so that face k runs ... ring[k] ... ring[k+1]
+// ... (ring[k] follows v, ring[k+1] precedes v in face k). Inside, the
+// ring closes (four points); on a boundary it is open (three points).
+// False when the faces do not form one consistently wound fan.
+fn order_fan(poly: &Poly, v: usize, list: &Vec<usize>, closed: bool, faces: &mut Vec<usize>, ring: &mut Vec<usize>) -> bool {
+    let n = list.len();
+    let mut after = vec![NONE; n];
+    let mut before = vec![NONE; n];
+    for i in 0..n {
+        let g = list[i];
+        let s0 = poly.starts[g];
+        let len = poly.starts[g + 1] - s0;
+        let mut at = NONE;
+        for k in 0..len {
+            if poly.corners[s0 + k] == v {
+                if at != NONE {
+                    return false;
+                }
+                at = k;
+            }
+        }
+        if at == NONE {
+            return false;
+        }
+        after[i] = poly.corners[s0 + (at + 1) % len];
+        before[i] = poly.corners[s0 + (at + len - 1) % len];
+    }
+    // Start: lowest face inside; on a boundary the face whose `after` is
+    // no other face's `before`.
+    let mut first = NONE;
+    for i in 0..n {
+        let mut linked = false;
+        for j in 0..n {
+            if j != i && before[j] == after[i] {
+                linked = true;
+            }
+        }
+        if closed {
+            if first == NONE || list[i] < list[first] {
+                first = i;
+            }
+        } else if !linked {
+            if first != NONE {
+                return false;
+            }
+            first = i;
+        }
+    }
+    if first == NONE {
+        return false;
+    }
+    let mut used = vec![false; n];
+    let mut cur = first;
+    for _ in 0..n {
+        if used[cur] {
+            return false;
+        }
+        used[cur] = true;
+        faces.push(list[cur]);
+        ring.push(after[cur]);
+        let mut found = NONE;
+        for j in 0..n {
+            if !used[j] && after[j] == before[cur] {
+                found = j;
+            }
+        }
+        if found == NONE {
+            if faces.len() != n {
+                return false;
+            }
+            if closed {
+                if before[cur] != after[first] {
+                    return false;
+                }
+            } else {
+                ring.push(before[cur]);
+            }
+        } else {
+            cur = found;
+        }
+    }
+    // Ring points distinct.
+    for a in 0..ring.len() {
+        for b in (a + 1)..ring.len() {
+            if ring[a] == ring[b] {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// Reason index if v must stay, or NONE.
+fn refuse(
+    poly: &Poly,
+    v: usize,
+    faces: &Vec<usize>,
+    ring: &Vec<usize>,
+    seams: &Vec<[usize; 2]>,
+    sharp: &Vec<[usize; 2]>,
+    guarded: &Vec<bool>,
+    has_uv: bool,
+) -> usize {
+    if guarded[v] {
+        return SKIP_PROTECTED;
+    }
+    let m = poly.materials[faces[0]];
+    for k in 1..faces.len() {
+        if poly.materials[faces[k]] != m {
+            return SKIP_MATERIAL;
+        }
+    }
+    // The edges from v disappear (the boundary ones merge into one).
+    for k in 0..ring.len() {
+        if has_edge(seams, v, ring[k]) || has_edge(sharp, v, ring[k]) {
+            return SKIP_ATTRIBUTE;
+        }
+    }
+    if has_uv {
+        let uv_v = corner_uv(poly, faces[0], v);
+        for k in 0..faces.len() {
+            if corner_uv(poly, faces[k], v) != uv_v {
+                return SKIP_UV;
+            }
+        }
+        // ring[k] is shared by faces k-1 and k.
+        for k in 1..faces.len() {
+            if corner_uv(poly, faces[k - 1], ring[k]) != corner_uv(poly, faces[k], ring[k]) {
+                return SKIP_UV;
+            }
+        }
+        let n = faces.len();
+        if ring.len() == n && corner_uv(poly, faces[n - 1], ring[0]) != corner_uv(poly, faces[0], ring[0]) {
+            return SKIP_UV;
+        }
+    }
+    NONE
+}
+
+fn corner_uv(poly: &Poly, f: usize, v: usize) -> [f64; 2] {
+    let s0 = poly.starts[f];
+    let mut uv = poly.uvs[s0];
+    for c in s0..poly.starts[f + 1] {
+        if poly.corners[c] == v {
+            uv = poly.uvs[c];
+        }
+    }
+    uv
+}
+
+fn sort_small(list: &mut Vec<usize>) {
+    let n = list.len();
+    for i in 1..n {
+        let mut j = i;
+        while j > 0 && list[j - 1] > list[j] {
+            let held = list[j - 1];
+            list[j - 1] = list[j];
+            list[j] = held;
+            j -= 1;
+        }
+    }
+}

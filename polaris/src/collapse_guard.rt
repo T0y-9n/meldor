@@ -1,0 +1,256 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: decide whether one edge collapse is safe on a small closed patch.
+//
+// Input is a cut-out closed patch: at most 256 vertices, 1 to 1,024
+// triangles and at most 3,072 protected edges. The edge [a, b] would be
+// collapsed so that both endpoints move to `position`.
+//
+// None (malformed data, input untouched):
+// - lengths out of range, protected_vertices not one per vertex;
+// - a coordinate or the position not finite or beyond 1,000,000;
+// - a triangle index out of range or repeated, or a triangle of zero area;
+// - an edge or protected edge with an index out of range or equal ends;
+// - an open or non-manifold neighbourhood: around a and around b every
+//   neighbour w must be joined by exactly one directed edge each way
+//   (one face with ...->w and one with w->... at that vertex), which
+//   also means [a, b] has exactly two faces with opposite winding.
+// Some(false) (well-formed, but the collapse is refused):
+// - a or b is a protected vertex, or the end of any protected edge
+//   (this covers the edge itself, in either order);
+// - the link condition fails: the vertices adjacent to both a and b must
+//   be exactly the two opposite vertices of the faces on [a, b], and
+//   those two must differ;
+// - after both ends move to `position`, a remaining face has zero area or
+//   its oriented normal points against the old one (dot product <= 0);
+// - two remaining faces would use the same three vertices, in any
+//   winding (a tetrahedron edge, for example).
+// Some(true) otherwise.
+//
+// Neighbour sets are four count arrays over the vertices, built in one
+// pass over the triangles, so the scans are O(vertices + triangles). The
+// duplicate check buckets the moved faces by their smaller other vertex,
+// which is also linear. Cross products are divided by their largest
+// component before the sign test, so tiny but valid faces do not
+// underflow to zero. No square roots or angles are needed.
+
+const MAX_VERTICES: usize = 256;
+const MAX_TRIANGLES: usize = 1_024;
+const MAX_PROTECTED_EDGES: usize = 3_072;
+const MAX_COORD: f64 = 1_000_000.0;
+const NONE: usize = 1_000_000_000;
+
+pub fn check(
+    vertices: &[[f64; 3]],
+    triangles: &[[usize; 3]],
+    edge: [usize; 2],
+    position: [f64; 3],
+    protected_vertices: &[bool],
+    protected_edges: &[[usize; 2]],
+) -> Option<bool> {
+    let count = vertices.len();
+    if count == 0 || count > MAX_VERTICES {
+        return None;
+    }
+    if triangles.is_empty() || triangles.len() > MAX_TRIANGLES {
+        return None;
+    }
+    if protected_vertices.len() != count || protected_edges.len() > MAX_PROTECTED_EDGES {
+        return None;
+    }
+    for index in 0..count {
+        let v = vertices[index];
+        if !valid(v[0]) || !valid(v[1]) || !valid(v[2]) {
+            return None;
+        }
+    }
+    if !valid(position[0]) || !valid(position[1]) || !valid(position[2]) {
+        return None;
+    }
+    let a = edge[0];
+    let b = edge[1];
+    if a >= count || b >= count || a == b {
+        return None;
+    }
+    let mut pinned = false;
+    for index in 0..protected_edges.len() {
+        let p = protected_edges[index];
+        if p[0] >= count || p[1] >= count || p[0] == p[1] {
+            return None;
+        }
+        if p[0] == a || p[0] == b || p[1] == a || p[1] == b {
+            pinned = true;
+        }
+    }
+
+    // Directed edge counts at a and b: out_x[w] counts x->w, in_x[w] w->x.
+    let mut out_a = vec![0usize; count];
+    let mut in_a = vec![0usize; count];
+    let mut out_b = vec![0usize; count];
+    let mut in_b = vec![0usize; count];
+    for f in 0..triangles.len() {
+        let t = triangles[f];
+        if t[0] >= count || t[1] >= count || t[2] >= count {
+            return None;
+        }
+        if t[0] == t[1] || t[1] == t[2] || t[0] == t[2] {
+            return None;
+        }
+        let old = cross(vertices[t[0]], vertices[t[1]], vertices[t[2]]);
+        if !(largest(old) > 0.0) {
+            return None;
+        }
+        for k in 0..3 {
+            let u = t[k];
+            let v = t[(k + 1) % 3];
+            if u == a {
+                out_a[v] += 1;
+            }
+            if v == a {
+                in_a[u] += 1;
+            }
+            if u == b {
+                out_b[v] += 1;
+            }
+            if v == b {
+                in_b[u] += 1;
+            }
+        }
+    }
+    for w in 0..count {
+        if !closed(out_a[w], in_a[w]) || !closed(out_b[w], in_b[w]) {
+            return None;
+        }
+    }
+    if out_a[b] != 1 || in_a[b] != 1 {
+        return None;
+    }
+
+    if protected_vertices[a] || protected_vertices[b] || pinned {
+        return Some(false);
+    }
+
+    // Opposite vertices of the two faces on the edge.
+    let mut left = NONE;
+    let mut right = NONE;
+    for f in 0..triangles.len() {
+        let t = triangles[f];
+        for k in 0..3 {
+            let u = t[k];
+            let v = t[(k + 1) % 3];
+            let w = t[(k + 2) % 3];
+            if u == a && v == b {
+                left = w;
+            }
+            if u == b && v == a {
+                right = w;
+            }
+        }
+    }
+    if left == NONE || right == NONE || left == right {
+        return Some(false);
+    }
+    for w in 0..count {
+        let near_a = out_a[w] + in_a[w] > 0;
+        let near_b = out_b[w] + in_b[w] > 0;
+        let other = w != a && w != b && w != left && w != right;
+        if near_a && near_b && other {
+            return Some(false);
+        }
+    }
+
+    // Faces that keep exactly one endpoint move; check each one and record
+    // its other two vertices for the duplicate test.
+    let mut low: Vec<usize> = Vec::new();
+    let mut high: Vec<usize> = Vec::new();
+    for f in 0..triangles.len() {
+        let t = triangles[f];
+        let has_a = t[0] == a || t[1] == a || t[2] == a;
+        let has_b = t[0] == b || t[1] == b || t[2] == b;
+        if has_a != has_b {
+            let mut p = [vertices[t[0]], vertices[t[1]], vertices[t[2]]];
+            let mut others = [NONE, NONE];
+            let mut slot = 0;
+            for k in 0..3 {
+                if t[k] == a || t[k] == b {
+                    p[k] = position;
+                } else {
+                    others[slot] = t[k];
+                    slot += 1;
+                }
+            }
+            let old = scaled(cross(vertices[t[0]], vertices[t[1]], vertices[t[2]]));
+            let new = cross(p[0], p[1], p[2]);
+            if !(largest(new) > 0.0) {
+                return Some(false);
+            }
+            let new = scaled(new);
+            let dot = old[0] * new[0] + old[1] * new[1] + old[2] * new[2];
+            if !(dot > 0.0) {
+                return Some(false);
+            }
+            if others[0] < others[1] {
+                low.push(others[0]);
+                high.push(others[1]);
+            } else {
+                low.push(others[1]);
+                high.push(others[0]);
+            }
+        }
+    }
+
+    // Two moved faces with the same other pair would coincide.
+    let moved = low.len();
+    let mut head = vec![NONE; count];
+    let mut next = vec![NONE; moved];
+    for k in 0..moved {
+        next[k] = head[low[k]];
+        head[low[k]] = k;
+    }
+    let mut seen = vec![NONE; count];
+    for l in 0..count {
+        let mut k = head[l];
+        while k != NONE {
+            if seen[high[k]] == l {
+                return Some(false);
+            }
+            seen[high[k]] = l;
+            k = next[k];
+        }
+    }
+    Some(true)
+}
+
+fn closed(outgoing: usize, incoming: usize) -> bool {
+    (outgoing == 0 && incoming == 0) || (outgoing == 1 && incoming == 1)
+}
+
+fn cross(p: [f64; 3], q: [f64; 3], r: [f64; 3]) -> [f64; 3] {
+    let e1 = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
+    let e2 = [r[0] - p[0], r[1] - p[1], r[2] - p[2]];
+    [
+        e1[1] * e2[2] - e1[2] * e2[1],
+        e1[2] * e2[0] - e1[0] * e2[2],
+        e1[0] * e2[1] - e1[1] * e2[0],
+    ]
+}
+
+fn scaled(v: [f64; 3]) -> [f64; 3] {
+    let m = largest(v);
+    [v[0] / m, v[1] / m, v[2] / m]
+}
+
+fn largest(v: [f64; 3]) -> f64 {
+    let mut m = v[0].abs();
+    if v[1].abs() > m {
+        m = v[1].abs();
+    }
+    if v[2].abs() > m {
+        m = v[2].abs();
+    }
+    m
+}
+
+fn valid(x: f64) -> bool {
+    x.is_finite() && x.abs() <= MAX_COORD
+}

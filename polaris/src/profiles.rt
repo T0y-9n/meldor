@@ -1,0 +1,231 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Build a surface from circular or elliptical sections. Rings are numbered
+// counterclockwise when viewed along the outward tangent at the far end.
+use crate::mesh::{add, cosine, cross, dot, real, scale, sine, sub, unit, Mesh, TAU, V};
+use crate::{count, num, v};
+
+fn stitch(m: &mut Mesh, start: usize, end: usize, n: usize, smooth: bool) {
+    if end == start + 1 {
+        for j in 0..n {
+            m.face(&[start, end + (j + 1) % n, end + j], smooth);
+        }
+    } else if end + 1 == m.p.len() {
+        for j in 0..n {
+            m.face(&[start + j, start + (j + 1) % n, end], smooth);
+        }
+    } else {
+        m.connect(start, end, n, smooth);
+    }
+}
+
+pub fn revolve(profile: &[[f64; 2]], n: usize, looped: bool) -> Mesh {
+    assert!(n >= 3 && n <= 1024 && profile.len() >= 2);
+    let mut m = Mesh::new();
+    let mut last = 0;
+    for (i, q) in profile.iter().enumerate() {
+        let index = m.p.len();
+        if q[0] == 0.0 {
+            assert!(!looped && (i == 0 || i + 1 == profile.len()));
+            m.v([0.0, 0.0, q[1]]);
+        } else {
+            assert!(q[0] > 0.0);
+            for j in 0..n {
+                m.v(crate::mesh::polar(q[0], TAU * real(j) / real(n), q[1]));
+            }
+        }
+        if i > 0 {
+            stitch(&mut m, last, index, n, q[1] != profile[i - 1][1]);
+        }
+        last = index;
+    }
+    if looped {
+        m.connect(last, 0, n, profile[0][1] != profile[profile.len() - 1][1]);
+    } else {
+        if profile[0][0] != 0.0 {
+            m.cap(0, n, true);
+        }
+        if profile[profile.len() - 1][0] != 0.0 {
+            m.cap(last, n, false);
+        }
+    }
+    m
+}
+
+struct Section {
+    center: V,
+    tangent: V,
+    width: f64,
+    depth: f64,
+}
+
+// In a hollow tube the return skin runs in reverse, then the two annuli
+// seal the wall. No coincident end caps are left inside the bore.
+fn loft(path: &[Section], n: usize, wall: f64) -> Mesh {
+    assert!(path.len() >= 2 && n >= 3 && n <= 512 && wall >= 0.0);
+    let mut m = Mesh::new();
+    let stride = if wall > 0.0 { 2 * n } else { n };
+    let mut side = [0.0, 0.0, 0.0];
+    for (i, q) in path.iter().enumerate() {
+        assert!(q.width > wall && q.depth > wall);
+        let t = unit(q.tangent);
+        if i == 0 {
+            side = if t[1].abs() < 0.9 {
+                [0., 1., 0.]
+            } else {
+                [0., 0., 1.]
+            };
+        }
+        // Minimal rotation between consecutive tangent vectors. An immediate
+        // reversal has no unique frame and must be split into a real bend.
+        if i > 0 {
+            let prev = unit(path[i - 1].tangent);
+            let axis = cross(prev, t);
+            let k = 1.0 + dot(prev, t);
+            assert!(k > 1e-8);
+            side = add(
+                add(side, cross(axis, side)),
+                scale(cross(axis, cross(axis, side)), 1.0 / k),
+            );
+        }
+        let u = unit(cross(side, t));
+        side = unit(cross(t, u));
+        let start = m.p.len();
+        for skin in 0..stride / n {
+            let inset = real(skin) * wall;
+            for j in 0..n {
+                let a = TAU * real(j) / real(n);
+                m.v(add(
+                    q.center,
+                    add(
+                        scale(u, (q.width - inset) * cosine(a)),
+                        scale(side, (q.depth - inset) * sine(a)),
+                    ),
+                ));
+            }
+        }
+        if i > 0 {
+            m.connect(start - stride, start, n, true);
+            if wall > 0.0 {
+                m.connect(start + n, start + n - stride, n, true);
+            }
+        }
+    }
+    let end = m.p.len() - stride;
+    if wall > 0.0 {
+        m.connect(n, 0, n, false);
+        m.connect(end, end + n, n, false);
+    } else {
+        m.cap(0, n, true);
+        m.cap(end, n, false);
+    }
+    m
+}
+
+fn sweep(path: &[V], n: usize, r: f64, wall: f64) -> Mesh {
+    assert!(path.len() >= 2 && r > wall);
+    let mut frames = Vec::new();
+    for i in 0..path.len() {
+        let a = if i > 0 { i - 1 } else { i };
+        let b = if i + 1 < path.len() { i + 1 } else { i };
+        frames.push(Section {
+            center: path[i],
+            tangent: unit(sub(path[b], path[a])),
+            width: r,
+            depth: r,
+        });
+    }
+    loft(&frames, n, wall)
+}
+
+fn arc(a: &[&str]) -> Mesh {
+    let rx = num(a[1]);
+    let rz = num(a[2]);
+    let start = num(a[3]);
+    let stop = num(a[4]);
+    let steps = count(a[6]);
+    let n = count(a[7]);
+    let mut p = Vec::new();
+    for j in 0..=steps {
+        let t = TAU * (start + (stop - start) * real(j) / real(steps)) / 360.0;
+        p.push([rx * cosine(t), 0.0, rz * sine(t)]);
+    }
+    // Miter adjacent chords on the angle bisector. Only the in-plane
+    // radius stretches. Each straight segment keeps its specified gauge.
+    let r = num(a[5]);
+    let mut frames = Vec::new();
+    for j in 0..=steps {
+        let first = if j == 0 { 1 } else { j };
+        let last = if j == steps { j } else { j + 1 };
+        let incoming = unit(sub(p[first], p[first - 1]));
+        let outgoing = unit(sub(p[last], p[last - 1]));
+        let tangent = unit(add(incoming, outgoing));
+        frames.push(Section {
+            center: p[j],
+            tangent,
+            width: r / dot(tangent, incoming),
+            depth: r,
+        });
+    }
+    loft(&frames, n, 0.0)
+}
+
+fn torus(major: f64, minor: f64, n: usize, sides: usize) -> Mesh {
+    let mut profile = Vec::new();
+    for j in 0..sides {
+        let t = TAU * real(j) / real(sides);
+        profile.push([major + minor * cosine(t), minor * sine(t)]);
+    }
+    revolve(&profile, n, true)
+}
+
+pub fn make(a: &[&str]) -> Mesh {
+    match a[0] {
+        "frustum" => {
+            let z = num(a[3]) * 0.5;
+            revolve(&[[num(a[1]), -z], [num(a[2]), z]], count(a[4]), false)
+        }
+        "rim_cylinder" => {
+            let n = count(a[4]);
+            let h = num(a[2]) * 0.5;
+            let r = num(a[1]);
+            let bevel = num(a[3]);
+            let inner = r - bevel / cosine(TAU / (2.0 * real(n)));
+            revolve(
+                &[[inner, -h], [r, -h + bevel], [r, h - bevel], [inner, h]],
+                n,
+                false,
+            )
+        }
+        "revolve" => {
+            let mut profile = Vec::new();
+            for i in 0..(a.len() - 3) / 2 {
+                profile.push([num(a[3 + 2 * i]), num(a[4 + 2 * i])]);
+            }
+            revolve(&profile, count(a[1]), count(a[2]) == 1)
+        }
+        "sweep" => {
+            let mut path = Vec::new();
+            for j in 0..(a.len() - 4) / 3 {
+                path.push(v(a, 4 + 3 * j));
+            }
+            sweep(&path, count(a[1]), num(a[3]), num(a[2]))
+        }
+        "loft" => {
+            let mut frames = Vec::new();
+            for j in 0..(a.len() - 3) / 8 {
+                let k = 3 + 8 * j;
+                frames.push(Section {
+                    center: v(a, k),
+                    tangent: v(a, k + 3),
+                    width: num(a[k + 6]),
+                    depth: num(a[k + 7]),
+                });
+            }
+            loft(&frames, count(a[1]), num(a[2]))
+        }
+        "arc" => arc(a),
+        "torus" => torus(num(a[1]), num(a[2]), count(a[3]), count(a[4])),
+        _ => crate::rims::make(a),
+    }
+}

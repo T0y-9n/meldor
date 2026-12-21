@@ -73,6 +73,7 @@
 #  include "BKE_addon.h"
 #endif
 #include "BKE_appdir.hh"
+#include "BKE_meldor_version.h"
 #include "BKE_autoexec.hh"
 #include "BKE_blender.hh"
 #include "BKE_blender_project.hh"
@@ -1106,7 +1107,7 @@ bool WM_file_read(bContext *C,
       /* Set by the `use_scripts` property on file load.
        * If this was not set, then it should be calculated based on the file-path.
        * Note that this uses `bmain->filepath` and not `filepath`, necessary when
-       * recovering the last session, where the file-path can be #BLENDER_QUIT_FILE. */
+       * recovering the last session, where the file-path can be #MELDOR_QUIT_FILE. */
       if (use_scripts_autoexec_check) {
         WM_file_autoexec_init(bmain->filepath);
       }
@@ -2377,10 +2378,10 @@ static void wm_autosave_location(char filepath[FILE_MAX])
   if (blendfile_path && (blendfile_path[0] != '\0')) {
     const char *basename = BLI_path_basename(blendfile_path);
     int len = strlen(basename) - 6;
-    SNPRINTF(filename, "%.*s_%d_autosave.blend", len, basename, pid);
+    SNPRINTF(filename, "meldor_%.*s_%d_autosave.blend", len, basename, pid);
   }
   else {
-    SNPRINTF(filename, "%d_autosave.blend", pid);
+    SNPRINTF(filename, "meldor_%d_autosave.blend", pid);
   }
 
   const char *tempdir_base = BKE_tempdir_base();
@@ -2508,7 +2509,7 @@ void wm_autosave_delete()
 
   if (BLI_exists(filepath)) {
     char filepath_quit[FILE_MAX];
-    BLI_path_join(filepath_quit, sizeof(filepath_quit), BKE_tempdir_base(), BLENDER_QUIT_FILE);
+    BLI_path_join(filepath_quit, sizeof(filepath_quit), BKE_tempdir_base(), MELDOR_QUIT_FILE);
 
     /* For global undo; remove temporarily saved file, otherwise rename. */
     if (U.uiflag & USER_GLOBALUNDO) {
@@ -3638,7 +3639,7 @@ bool WM_file_recover_last_session(bContext *C,
                                   ReportList *reports)
 {
   char filepath[FILE_MAX];
-  BLI_path_join(filepath, sizeof(filepath), BKE_tempdir_base(), BLENDER_QUIT_FILE);
+  BLI_path_join(filepath, sizeof(filepath), BKE_tempdir_base(), MELDOR_QUIT_FILE);
   G.fileflags |= G_FILE_RECOVER_READ;
   const bool success = wm_file_read_opwrap(C, filepath, use_scripts_autoexec_check, reports);
   G.fileflags &= ~G_FILE_RECOVER_READ;
@@ -3695,7 +3696,7 @@ void WM_OT_recover_last_session(wmOperatorType *ot)
 {
   ot->name = "Recover Last Session";
   ot->idname = "WM_OT_recover_last_session";
-  ot->description = "Open the last closed file (\"" BLENDER_QUIT_FILE "\")";
+  ot->description = "Open the last closed file (\"" MELDOR_QUIT_FILE "\")";
 
   ot->invoke = wm_recover_last_session_invoke;
   ot->exec = wm_recover_last_session_exec;

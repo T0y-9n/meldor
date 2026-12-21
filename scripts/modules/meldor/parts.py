@@ -1,0 +1,327 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Apply a validated assembly revision. Never reset or rename the user's scene."""
+
+from array import array
+import hashlib
+import json
+import math
+from uuid import uuid4
+
+import bpy
+
+from . import mesh_support
+
+KEY = "polaris_design"
+ID = "polaris_assembly"
+PART = "polaris_part"
+PROTOTYPE = "polaris_mesh"
+FORMAT = "Polaris.Assembly/1"
+
+
+def pack(data):
+    return json.dumps(data, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":"))
+
+
+def digest(data):
+    return hashlib.sha256(pack(data).encode("utf-8")).hexdigest()
+
+
+def encode(state):
+    text = pack({"state": state, "checksum": digest(state)})
+    if len(text.encode("utf-8")) > 16 * 1024 * 1024:
+        raise ValueError("Assembly history is full. Save a design and start a new assembly")
+    return text
+
+
+def read(group):
+    if not isinstance(group, bpy.types.Collection) or KEY not in group:
+        raise ValueError("Select a Meldor assembly")
+    try:
+        payload = json.loads(group[KEY])
+        state = payload["state"]
+        if (state["format"] != FORMAT or digest(state) != payload["checksum"] or
+                not (0 <= state["cursor"] < len(state["revisions"])) or
+                not isinstance(state["members"], dict)):
+            raise ValueError("Incorrect assembly state")
+    except (IndexError, KeyError, TypeError, ValueError) as err:
+        raise ValueError("Damaged or unsupported Meldor assembly. The original was kept") from err
+    return state
+
+
+def members(group, state=None):
+    state = state or read(group)
+    result = {}
+    for obj in group.objects:
+        if obj.get(ID) != state["id"]:
+            continue
+        key = obj.get(PART)
+        if not key or key in result or obj.type != 'MESH' or key not in state["members"]:
+            raise ValueError("A part was duplicated or replaced outside the design")
+        result[key] = obj
+    missing = state["members"].keys() - result.keys()
+    if missing:
+        raise ValueError("Missing assembly part: " + min(missing))
+    return result
+
+
+def assembly(obj):
+    if obj is None or not obj.get(ID):
+        raise ValueError("Select an object generated from a Polaris design")
+    groups = [c for c in obj.users_collection if KEY in c and read(c)["id"] == obj[ID]]
+    if len(groups) != 1:
+        raise ValueError("A part must refer to exactly one assembly")
+    return groups[0]
+
+
+def _mesh_stamp(mesh):
+    # Fingerprint stored authoring data, excluding transient selection flags.
+    # Attributes also cover UV layers, material indices, sharp edges and creases.
+    h = hashlib.sha256()
+
+    def feed(items, prop, code, width):
+        values = array(code, [0]) * (len(items) * width)
+        if values:
+            items.foreach_get(prop, values)
+        h.update(values.tobytes())
+
+    feed(mesh.vertices, "co", 'f', 3)
+    feed(mesh.edges, "vertices", 'i', 2)
+    feed(mesh.loops, "vertex_index", 'i', 1)
+    feed(mesh.polygons, "loop_start", 'i', 1)
+    feed(mesh.polygons, "material_index", 'i', 1)
+    feed(mesh.polygons, "use_smooth", 'b', 1)
+    for attr in sorted(mesh.attributes, key=lambda a: a.name):
+        if attr.name.startswith((".select", ".hide", "." + "uv_select")):
+            continue
+        if attr.name in ("position", ".edge_verts", ".corner_vert", ".corner_edge",
+                         "material_index", "sharp_face", ".uv_vert", ".uv_edge"):
+            continue
+        h.update(pack((attr.name, attr.domain, attr.data_type, len(attr.data))).encode())
+        spec = {"FLOAT": ("value", "f", 1), "FLOAT_VECTOR": ("vector", "f", 3),
+                "FLOAT2": ("vector", "f", 2), "INT": ("value", "i", 1),
+                "BOOLEAN": ("value", "b", 1), "FLOAT_COLOR": ("color", "f", 4),
+                "BYTE_COLOR": ("color", "f", 4)}.get(attr.data_type)
+        if spec:
+            feed(attr.data, *spec)
+    h.update(pack([layer.name for layer in mesh.uv_layers]).encode())
+    h.update(pack([mesh.shape_keys is not None, mesh.has_custom_normals]).encode())
+    return h.hexdigest()
+
+
+def _material_stamp(mat):
+    if mat is None:
+        return None
+    data = [mat.get("polaris_finish", ""), list(mat.diffuse_color), mat.metallic, mat.roughness]
+    tree = mat.node_tree
+    if tree:
+        for node in tree.nodes:
+            attrs = []
+            for socket in node.inputs:
+                if not hasattr(socket, "default_value"):
+                    continue
+                value = socket.default_value
+                if isinstance(value, (int, float, bool, str)):
+                    attrs.append(value)
+                elif hasattr(value, "__len__"):
+                    attrs.append(list(value))
+            data.append([node.type, attrs, node.mute])
+        data.append(sorted((link.from_node.name, link.from_socket.identifier,
+                            link.to_node.name, link.to_socket.identifier) for link in tree.links))
+    return digest(data)
+
+
+def _object_stamp(obj, mesh_cache, mat_cache):
+    if obj.data not in mesh_cache:
+        mesh_cache[obj.data] = _mesh_stamp(obj.data)
+    finishes = []
+    for slot in obj.material_slots:
+        mat = slot.material
+        if mat not in mat_cache:
+            mat_cache[mat] = _material_stamp(mat)
+        finishes.append((slot.link, mat_cache[mat]))
+    return digest([mesh_cache[obj.data], finishes,
+                   list(obj.location), list(obj.rotation_euler), obj.rotation_mode, list(obj.scale),
+                   list(obj.delta_location), list(obj.delta_rotation_euler), list(obj.delta_scale),
+                   obj.parent is not None, len(obj.modifiers), len(obj.constraints),
+                   len(obj.vertex_groups), obj.animation_data is not None])
+
+
+def differences(group, state=None, objects=None):
+    state = state or read(group)
+    objects = objects if objects is not None else members(group, state)
+    meshes, mats, by_data, by_name, changed = {}, {}, {}, {}, set()
+    for key, obj in objects.items():
+        saved = state["members"][key]
+        if obj.mode != 'OBJECT':
+            raise ValueError("Return to Object Mode before checking a design")
+        if _object_stamp(obj, meshes, mats) != saved["actual"]:
+            changed.add(key)
+        name = saved["prototype"]
+        by_data.setdefault(obj.data, {}).setdefault(name, []).append(key)
+        by_name.setdefault(name, {}).setdefault(obj.data, []).append(key)
+    for index in (by_data, by_name):
+        for groups in index.values():
+            if len(groups) > 1:
+                changed.update(key for keys in groups.values() for key in keys)
+    return sorted(changed)
+
+
+def _specifications(geo):
+    mesh_keys = {key: digest([mesh, geo["materials"][mesh["material"]]])
+                 for key, mesh in geo["meshes"].items()}
+    return {key: {"prototype": pose["mesh"], "geometry": mesh_keys[pose["mesh"]],
+                  "pose": digest(pose)} for key, pose in geo["instances"].items()}
+
+
+def plan(geo, state=None):
+    before = state["members"] if state else {}
+    after = _specifications(geo)
+    shared = before.keys() & after.keys()
+    changed = [k for k in shared if any(before[k][f] != after[k][f] for f in after[k])]
+    return {"add": sorted(after.keys() - before.keys()), "remove": sorted(before.keys() - after.keys()),
+            "update": sorted(changed), "keep": sorted(shared - set(changed))}
+
+
+def _discard(pool, items):
+    for block in items:
+        if block and block.users == 0 and not block.library:
+            pool.remove(block)
+
+
+def _make_mesh(name, raw, mat, created):
+    mesh = bpy.data.meshes.new(name)
+    created.append(mesh)
+    mesh.from_pydata(raw["v"], [], raw["f"])
+    if mesh.validate(verbose=False):
+        raise ValueError("Blender had to repair " + name)
+    mesh.materials.append(mat)
+    mesh_support.uv_and_edges(mesh, raw["smooth"],
+                              raw.get("uv", mesh_support._NO_EXPLICIT_UV))
+    if "uv_offset" in raw:
+        du, dv = raw["uv_offset"]
+        for loop in mesh.uv_layers.active.data:
+            loop.uv = (loop.uv.x + du, loop.uv.y + dv)
+    return mesh
+
+
+def commit(context, group, geo, revisions, cursor, expected=None):
+    """Validate all replacements first, then change only affected objects."""
+    if context.mode != 'OBJECT':
+        raise ValueError("Return to Object Mode to update an assembly")
+    if not context.scene or context.scene.library:
+        raise ValueError("A local scene is required")
+    if not math.isclose(context.scene.unit_settings.scale_length, 1.0, abs_tol=1e-7):
+        raise ValueError("Designs use metres. Use a scene with unit scale 1.0")
+    original = read(group) if group else None
+    if group and (group.library or group.override_library or
+                  group not in context.scene.collection.children_recursive):
+        raise ValueError("Edit this assembly in its local source scene")
+    if expected is not None and (not original or digest(original) != expected):
+        raise ValueError("The assembly changed after the preview")
+    existing = members(group, original) if original else {}
+    manual = set(differences(group, original, existing)) if original else set()
+    changes = plan(geo, original)
+    touched = set(changes["update"] + changes["remove"])
+    blocked = manual & touched
+    if blocked:
+        raise ValueError("Hand-edited part protected: " + min(blocked))
+    for name in touched:
+        obj = existing[name]
+        if obj.library or obj.data.library or len(obj.users_collection) != 1 or obj.children:
+            raise ValueError("Externally referenced part protected: " + name)
+    if not geo["instances"]:
+        raise ValueError("The design did not place any parts")
+    if len(geo["instances"]) > 32768:
+        raise ValueError("Too many objects for one assembly")
+    saved = original["members"] if original else {}
+    state = {"id": original["id"] if original else uuid4().hex, "format": FORMAT,
+             "cursor": cursor, "revisions": revisions, "members": _specifications(geo)}
+    meshes, materials = {}, {}
+    for key, obj in existing.items():
+        prev = saved[key]
+        tag = prev["prototype"]
+        if key not in manual:
+            meshes[(tag, prev["geometry"])] = obj.data
+            for mat in obj.data.materials:
+                if mat and "polaris_finish" in mat:
+                    materials[(mat["polaris_finish"], mat.get("polaris_recipe"))] = mat
+    new_meshes, new_mats, new_objects = [], [], []
+    old_meshes, restored, removed = set(), [], []
+    fresh = group is None
+    if fresh:
+        group = bpy.data.collections.new("Meldor · " + revisions[cursor]["label"][:45])
+    prior = group.get(KEY)
+    linked = False
+    try:
+        prepared = {}
+        for name in changes["update"] + changes["add"]:
+            record = state["members"][name]
+            key = record["prototype"], record["geometry"]
+            if key not in meshes:
+                tag = key[0]
+                raw = geo["meshes"][tag]
+                finish = raw["material"]
+                params = geo["materials"][finish]
+                mat_key = finish, digest(params)
+                if mat_key not in materials:
+                    mat = mesh_support.build_material(finish, params)
+                    new_mats.append(mat)
+                    mat["polaris_finish"], mat["polaris_recipe"] = mat_key
+                    materials[mat_key] = mat
+                meshes[key] = _make_mesh(tag, raw, materials[mat_key], new_meshes)
+            prepared[name] = meshes[key]
+
+        # Unchanged objects keep their actual mesh, name, annotations and edits.
+        for name in changes["keep"]:
+            state["members"][name] = saved[name]
+        mesh_cache, mat_cache = {}, {}
+        for name, mesh in prepared.items():
+            pose = geo["instances"][name]
+            if name in existing:
+                obj = existing[name]
+                restored.append((obj, obj.data, list(obj.location), list(obj.rotation_euler),
+                                 list(obj.scale), obj[PROTOTYPE]))
+                old_meshes.add(obj.data)
+                obj.data = mesh
+            else:
+                obj = bpy.data.objects.new(name, mesh)
+                new_objects.append(obj)
+                obj[ID], obj[PART] = state["id"], name
+                group.objects.link(obj)
+            obj[PROTOTYPE] = pose["mesh"]
+            obj.location = pose["position"]
+            obj.rotation_euler = (0.0, 0.0, pose["angle"])
+            obj.scale = (1.0, pose["mirror"], 1.0)
+            state["members"][name]["actual"] = _object_stamp(obj, mesh_cache, mat_cache)
+        group[KEY] = encode(state)
+        for name in changes["remove"]:
+            obj = existing[name]
+            old_meshes.add(obj.data)
+            group.objects.unlink(obj)
+            removed.append(obj)
+        if fresh:
+            context.scene.collection.children.link(group)
+            linked = True
+        context.view_layer.update()
+    except Exception:
+        if linked:
+            context.scene.collection.children.unlink(group)
+        for obj in removed:
+            group.objects.link(obj)
+        for obj, mesh, pos, rot, scale, original_tag in restored:
+            obj.data, obj.location, obj.rotation_euler, obj.scale = mesh, pos, rot, scale
+            obj[PROTOTYPE] = original_tag
+        for obj in new_objects:
+            bpy.data.objects.remove(obj, do_unlink=True)
+        if fresh:
+            bpy.data.collections.remove(group)
+        elif prior is not None:
+            group[KEY] = prior
+        _discard(bpy.data.meshes, new_meshes)
+        _discard(bpy.data.materials, new_mats)
+        raise
+    _discard(bpy.data.objects, removed)
+    old_mats = {m for mesh in old_meshes for m in mesh.materials if m and "polaris_finish" in m}
+    _discard(bpy.data.meshes, old_meshes)
+    _discard(bpy.data.materials, old_mats)
+    return group, changes

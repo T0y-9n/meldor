@@ -1,0 +1,72 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: twist a mesh about a local axis, increasing with axial position.
+//
+// s is the axial component, u = (axis + 1) % 3 and v = (axis + 2) % 3 the
+// transverse ones. t = (s - start) / (end - start) is clamped to [0, 1] and
+// (u, v) is rotated about the origin by t * amount radians; a positive
+// quarter turn maps the u axis onto the v axis. s is never changed. Points
+// at or below start, and every point when amount is zero, are copied
+// exactly.
+//
+// Angles go through crate::numeric only. |t * amount| <= 4 pi stays well
+// inside numeric::sine's argument bound, so valid input cannot reach its
+// assertion. Input is validated first and never modified. Time is
+// O(vertices); the only allocation is the result.
+
+use crate::numeric::{cosine, sine, TAU};
+
+const MAX_VERTICES: usize = 262_144;
+const MAX_COORD: f64 = 1_000_000.0;
+const MIN_SPAN: f64 = 0.000001;
+const AXES: usize = 3;
+
+pub fn apply(vertices: &[[f64; 3]], axis: usize, start: f64, end: f64, amount: f64) -> Option<Vec<[f64; 3]>> {
+    if axis >= AXES || !valid(start) || !valid(end) {
+        return None;
+    }
+    let span = end - start;
+    if !(span >= MIN_SPAN) {
+        return None;
+    }
+    // Two turns in either direction. The limit is 4 pi, or 2 tau.
+    if !amount.is_finite() || amount.abs() > 2.0 * TAU {
+        return None;
+    }
+    let count = vertices.len();
+    if count == 0 || count > MAX_VERTICES {
+        return None;
+    }
+    for i in 0..count {
+        for c in 0..AXES {
+            if !valid(vertices[i][c]) {
+                return None;
+            }
+        }
+    }
+
+    let u = (axis + 1) % AXES;
+    let v = (axis + 2) % AXES;
+    let mut result: Vec<[f64; 3]> = Vec::with_capacity(count);
+    for i in 0..count {
+        let p = vertices[i];
+        let s = p[axis];
+        if amount == 0.0 || s <= start {
+            result.push(p);
+            continue;
+        }
+        let t = if s >= end { 1.0 } else { (s - start) / span };
+        let angle = t * amount;
+        let c = cosine(angle);
+        let n = sine(angle);
+        let mut q = p;
+        q[u] = p[u] * c - p[v] * n;
+        q[v] = p[u] * n + p[v] * c;
+        result.push(q);
+    }
+    Some(result)
+}
+
+fn valid(x: f64) -> bool {
+    x.is_finite() && x.abs() <= MAX_COORD
+}

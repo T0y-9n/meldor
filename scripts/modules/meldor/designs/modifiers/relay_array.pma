@@ -1,0 +1,89 @@
+{
+  "format": "Polaris.Model/1",
+  "materials": {
+    "CarbonRail": [0.056,0.075,0.089,0.65,0.4,0],
+    "TitaniumFastener": [0.37,0.44,0.47,0.86,0.29,0],
+    "RelayBlue": [0.055,0.215,0.287,0.64,0.29,0],
+    "GoldSeal": [0.57,0.257,0.067,0.82,0.29,0],
+    "CeramicWindow": [0.65,0.81,0.8,0.12,0.25,0]
+  },
+  "meshes": [
+    ["DockRail","CarbonRail","box",2.08,0.76,0.08,0.027],
+    ["DockShoe","TitaniumFastener","cylinder",0.31,0.08,0,0.012,36],
+    ["AnchorBolt","TitaniumFastener","cylinder",0.054,0.044,0,0.007,6],
+    ["SealRing","GoldSeal","cylinder",0.187,0.056,0,0.008,32],
+    ["SignalWindow","CeramicWindow","cylinder",0.166,0.044,0,0.017,32]
+  ],
+  "solids": [
+    {
+      "name": "RelayHousing",
+      "material": "RelayBlue",
+      "intent": {"components": 1},
+      "steps": [
+        ["base", "pressure_shell", "loft", 0, 0, 0, 0, 0, 0, 32, 0,
+          0, 0, 0, 0, 0, 1, 0.217, 0.217,
+          0, 0, 0.027, 0, 0, 1, 0.226, 0.226,
+          0, 0, 0.055, 0, 0, 1, 0.226, 0.226,
+          0, 0, 0.083, 0, 0, 1, 0.208, 0.208,
+          0, 0, 0.12, 0, 0, 1, 0.204, 0.184,
+          0, 0, 0.17, 0, 0, 1, 0.218, 0.183,
+          0, 0, 0.22, 0, 0, 1, 0.239, 0.202,
+          0, 0, 0.28, 0, 0, 1, 0.246, 0.21,
+          0, 0, 0.34, 0, 0, 1, 0.251, 0.213,
+          0, 0, 0.4, 0, 0, 1, 0.245, 0.211,
+          0, 0, 0.46, 0, 0, 1, 0.233, 0.207,
+          0, 0, 0.52, 0, 0, 1, 0.214, 0.197,
+          0, 0, 0.58, 0, 0, 1, 0.204, 0.187,
+          0, 0, 0.64, 0, 0, 1, 0.195, 0.18,
+          0, 0, 0.7, 0, 0, 1, 0.184, 0.17,
+          0, 0, 0.76, 0, 0, 1, 0.176, 0.169,
+          0, 0, 0.8, 0, 0, 1, 0.182, 0.182,
+          0, 0, 0.825, 0, 0, 1, 0.185, 0.185,
+          0, 0, 0.86, 0, 0, 1, 0.176, 0.176
+        ]
+      ],
+      "modifiers": [
+        ["swell", "Z", 0.085, 0.78, 0.18, 1],
+        ["cast", [0, 0, 0.43], 0.395, 0.175],
+        ["lattice", [-0.42, -0.4, 0.06], [0.42, 0.4, 0.91],
+          [
+            [-0.42, -0.4, 0.06], [0.42, -0.4, 0.06],
+            [-0.42, 0.4, 0.06], [0.42, 0.4, 0.06],
+            [-0.274, -0.435, 0.91], [0.566, -0.435, 0.91],
+            [-0.274, 0.365, 0.91], [0.566, 0.365, 0.91]
+          ]
+        ],
+        ["smooth", "Z", 0.04, 0.81, 0.25, 3]
+      ]
+    }
+  ],
+  "layout": [
+    ["place","Rail","DockRail",0,0,0.04,0,0],
+    ["place","PortShoe","DockShoe",-0.52,0,0.12,0,0],
+    ["place","PortRelay","RelayHousing",-0.52,0,0.14646204006,180,0],
+    ["place","PortSeal","SealRing",-0.65547489307,0.03247685793,1.02318573259,0,0],
+    ["place","PortWindow","SignalWindow",-0.65547489307,0.03247685793,1.07318573259,0,0],
+    ["place","StarboardShoe","DockShoe",0.52,0,0.12,0,0],
+    ["place","StarboardRelay","RelayHousing",0.52,0,0.14646204006,0,0],
+    ["place","StarboardSeal","SealRing",0.65547489307,-0.03247685793,1.02318573259,0,0],
+    ["place","StarboardWindow","SignalWindow",0.65547489307,-0.03247685793,1.07318573259,0,0],
+    ["place","Anchor.9","AnchorBolt",-0.89,-0.25,0.102,0,0],
+    ["place","Anchor.10","AnchorBolt",-0.89,0.25,0.102,0,0],
+    ["place","Anchor.11","AnchorBolt",0.89,-0.25,0.102,0,0],
+    ["place","Anchor.12","AnchorBolt",0.89,0.25,0.102,0,0]
+  ],
+  "joints": [
+    ["PortShoe","Rail","mount"],
+    ["PortRelay","PortShoe","mount"],
+    ["PortSeal","PortRelay","seat"],
+    ["PortWindow","PortSeal","seat"],
+    ["StarboardShoe","Rail","mount"],
+    ["StarboardRelay","StarboardShoe","mount"],
+    ["StarboardSeal","StarboardRelay","seat"],
+    ["StarboardWindow","StarboardSeal","seat"],
+    ["Anchor.9","Rail","mount"],
+    ["Anchor.10","Rail","mount"],
+    ["Anchor.11","Rail","mount"],
+    ["Anchor.12","Rail","mount"]
+  ]
+}

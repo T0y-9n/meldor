@@ -1,0 +1,256 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Right handed, metres, Z up. Rings run counterclockwise viewed from above.
+pub use crate::numeric::{angle, cosine, real, root, sine, TAU};
+pub type V = [f64; 3];
+pub fn add(a: V, b: V) -> V {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+pub fn sub(a: V, b: V) -> V {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+pub fn scale(v: V, t: f64) -> V {
+    [v[0] * t, v[1] * t, v[2] * t]
+}
+pub fn dot(a: V, b: V) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+pub fn cross(a: V, b: V) -> V {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+pub fn length(a: V) -> f64 {
+    root(dot(a, a))
+}
+pub fn unit(a: V) -> V {
+    let n = length(a);
+    assert!(n > 1e-10, "zero direction");
+    scale(a, 1.0 / n)
+}
+pub fn polar(r: f64, a: f64, z: f64) -> V {
+    [r * cosine(a), r * sine(a), z]
+}
+pub fn rot(v: V, a: f64) -> V {
+    // Keep unrotated mounting planes exact for zero-tolerance selections.
+    if a == 0.0 {
+        return v;
+    }
+    [
+        v[0] * cosine(a) - v[1] * sine(a),
+        v[1] * cosine(a) + v[0] * sine(a),
+        v[2],
+    ]
+}
+pub fn mix(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+pub struct Face {
+    pub ids: Vec<usize>,
+    pub smooth: bool,
+}
+pub struct Mesh {
+    pub p: Vec<V>,
+    pub faces: Vec<Face>,
+}
+impl Mesh {
+    pub fn new() -> Mesh {
+        Mesh {
+            p: Vec::new(),
+            faces: Vec::new(),
+        }
+    }
+    pub fn v(&mut self, p: V) -> usize {
+        self.p.push(p);
+        self.p.len() - 1
+    }
+    pub fn face(&mut self, ids: &[usize], smooth: bool) {
+        self.faces.push(Face {
+            ids: ids.to_vec(),
+            smooth,
+        });
+    }
+    pub fn cap(&mut self, start: usize, n: usize, rev: bool) {
+        let mut f = Vec::new();
+        for i in 0..n {
+            f.push(start + if rev { n - 1 - i } else { i });
+        }
+        self.face(&f, false);
+    }
+    pub fn connect(&mut self, a: usize, b: usize, n: usize, smooth: bool) {
+        for i in 0..n {
+            let j = (i + 1) % n;
+            self.face(&[a + i, a + j, b + j, b + i], smooth);
+        }
+    }
+    // Input profile is a sequence of (radius,z) pairs. A hollow profile closes on itself.
+    pub fn turn(profile: &[[f64; 2]], n: usize, hollow: bool) -> Mesh {
+        crate::profiles::revolve(profile, n, hollow)
+    }
+    pub fn cylinder(r: f64, h: f64, hole: f64, b: f64, n: usize) -> Mesh {
+        assert!(h > 2.0 * b && b >= 0.0 && hole >= 0.0 && r > hole + 2.0 * b);
+        let mut t = Vec::new();
+        let z = h / 2.0;
+        if b > 0.0 {
+            t.push([r - b, -z]);
+        }
+        t.push([r, -z + b]);
+        t.push([r, z - b]);
+        if b > 0.0 {
+            t.push([r - b, z]);
+        }
+        if hole > 0.0 {
+            if b > 0.0 {
+                t.push([hole + b, z]);
+            }
+            t.push([hole, z - b]);
+            t.push([hole, -z + b]);
+            if b > 0.0 {
+                t.push([hole + b, -z]);
+            }
+        }
+        Mesh::turn(&t, n, hole > 0.0)
+    }
+    pub fn sphere(r: f64, n: usize) -> Mesh {
+        assert!(n >= 6 && n <= 512 && r > 0.0);
+        let mut m = Mesh::new();
+        let rows = n / 2;
+        let south = m.v([0.0, 0.0, -r]);
+        for j in 1..rows {
+            let t = TAU * (real(j) / real(2 * rows) - 0.25);
+            for i in 0..n {
+                m.v(polar(r * cosine(t), TAU * real(i) / real(n), r * sine(t)));
+            }
+            if j > 1 {
+                m.connect(1 + (j - 2) * n, 1 + (j - 1) * n, n, true);
+            }
+        }
+        let north = m.v([0.0, 0.0, r]);
+        for i in 0..n {
+            let j = (i + 1) % n;
+            m.face(&[south, 1 + j, 1 + i], true);
+            m.face(&[north, north - n + i, north - n + j], true);
+        }
+        m
+    }
+    // Straight extrusion of a simple CCW polygon, including re-entrant corners.
+    pub fn extrude(path: &[[f64; 2]], h: f64) -> Mesh {
+        let n = path.len();
+        assert!(h > 0.0 && n >= 3);
+        let mut m = Mesh::new();
+        for z in [-h / 2.0, h / 2.0] {
+            for a in path {
+                m.v([a[0], a[1], z]);
+            }
+        }
+        m.connect(0, n, n, false);
+        m.cap(0, n, true);
+        m.cap(n, n, false);
+        m
+    }
+    // Eight-sided footprint plus top/bottom edge chamfers.
+    pub fn block(w: f64, d: f64, h: f64, b: f64) -> Mesh {
+        assert!(b >= 0.0 && 2.0 * b < w && 2.0 * b < d && 2.0 * b < h);
+        let x = w / 2.0;
+        let y = d / 2.0;
+        let z = h / 2.0;
+        if b == 0.0 {
+            return Mesh::extrude(&[[-x, -y], [x, -y], [x, y], [-x, y]], h);
+        }
+        let mut m = Mesh::new();
+        for s in [-1.0, 1.0] {
+            for q in [
+                [-x + b, -y],
+                [x - b, -y],
+                [x, -y + b],
+                [x, y - b],
+                [x - b, y],
+                [-x + b, y],
+                [-x, y - b],
+                [-x, -y + b],
+            ] {
+                m.v([q[0], q[1], s * (z - b)]);
+            }
+        }
+        m.connect(0, 8, 8, false);
+        for t in 0..2 {
+            let a = t * 8;
+            let k = m.p.len();
+            let s = if t == 0 { -1.0 } else { 1.0 };
+            for p in [
+                [-x + b, -y + b],
+                [x - b, -y + b],
+                [x - b, y - b],
+                [-x + b, y - b],
+            ] {
+                m.v([p[0], p[1], s * z]);
+            }
+            m.cap(k, 4, t == 0);
+            for j in 0..4 {
+                let l = (j + 1) % 4;
+                let mut f = [a + 2 * j, a + 2 * j + 1, k + l, k + j];
+                let mut g = [a + 2 * j + 1, a + 2 * l, k + l];
+                if t == 0 {
+                    f.reverse();
+                    g.reverse();
+                }
+                m.face(&f, false);
+                m.face(&g, false);
+            }
+        }
+        m
+    }
+    // Parallel-transported section, no world-up flips on upright pipes.
+    pub fn tube(p: &[V], r: f64, n: usize) -> Mesh {
+        assert!(p.len() >= 2 && n >= 3 && n <= 512 && r > 0.0);
+        let mut m = Mesh::new();
+        let t = unit(sub(p[1], p[0]));
+        let mut a = unit(cross(
+            t,
+            if t[2].abs() < 0.8 {
+                [0.0, 0.0, 1.0]
+            } else {
+                [0.0, 1.0, 0.0]
+            },
+        ));
+        for j in 0..p.len() {
+            let u = if j == 0 {
+                t
+            } else if j + 1 == p.len() {
+                unit(sub(p[j], p[j - 1]))
+            } else {
+                unit(add(unit(sub(p[j], p[j - 1])), unit(sub(p[j + 1], p[j]))))
+            };
+            a = unit(sub(a, scale(u, dot(a, u))));
+            let b = cross(u, a);
+            for k in 0..n {
+                let ang = TAU * real(k) / real(n);
+                m.v(add(
+                    p[j],
+                    add(scale(a, r * cosine(ang)), scale(b, r * sine(ang))),
+                ));
+            }
+            if j > 0 {
+                m.connect((j - 1) * n, j * n, n, true);
+            }
+        }
+        m.cap(0, n, true);
+        m.cap((p.len() - 1) * n, n, false);
+        m
+    }
+}
+pub fn bezier(c: &[V], steps: usize) -> Vec<V> {
+    assert!(c.len() == 4 && steps >= 2 && steps <= 512);
+    let mut p = Vec::new();
+    for i in 0..=steps {
+        let t = real(i) / real(steps);
+        let u = 1.0 - t;
+        p.push(add(
+            add(scale(c[0], u * u * u), scale(c[1], 3.0 * t * u * u)),
+            add(scale(c[2], 3.0 * t * t * u), scale(c[3], t * t * t)),
+        ));
+    }
+    p
+}

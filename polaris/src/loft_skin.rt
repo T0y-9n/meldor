@@ -1,0 +1,637 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: 3D skin, caps, UVs and global checks for the hull loft.
+//
+// Given the matched 2D rings (same size, same correspondence), this:
+// 1. Places every ring sample in 3D and records its source.
+// 2. Rejects a resampled ring that crosses itself, consecutive section
+//    planes that face away from each other, and any skin edge that does
+//    not run forwards along both section normals (a fold).
+// 3. Builds quads (a, b, c, d) = (ring i k, ring i k+1, ring i+1 k+1,
+//    ring i+1 k), which face outwards for a counter-clockwise profile;
+//    rejects a degenerate or twisted quad.
+// 4. With caps, adds the first ring reversed and the last ring as n-gons
+//    and requires every other ring to lie strictly in front of the first
+//    plane / behind the last plane, so no cap can be cut by the skin.
+// 5. Checks every pair of skin triangles (each quad split along a-c) for
+//    intersection through a uniform grid: pairs without a shared vertex
+//    with a full triangle-triangle test, pairs sharing one vertex by the
+//    edge opposite it, pairs sharing an edge for folding flat onto each
+//    other. Each pair is tested once, in the lowest grid cell both cover.
+//    Orientation signs are exact (loft_exact), so points that lie nearly
+//    on a line or plane, common on straight runs and mirrored halves, are
+//    never misjudged.
+// Grid cells are found by binary search on crate::numeric::real, so no
+// float-to-integer cast is needed.
+
+use crate::loft::{dot3, fail, place, Output, Section, Settings, ERROR_CAP, ERROR_DEGENERATE_FACE, ERROR_FOLD, ERROR_OVERSIZE, ERROR_SELF_INTERSECTION, ERROR_SKIN_INTERSECTION, FACE_CAP_END, FACE_CAP_START, FACE_SKIN, MAX_FACES, STATUS_REJECTED};
+use crate::loft_profile::{length2, simple_chain, NONE};
+use crate::loft_exact::{orient2, orient3};
+use crate::numeric::real;
+
+const GRID: usize = 256;
+
+pub fn build(
+    sections: &[Section],
+    settings: &Settings,
+    rings: &Vec<Vec<[f64; 2]>>,
+    src: &Vec<Vec<usize>>,
+    mirrored: &Vec<Vec<bool>>,
+    closed: bool,
+    out: &mut Output,
+) {
+    let count = rings.len();
+    let n = rings[0].len();
+    for i in 0..count {
+        let bad = simple_chain(&rings[i], closed);
+        if bad != NONE {
+            fail(out, STATUS_REJECTED, ERROR_SELF_INTERSECTION, i, bad);
+            return;
+        }
+    }
+    let mut positions: Vec<[f64; 3]> = Vec::new();
+    for i in 0..count {
+        for k in 0..n {
+            positions.push(place(&sections[i], rings[i][k]));
+        }
+    }
+    // Folds.
+    let mut normal: Vec<[f64; 3]> = Vec::new();
+    for i in 0..count {
+        normal.push(cross(sections[i].axis_u, sections[i].axis_v));
+    }
+    for i in 0..(count - 1) {
+        if !(dot3(normal[i], normal[i + 1]) > 0.0) {
+            fail(out, STATUS_REJECTED, ERROR_FOLD, i + 1, NONE);
+            return;
+        }
+        for k in 0..n {
+            let d = sub(positions[(i + 1) * n + k], positions[i * n + k]);
+            if !(dot3(d, normal[i]) > 0.0) || !(dot3(d, normal[i + 1]) > 0.0) {
+                fail(out, STATUS_REJECTED, ERROR_FOLD, i, k);
+                return;
+            }
+        }
+    }
+    // Caps must not be cut by the skin.
+    if settings.cap_start {
+        for v in n..positions.len() {
+            if !(dot3(sub(positions[v], sections[0].origin), normal[0]) > 0.0) {
+                fail(out, STATUS_REJECTED, ERROR_CAP, v / n, v % n);
+                return;
+            }
+        }
+    }
+    if settings.cap_end {
+        let last = count - 1;
+        for v in 0..(last * n) {
+            if !(dot3(sub(positions[v], sections[last].origin), normal[last]) < 0.0) {
+                fail(out, STATUS_REJECTED, ERROR_CAP, v / n, v % n);
+                return;
+            }
+        }
+    }
+    let segs = if closed { n } else { n - 1 };
+    let caps = (if settings.cap_start { 1 } else { 0 }) + (if settings.cap_end { 1 } else { 0 });
+    if (count - 1) * segs + caps > MAX_FACES {
+        fail(out, STATUS_REJECTED, ERROR_OVERSIZE, NONE, NONE);
+        return;
+    }
+
+    // UV parameters.
+    let first = sections[0].station;
+    let span = sections[count - 1].station - first;
+    let mut around: Vec<Vec<f64>> = Vec::new();
+    for i in 0..count {
+        let mut cum = vec![0.0];
+        let mut s = 0.0;
+        for k in 1..n {
+            s += length2(rings[i][k - 1], rings[i][k]);
+            cum.push(s);
+        }
+        if closed {
+            s += length2(rings[i][n - 1], rings[i][0]);
+        }
+        let mut u = Vec::new();
+        for k in 0..n {
+            u.push(cum[k] / s);
+        }
+        around.push(u);
+    }
+
+    // Skin.
+    let mut tris: Vec<[usize; 3]> = Vec::new();
+    let mut tri_face: Vec<usize> = Vec::new();
+    for i in 0..(count - 1) {
+        let v0 = (sections[i].station - first) / span;
+        let v1 = (sections[i + 1].station - first) / span;
+        for k in 0..segs {
+            let k1 = (k + 1) % n;
+            let a = i * n + k;
+            let b = i * n + k1;
+            let c = (i + 1) * n + k1;
+            let d = (i + 1) * n + k;
+            let pa = positions[a];
+            let pb = positions[b];
+            let pc = positions[c];
+            let pd = positions[d];
+            let quad = newell(&[pa, pb, pc, pd]);
+            if !(largest(quad) > 0.0) {
+                fail(out, STATUS_REJECTED, ERROR_DEGENERATE_FACE, i, k);
+                return;
+            }
+            // A twisted (bow-tie) quad has halves facing apart.
+            let h1 = cross(sub(pb, pa), sub(pc, pa));
+            let h2 = cross(sub(pc, pa), sub(pd, pa));
+            let h3 = cross(sub(pb, pa), sub(pd, pa));
+            let h4 = cross(sub(pc, pb), sub(pd, pb));
+            if !(dot3(h1, quad) > 0.0) || !(dot3(h2, quad) > 0.0) || !(dot3(h3, quad) > 0.0) || !(dot3(h4, quad) > 0.0) {
+                fail(out, STATUS_REJECTED, ERROR_FOLD, i, k);
+                return;
+            }
+            let face = out.materials.len();
+            out.corners.push(a);
+            out.corners.push(b);
+            out.corners.push(c);
+            out.corners.push(d);
+            let ua = around[i][k];
+            let ub = if k1 == 0 { 1.0 } else { around[i][k1] };
+            let uc = if k1 == 0 { 1.0 } else { around[i + 1][k1] };
+            let ud = around[i + 1][k];
+            out.uvs.push([ua, v0]);
+            out.uvs.push([ub, v0]);
+            out.uvs.push([uc, v1]);
+            out.uvs.push([ud, v1]);
+            out.face_starts.push(out.corners.len());
+            out.materials.push(sections[i].material);
+            out.face_section.push(i);
+            out.face_kind.push(FACE_SKIN);
+            tris.push([a, b, c]);
+            tris.push([a, c, d]);
+            tri_face.push(face);
+            tri_face.push(face);
+        }
+    }
+    // Caps.
+    if settings.cap_start {
+        let mut ids = Vec::new();
+        for k in 0..n {
+            ids.push(n - 1 - k);
+        }
+        add_cap(out, &rings[0], &ids, 0, sections[0].material, FACE_CAP_START);
+    }
+    if settings.cap_end {
+        let last = count - 1;
+        let mut ids = Vec::new();
+        for k in 0..n {
+            ids.push(last * n + k);
+        }
+        add_cap(out, &rings[last], &ids, last, sections[last].material, FACE_CAP_END);
+    }
+    // Global self-intersection over all skin triangles.
+    let hit = intersections(&positions, &tris);
+    if hit[0] != NONE {
+        let fa = tri_face[hit[0]];
+        let fb = tri_face[hit[1]];
+        fail(out, STATUS_REJECTED, ERROR_SKIN_INTERSECTION, out.face_section[fa], NONE);
+        out.error_faces = [fa, fb];
+        clear(out);
+        return;
+    }
+    for i in 0..count {
+        for k in 0..n {
+            out.vertex_section.push(i);
+            out.vertex_point.push(src[i][k]);
+            out.vertex_mirrored.push(mirrored[i][k]);
+        }
+    }
+    out.positions = positions;
+    out.rings = count;
+    out.ring_size = n;
+    out.ring_closed = closed;
+    out.faces = out.materials.len();
+    let mut t = 0;
+    for f in 0..out.faces {
+        t += out.face_starts[f + 1] - out.face_starts[f] - 2;
+    }
+    out.triangles = t;
+}
+
+fn clear(out: &mut Output) {
+    out.face_starts = vec![0];
+    out.corners.clear();
+    out.uvs.clear();
+    out.materials.clear();
+    out.face_section.clear();
+    out.face_kind.clear();
+}
+
+fn add_cap(out: &mut Output, ring: &Vec<[f64; 2]>, ids: &Vec<usize>, section: usize, material: usize, kind: usize) {
+    let n = ring.len();
+    let mut lo = ring[0];
+    let mut hi = ring[0];
+    for k in 0..n {
+        for c in 0..2 {
+            if ring[k][c] < lo[c] {
+                lo[c] = ring[k][c];
+            }
+            if ring[k][c] > hi[c] {
+                hi[c] = ring[k][c];
+            }
+        }
+    }
+    let mut size = hi[0] - lo[0];
+    if hi[1] - lo[1] > size {
+        size = hi[1] - lo[1];
+    }
+    for k in 0..ids.len() {
+        let v = ids[k];
+        let p = ring[v % n];
+        out.corners.push(v);
+        out.uvs.push([(p[0] - lo[0]) / size, (p[1] - lo[1]) / size]);
+    }
+    out.face_starts.push(out.corners.len());
+    out.materials.push(material);
+    out.face_section.push(section);
+    out.face_kind.push(kind);
+}
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn largest(v: [f64; 3]) -> f64 {
+    let mut m = v[0].abs();
+    if v[1].abs() > m {
+        m = v[1].abs();
+    }
+    if v[2].abs() > m {
+        m = v[2].abs();
+    }
+    m
+}
+
+fn newell(p: &[[f64; 3]]) -> [f64; 3] {
+    let n = p.len();
+    let o = p[0];
+    let mut s = [0.0; 3];
+    for k in 1..(n - 1) {
+        let c = cross(sub(p[k], o), sub(p[k + 1], o));
+        s[0] += c[0];
+        s[1] += c[1];
+        s[2] += c[2];
+    }
+    s
+}
+
+// ------------------------------------------------------------ intersection
+
+// Largest k in 0..=limit with real(k) * h <= x (x >= 0).
+fn cell_of(x: f64, h: f64, limit: usize) -> usize {
+    let mut lo = 0;
+    let mut hi = limit;
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        if real(mid) * h <= x {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
+}
+
+// First intersecting pair of triangles, or [NONE, NONE].
+fn intersections(p: &Vec<[f64; 3]>, tris: &Vec<[usize; 3]>) -> [usize; 2] {
+    let t = tris.len();
+    if t < 2 {
+        return [NONE, NONE];
+    }
+    let mut lo = p[tris[0][0]];
+    let mut hi = lo;
+    let mut size: f64 = 0.0;
+    let mut tlo: Vec<[f64; 3]> = Vec::new();
+    let mut thi: Vec<[f64; 3]> = Vec::new();
+    for i in 0..t {
+        let mut a = p[tris[i][0]];
+        let mut b = a;
+        for k in 1..3 {
+            let q = p[tris[i][k]];
+            for c in 0..3 {
+                if q[c] < a[c] {
+                    a[c] = q[c];
+                }
+                if q[c] > b[c] {
+                    b[c] = q[c];
+                }
+            }
+        }
+        for c in 0..3 {
+            if a[c] < lo[c] {
+                lo[c] = a[c];
+            }
+            if b[c] > hi[c] {
+                hi[c] = b[c];
+            }
+            if b[c] - a[c] > size {
+                size = b[c] - a[c];
+            }
+        }
+        tlo.push(a);
+        thi.push(b);
+    }
+    // Cell size: at least the largest triangle extent, and at most GRID
+    // cells per axis.
+    let mut h = size;
+    for c in 0..3 {
+        let need = (hi[c] - lo[c]) / real(GRID);
+        if need > h {
+            h = need;
+        }
+    }
+    if !(h > 0.0) {
+        h = 1.0;
+    }
+    let mut dims = [0usize; 3];
+    for c in 0..3 {
+        dims[c] = cell_of(hi[c] - lo[c], h, GRID) + 1;
+    }
+    let mut keys: Vec<u64> = Vec::new();
+    let mut owner: Vec<usize> = Vec::new();
+    let mut range: Vec<[usize; 6]> = Vec::new();
+    for i in 0..t {
+        let mut r = [0usize; 6];
+        for c in 0..3 {
+            r[c] = cell_of(tlo[i][c] - lo[c], h, dims[c] - 1);
+            r[c + 3] = cell_of(thi[i][c] - lo[c], h, dims[c] - 1);
+        }
+        for x in r[0]..(r[3] + 1) {
+            for y in r[1]..(r[4] + 1) {
+                for z in r[2]..(r[5] + 1) {
+                    keys.push(((x * dims[1] + y) * dims[2] + z) as u64);
+                    owner.push(i);
+                }
+            }
+        }
+        range.push(r);
+    }
+    let order = sort_u64(&keys);
+    let mut s = 0;
+    while s < order.len() {
+        let mut e = s + 1;
+        while e < order.len() && keys[order[e]] == keys[order[s]] {
+            e += 1;
+        }
+        let key = keys[order[s]];
+        for x in s..e {
+            for y in (x + 1)..e {
+                let a = owner[order[x]];
+                let b = owner[order[y]];
+                // Test each pair only in the lowest cell both cover.
+                let ra = range[a];
+                let rb = range[b];
+                let cx = if ra[0] > rb[0] { ra[0] } else { rb[0] };
+                let cy = if ra[1] > rb[1] { ra[1] } else { rb[1] };
+                let cz = if ra[2] > rb[2] { ra[2] } else { rb[2] };
+                let first = ((cx * dims[1] + cy) * dims[2] + cz) as u64;
+                if first == key && pair_hits(p, tris[a], tris[b]) {
+                    let i = if a < b { a } else { b };
+                    let j = if a < b { b } else { a };
+                    return [i, j];
+                }
+            }
+        }
+        s = e;
+    }
+    [NONE, NONE]
+}
+
+fn sort_u64(keys: &Vec<u64>) -> Vec<usize> {
+    let n = keys.len();
+    let mut a: Vec<usize> = Vec::new();
+    for i in 0..n {
+        a.push(i);
+    }
+    let mut b = vec![0usize; n];
+    let mut width = 1;
+    while width < n {
+        let mut lo = 0;
+        while lo < n {
+            let mid = if lo + width < n { lo + width } else { n };
+            let hi = if lo + 2 * width < n { lo + 2 * width } else { n };
+            let mut i = lo;
+            let mut j = mid;
+            let mut k = lo;
+            while k < hi {
+                if i < mid && (j >= hi || keys[a[j]] >= keys[a[i]]) {
+                    b[k] = a[i];
+                    i += 1;
+                } else {
+                    b[k] = a[j];
+                    j += 1;
+                }
+                k += 1;
+            }
+            lo = hi;
+        }
+        let held = a;
+        a = b;
+        b = held;
+        width *= 2;
+    }
+    a
+}
+
+fn pair_hits(p: &Vec<[f64; 3]>, a: [usize; 3], b: [usize; 3]) -> bool {
+    let mut shared = 0;
+    let mut sa = [NONE; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            if a[i] == b[j] {
+                sa[shared] = a[i];
+                shared += 1;
+            }
+        }
+    }
+    let ta = [p[a[0]], p[a[1]], p[a[2]]];
+    let tb = [p[b[0]], p[b[1]], p[b[2]]];
+    if shared == 0 {
+        return triangles_meet(ta, tb);
+    }
+    if shared == 1 {
+        // The common part is convex and contains v. If it holds another
+        // point, its far end lies on the edge of one triangle opposite v
+        // (an end on an edge through v is a vertex on such an edge, or
+        // lies on the other triangle's opposite edge).
+        let v = sa[0];
+        let oa = others(a, v);
+        let ob = others(b, v);
+        return segment_meets(p[oa[0]], p[oa[1]], tb) || segment_meets(p[ob[0]], p[ob[1]], ta);
+    }
+    if shared == 2 {
+        // Distinct planes meet only along the shared edge; in one plane
+        // the triangles overlap when both lie on the same side of it.
+        let u = sa[0];
+        let w = sa[1];
+        let x = others3(a, u, w);
+        let y = others3(b, u, w);
+        if orient3(p[u], p[w], p[x], p[y]) != 0.0 {
+            return false;
+        }
+        let drop = flat_axis(p[u], p[w], p[x]);
+        let sx = orient2(project(p[u], drop), project(p[w], drop), project(p[x], drop));
+        let sy = orient2(project(p[u], drop), project(p[w], drop), project(p[y], drop));
+        return sx == sy;
+    }
+    true
+}
+
+fn others(t: [usize; 3], v: usize) -> [usize; 2] {
+    let mut r = [0usize; 2];
+    let mut k = 0;
+    for i in 0..3 {
+        if t[i] != v && k < 2 {
+            r[k] = t[i];
+            k += 1;
+        }
+    }
+    r
+}
+
+fn others3(t: [usize; 3], u: usize, w: usize) -> usize {
+    for i in 0..3 {
+        if t[i] != u && t[i] != w {
+            return t[i];
+        }
+    }
+    t[0]
+}
+
+// An axis to drop so that the triangle a, b, c (not degenerate) stays a
+// proper triangle in the remaining two coordinates.
+fn flat_axis(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> usize {
+    for k in 0..3 {
+        if orient2(project(a, k), project(b, k), project(c, k)) != 0.0 {
+            return k;
+        }
+    }
+    0
+}
+
+fn project(x: [f64; 3], drop: usize) -> [f64; 2] {
+    if drop == 0 {
+        [x[1], x[2]]
+    } else if drop == 1 {
+        [x[2], x[0]]
+    } else {
+        [x[0], x[1]]
+    }
+}
+
+// Axis-aligned boxes of two point sets are apart along some axis (exact
+// comparisons, so a true contact is never skipped).
+fn apart(a: &[[f64; 3]], b: &[[f64; 3]]) -> bool {
+    for c in 0..3 {
+        let mut alo = a[0][c];
+        let mut ahi = a[0][c];
+        for i in 1..a.len() {
+            if a[i][c] < alo {
+                alo = a[i][c];
+            }
+            if a[i][c] > ahi {
+                ahi = a[i][c];
+            }
+        }
+        let mut blo = b[0][c];
+        let mut bhi = b[0][c];
+        for i in 1..b.len() {
+            if b[i][c] < blo {
+                blo = b[i][c];
+            }
+            if b[i][c] > bhi {
+                bhi = b[i][c];
+            }
+        }
+        if ahi < blo || bhi < alo {
+            return true;
+        }
+    }
+    false
+}
+
+fn triangles_meet(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> bool {
+    if apart(&a, &b) {
+        return false;
+    }
+    // Separated by a plane?
+    let da = [orient3(b[0], b[1], b[2], a[0]), orient3(b[0], b[1], b[2], a[1]), orient3(b[0], b[1], b[2], a[2])];
+    if (da[0] > 0.0 && da[1] > 0.0 && da[2] > 0.0) || (da[0] < 0.0 && da[1] < 0.0 && da[2] < 0.0) {
+        return false;
+    }
+    let db = [orient3(a[0], a[1], a[2], b[0]), orient3(a[0], a[1], a[2], b[1]), orient3(a[0], a[1], a[2], b[2])];
+    if (db[0] > 0.0 && db[1] > 0.0 && db[2] > 0.0) || (db[0] < 0.0 && db[1] < 0.0 && db[2] < 0.0) {
+        return false;
+    }
+    if da[0] == 0.0 && da[1] == 0.0 && da[2] == 0.0 {
+        return coplanar_meet(a, b);
+    }
+    for k in 0..3 {
+        if segment_meets(a[k], a[(k + 1) % 3], b) || segment_meets(b[k], b[(k + 1) % 3], a) {
+            return true;
+        }
+    }
+    false
+}
+
+// Segment pq against triangle t (boundary included), not coplanar.
+fn segment_meets(p: [f64; 3], q: [f64; 3], t: [[f64; 3]; 3]) -> bool {
+    if apart(&[p, q], &t) {
+        return false;
+    }
+    let sp = orient3(t[0], t[1], t[2], p);
+    let sq = orient3(t[0], t[1], t[2], q);
+    if (sp > 0.0 && sq > 0.0) || (sp < 0.0 && sq < 0.0) {
+        return false;
+    }
+    if sp == 0.0 && sq == 0.0 {
+        let drop = flat_axis(t[0], t[1], t[2]);
+        let pt = [project(t[0], drop), project(t[1], drop), project(t[2], drop)];
+        let pp = project(p, drop);
+        let pq = project(q, drop);
+        for k in 0..3 {
+            if crate::loft_profile::touches(pp, pq, pt[k], pt[(k + 1) % 3]) {
+                return true;
+            }
+        }
+        return in_tri(pp, pt);
+    }
+    let e0 = orient3(p, q, t[0], t[1]);
+    let e1 = orient3(p, q, t[1], t[2]);
+    let e2 = orient3(p, q, t[2], t[0]);
+    (e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0) || (e0 <= 0.0 && e1 <= 0.0 && e2 <= 0.0)
+}
+
+fn coplanar_meet(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> bool {
+    let drop = flat_axis(a[0], a[1], a[2]);
+    let pa = [project(a[0], drop), project(a[1], drop), project(a[2], drop)];
+    let pb = [project(b[0], drop), project(b[1], drop), project(b[2], drop)];
+    for x in 0..3 {
+        for y in 0..3 {
+            if crate::loft_profile::touches(pa[x], pa[(x + 1) % 3], pb[y], pb[(y + 1) % 3]) {
+                return true;
+            }
+        }
+    }
+    in_tri(pa[0], pb) || in_tri(pb[0], pa)
+}
+
+fn in_tri(p: [f64; 2], t: [[f64; 2]; 3]) -> bool {
+    let d0 = orient2(t[0], t[1], p);
+    let d1 = orient2(t[1], t[2], p);
+    let d2 = orient2(t[2], t[0], p);
+    (d0 >= 0.0 && d1 >= 0.0 && d2 >= 0.0) || (d0 <= 0.0 && d1 <= 0.0 && d2 <= 0.0)
+}

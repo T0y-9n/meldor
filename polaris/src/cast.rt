@@ -1,0 +1,92 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: move vertices toward a sphere (cast to sphere).
+//
+// For a vertex p at distance d > 0 from center, q = center + (p - center) *
+// radius / d is the point on the sphere in the same direction, and the
+// result is p + (q - p) * factor. Vertices at the centre are copied, as is
+// every vertex when factor is zero; with factor one the result is q itself.
+//
+// The direction is found without squaring tiny components: the offset is
+// first divided by its largest absolute component m, so the scaled vector
+// has a largest component of exactly 1 and a squared length in [1, 3].
+// crate::numeric::root is accurate there, and its argument is never zero or
+// negative, so its assertion cannot fire. Offsets are at most 2e6 per
+// component, so nothing overflows; a non-finite output would still be
+// rejected. Input is validated first and never modified. Time is
+// O(vertices); the only allocation is the result.
+
+use crate::numeric::root;
+
+const MAX_VERTICES: usize = 262_144;
+const MAX_COORD: f64 = 1_000_000.0;
+const MAX_RADIUS: f64 = 1_000_000.0;
+const AXES: usize = 3;
+
+pub fn apply(vertices: &[[f64; 3]], center: [f64; 3], radius: f64, factor: f64) -> Option<Vec<[f64; 3]>> {
+    for c in 0..AXES {
+        if !valid(center[c]) {
+            return None;
+        }
+    }
+    if !radius.is_finite() || !(radius > 0.0) || radius > MAX_RADIUS {
+        return None;
+    }
+    if !factor.is_finite() || factor < 0.0 || factor > 1.0 {
+        return None;
+    }
+    let count = vertices.len();
+    if count == 0 || count > MAX_VERTICES {
+        return None;
+    }
+    for i in 0..count {
+        for c in 0..AXES {
+            if !valid(vertices[i][c]) {
+                return None;
+            }
+        }
+    }
+
+    let mut result: Vec<[f64; 3]> = Vec::with_capacity(count);
+    for i in 0..count {
+        let p = vertices[i];
+        if factor == 0.0 {
+            result.push(p);
+            continue;
+        }
+        let mut offset: [f64; 3] = [0.0; 3];
+        let mut largest = 0.0;
+        for c in 0..AXES {
+            offset[c] = p[c] - center[c];
+            if offset[c].abs() > largest {
+                largest = offset[c].abs();
+            }
+        }
+        if largest == 0.0 {
+            // At the centre the direction is undefined; keep the vertex.
+            result.push(p);
+            continue;
+        }
+        let mut scaled: [f64; 3] = [0.0; 3];
+        let mut squared = 0.0;
+        for c in 0..AXES {
+            scaled[c] = offset[c] / largest;
+            squared += scaled[c] * scaled[c];
+        }
+        let length = root(squared);
+        let mut q: [f64; 3] = [0.0; 3];
+        for c in 0..AXES {
+            let on_sphere = center[c] + scaled[c] / length * radius;
+            q[c] = if factor == 1.0 { on_sphere } else { p[c] + (on_sphere - p[c]) * factor };
+            if !q[c].is_finite() {
+                return None;
+            }
+        }
+        result.push(q);
+    }
+    Some(result)
+}
+
+fn valid(x: f64) -> bool {
+    x.is_finite() && x.abs() <= MAX_COORD
+}

@@ -1,0 +1,184 @@
+{
+  "format": "Polaris.Model/1",
+  "materials": {
+    "steel": [
+      0.19,
+      0.28,
+      0.34,
+      0.7,
+      0.3,
+      0
+    ]
+  },
+  "solids": [
+    {
+      "name": "hull_nozzle",
+      "material": "steel",
+      "steps": [
+        [
+          "base",
+          "main_shell",
+          "cylinder",
+          0,
+          0,
+          1.15,
+          0,
+          0,
+          0,
+          0.7,
+          2.3,
+          0,
+          0,
+          128
+        ],
+        [
+          "union",
+          "inlet_collar",
+          "cylinder",
+          0,
+          0,
+          0.15,
+          0,
+          0,
+          0,
+          1,
+          0.3,
+          0,
+          0,
+          128
+        ],
+        [
+          "union",
+          "middle_collar",
+          "cylinder",
+          0,
+          0,
+          0.9,
+          0,
+          0,
+          0,
+          0.9,
+          0.24,
+          0,
+          0,
+          128
+        ],
+        [
+          "union",
+          "outlet_transition",
+          "frustum",
+          0,
+          0,
+          1.52,
+          0,
+          0,
+          0,
+          0.7,
+          1.15,
+          0.56,
+          128
+        ],
+        [
+          "union",
+          "exit_lip",
+          "cylinder",
+          0,
+          0,
+          2.15,
+          0,
+          0,
+          0,
+          1.25,
+          0.6,
+          0,
+          0,
+          128
+        ],
+        [
+          "difference",
+          "axial_bore",
+          "cylinder",
+          0,
+          0,
+          1.225,
+          0,
+          0,
+          0,
+          0.42,
+          2.7,
+          0,
+          0,
+          128
+        ]
+      ],
+      "intent": {
+        "components": 1,
+        "ports": [
+          {
+            "id": "inlet",
+            "at": [
+              0,
+              0,
+              0
+            ],
+            "normal": [
+              0,
+              0,
+              -1
+            ],
+            "radius": 0.42,
+            "min_wall": 0.2
+          },
+          {
+            "id": "outlet",
+            "at": [
+              0,
+              0,
+              2.45
+            ],
+            "normal": [
+              0,
+              0,
+              1
+            ],
+            "radius": 0.42,
+            "min_wall": 0.2
+          }
+        ],
+        "routes": [
+          {
+            "from": "inlet",
+            "to": "outlet",
+            "via": [],
+            "radius": 0.41
+          }
+        ]
+      },
+      "surface": [
+        {
+          "op": "decimate",
+          "mode": "collapse",
+          "ratio": 0.55,
+          "keep": [
+            {
+              "axis": "Z",
+              "radius": 0.42
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "layout": [
+    [
+      "place",
+      "part",
+      "hull_nozzle",
+      0,
+      0,
+      0,
+      0,
+      0
+    ]
+  ]
+}

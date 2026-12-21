@@ -1,3 +1,4 @@
+#include "../../../source/blender/blenkernel/BKE_meldor_version.h"
 #define BLENDERFILE 1
 #define IDR_VERSION1 1
 
@@ -9,12 +10,12 @@
 	#define BLEN_VER_RC_STR STRINGIFY(BLEN_VER_RC_STR_M)
 #endif
 
-APPICON ICON DISCARDABLE "winblender.ico"
+APPICON ICON DISCARDABLE MELDOR_APP_ICON
 BLENDERFILE ICON DISCARDABLE "winblenderfile.ico"
 
 IDR_VERSION1 VERSIONINFO
-FILEVERSION BLEN_VER_RC_1, BLEN_VER_RC_2, BLEN_VER_RC_3, BLEN_VER_RC_4
-PRODUCTVERSION BLEN_VER_RC_1, BLEN_VER_RC_2, BLEN_VER_RC_3, BLEN_VER_RC_4
+FILEVERSION MELDOR_VERSION_NUMBER
+PRODUCTVERSION MELDOR_VERSION_NUMBER
 FILEOS 0x00000004
 FILETYPE 0x00000001
 BEGIN
@@ -22,13 +23,16 @@ BEGIN
   BEGIN
     BLOCK "04090000"
     BEGIN
-      VALUE "FileVersion", BLEN_VER_RC_STR
-      VALUE "ProductVersion", BLEN_VER_RC_STR
-      VALUE "CompanyName", "Blender Foundation"
-      VALUE "FileDescription", "Blender"
+      VALUE "FileVersion", MELDOR_VERSION
+      VALUE "ProductVersion", MELDOR_VERSION
+      VALUE "FileDescription", MELDOR_DISPLAY
       VALUE "LegalCopyright", "GPLv3 (Blender Foundation)"
-      VALUE "OriginalFilename", "blender.exe"
-      VALUE "ProductName", "Blender"
+#ifdef MELDOR_LAUNCHER
+      VALUE "OriginalFilename", "meldor-launcher.exe"
+#else
+      VALUE "OriginalFilename", "meldor.exe"
+#endif
+      VALUE "ProductName", "Meldor"
     END
   END
   BLOCK "VarFileInfo"

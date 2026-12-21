@@ -1,0 +1,111 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Local operations work from the unmodified prototype. A second edit never
+// rescales an already rounded vertex buffer.
+use crate::mesh::{length, real, scale, Mesh};
+use crate::{count, fit, num};
+
+// The two named caps come from surface measurements, not vertex ordinals.
+// Measure graph distance in complete cross sections, then translate each
+// section rigidly. Both ends keep their original rim and orientation.
+fn ports(m: &mut Mesh, inlet: usize, outlet: usize, a: f64, b: f64) {
+    assert!(inlet != outlet);
+    let start = &m.faces[inlet].ids;
+    let end = &m.faces[outlet].ids;
+    let width = start.len();
+    assert!(end.len() == width && m.p.len() % width == 0);
+    let last = m.p.len() / width - 1;
+    assert!(last > 0);
+    let mut edges: Vec<Vec<usize>> = Vec::new();
+    for _ in &m.p {
+        edges.push(Vec::new());
+    }
+    for (j, face) in m.faces.iter().enumerate() {
+        if j != inlet && j != outlet {
+            assert!(face.ids.len() == 4);
+        }
+        let ids = &face.ids;
+        for i in 0..ids.len() {
+            let u = ids[i];
+            let v = ids[(i + 1) % ids.len()];
+            edges[u].push(v);
+            edges[v].push(u);
+        }
+    }
+    let mut levels = vec![usize::MAX; m.p.len()];
+    let mut queue = Vec::new();
+    for &i in start {
+        levels[i] = 0;
+        queue.push(i);
+    }
+    let mut k = 0;
+    while k < queue.len() {
+        let i = queue[k];
+        for &j in &edges[i] {
+            if levels[j] == usize::MAX {
+                levels[j] = levels[i] + 1;
+                queue.push(j);
+            }
+        }
+        k += 1;
+    }
+    assert!(queue.len() == m.p.len());
+    let mut sizes = vec![0usize; last + 1];
+    for &j in &levels {
+        sizes[j] += 1;
+    }
+    for n in sizes {
+        assert!(n == width);
+    }
+    for &i in end {
+        assert!(levels[i] == last);
+    }
+    for (i, p) in m.p.iter_mut().enumerate() {
+        // Keep the first and last segments parallel to the socket axes when
+        // there are enough sections to bridge them in the middle.
+        let pad = if last > 2 { 1 } else { 0 };
+        let k = levels[i].max(pad).min(last - pad) - pad;
+        let t = real(k) / real(last - 2 * pad);
+        let w = t * t * (3.0 - 2.0 * t);
+        p[2] += a * (1.0 - w) + b * w;
+    }
+}
+
+pub fn reshape(row: &[&str]) -> Mesh {
+    match row[0] {
+        "height" => {
+            let target = num(row[1]);
+            let mut m = fit::read_body(&row[2..]);
+            let mut low = m.p[0][2];
+            let mut high = low;
+            for p in &m.p {
+                low = low.min(p[2]);
+                high = high.max(p[2]);
+            }
+            assert!(high > low && target > 0.0);
+            let ratio = target / (high - low);
+            for p in &mut m.p {
+                p[2] = low + (p[2] - low) * ratio;
+            }
+            m
+        }
+        "diameter" => {
+            let target = num(row[1]);
+            let mut m = fit::read_body(&row[2..]);
+            let radius = length(m.p[0]);
+            assert!(radius > 0.0 && target > 0.0);
+            let ratio = target / (2.0 * radius);
+            for p in &mut m.p {
+                assert!((length(*p) - radius).abs() < 1e-8 * radius);
+                *p = scale(*p, ratio);
+            }
+            m
+        }
+        "ports" => {
+            let mut m = fit::read_body(&row[5..]);
+            ports(&mut m, count(row[1]), count(row[2]), num(row[3]), num(row[4]));
+            m
+        }
+        _ => panic!("unknown reshape mode"),
+    }
+}

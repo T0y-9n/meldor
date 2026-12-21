@@ -1,0 +1,95 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: bend a mesh from a fixed end along a circular arc.
+//
+// s runs along `axis`, the bend goes towards u = (axis + 1) % 3, and
+// v = (axis + 2) % 3 is never changed. Points with s <= start are copied
+// exactly. With L = end - start, k = amount / L, t = min(s - start, L),
+// a = k t and d = max(0, s - end), a point with s > start maps to
+//   u' = (1 - cos a) / k + u cos a + d sin a
+//   s' = start + sin a / k - u sin a + d cos a
+// so the band [start, end] follows an arc of radius 1 / k and everything
+// beyond end continues straight along the final tangent.
+//
+// Division by k is avoided: with h = a / 2,
+//   sin a / k       = t (sin a / a)
+//   (1 - cos a) / k = 2 sin^2 h / k = t sin h (sin h / h)
+// where both ratios are taken as 1 when their angle is exactly zero. This
+// is the 2 sin^2(a / 2) form the task asks for near zero, and it stays
+// finite when k or a underflows. amount == 0 (or -0.0) copies the input.
+//
+// A point in the bent region with 1 - u k <= 0 lies on or past the centre
+// of curvature and would fold the inside over; the whole input is then
+// rejected. Angles go through crate::numeric only; |a| <= pi keeps them far
+// inside numeric::sine's argument bound. Input is never modified. Time is
+// O(vertices); the only allocation is the result.
+
+use crate::numeric::{cosine, sine, TAU};
+
+const MAX_VERTICES: usize = 262_144;
+const MAX_COORD: f64 = 1_000_000.0;
+const MIN_SPAN: f64 = 0.000001;
+const AXES: usize = 3;
+
+pub fn apply(vertices: &[[f64; 3]], axis: usize, start: f64, end: f64, amount: f64) -> Option<Vec<[f64; 3]>> {
+    if axis >= AXES || !valid(start) || !valid(end) {
+        return None;
+    }
+    let span = end - start;
+    if !(span >= MIN_SPAN) {
+        return None;
+    }
+    // |amount| <= pi = tau / 2.
+    if !amount.is_finite() || amount.abs() > TAU * 0.5 {
+        return None;
+    }
+    let count = vertices.len();
+    if count == 0 || count > MAX_VERTICES {
+        return None;
+    }
+    for i in 0..count {
+        for c in 0..AXES {
+            if !valid(vertices[i][c]) {
+                return None;
+            }
+        }
+    }
+    if amount == 0.0 {
+        return Some(vertices.to_vec());
+    }
+
+    let u = (axis + 1) % AXES;
+    let k = amount / span;
+    let mut result: Vec<[f64; 3]> = Vec::with_capacity(count);
+    for i in 0..count {
+        let p = vertices[i];
+        let s = p[axis];
+        if s <= start {
+            result.push(p);
+            continue;
+        }
+        if 1.0 - p[u] * k <= 0.0 {
+            return None;
+        }
+        let t = if s >= end { span } else { s - start };
+        let d = if s > end { s - end } else { 0.0 };
+        let a = k * t;
+        let h = a * 0.5;
+        let sa = sine(a);
+        let ca = cosine(a);
+        let sh = sine(h);
+        let sin_ratio = if a == 0.0 { 1.0 } else { sa / a };
+        let half_ratio = if h == 0.0 { 1.0 } else { sh / h };
+        let sin_over_k = t * sin_ratio;
+        let versine_over_k = t * sh * half_ratio;
+        let mut q = p;
+        q[u] = versine_over_k + p[u] * ca + d * sa;
+        q[axis] = start + sin_over_k - p[u] * sa + d * ca;
+        result.push(q);
+    }
+    Some(result)
+}
+
+fn valid(x: f64) -> bool {
+    x.is_finite() && x.abs() <= MAX_COORD
+}

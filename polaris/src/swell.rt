@@ -1,0 +1,81 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: periodic swell or waist along a duct, with both ends fixed.
+//
+// s is the axial component, u = (axis + 1) % 3 and v = (axis + 2) % 3 the
+// transverse ones. With t = (s - start) / (end - start), u and v are both
+// multiplied by 1 + amount * sin(TAU * periods * t); s is never changed.
+// Points at or outside either end (s <= start or s >= end) are copied
+// exactly, as is every point when amount is zero, so the ends stay sealed
+// even though sin(TAU * periods) is only approximately zero.
+//
+// Angles go through crate::numeric only. The largest argument is
+// TAU * 8 = 50.3, inside numeric::sine's bound of 100, and real(periods)
+// with periods <= 8 is inside numeric::real's bound. The scale stays within
+// [0.5, 1.5], so every output is finite; a non-finite result would still be
+// rejected. Input is validated first and never modified. Time is
+// O(vertices); the only allocation is the result.
+
+use crate::numeric::{real, sine, TAU};
+
+const MAX_VERTICES: usize = 262_144;
+const MAX_COORD: f64 = 1_000_000.0;
+const MIN_SPAN: f64 = 0.000001;
+const MAX_AMOUNT: f64 = 0.5;
+const MIN_PERIODS: usize = 1;
+const MAX_PERIODS: usize = 8;
+const AXES: usize = 3;
+
+pub fn apply(vertices: &[[f64; 3]], axis: usize, start: f64, end: f64, amount: f64, periods: usize) -> Option<Vec<[f64; 3]>> {
+    if axis >= AXES || !valid(start) || !valid(end) {
+        return None;
+    }
+    let span = end - start;
+    if !(span >= MIN_SPAN) {
+        return None;
+    }
+    if !amount.is_finite() || amount.abs() > MAX_AMOUNT {
+        return None;
+    }
+    if periods < MIN_PERIODS || periods > MAX_PERIODS {
+        return None;
+    }
+    let count = vertices.len();
+    if count == 0 || count > MAX_VERTICES {
+        return None;
+    }
+    for i in 0..count {
+        for c in 0..AXES {
+            if !valid(vertices[i][c]) {
+                return None;
+            }
+        }
+    }
+
+    let u = (axis + 1) % AXES;
+    let v = (axis + 2) % AXES;
+    let wave = TAU * real(periods);
+    let mut result: Vec<[f64; 3]> = Vec::with_capacity(count);
+    for i in 0..count {
+        let p = vertices[i];
+        let s = p[axis];
+        if amount == 0.0 || s <= start || s >= end {
+            result.push(p);
+            continue;
+        }
+        let t = (s - start) / span;
+        let scale = 1.0 + amount * sine(wave * t);
+        let mut q = p;
+        q[u] = p[u] * scale;
+        q[v] = p[v] * scale;
+        if !q[u].is_finite() || !q[v].is_finite() {
+            return None;
+        }
+        result.push(q);
+    }
+    Some(result)
+}
+
+fn valid(x: f64) -> bool {
+    x.is_finite() && x.abs() <= MAX_COORD
+}

@@ -1,0 +1,143 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+use crate::csg::{evaluate, Plane, Tool};
+use crate::mesh::{add, cross, real, root, scale, sub, unit, Mesh, V};
+use crate::{count, num};
+
+// Rational quadratic arc, sampled in parameter space. Both endpoints and
+// the tangents at the neighboring flats are exact for every segment count.
+fn corner(j: usize, n: usize) -> [f64; 2] {
+    let t = real(j) / real(n);
+    let s = 1.0 - t;
+    let middle = root(2.0) * t * s;
+    let weight = s * s + middle + t * t;
+    [(s * s + middle) / weight, (t * t + middle) / weight]
+}
+
+fn outline(w: f64, d: f64, bevel: f64, n: usize) -> Vec<[f64; 2]> {
+    let x = w / 2.0;
+    let y = d / 2.0;
+    let mut ring = Vec::new();
+    for side in 0..4 {
+        for j in 0..=n {
+            let [c, s] = corner(j, n);
+            let a = bevel * (1.0 - c);
+            let b = bevel * (1.0 - s);
+            let p = match side {
+                0 => [x - a, y - b],
+                1 => [-x + b, y - a],
+                2 => [-x + a, -y + b],
+                _ => [x - b, -y + a],
+            };
+            ring.push(p);
+            if bevel == 0.0 {
+                break;
+            }
+        }
+    }
+    ring
+}
+
+fn rect(m: &mut Mesh, x: f64, y: f64, z: f64, smooth: bool) {
+    let start = m.p.len();
+    for p in [[-x, -y, z], [x, -y, z], [x, y, z], [-x, y, z]] {
+        m.v(p);
+    }
+    if start > 0 {
+        m.connect(start - 4, start, 4, smooth);
+    }
+}
+
+fn close(mut m: Mesh) -> Mesh {
+    m.cap(0, 4, true);
+    m.cap(m.p.len() - 4, 4, false);
+    m
+}
+
+fn rim_box(w: f64, d: f64, h: f64, b: f64, n: usize, mask: usize) -> Mesh {
+    if mask == 4 {
+        return Mesh::extrude(&outline(w, d, b, n), h);
+    }
+    let mut m = Mesh::new();
+    for side in 0..2 {
+        let sign = if side == 0 { -1.0 } else { 1.0 };
+        if mask & (side + 1) == 0 {
+            rect(&mut m, w / 2.0, d / 2.0, sign * h / 2.0, false);
+        } else {
+            for j in 0..=n {
+                let [x, z] = corner(if side == 0 { n - j } else { j }, n);
+                let offset = b * (1.0 - x);
+                rect(
+                    &mut m,
+                    w / 2.0 - offset,
+                    d / 2.0 - offset,
+                    sign * (h / 2.0 - b * (1.0 - z)),
+                    j != 0,
+                );
+            }
+        }
+    }
+    close(m)
+}
+
+// Intersect the offset half-planes of the actual polygon. Edges may
+// disappear on the inside of a fillet when the wall is as wide as the rim.
+fn tray(w: f64, d: f64, h: f64, wall: f64, b: f64, n: usize) -> Mesh {
+    let ring = outline(w, d, b, n);
+    let make = |p: &[f64; 2]| [p[0], p[1], 0.0];
+    let mut inside: Vec<V> = ring.iter().map(make).collect();
+    for i in 0..ring.len() {
+        let a = make(&ring[i]);
+        let z = make(&ring[(i + 1) % ring.len()]);
+        let normal = unit(cross(sub(z, a), [0., 0., 1.]));
+        let plane = Plane {
+            normal,
+            origin: add(a, scale(normal, -wall)),
+        };
+        inside = plane.clip(&inside, 1.0);
+        assert!(inside.len() >= 3);
+    }
+    let inner: Vec<[f64; 2]> = inside.iter().map(|v| [v[0], v[1]]).collect();
+    let outside = Mesh::extrude(&ring, h);
+    let pocket = Mesh::extrude(&inner, h);
+    evaluate(&[
+        Tool::new("base", outside, [0.; 3], [0.; 3]),
+        Tool::new("difference", pocket, [0., 0., wall], [0.; 3]),
+    ])
+}
+
+pub fn make(a: &[&str]) -> Mesh {
+    match a[0] {
+        "rim_box" => rim_box(
+            num(a[1]),
+            num(a[2]),
+            num(a[3]),
+            num(a[4]),
+            count(a[5]),
+            count(a[6]),
+        ),
+        "tray" => tray(
+            num(a[1]),
+            num(a[2]),
+            num(a[3]),
+            num(a[4]),
+            num(a[5]),
+            count(a[6]),
+        ),
+        "rect_loft" => {
+            let mut m = Mesh::new();
+            for j in 0..(a.len() - 1) / 3 {
+                let k = 1 + 3 * j;
+                rect(
+                    &mut m,
+                    num(a[k + 1]) / 2.,
+                    num(a[k + 2]) / 2.,
+                    num(a[k]),
+                    false,
+                );
+            }
+            close(m)
+        }
+        _ => panic!("unknown section"),
+    }
+}

@@ -1,0 +1,314 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Work in solid coordinates. An edge belongs to a selector only when both
+// endpoints belong to that same selector, including at shared corners.
+use crate::mesh::{root, Mesh, TAU, V};
+use crate::{bevel, bevel_build, bevel_check, count, decimate, num};
+
+struct Filter {
+    axis: usize,
+    radial: bool,
+    value: f64,
+    tolerance: f64,
+    matched: bool,
+}
+
+fn matches(f: &Filter, p: V) -> bool {
+    let i = f.axis;
+    let value = if f.radial {
+        let x = p[(i + 1) % 3];
+        let y = p[(i + 2) % 3];
+        root(x * x + y * y)
+    } else {
+        p[i]
+    };
+    (value - f.value).abs() <= f.tolerance
+}
+
+fn selected(filters: &mut Vec<Filter>, a: V, b: V, all: bool) -> bool {
+    let mut hit = filters.is_empty() && all;
+    for f in filters {
+        if matches(f, a) && matches(f, b) {
+            f.matched = true;
+            hit = true;
+        }
+    }
+    hit
+}
+
+fn filters(points: &Vec<V>, args: &[&str]) -> Vec<Filter> {
+    let n = count(args[0]);
+    assert!(args.len() == 1 + 4 * n);
+    let mut out = Vec::new();
+    for j in 0..n {
+        let i = j * 4 + 1;
+        let axis = count(args[i]);
+        let kind = count(args[i + 1]);
+        let mut value = num(args[i + 2]);
+        if kind < 2 {
+            value = points[0][axis];
+            for p in points {
+                if (kind == 0 && p[axis] < value) || (kind == 1 && p[axis] > value) {
+                    value = p[axis];
+                }
+            }
+        }
+        out.push(Filter {
+            axis,
+            radial: kind == 3,
+            value,
+            tolerance: num(args[i + 3]),
+            matched: false,
+        });
+    }
+    out
+}
+
+fn reject(name: &str, op: &str, reason: &str, code: usize, item: usize) -> bool {
+    println!("surface_error {} {} {} {} {}", name, op, reason, code, item);
+    false
+}
+
+fn complete(name: &str, op: &str, filters: &Vec<Filter>) -> bool {
+    for i in 0..filters.len() {
+        if !filters[i].matched {
+            return reject(name, op, "selection", 0, i);
+        }
+    }
+    true
+}
+
+fn edges(mesh: &Mesh, filters: &mut Vec<Filter>, all: bool) -> Vec<[usize; 2]> {
+    let mut result = Vec::new();
+    for face in &mesh.faces {
+        let mut u = face.ids[face.ids.len() - 1];
+        for &v in &face.ids {
+            // Every edge of the closed cage occurs once in each direction.
+            if u < v && selected(filters, mesh.p[u], mesh.p[v], all) {
+                result.push([u, v]);
+            }
+            u = v;
+        }
+    }
+    result
+}
+
+// Triangulate concave merged faces in the same projection used for the
+// intersection checks. Un-subdivision still needs its quads at input.
+fn triangulate(mesh: &mut Mesh, limit: usize) {
+    let mut out = Mesh::new();
+    for f in &mesh.faces {
+        if f.ids.len() <= limit {
+            out.face(&f.ids, f.smooth);
+        } else {
+            let normal = bevel_build::newell(&mesh.p, &f.ids);
+            for tri in bevel_check::ears(&mesh.p, &f.ids, normal) {
+                out.face(&tri, f.smooth);
+            }
+        }
+    }
+    mesh.faces = out.faces;
+}
+
+fn flat(mesh: &Mesh, starts: &mut Vec<usize>, corners: &mut Vec<usize>) {
+    for f in &mesh.faces {
+        for &vertex in &f.ids {
+            corners.push(vertex);
+        }
+        starts.push(corners.len());
+    }
+}
+
+// For a closed orientable surface, 2V - T is twice its Euler characteristic.
+// Neither a fillet nor a simplification may fill a bore or cut a new hole.
+fn preserve(name: &str, op: &str, m: &Mesh, v: usize, before: usize, after: usize) -> bool {
+    if v == 0 || after == 0 || 2 * m.p.len() + after != 2 * v + before {
+        return reject(name, op, "topology", before, after);
+    }
+    if v > decimate::MAX_VERTICES || after > 2 * decimate::MAX_FACES {
+        return reject(name, op, "budget", v, after);
+    }
+    true
+}
+
+fn reduce(name: &str, m: &mut Mesh, a: &[&str]) -> bool {
+    let mode = count(a[1]);
+    let mut s = decimate::settings(mode);
+    if mode == decimate::MODE_COLLAPSE {
+        s.ratio = num(a[2]);
+        if count(a[3]) != 3 {
+            s.symmetry = true;
+            s.symmetry_axis = count(a[3]);
+        }
+    } else if mode == decimate::MODE_UNSUBDIVIDE {
+        s.iterations = count(a[2]);
+    } else {
+        s.angle_limit = num(a[2]) * (TAU / 360.0);
+    }
+    let mut sel = filters(&m.p, &a[4..]);
+    let mut d = decimate::empty_mesh();
+    let mut pinned = 0;
+    if !sel.is_empty() {
+        for &p in &m.p {
+            let keep = selected(&mut sel, p, p, false);
+            if keep {
+                pinned += 1;
+            }
+            d.pinned.push(keep);
+        }
+        if !complete(name, a[0], &sel) {
+            return false;
+        }
+        // Protect only actual polygon edges, never a diagonal added for input.
+        d.protected_edges = edges(m, &mut sel, false);
+    }
+    triangulate(m, 4);
+    d.positions = m.p.clone();
+    flat(m, &mut d.face_starts, &mut d.corners);
+    let r = decimate::decimate(&d, &s);
+    if r.status == decimate::STATUS_INVALID {
+        return reject(name, a[0], "invalid", r.invalid, mode);
+    }
+    if r.stop == decimate::STOP_SAFETY {
+        return reject(name, a[0], "safety", r.stop, mode);
+    }
+    let b = &r.mesh;
+    if !preserve(
+        name,
+        a[0],
+        m,
+        b.positions.len(),
+        r.triangles_before,
+        r.triangles_after,
+    ) {
+        return false;
+    }
+    if pinned != 0 {
+        let mut found = 0;
+        for i in 0..b.positions.len() {
+            let origin = r.vertex_source[i];
+            if d.pinned[origin] {
+                if b.positions[i] != m.p[origin] {
+                    return reject(name, a[0], "pin", 0, origin);
+                }
+                found += 1;
+            }
+        }
+        if found != pinned || b.protected_edges.len() != d.protected_edges.len() {
+            return reject(name, a[0], "pin", pinned, found);
+        }
+    }
+    let mut out = Mesh::new();
+    for f in 0..r.faces_after {
+        let mut smooth = true;
+        for i in r.face_source_starts[f]..r.face_source_starts[f + 1] {
+            if !m.faces[r.face_sources[i]].smooth {
+                smooth = false;
+            }
+        }
+        out.face(&b.corners[b.face_starts[f]..b.face_starts[f + 1]], smooth);
+    }
+    let mut detail = String::new();
+    for &n in &r.skipped {
+        detail.push_str(&format!(" {}", n));
+    }
+    println!(
+        "reduced {} {} {} {} {} {} {} {} {} {} {}{}",
+        name,
+        mode,
+        r.status,
+        r.stop,
+        r.invalid,
+        r.triangles_before,
+        r.triangles_after,
+        r.target_triangles,
+        r.done,
+        pinned,
+        d.protected_edges.len(),
+        detail
+    );
+    m.p = r.mesh.positions;
+    m.faces = out.faces;
+    true
+}
+
+fn fillet(name: &str, m: &mut Mesh, a: &[&str]) -> bool {
+    let mut s = bevel::settings(count(a[1]), num(a[2]));
+    s.segments = count(a[3]);
+    s.profile = num(a[4]);
+    s.clamp = a[5] == "1";
+    s.width_mode = count(a[6]);
+    let mut sel = filters(&m.p, &a[7..]);
+    if s.affect == bevel::AFFECT_EDGES {
+        s.edges = edges(m, &mut sel, true);
+    } else {
+        for i in 0..m.p.len() {
+            if selected(&mut sel, m.p[i], m.p[i], true) {
+                s.vertices.push(i);
+            }
+        }
+    }
+    if !complete(name, a[0], &sel) {
+        return false;
+    }
+    let selected_count = s.vertices.len() + s.edges.len();
+    // A rounded corner can grow quadratically in its segment count.
+    if selected_count == 0
+        || selected_count * s.segments > bevel::MAX_ELEMENTS
+        || selected_count * s.segments * s.segments > 4 * bevel::MAX_ELEMENTS
+    {
+        return reject(name, a[0], "budget", selected_count, s.segments);
+    }
+    let mut d = bevel::empty_mesh();
+    d.positions = m.p.clone();
+    flat(m, &mut d.face_starts, &mut d.corners);
+    let r = bevel::bevel(&d, &s);
+    if r.status == bevel::STATUS_INVALID || r.status == bevel::STATUS_REJECTED {
+        return reject(name, a[0], "rejected", r.error, r.error_item);
+    }
+    let b = &r.mesh;
+    let before = decimate::triangle_count(&d.face_starts);
+    let after = decimate::triangle_count(&b.face_starts);
+    if !preserve(name, a[0], m, b.positions.len(), before, after) {
+        return false;
+    }
+    let mut out = Mesh::new();
+    for f in 0..r.face_kind.len() {
+        let smooth = if r.face_kind[f] == bevel::KIND_ORIGINAL {
+            m.faces[r.face_origin[f]].smooth
+        } else {
+            s.segments > 1
+        };
+        out.face(&b.corners[b.face_starts[f]..b.face_starts[f + 1]], smooth);
+    }
+    println!(
+        "filleted {} {} {} {} {} {} {} {} {} {}",
+        name,
+        s.affect,
+        r.status,
+        before,
+        after,
+        r.clamp,
+        r.beveled,
+        r.strip_faces,
+        r.patch_faces,
+        r.skipped.len()
+    );
+    m.p = r.mesh.positions;
+    m.faces = out.faces;
+    true
+}
+
+pub fn apply(name: &str, mesh: &mut Mesh, a: &[&str]) -> bool {
+    if mesh.p.is_empty() || mesh.faces.is_empty() {
+        return reject(name, a[0], "topology", 0, 0);
+    }
+    match a[0] {
+        "reduce" => reduce(name, mesh, a),
+        "fillet" => fillet(name, mesh, a),
+        _ => {
+            triangulate(mesh, 3);
+            true
+        }
+    }
+}

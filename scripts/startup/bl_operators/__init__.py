@@ -32,6 +32,7 @@ _modules = [
     "object_quick_effects",
     "object_randomize_transform",
     "polaris_boolean",
+    "meldor_assembly",
     "presets",
     "render",
     "rigidbody",
