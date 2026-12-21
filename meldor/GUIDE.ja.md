@@ -264,3 +264,21 @@ print(report["genus_before"], report["genus_after"])
 ## 操作の説明とエラーを日英で読む
 
 プリファレンスの「インターフェイス」で言語を日本語または英語に設定します。日本語で使うときはインターフェイスとツールチップの翻訳を有効にしてください。保存済みの設計、部品名、スクリプトの操作名は言語を切り替えても変わりません。
+
+## 面積と角度で陰影を整える
+
+オブジェクトモードか編集モードでメッシュツールから「Meldor 重み付き法線」を開きます。平らな板の反射を優先するときは面積、頂点に集まる角の開きで決めたいときは内角を選びます。両方を使うときは「面積 × 内角」です。重みの目盛りは50が中立です。
+
+編集モードでは、選んだ面だけを変更できます。周囲の面も計算に使い、選択外の法線を残します。平面シェーディングの面とシャープに指定した境界は設定に従います。法線が既に同じ向きなら見た目は変わりません。
+
+```python
+import bpy
+import meldor as m
+
+copy, result = m.weighted_object(
+    bpy.context.active_object, mode="area_angle",
+    blender_weight=50, keep_sharp=True, beside=True)
+print(result["status"], result["report"]["seams"], result["undefined_corners"])
+```
+
+`partial` のとき、法線を求められない角には元の値を残します。シェイプキーのあるメッシュは編集モードを抜けてから実行してください。座標はメッシュのローカル座標です。配列には `m.weighted_normals(vertices, faces, mode="angle")` を使います。頂点25万、面12万5千、全体で40万角、1面4,096角までで、入力の通信量にも上限があります。

@@ -38,6 +38,8 @@ from .bake_check import baked_normal_quality
 from .adaptive import auto_reduce
 from .remeshing import remesh
 from .remesh_object import remesh_object
+from .weighting import weighted_normals
+from .weighted_object import weighted_object
 __version__ = VERSION
 _MAX_INPUT = 4 * 1024 * 1024
 

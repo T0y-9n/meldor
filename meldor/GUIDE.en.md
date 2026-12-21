@@ -264,3 +264,21 @@ Allow up to 250,000 vertices, 250,000 faces, 128 corners per face and one millio
 ## Read tooltips and errors in English or Japanese
 
 Open Preferences, choose Interface and set Language to English or Japanese. For Japanese, enable translation for both the interface and tooltips. Changing languages preserves saved designs, part names and script identifiers.
+
+## Weight normals by face area and corner angle
+
+In Object Mode or Mesh Edit Mode, open Meldor Weighted Normals from Mesh Tools. Choose Face Area to favor broad panels, Corner Angle to weigh how much of each vertex a face occupies, or Area and Corner Angle to use their product. The neutral weight is 50.
+
+In Edit Mode you can change only the selected faces. Surrounding faces still contribute to the calculation, and unselected normals retain their directions. The calculation respects flat shading and the sharp-edge settings. If the normals already point in the calculated directions, shading will stay the same.
+
+```python
+import bpy
+import meldor as m
+
+copy, result = m.weighted_object(
+    bpy.context.active_object, mode="area_angle",
+    blender_weight=50, keep_sharp=True, beside=True)
+print(result["status"], result["report"]["seams"], result["undefined_corners"])
+```
+
+A `partial` result keeps the old values at corners where a normal could not be calculated. Leave Edit Mode before using this tool on a mesh with shape keys. Coordinates are local to the mesh. For arrays, call `m.weighted_normals(vertices, faces, mode="angle")`. The limits are 250,000 vertices, 125,000 faces, 400,000 corners in total and 4,096 corners per face. The request also has a byte limit.

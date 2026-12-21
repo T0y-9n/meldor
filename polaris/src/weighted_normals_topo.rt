@@ -1,0 +1,279 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: edges and smooth fans for weighted_normals.rt.
+//
+// Face edges are paired by sorting packed keys (least significant digit
+// radix sort, 11 bits a pass). An edge lets shading run smoothly across it
+// when exactly two faces use it in opposite directions and nothing marks
+// it sharp; every other edge splits the corners round its ends. The
+// corners round a vertex that are joined across smooth edges make one fan
+// (a union-find over corners), and each fan gets one normal.
+
+use crate::weighted_normals::{MAX_CORNERS, MAX_FACES, MAX_VERTICES};
+
+pub const NONE: usize = usize::MAX;
+
+pub(crate) fn valid_ranges(starts: &[usize], nc: usize) -> bool {
+    if nc > MAX_CORNERS || starts.len() < 2 || starts.len() > MAX_FACES + 1
+        || starts[0] != 0 || starts[starts.len() - 1] != nc {
+        return false;
+    }
+    for f in 0..starts.len() - 1 {
+        let start = starts[f];
+        let end = starts[f + 1];
+        if end > nc || start > end || end - start < 3 {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn order_of(keys: &Vec<u64>) -> Vec<usize> {
+    let n = keys.len();
+    let mut a: Vec<usize> = Vec::with_capacity(n);
+    for i in 0..n {
+        a.push(i);
+    }
+    let mut top: u64 = 0;
+    for i in 0..n {
+        if keys[i] > top {
+            top = keys[i];
+        }
+    }
+    let mut b = vec![0usize; n];
+    let mut shift = 0u32;
+    while shift < 64 && (shift == 0 || (top >> shift) > 0) {
+        let mut count = vec![0usize; 2049];
+        for i in 0..n {
+            let d = ((keys[a[i]] >> shift) & 2047) as usize;
+            count[d + 1] += 1;
+        }
+        for d in 0..2048 {
+            count[d + 1] += count[d];
+        }
+        for i in 0..n {
+            let d = ((keys[a[i]] >> shift) & 2047) as usize;
+            b[count[d]] = a[i];
+            count[d] += 1;
+        }
+        let t = a;
+        a = b;
+        b = t;
+        shift += 11;
+    }
+    a
+}
+
+pub fn key(a: usize, b: usize, nv: usize) -> u64 {
+    let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+    (lo as u64) * (nv as u64) + (hi as u64)
+}
+
+// Per face corner (corner k runs from corners[k] to the next corner of its
+// face): the other face's corner on the same edge running the other way,
+// or NONE when the edge is open, used by three faces or more, or run the
+// same way by both faces (then it can never be smooth).
+pub struct Pairs {
+    pub twin: Vec<usize>,
+    pub uses: Vec<usize>, // faces on the edge of each corner
+}
+
+pub fn pairs(nv: usize, starts: &Vec<usize>, corners: &Vec<usize>) -> Pairs {
+    if nv > MAX_VERTICES || !valid_ranges(starts, corners.len()) || corners.iter().any(|&v| v >= nv) {
+        return Pairs { twin: Vec::new(), uses: Vec::new() };
+    }
+    pairs_with_heads(nv, starts, corners).0
+}
+
+pub(crate) fn pairs_with_heads(nv: usize, starts: &Vec<usize>, corners: &Vec<usize>) -> (Pairs, Vec<bool>) {
+    let nc = corners.len();
+    // Each corner's edge as (lower vertex, higher vertex); corners bucketed
+    // by the lower vertex (counting sort, corner order kept), then matched
+    // by the higher vertex inside each small bucket.
+    let mut lo = vec![0usize; nc];
+    let mut hi = vec![0usize; nc];
+    for f in 0..starts.len() - 1 {
+        let s = starts[f];
+        let e = starts[f + 1];
+        for k in s..e {
+            let a = corners[k];
+            let b = corners[if k + 1 == e { s } else { k + 1 }];
+            if a < b {
+                lo[k] = a;
+                hi[k] = b;
+            } else {
+                lo[k] = b;
+                hi[k] = a;
+            }
+        }
+    }
+    let mut first = vec![0usize; nv + 1];
+    for k in 0..nc {
+        first[lo[k] + 1] += 1;
+    }
+    for v in 0..nv {
+        first[v + 1] += first[v];
+    }
+    let mut bucket = vec![0usize; nc];
+    let mut fill = first.clone();
+    for k in 0..nc {
+        bucket[fill[lo[k]]] = k;
+        fill[lo[k]] += 1;
+    }
+    let mut out = Pairs { twin: vec![NONE; nc], uses: vec![0; nc] };
+    let mut heads = vec![false; nc];
+    for v in 0..nv {
+        let s = first[v];
+        let e = first[v + 1];
+        if e - s > 64 {
+            // A busy vertex: order its bucket by the other end.
+            let mut keys: Vec<u64> = Vec::with_capacity(e - s);
+            for i in s..e {
+                keys.push(hi[bucket[i]] as u64);
+            }
+            let within = order_of(&keys);
+            let here: Vec<usize> = bucket[s..e].to_vec();
+            for i in 0..within.len() {
+                bucket[s + i] = here[within[i]];
+            }
+            let mut i = s;
+            while i < e {
+                let mut j = i + 1;
+                while j < e && hi[bucket[j]] == hi[bucket[i]] {
+                    j += 1;
+                }
+                heads[bucket[i]] = true;
+                settle(&mut out, &bucket[i..j], corners);
+                i = j;
+            }
+            continue;
+        }
+        for i in s..e {
+            let k = bucket[i];
+            if out.uses[k] != 0 {
+                continue;
+            }
+            // Count the others on the same edge, keeping the first one.
+            let mut count = 1;
+            let mut other = NONE;
+            for j in i + 1..e {
+                if hi[bucket[j]] == hi[k] {
+                    count += 1;
+                    if other == NONE {
+                        other = bucket[j];
+                    }
+                }
+            }
+            heads[k] = true;
+            out.uses[k] = count;
+            if count == 1 {
+                continue;
+            }
+            for j in i + 1..e {
+                if hi[bucket[j]] == hi[k] {
+                    out.uses[bucket[j]] = count;
+                }
+            }
+            // Twins: exactly two faces, opposite directions.
+            if count == 2 && corners[k] != corners[other] {
+                out.twin[k] = other;
+                out.twin[other] = k;
+            }
+        }
+    }
+    (out, heads)
+}
+
+// The corners of one edge: how many faces use it, and the twin when
+// exactly two run it in opposite directions.
+fn settle(out: &mut Pairs, same: &[usize], corners: &Vec<usize>) {
+    for x in 0..same.len() {
+        out.uses[same[x]] = same.len();
+    }
+    if same.len() == 2 {
+        let a = same[0];
+        let b = same[1];
+        // Opposite directions: a's start is b's end.
+        if corners[a] != corners[b] {
+            out.twin[a] = b;
+            out.twin[b] = a;
+        }
+    }
+}
+
+pub fn find(p: &mut Vec<usize>, x: usize) -> usize {
+    let mut r = x;
+    while p[r] != r {
+        p[r] = p[p[r]];
+        r = p[r];
+    }
+    r
+}
+
+pub fn join(p: &mut Vec<usize>, a: usize, b: usize) {
+    let ra = find(p, a);
+    let rb = find(p, b);
+    if ra != rb {
+        if ra < rb {
+            p[rb] = ra;
+        } else {
+            p[ra] = rb;
+        }
+    }
+}
+
+// Fans: corners joined across the smooth edges (smooth[k] for the edge of
+// corner k; both corners of a pair must say smooth). Returns the fan of
+// each corner (numbered from 0 in corner order) and the fan count.
+pub fn fans(starts: &Vec<usize>, corners: &Vec<usize>, pr: &Pairs, smooth: &Vec<bool>) -> (Vec<usize>, usize) {
+    let nc = corners.len();
+    if !valid_ranges(starts, nc) || pr.twin.len() != nc || smooth.len() != nc {
+        return (Vec::new(), 0);
+    }
+    let mut p: Vec<usize> = Vec::with_capacity(nc);
+    for k in 0..nc {
+        p.push(k);
+    }
+    let mut face_of = vec![0usize; nc];
+    for f in 0..starts.len() - 1 {
+        for k in starts[f]..starts[f + 1] {
+            face_of[k] = f;
+        }
+    }
+    for k in 0..nc {
+        let t = pr.twin[k];
+        if t == NONE {
+            continue;
+        }
+        if t >= nc || t == k || pr.twin[t] != k {
+            return (Vec::new(), 0);
+        }
+        if t < k || !smooth[k] || !smooth[t] {
+            continue;
+        }
+        // Edge k runs a -> b in its face; t runs b -> a in the other.
+        // Corner k sits at a, the corner after t sits at a too; corner t
+        // sits at b, the corner after k sits at b.
+        let fk = face_of[k];
+        let ft = face_of[t];
+        let after_k = if k + 1 == starts[fk + 1] { starts[fk] } else { k + 1 };
+        let after_t = if t + 1 == starts[ft + 1] { starts[ft] } else { t + 1 };
+        if fk == ft || corners[k] != corners[after_t] || corners[t] != corners[after_k] {
+            return (Vec::new(), 0);
+        }
+        join(&mut p, k, after_t);
+        join(&mut p, t, after_k);
+    }
+    let mut id = vec![NONE; nc];
+    let mut out = vec![0usize; nc];
+    let mut count = 0;
+    for k in 0..nc {
+        let r = find(&mut p, k);
+        if id[r] == NONE {
+            id[r] = count;
+            count += 1;
+        }
+        out[k] = id[r];
+    }
+    (out, count)
+}

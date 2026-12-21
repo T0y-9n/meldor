@@ -1,18 +1,18 @@
-# Meldor 0.12.1
+# Meldor 0.13.0
 
-[日本語の使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.12.1/meldor/GUIDE.ja.md) · [English guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.12.1/meldor/GUIDE.en.md)
+[日本語の使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.13.0/meldor/GUIDE.ja.md) · [English guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.13.0/meldor/GUIDE.en.md)
 
 Meldor はゲーム向けの 3D モデルを設計し、寸法を変えながら部品の収まりを確かめるためのソフトです。Blender 5.3.1 から派生し、形状の計算に Rattle を使います。
 
-寸法を変える操作と、表示距離や保存方法を選ぶときのヒントを日本語で読めるようにしました。UV展開や保存が止まったときには、次に確認する場所を画面で案内します。
+広い面の端に細い面取りがあると、光の反射が端に引っ張られて見えることがあります。重み付き法線を使うと、頂点の位置や面数を変えずに反射の向きを調整できます。元の隣にコピーを置いて比べられます。
 
-自動減面は、画面上で許せるずれを指定すると複数の候補を六方向から比べます。手動で減面率を探す手間を減らせます。貨物容器の例では、元の380三角形から近景350、中景332、遠景178を採用しました。[条件と不採用の例](https://github.com/T0y-9n/meldor/blob/meldor-v0.12.1/meldor/GUIDE.ja.md#減面率を手で探す手間を減らす)もご覧ください。
+自動減面は、画面上で許せるずれを指定すると複数の候補を六方向から比べます。手動で減面率を探す手間を減らせます。貨物容器の例では、元の380三角形から近景350、中景332、遠景178を採用しました。[条件と不採用の例](https://github.com/T0y-9n/meldor/blob/meldor-v0.13.0/meldor/GUIDE.ja.md#減面率を手で探す手間を減らす)もご覧ください。
 
 Meldor is a 3D modeling application for game assets. Change dimensions, inspect how the parts fit, and keep the result editable. Meldor is based on Blender 5.3.1 and uses Rattle for geometry calculations.
 
-Tooltips for resizing, choosing a detail level and saving a design now follow the interface language. Messages also explain what to check when a UV or save operation stops.
+A narrow bevel can bend highlights across a broad panel. Weighted normals let you adjust those highlights while preserving vertex positions and the face count. Place a copy beside the original to compare the two.
 
-Automatic reduction saves you from adjusting the ratio by hand. Set a screen-space tolerance and Meldor compares candidates from six directions. A 380-triangle cargo container retained 350 triangles up close, 332 at medium range and 178 in the distance. See [the settings and a rejected candidate](https://github.com/T0y-9n/meldor/blob/meldor-v0.12.1/meldor/GUIDE.en.md#spend-less-time-tuning-the-reduction-ratio).
+Automatic reduction saves you from adjusting the ratio by hand. Set a screen-space tolerance and Meldor compares candidates from six directions. A 380-triangle cargo container retained 350 triangles up close, 332 at medium range and 178 in the distance. See [the settings and a rejected candidate](https://github.com/T0y-9n/meldor/blob/meldor-v0.13.0/meldor/GUIDE.en.md#spend-less-time-tuning-the-reduction-ratio).
 
 Windows x64 向けのソース版です。組み立てた本体でそのまま使えます。  
 This is a source release for Windows x64. The tools are built into the application.

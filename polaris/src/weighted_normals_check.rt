@@ -1,0 +1,134 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: checking the corner normals of weighted_normals.rt.
+//
+// Before a result is called done: every corner normal is finite and of
+// unit length (undefined corners aside); how many corners point away from
+// their own face (a normal more than 90 degrees from the face, which
+// shades the face dark); the largest bend from the face normal; and the
+// edges across which the corner normals at an end differ (the visible
+// shading seams), against those that should differ (the sharp ones).
+
+use crate::numeric::{angle, root};
+use crate::weighted_normals_topo::{valid_ranges, Pairs, NONE};
+
+pub struct Report {
+    pub finite: bool,
+    pub not_unit: usize,          // corners whose normal is not of unit length (1e-9)
+    pub first_bad: usize,
+    pub facing_away: usize,       // corners whose normal is more than 90 degrees from their face
+    pub max_bend: f64,            // largest angle between a corner normal and its face's (radians)
+    pub seams: usize,             // edges whose corner normals differ across them at either end
+}
+
+pub fn empty_report() -> Report {
+    Report { finite: true, not_unit: 0, first_bad: NONE, facing_away: 0, max_bend: 0.0, seams: 0 }
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn same(a: [f64; 3], b: [f64; 3]) -> bool {
+    (a[0] - b[0]).abs() <= 1e-12 && (a[1] - b[1]).abs() <= 1e-12 && (a[2] - b[2]).abs() <= 1e-12
+}
+
+fn bad_layout(k: usize) -> Report {
+    let mut r = empty_report();
+    r.finite = false;
+    r.first_bad = k;
+    r
+}
+
+pub fn check(m: &crate::weighted_normals::Mesh, n: &Vec<[f64; 3]>, fnormal: &Vec<[f64; 3]>, face_of: &Vec<usize>, pr: &Pairs, undefined: &Vec<usize>) -> Report {
+    let mut r = empty_report();
+    let nc = n.len();
+    if !valid_ranges(&m.face_starts, nc) || m.corners.len() != nc || face_of.len() != nc
+        || pr.twin.len() != nc || fnormal.len() != m.face_starts.len() - 1 || undefined.len() > nc {
+        return bad_layout(NONE);
+    }
+    let mut skip = vec![false; nc];
+    for &k in undefined {
+        if k >= nc || skip[k] {
+            return bad_layout(k);
+        }
+        skip[k] = true;
+    }
+    let mut widest = -1.0;
+    let mut widest_at = NONE;
+    for k in 0..nc {
+        let f = face_of[k];
+        if f >= fnormal.len() || k < m.face_starts[f] || k >= m.face_starts[f + 1] {
+            return bad_layout(k);
+        }
+        let v = n[k];
+        if !v[0].is_finite() || !v[1].is_finite() || !v[2].is_finite() {
+            r.finite = false;
+            if r.first_bad == NONE {
+                r.first_bad = k;
+            }
+            continue;
+        }
+        let fnv = fnormal[f];
+        let face_unit = dot(fnv, fnv);
+        if fnv != [0.0; 3] && (!face_unit.is_finite() || (face_unit - 1.0).abs() > 2e-9) {
+            return bad_layout(k);
+        }
+        if skip[k] && v == [0.0; 3] {
+            continue;
+        }
+        // |v| = 1 within 1e-9 (|v|^2 within 2e-9).
+        if skip[k] || (dot(v, v) - 1.0).abs() > 2e-9 {
+            r.not_unit += 1;
+            if r.first_bad == NONE {
+                r.first_bad = k;
+            }
+            continue;
+        }
+        if face_unit > 0.0 {
+            if dot(v, fnv) < 0.0 {
+                r.facing_away += 1;
+            }
+            // The bend grows with |v - n| (both unit): keep the largest,
+            // turn it into an angle once at the end.
+            let d = [v[0] - fnv[0], v[1] - fnv[1], v[2] - fnv[2]];
+            let dd = dot(d, d);
+            if dd > widest {
+                widest = dd;
+                widest_at = k;
+            }
+        }
+    }
+    if widest_at != NONE {
+        let v = n[widest_at];
+        let fnv = fnormal[face_of[widest_at]];
+        let x = [v[1] * fnv[2] - v[2] * fnv[1], v[2] * fnv[0] - v[0] * fnv[2], v[0] * fnv[1] - v[1] * fnv[0]];
+        r.max_bend = angle(root(dot(x, x)), dot(v, fnv));
+    }
+    // Seams: for each paired edge once, the corners at each end on the two
+    // sides.
+    for k in 0..nc {
+        let t = pr.twin[k];
+        if t == NONE {
+            continue;
+        }
+        if t >= nc || t == k || pr.twin[t] != k {
+            return bad_layout(k);
+        }
+        if t < k {
+            continue;
+        }
+        let fk = face_of[k];
+        let ft = face_of[t];
+        let after_k = if k + 1 == m.face_starts[fk + 1] { m.face_starts[fk] } else { k + 1 };
+        let after_t = if t + 1 == m.face_starts[ft + 1] { m.face_starts[ft] } else { t + 1 };
+        if fk == ft || m.corners[k] != m.corners[after_t] || m.corners[t] != m.corners[after_k] {
+            return bad_layout(k);
+        }
+        if (!skip[k] && !skip[after_t] && !same(n[k], n[after_t]))
+            || (!skip[t] && !skip[after_k] && !same(n[t], n[after_k])) {
+            r.seams += 1;
+        }
+    }
+    r
+}

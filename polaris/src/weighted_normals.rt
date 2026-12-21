@@ -1,0 +1,632 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Weighted corner normals.
+//
+// normals(mesh, settings) gives every face corner a unit shading normal:
+// the faces round its vertex add their normals, weighted by face area,
+// corner angle or both (the idea of Blender's Weighted Normal modifier),
+// so a large flat face keeps its own direction and the small faces round
+// it (a bevel) take up the bend. The mesh is only read: positions, faces,
+// UVs and materials stay as they are.
+//
+// - Weight: contributions are taken from the largest value down; each time
+//   a vertex meets a value lower than the last by more than the threshold,
+//   the following contributions are divided by `weight` once more. Weight 1
+//   is plain weighting by the value (Blender's 50); above 1 the largest
+//   faces win more and more (Blender's 100 is "largest only"); below 1 the
+//   smaller ones gain. The threshold is a fraction of the value (Blender's
+//   is in absolute units, so a scaled model changes groups: set
+//   relative_threshold off to work the same way).
+// - Sharp edges: an edge marked sharp, an edge whose faces part by more
+//   than sharp_angle, an open or non-manifold edge, and the edges of faces
+//   marked flat split the corners round its ends into fans; each fan gets
+//   its own normal (keep_sharp). Without keep_sharp every corner of a
+//   vertex shares one normal, as Blender does. Flat faces always keep
+//   their own normal.
+// - Face strength: faces may be weak, medium or strong (face_strength);
+//   at each vertex (fan) only the strongest faces count.
+// - Angles: the corner's own (interior) angle, as in Blender.
+//
+// Degenerate faces (no area) add nothing. A fan left with nothing to add
+// takes the area-weighted normal of all faces at its vertex; if even that
+// is nothing, its corners are listed (undefined_corners) with a zero
+// vector and the result is partial. Every corner traces to its face and
+// fan. The result is checked (weighted_normals_check.rt): unit length,
+// finite, facing the same side as its face, and where it differs across
+// an edge.
+
+use crate::numeric::{angle, cosine, real, root, TAU};
+use crate::weighted_normals_check::{check, Report};
+use crate::weighted_normals_topo::{fans, order_of, pairs_with_heads, NONE};
+
+pub const STATUS_DONE: usize = 0;
+pub const STATUS_PARTIAL: usize = 1;
+pub const STATUS_INVALID: usize = 2;
+
+pub const INVALID_NONE: usize = 0;
+pub const INVALID_SETTINGS: usize = 1;
+pub const INVALID_COUNT: usize = 2;      // face_starts, sharp_faces, face_strength or a sharp edge out of range
+pub const INVALID_COORDINATE: usize = 3; // `bad` the vertex
+pub const INVALID_FACE: usize = 4;       // under 3 corners, an index out of range or repeated; `bad` the face
+pub const INVALID_CHECK: usize = 5;      // the result failed its own check (should not happen)
+
+pub const MODE_AREA: usize = 0;
+pub const MODE_ANGLE: usize = 1;
+pub const MODE_AREA_ANGLE: usize = 2;
+
+pub const WEAK: u8 = 0;
+pub const MEDIUM: u8 = 1;
+pub const STRONG: u8 = 2;
+
+pub const MAX_COORD: f64 = 1_000_000.0;
+pub(crate) const MAX_VERTICES: usize = 1_000_000;
+pub(crate) const MAX_FACES: usize = 1_000_000;
+pub(crate) const MAX_CORNERS: usize = 2_000_000;
+
+pub struct Mesh {
+    pub positions: Vec<[f64; 3]>,
+    pub face_starts: Vec<usize>,
+    pub corners: Vec<usize>,
+    pub uvs: Vec<[f64; 2]>,          // per corner, or empty (only read)
+    pub materials: Vec<usize>,       // per face, or empty (only read)
+    pub sharp_edges: Vec<[usize; 2]>, // edges marked sharp
+    pub flat_faces: Vec<bool>,       // per face, or empty: shaded flat
+    pub face_strength: Vec<u8>,      // per face, or empty: WEAK, MEDIUM, STRONG
+}
+
+pub struct Settings {
+    pub mode: usize,
+    pub weight: f64,             // > 0; 1 is plain weighting
+    pub threshold: f64,          // >= 0
+    pub relative_threshold: bool,
+    pub keep_sharp: bool,
+    pub sharp_angle: f64,        // radians; pi or more: only marked, open and flat-face edges
+    pub use_face_strength: bool,
+}
+
+pub fn settings(mode: usize) -> Settings {
+    Settings {
+        mode: mode,
+        weight: 1.0,
+        threshold: 0.01,
+        relative_threshold: true,
+        keep_sharp: true,
+        sharp_angle: 0.5235987755982988, // 30 degrees
+        use_face_strength: true,
+    }
+}
+
+// Blender's Weight (1 .. 100) as our weight, for side-by-side use: 50 is
+// 1; 100 and 1 are taken to the extreme; above about 52 the step grows
+// 25 times faster.
+pub fn blender_weight(w: usize) -> f64 {
+    let s = 32767.0;
+    if w >= 100 {
+        return s;
+    }
+    if w <= 1 {
+        return 1.0 / s;
+    }
+    let x = real(w) / 50.0;
+    if (x - 1.0) * 25.0 > 1.0 {
+        (x - 1.0) * 25.0
+    } else {
+        x
+    }
+}
+
+pub struct Output {
+    pub status: usize,
+    pub invalid: usize,
+    pub bad: usize,
+    pub normals: Vec<[f64; 3]>,     // per corner, unit (zero only for undefined corners)
+    pub fan: Vec<usize>,            // per corner
+    pub fans: usize,
+    pub face_normals: Vec<[f64; 3]>, // per face, unit (zero for degenerate faces)
+    pub face_areas: Vec<f64>,
+    pub sharp_edges_used: usize,    // distinct edges that block smoothing with keep_sharp
+    pub degenerate_faces: Vec<usize>,
+    pub fallback_corners: Vec<usize>,  // took the plain area-weighted vertex normal
+    pub undefined_corners: Vec<usize>, // nothing to take a normal from
+    pub report: Report,
+}
+
+fn invalid(why: usize, bad: usize) -> Output {
+    Output {
+        status: STATUS_INVALID,
+        invalid: why,
+        bad: bad,
+        normals: Vec::new(),
+        fan: Vec::new(),
+        fans: 0,
+        face_normals: Vec::new(),
+        face_areas: Vec::new(),
+        sharp_edges_used: 0,
+        degenerate_faces: Vec::new(),
+        fallback_corners: Vec::new(),
+        undefined_corners: Vec::new(),
+        report: crate::weighted_normals_check::empty_report(),
+    }
+}
+
+fn finite_within(x: f64, limit: f64) -> bool {
+    x.is_finite() && x.abs() <= limit
+}
+
+fn check_input(m: &Mesh, s: &Settings) -> (usize, usize) {
+    if s.mode > MODE_AREA_ANGLE || !(s.weight > 0.0) || !s.weight.is_finite() || !(s.threshold >= 0.0) || !s.threshold.is_finite() || !(s.sharp_angle >= 0.0) || !finite_within(s.sharp_angle, 4.0) {
+        return (INVALID_SETTINGS, NONE);
+    }
+    let st = &m.face_starts;
+    if st.len() < 2 || st.len() > MAX_FACES + 1 || m.positions.len() > MAX_VERTICES
+        || m.corners.len() > MAX_CORNERS || m.sharp_edges.len() > MAX_CORNERS
+        || st[0] != 0 || st[st.len() - 1] != m.corners.len() {
+        return (INVALID_COUNT, NONE);
+    }
+    let nf = st.len() - 1;
+    if (!m.flat_faces.is_empty() && m.flat_faces.len() != nf) || (!m.face_strength.is_empty() && m.face_strength.len() != nf) {
+        return (INVALID_COUNT, NONE);
+    }
+    if (!m.uvs.is_empty() && m.uvs.len() != m.corners.len()) || (!m.materials.is_empty() && m.materials.len() != nf) {
+        return (INVALID_COUNT, NONE);
+    }
+    let nv = m.positions.len();
+    let mut seen = vec![NONE; nv];
+    for f in 0..nf {
+        let start = st[f];
+        let end = st[f + 1];
+        if end > m.corners.len() || start > end || end - start < 3 {
+            return (INVALID_FACE, f);
+        }
+        for k in start..end {
+            let v = m.corners[k];
+            if v >= nv || seen[v] == f {
+                return (INVALID_FACE, f);
+            }
+            if !m.uvs.is_empty() && !(m.uvs[k][0].is_finite() && m.uvs[k][1].is_finite()) {
+                return (INVALID_FACE, f);
+            }
+            seen[v] = f;
+        }
+    }
+    for v in 0..nv {
+        for c in 0..3 {
+            if !finite_within(m.positions[v][c], MAX_COORD) {
+                return (INVALID_COORDINATE, v);
+            }
+        }
+    }
+    for i in 0..m.sharp_edges.len() {
+        let e = m.sharp_edges[i];
+        if e[0] >= nv || e[1] >= nv || e[0] == e[1] {
+            return (INVALID_COUNT, NONE);
+        }
+    }
+    for f in 0..m.face_strength.len() {
+        if m.face_strength[f] > STRONG {
+            return (INVALID_COUNT, NONE);
+        }
+    }
+    (INVALID_NONE, NONE)
+}
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn length(a: [f64; 3]) -> f64 {
+    let m = a[0].abs().max(a[1].abs()).max(a[2].abs());
+    if !(m > 0.0) {
+        return 0.0;
+    }
+    let s = [a[0] / m, a[1] / m, a[2] / m];
+    m * root(dot(s, s))
+}
+
+fn max_component(a: [f64; 3]) -> f64 {
+    a[0].abs().max(a[1].abs()).max(a[2].abs())
+}
+
+fn divide(a: [f64; 3], divisor: f64) -> [f64; 3] {
+    [a[0] / divisor, a[1] / divisor, a[2] / divisor]
+}
+
+// Newell normal and area in units of the square of the mesh span.
+fn face_normal(m: &Mesh, f: usize, span: f64) -> ([f64; 3], f64) {
+    let start = m.face_starts[f];
+    let end = m.face_starts[f + 1];
+    let origin = m.positions[m.corners[start]];
+    let mut n = [0.0; 3];
+    let mut a = divide(sub(m.positions[m.corners[start + 1]], origin), span);
+    for k in start + 2..end {
+        let b = divide(sub(m.positions[m.corners[k]], origin), span);
+        let term = cross(a, b);
+        for c in 0..3 {
+            n[c] += term[c];
+        }
+        a = b;
+    }
+    let l = length(n);
+    if l > 0.0 {
+        (divide(n, l), 0.5 * l)
+    } else {
+        ([0.0; 3], 0.0)
+    }
+}
+
+// atan2 for the corner angles, as numeric::angle but quicker: the ratio
+// (at most 1) is taken to the nearest of 33 points c = i/32 whose angles
+// come from numeric::angle once per call of normals(); the rest,
+// atan((r - c) / (1 + r c)) with that argument under 1/63, needs six
+// terms of its series for full precision.
+pub struct Arc {
+    at: Vec<f64>,
+    step: Vec<f64>,
+}
+
+pub fn arc_table() -> Arc {
+    let mut at = Vec::with_capacity(33);
+    let mut step = Vec::with_capacity(33);
+    for i in 0..33 {
+        let c = real(i) / 32.0;
+        step.push(c);
+        at.push(angle(c, 1.0));
+    }
+    Arc { at: at, step: step }
+}
+
+pub fn arc(t: &Arc, y: f64, x: f64) -> f64 {
+    if !x.is_finite() || !y.is_finite() {
+        return f64::NAN;
+    }
+    let a = x.abs();
+    let b = y.abs();
+    if a + b == 0.0 {
+        return 0.0;
+    }
+    let r = if a >= b { b / a } else { a / b };
+    // Nearest i to 32 r, by the bits of 2^52 + 32 r.
+    let i = ((r * 32.0 + 4503599627370496.0).to_bits() - 0x4330000000000000u64) as usize;
+    let c = t.step[i];
+    let u = (r - c) / (1.0 + r * c);
+    let u2 = u * u;
+    let mut sum = t.at[i] + u * (1.0 - u2 * (1.0 / 3.0 - u2 * (1.0 / 5.0 - u2 * (1.0 / 7.0 - u2 * (1.0 / 9.0 - u2 / 11.0)))));
+    if b > a {
+        sum = TAU * 0.25 - sum;
+    }
+    if x < 0.0 {
+        sum = TAU * 0.5 - sum;
+    }
+    if y < 0.0 {
+        -sum
+    } else {
+        sum
+    }
+}
+
+// The face normal determines which turn encloses a reflex corner.
+fn corner_angle(m: &Mesh, t: &Arc, f: usize, k: usize, n: [f64; 3]) -> f64 {
+    let s = m.face_starts[f];
+    let e = m.face_starts[f + 1];
+    let prev = if k == s { e - 1 } else { k - 1 };
+    let next = if k + 1 == e { s } else { k + 1 };
+    let p = m.positions[m.corners[k]];
+    let a = sub(m.positions[m.corners[prev]], p);
+    let b = sub(m.positions[m.corners[next]], p);
+    let sa = max_component(a);
+    let sb = max_component(b);
+    if sa == 0.0 || sb == 0.0 {
+        return 0.0;
+    }
+    let a = divide(a, sa);
+    let b = divide(b, sb);
+    let turn = cross(a, b);
+    let interior = arc(t, length(turn), dot(a, b));
+    if dot(turn, n) > 0.0 { TAU - interior } else { interior }
+}
+
+pub fn normals(m: &Mesh, s: &Settings) -> Output {
+    let (why, bad) = check_input(m, s);
+    if why != INVALID_NONE {
+        return invalid(why, bad);
+    }
+    let nv = m.positions.len();
+    let nf = m.face_starts.len() - 1;
+    let nc = m.corners.len();
+    let mut face_of = vec![0usize; nc];
+    for f in 0..nf {
+        for k in m.face_starts[f]..m.face_starts[f + 1] {
+            face_of[k] = f;
+        }
+    }
+    // Only vertices used by faces contribute to the translation-invariant span.
+    let mut lo = m.positions[m.corners[0]];
+    let mut hi = lo;
+    for &v in &m.corners {
+        let point = m.positions[v];
+        for c in 0..3 {
+            lo[c] = lo[c].min(point[c]);
+            hi[c] = hi[c].max(point[c]);
+        }
+    }
+    let span = max_component(sub(hi, lo));
+    let mut fnormal = Vec::with_capacity(nf);
+    let mut farea = Vec::with_capacity(nf);
+    let mut relative_area = Vec::with_capacity(nf);
+    let mut degenerate: Vec<usize> = Vec::new();
+    for f in 0..nf {
+        let (n, a) = if span == 0.0 { ([0.0; 3], 0.0) } else { face_normal(m, f, span) };
+        let world_area = (a * span) * span;
+        if a <= 1e-24 || world_area == 0.0 {
+            fnormal.push([0.0; 3]);
+            farea.push(0.0);
+            relative_area.push(0.0);
+            degenerate.push(f);
+        } else {
+            fnormal.push(n);
+            farea.push(world_area);
+            relative_area.push(a);
+        }
+    }
+    let flat = |f: usize| -> bool { !m.flat_faces.is_empty() && m.flat_faces[f] };
+    // Which edges let shading run across.
+    let (pr, heads) = pairs_with_heads(nv, &m.face_starts, &m.corners);
+    let mut marked: Vec<u64> = Vec::with_capacity(m.sharp_edges.len());
+    for i in 0..m.sharp_edges.len() {
+        marked.push(crate::weighted_normals_topo::key(m.sharp_edges[i][0], m.sharp_edges[i][1], nv));
+    }
+    let marked_order = order_of(&marked);
+    let mut marked_sorted: Vec<u64> = Vec::with_capacity(marked.len());
+    for i in 0..marked_order.len() {
+        marked_sorted.push(marked[marked_order[i]]);
+    }
+    let is_marked = |k: u64| -> bool {
+        let mut lo = 0;
+        let mut hi = marked_sorted.len();
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if marked_sorted[mid] < k {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo < marked_sorted.len() && marked_sorted[lo] == k
+    };
+    let cos_sharp = cosine(s.sharp_angle);
+    let by_angle = s.sharp_angle < TAU * 0.5;
+    let table = arc_table();
+    let mut smooth = vec![false; nc];
+    let mut sharp_count = 0;
+    for k in 0..nc {
+        let t = pr.twin[k];
+        let f = face_of[k];
+        let next = if k + 1 == m.face_starts[f + 1] { m.face_starts[f] } else { k + 1 };
+        let a = m.corners[k];
+        let b = m.corners[next];
+        let mut ok = t != NONE && !flat(f) && !flat(face_of[t]);
+        if ok && is_marked(crate::weighted_normals_topo::key(a, b, nv)) {
+            ok = false;
+        }
+        if ok && by_angle {
+            let n1 = fnormal[f];
+            let n2 = fnormal[face_of[t]];
+            // Degenerate faces have no direction: they do not split.
+            if farea[f] > 0.0 && farea[face_of[t]] > 0.0 {
+                let cosine_gap = dot(n1, n2) - cos_sharp;
+                if cosine_gap.abs() <= 1e-14 {
+                    let bend = arc(&table, length(cross(n1, n2)), dot(n1, n2));
+                    ok = bend <= s.sharp_angle + 8.0 * f64::EPSILON;
+                } else {
+                    ok = cosine_gap > 0.0;
+                }
+            }
+        }
+        smooth[k] = ok;
+        if !ok && heads[k] {
+            sharp_count += 1;
+        }
+    }
+    // Fans: per smooth fan with keep_sharp, else one per vertex.
+    let (fan, fan_count) = if s.keep_sharp {
+        fans(&m.face_starts, &m.corners, &pr, &smooth)
+    } else {
+        let mut id = vec![NONE; nv];
+        let mut out = vec![0usize; nc];
+        let mut count = 0;
+        for k in 0..nc {
+            let v = m.corners[k];
+            if id[v] == NONE {
+                id[v] = count;
+                count += 1;
+            }
+            out[k] = id[v];
+        }
+        (out, count)
+    };
+    if fan.len() != nc {
+        return invalid(INVALID_CHECK, NONE);
+    }
+    // Each corner's value.
+    let mut value = vec![0.0; nc];
+    let absolute_threshold = if s.relative_threshold || s.mode == MODE_ANGLE || span == 0.0 {
+        s.threshold
+    } else {
+        (s.threshold / span) / span
+    };
+    for k in 0..nc {
+        let f = face_of[k];
+        if farea[f] == 0.0 {
+            continue;
+        }
+        let ang = if s.mode == MODE_AREA { 1.0 } else { corner_angle(m, &table, f, k, fnormal[f]) };
+        value[k] = match s.mode {
+            MODE_AREA => relative_area[f],
+            MODE_ANGLE => ang,
+            _ => ang * relative_area[f],
+        };
+    }
+    // From the largest value down (ties in corner order), per fan: the
+    // corners of each fan in corner order, then sorted within the fan
+    // (only the order inside a fan matters).
+    let mut fan_first = vec![0usize; fan_count + 1];
+    for k in 0..nc {
+        fan_first[fan[k] + 1] += 1;
+    }
+    for g in 0..fan_count {
+        fan_first[g + 1] += fan_first[g];
+    }
+    let mut order = vec![0usize; nc];
+    let mut fill = fan_first.clone();
+    for k in 0..nc {
+        order[fill[fan[k]]] = k;
+        fill[fan[k]] += 1;
+    }
+    for g in 0..fan_count {
+        let lo = fan_first[g];
+        let hi = fan_first[g + 1];
+        if hi - lo <= 48 {
+            // Insertion sort, largest first; equal values keep corner order.
+            for i in lo + 1..hi {
+                let k = order[i];
+                let mut j = i;
+                while j > lo && value[order[j - 1]] < value[k] {
+                    order[j] = order[j - 1];
+                    j -= 1;
+                }
+                order[j] = k;
+            }
+        } else {
+            let mut keys: Vec<u64> = Vec::with_capacity(hi - lo);
+            for i in lo..hi {
+                // Values are >= 0, so their bits sort as the numbers do;
+                // flipped for largest first.
+                keys.push(!value[order[i]].to_bits());
+            }
+            let within = order_of(&keys);
+            let corners_here: Vec<usize> = order[lo..hi].to_vec();
+            for i in 0..within.len() {
+                order[lo + i] = corners_here[within[i]];
+            }
+        }
+    }
+    let mut sum = vec![[0.0; 3]; fan_count];
+    let mut current = vec![0.0; fan_count];
+    let mut factor = vec![1.0; fan_count];
+    let mut largest = vec![0.0f64; fan_count];
+    let mut strongest = vec![0u8; fan_count];
+    let use_strength = s.use_face_strength && !m.face_strength.is_empty();
+    if use_strength {
+        for k in 0..nc {
+            let f = face_of[k];
+            if farea[f] > 0.0 && m.face_strength[f] > strongest[fan[k]] {
+                strongest[fan[k]] = m.face_strength[f];
+            }
+        }
+    }
+    // For weight below one, scale the accumulated groups down at each
+    // transition. This is the same direction as scaling later groups up.
+    for i in 0..order.len() {
+        let k = order[i];
+        let f = face_of[k];
+        if value[k] == 0.0 {
+            continue;
+        }
+        let g = fan[k];
+        if use_strength && m.face_strength[f] != strongest[g] {
+            continue;
+        }
+        if current[g] == 0.0 {
+            current[g] = value[k];
+        }
+        let gap = current[g] - value[k];
+        let limit = if s.relative_threshold { s.threshold * current[g] } else { absolute_threshold };
+        if gap > limit {
+            current[g] = value[k];
+            if s.weight < 1.0 {
+                for c in 0..3 { sum[g][c] *= s.weight; }
+                largest[g] *= s.weight;
+            } else {
+                factor[g] /= s.weight;
+            }
+        }
+        let w = value[k] * factor[g];
+        largest[g] = largest[g].max(w);
+        let n = fnormal[f];
+        for c in 0..3 {
+            sum[g][c] += w * n[c];
+        }
+    }
+    // Plain area-weighted vertex normals, for fans left with nothing.
+    let mut plain = vec![[0.0; 3]; nv];
+    for k in 0..nc {
+        let f = face_of[k];
+        let v = m.corners[k];
+        let n = fnormal[f];
+        let a = relative_area[f];
+        plain[v] = [plain[v][0] + a * n[0], plain[v][1] + a * n[1], plain[v][2] + a * n[2]];
+    }
+    // One unit normal per fan (or none, then the fallback per corner).
+    let mut unit = vec![[0.0; 3]; fan_count];
+    let mut has = vec![false; fan_count];
+    for g in 0..fan_count {
+        let l = length(sum[g]);
+        if l > 1e-12 * largest[g] && l > 0.0 {
+            unit[g] = [sum[g][0] / l, sum[g][1] / l, sum[g][2] / l];
+            has[g] = true;
+        }
+    }
+    let mut out = vec![[0.0; 3]; nc];
+    let mut fallback: Vec<usize> = Vec::new();
+    let mut undefined: Vec<usize> = Vec::new();
+    for k in 0..nc {
+        let f = face_of[k];
+        if flat(f) && farea[f] > 0.0 {
+            out[k] = fnormal[f];
+            continue;
+        }
+        let g = fan[k];
+        if has[g] {
+            out[k] = unit[g];
+            continue;
+        }
+        let p = plain[m.corners[k]];
+        let lp = length(p);
+        if lp > 0.0 {
+            out[k] = [p[0] / lp, p[1] / lp, p[2] / lp];
+            fallback.push(k);
+        } else {
+            undefined.push(k);
+        }
+    }
+    let report = check(m, &out, &fnormal, &face_of, &pr, &undefined);
+    if !report.finite || report.not_unit > 0 {
+        let mut o = invalid(INVALID_CHECK, report.first_bad);
+        o.report = report;
+        return o;
+    }
+    let status = if undefined.is_empty() { STATUS_DONE } else { STATUS_PARTIAL };
+    Output {
+        status: status,
+        invalid: INVALID_NONE,
+        bad: NONE,
+        normals: out,
+        fan: fan,
+        fans: fan_count,
+        face_normals: fnormal,
+        face_areas: farea,
+        sharp_edges_used: sharp_count,
+        degenerate_faces: degenerate,
+        fallback_corners: fallback,
+        undefined_corners: undefined,
+        report: report,
+    }
+}

@@ -1,0 +1,240 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// After the command name: mode weight_kind weight threshold relative keep_sharp
+// sharp_angle use_strength nv nf nc ne nflat nstrength. Then XYZ, counted faces,
+// sharp vertex pairs, flat flags, and strengths. Dispatch owns the final end.
+use crate::weighted_normals::{self, Mesh, Output, Settings};
+use crate::weighted_normals_topo::NONE;
+
+const MAX_VERTICES: usize = 250_000;
+const MAX_FACES: usize = 125_000;
+const MAX_CORNERS: usize = 400_000;
+const MAX_FACE: usize = 4_096;
+pub const MAX_BYTES: usize = 28 * 1024 * 1024;
+const HEADER_WORDS: usize = 14;
+pub const MAX_WORDS: usize = HEADER_WORDS + 3 * MAX_VERTICES + 3 * MAX_FACES + 3 * MAX_CORNERS;
+const MAX_WEIGHT: f64 = 32767.0;
+
+type ReadResult<T> = Result<T, &'static str>;
+
+struct Reader<'a, 'b> {
+    rest: &'a [&'b str],
+}
+
+impl<'a, 'b> Reader<'a, 'b> {
+    fn word(&mut self) -> ReadResult<&'b str> {
+        if self.rest.is_empty() {
+            return Err("layout");
+        }
+        let word = self.rest[0];
+        self.rest = &self.rest[1..];
+        Ok(word)
+    }
+
+    fn count(&mut self, limit: usize) -> ReadResult<usize> {
+        let word = self.word()?;
+        if word.is_empty() || word.len() > 7 || !word.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("integer");
+        }
+        let value = word.parse::<usize>().map_err(|_| "integer")?;
+        if value > limit {
+            return Err("counts");
+        }
+        Ok(value)
+    }
+
+    fn flag(&mut self) -> ReadResult<bool> {
+        match self.word()? {
+            "0" => Ok(false),
+            "1" => Ok(true),
+            _ => Err("flag"),
+        }
+    }
+
+    fn scalar(&mut self, low: f64, high: f64) -> ReadResult<f64> {
+        let word = self.word()?;
+        if word.len() > 21 {
+            return Err("number");
+        }
+        // Validate before calling the shared parser, which assumes a trusted token.
+        let value = if let Some(bits) = word.strip_prefix("~") {
+            if !bits.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("number");
+            }
+            f64::from_bits(bits.parse::<u64>().map_err(|_| "number")?)
+        } else {
+            let integer = word.parse::<i64>().map_err(|_| "number")?;
+            if !(-1_000_000..=1_000_000).contains(&integer) {
+                return Err("number");
+            }
+            let magnitude = crate::numeric::real((if integer < 0 { -integer } else { integer }) as usize);
+            if integer < 0 { -magnitude } else { magnitude }
+        };
+        if !(low <= value && value <= high) {
+            return Err("number");
+        }
+        Ok(crate::num(word))
+    }
+}
+
+fn read_settings(r: &mut Reader<'_, '_>) -> ReadResult<Settings> {
+    let mode = r.count(weighted_normals::MODE_AREA_ANGLE)?;
+    let weight = if r.flag()? {
+        let slider = r.count(100)?;
+        if slider == 0 {
+            return Err("weight");
+        }
+        weighted_normals::blender_weight(slider)
+    } else {
+        r.scalar(1.0 / MAX_WEIGHT, MAX_WEIGHT)?
+    };
+    Ok(Settings {
+        mode,
+        weight,
+        threshold: r.scalar(0.0, 1_000_000.0)?,
+        relative_threshold: r.flag()?,
+        keep_sharp: r.flag()?,
+        sharp_angle: r.scalar(0.0, 4.0)?,
+        use_face_strength: r.flag()?,
+    })
+}
+
+fn request(items: &[&str]) -> ReadResult<(Mesh, Settings)> {
+    if items.len() < HEADER_WORDS || items.len() > MAX_WORDS {
+        return Err("layout");
+    }
+    let mut bytes = "weighted_normals".len();
+    for word in items {
+        if word.len() > 21 || word.len() >= MAX_BYTES - bytes {
+            return Err("request_size");
+        }
+        bytes += word.len() + 1;
+    }
+    let mut r = Reader { rest: items };
+    let settings = read_settings(&mut r)?;
+    let nv = r.count(MAX_VERTICES)?;
+    let nf = r.count(MAX_FACES)?;
+    let nc = r.count(MAX_CORNERS)?;
+    let ne = r.count(MAX_CORNERS)?;
+    let nflat = r.count(nf)?;
+    let nstrength = r.count(nf)?;
+    let body = 3 * nv + nf + nc + 2 * ne + nflat + nstrength;
+    if nv < 3 || nf == 0 || nc < 3 * nf || nc > MAX_FACE * nf
+        || (nflat != 0 && nflat != nf) || (nstrength != 0 && nstrength != nf)
+        || body != r.rest.len()
+    {
+        return Err("layout");
+    }
+
+    let mut mesh = Mesh {
+        positions: Vec::with_capacity(nv),
+        face_starts: Vec::with_capacity(nf + 1),
+        corners: Vec::with_capacity(nc),
+        uvs: Vec::new(),
+        materials: Vec::new(),
+        sharp_edges: Vec::with_capacity(ne),
+        flat_faces: Vec::with_capacity(nflat),
+        face_strength: Vec::with_capacity(nstrength),
+    };
+    let coord = weighted_normals::MAX_COORD;
+    for _ in 0..nv {
+        mesh.positions.push([
+            r.scalar(-coord, coord)?,
+            r.scalar(-coord, coord)?,
+            r.scalar(-coord, coord)?,
+        ]);
+    }
+
+    mesh.face_starts.push(0);
+    for _ in 0..nf {
+        let n = r.count(MAX_FACE)?;
+        if n < 3 || n > nc - mesh.corners.len() {
+            return Err("layout");
+        }
+        for _ in 0..n {
+            let vertex = r.count(nv - 1)?;
+            mesh.corners.push(vertex);
+        }
+        mesh.face_starts.push(mesh.corners.len());
+    }
+    if mesh.corners.len() != nc {
+        return Err("layout");
+    }
+    for _ in 0..ne {
+        let a = r.count(nv - 1)?;
+        let b = r.count(nv - 1)?;
+        if a == b {
+            return Err("edge");
+        }
+        mesh.sharp_edges.push([a, b]);
+    }
+    for _ in 0..nflat {
+        mesh.flat_faces.push(r.flag()?);
+    }
+    for _ in 0..nstrength {
+        mesh.face_strength.push(r.count(weighted_normals::STRONG as usize)? as u8);
+    }
+    if !r.rest.is_empty() {
+        return Err("layout");
+    }
+    Ok((mesh, settings))
+}
+
+fn index(value: usize) -> String {
+    if value == NONE {
+        "-".to_string()
+    } else {
+        value.to_string()
+    }
+}
+
+fn emit(output: &Output) {
+    println!(
+        "result {} {} {} {} {} {}",
+        output.status, output.fans, output.sharp_edges_used, output.degenerate_faces.len(),
+        output.fallback_corners.len(), output.undefined_corners.len(),
+    );
+    let report = &output.report;
+    println!(
+        "report {} {} {} {} ~{} {}",
+        report.finite as usize, report.not_unit, index(report.first_bad), report.facing_away,
+        report.max_bend.to_bits(), report.seams,
+    );
+    for f in 0..output.face_normals.len() {
+        let [x, y, z] = output.face_normals[f];
+        println!(
+            "f ~{} ~{} ~{} ~{}",
+            x.to_bits(), y.to_bits(), z.to_bits(), output.face_areas[f].to_bits(),
+        );
+    }
+    for k in 0..output.normals.len() {
+        let [x, y, z] = output.normals[k];
+        println!("n {} ~{} ~{} ~{}", output.fan[k], x.to_bits(), y.to_bits(), z.to_bits());
+    }
+    for face in &output.degenerate_faces {
+        println!("degenerate {}", face);
+    }
+    for corner in &output.fallback_corners {
+        println!("fallback {}", corner);
+    }
+    for corner in &output.undefined_corners {
+        println!("undefined {}", corner);
+    }
+}
+
+pub fn run(items: &[&str]) {
+    let (mesh, settings) = match request(items) {
+        Ok(value) => value,
+        Err(reason) => {
+            println!("rejected {}", reason);
+            return;
+        }
+    };
+    let output = weighted_normals::normals(&mesh, &settings);
+    if output.status == weighted_normals::STATUS_INVALID {
+        println!("rejected engine {} {}", output.invalid, index(output.bad));
+        return;
+    }
+    emit(&output);
+}

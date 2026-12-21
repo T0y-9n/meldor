@@ -46,6 +46,7 @@ _modules = [
     "meldor_uv",
     "meldor_edit",
     "meldor_remesh",
+    "meldor_weighted",
     "presets",
     "render",
     "rigidbody",

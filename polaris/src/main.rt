@@ -95,6 +95,10 @@ mod uv_pack_seams;
 mod uv_pack_solve;
 mod uv_pack_unwrap;
 mod uv_winding;
+mod weighted_io;
+mod weighted_normals;
+mod weighted_normals_check;
+mod weighted_normals_topo;
 use emit::{contact, emit, place, ring, row};
 use mesh::{bezier, Mesh, TAU, V};
 use sector::Sector;
@@ -180,7 +184,14 @@ fn evaluate(src: &str) -> std::process::ExitCode {
     let mut solid = "";
     let mut material = "";
     for line in src.lines() {
-        if line.split_whitespace().next() == Some("remesh")
+        let command = line.split_whitespace().next();
+        if command == Some("weighted_normals")
+            && (line.len() > weighted_io::MAX_BYTES
+                || line.split_whitespace().take(weighted_io::MAX_WORDS + 2).count() > weighted_io::MAX_WORDS + 1) {
+            println!("rejected request_size");
+            continue;
+        }
+        if command == Some("remesh")
             && (line.len() > remesh_io::MAX_REQUEST_BYTES
                 || line.split_whitespace().take(2_000_016).count() > 2_000_015) {
             println!("rejected input 2 -");
@@ -320,6 +331,7 @@ fn evaluate(src: &str) -> std::process::ExitCode {
             "editmesh" => edit_io::run(&a[1..]),
             "arc" => curve_budget::run(&a[1..]),
             "remesh" => remesh_io::run(&a[1..]),
+            "weighted_normals" => weighted_io::run(&a[1..]),
             "modify" | "reduce" | "fillet" | "triangulate" => {
                 assert!(!solid.is_empty());
                 if !tools.is_empty() {
