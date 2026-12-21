@@ -36,6 +36,7 @@ from bl_ui.properties_data_light import (
     DATA_PT_EEVEE_light,
 )
 from bl_operators.geometry_nodes import geometry_modifier_poll
+from bl_operators import meldor_light
 
 
 class NODE_HT_header(Header):
@@ -494,6 +495,7 @@ class NODE_MT_node(Menu):
         if is_compositor:
             layout.separator()
             layout.operator("node.read_viewlayers", icon='RENDERLAYERS')
+            meldor_light.draw_bloom(self, context)
 
         layout.separator()
         layout.operator("node.delete_reconnect")

@@ -171,7 +171,7 @@ fn check_work(geo: &Geometry, weights: &Vec<u64>, face_material: &Vec<usize>,
 
 // Match single precision, including the subnormal range which the procedural
 // hash conversion does not handle. Preserve signed zero.
-fn pixel_bits(value: f64) -> u32 {
+pub(crate) fn pixel_bits(value: f64) -> u32 {
     if value.abs() < 1.1754943508222875e-38 {
         let rounded = value.abs() * 7.1362384635298e44 + 4_503_599_627_370_496.0;
         let sign = ((value.to_bits() >> 63) as u32) << 31;
@@ -181,7 +181,7 @@ fn pixel_bits(value: f64) -> u32 {
     }
 }
 
-fn encode(data: &Vec<u8>) -> String {
+pub(crate) fn encode(data: &Vec<u8>) -> String {
     let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(4 * ((data.len() + 2) / 3));
     let mut i = 0;

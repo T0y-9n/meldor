@@ -77,3 +77,24 @@ Check for exit code 0, one line starting with `MELDOR_RESULT` on standard output
 | Inspect an exported GLB | `m.check_glb(path.read_bytes(), compare_levels=False)` | Geometry, materials and incomplete checks for each part |
 
 If an inspection stops early, report what you could verify and what remains unknown. Inspect materials and the in-game result separately.
+
+## Check the lighting before adding a rig
+
+In Object Mode, make the mesh you want to light active. Use a perspective camera. If the scene has no camera, the check frames the mesh automatically. This example creates a key, fill and back light in a new collection only if the proposed rig passes inspection.
+
+```python
+import bpy
+import meldor as m
+
+obj = bpy.context.active_object
+plan = m.plan_object_lights(obj, width=96, height=72)
+report = plan["report"]
+if report["status"] != "done" or not report["passed"]:
+    raise RuntimeError(report)
+
+result = m.apply_object_lights(obj, width=96, height=72)
+print("MELDOR_LIGHTS", result["collection"].name,
+      report["visible"], report["over_white"])
+```
+
+`visible` counts samples that hit the mesh. `over_white` counts those above the white threshold. If the calculation finishes but `passed` is false, adjust the lights or the camera and check again. Applying a rig repeats the calculation in case the subject has changed. Each successful call creates a separate set of lights.

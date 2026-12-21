@@ -478,3 +478,11 @@ For a headless workflow, follow the [guide for AI agents](AI.en.md).
 ## Fixed a crash after removing a rigid body world
 
 Save the file before removing its rigid body world if you want to keep the simulation. Scripts that call `bpy.ops.rigidbody.world_remove()` after saving can now exit without first removing each constraint by hand. The fix changes only the order of cleanup. Existing files need no conversion or rebaking.
+
+## Three-point lighting and bloom
+
+Select a mesh in Object Mode and choose **View → Check Three-Point Lighting** in the 3D Viewport. Inspect the darkest areas of the key light’s shadow, the outline reached by the back light and the highlights above the white threshold. Use a perspective camera or leave the scene camera unset to frame the mesh automatically. It estimates direct light on the selected mesh. Render the scene to judge the final materials and reflections.
+
+Choose **Add → Light → Add Three-Point Lighting**. If the rig passes the check, Meldor creates a collection containing the key, fill and back lights. Power accounts for the scene’s unit scale. A failed check leaves the lights unchanged.
+
+In the Compositor, choose **Node → Bloom on Image**. Select a loaded scene-linear, floating-point RGBA image and adjust the threshold to isolate the highlights. In the Image Editor, switch between the composite and the glow alone. Save as OpenEXR to preserve values above white.

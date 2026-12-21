@@ -1,0 +1,1331 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Direct irradiance, placement of a three-point rig, and a camera-based report.
+//! Positions and sizes are in metres, angles in radians, and colours are linear.
+
+use crate::bake_bvh;
+use crate::boolean_cdt::ear_clip;
+use crate::loft_exact::{orient2, orient3};
+use crate::numeric::{angle, cosine, real, root, sine, TAU};
+
+pub const LIGHT_POINT: usize = 0;
+pub const LIGHT_SPOT: usize = 1;
+pub const LIGHT_AREA: usize = 2;
+pub const LIGHT_SUN: usize = 3;
+pub const SHAPE_RECT: usize = 0;
+pub const SHAPE_DISK: usize = 1;
+
+pub const ROLE_NONE: usize = 0;
+pub const ROLE_KEY: usize = 1;
+pub const ROLE_FILL: usize = 2;
+pub const ROLE_BACK: usize = 3;
+
+const PI: f64 = 3.141592653589793;
+const NONE: usize = usize::MAX;
+
+#[derive(Clone)]
+pub struct Light {
+    pub kind: usize,
+    pub position: [f64; 3],
+    pub direction: [f64; 3], // local -Z in world coordinates
+    pub axis_u: [f64; 3],    // local X in world coordinates, projected into the emitter plane
+    pub shape: usize,
+    pub size_u: f64,
+    pub size_v: f64,
+    pub power: f64,          // W; a sun's W/m^2
+    pub color: [f64; 3],
+    pub spot_angle: f64,     // full cone angle, radians
+    pub spot_blend: f64,
+    pub role: usize,
+}
+
+
+// Defaults: 10 W (sun 10 W/m²), area 0.25 m square, spot 45°, blend 0.15.
+pub fn light(kind: usize) -> Light {
+    Light {
+        kind: kind,
+        position: [0.0; 3],
+        direction: [0.0, 0.0, -1.0],
+        axis_u: [1.0, 0.0, 0.0],
+        shape: SHAPE_RECT,
+        size_u: 0.25,
+        size_v: 0.25,
+        power: 10.0,
+        color: [1.0, 1.0, 1.0],
+        spot_angle: TAU / 8.0,
+        spot_blend: 0.15,
+        role: ROLE_NONE,
+    }
+}
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn scale(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+const ZERO: [f64; 3] = [0.0; 3];
+// Bound the geometry products passed to the shared ray and orientation tests.
+const MAX_COORD: f64 = 1e75;
+const MIN_TRIANGLE_AREA2: f64 = 1e-150;
+const MAX_PIXELS: usize = 4_194_304;
+const MAX_LIGHTS: usize = 64;
+const MAX_SHADOW_SAMPLES: usize = 64;
+const MAX_FACE_CORNERS: usize = 96;
+const MAX_FACE_WORK: usize = 64_000_000;
+const MAX_TRACE_WORK: usize = 500_000_000;
+
+fn magnitude(a: [f64; 3]) -> f64 {
+    a[0].abs().max(a[1].abs()).max(a[2].abs())
+}
+
+fn finite(a: [f64; 3]) -> bool {
+    a[0].is_finite() && a[1].is_finite() && a[2].is_finite()
+}
+
+fn coordinate(a: [f64; 3]) -> bool {
+    finite(a) && magnitude(a) <= MAX_COORD
+}
+
+fn divide(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] / s, a[1] / s, a[2] / s]
+}
+
+fn length(a: [f64; 3]) -> f64 {
+    let m = magnitude(a);
+    if m == 0.0 { return 0.0; }
+    let a = divide(a, m);
+    m * root(dot(a, a))
+}
+
+fn unit(a: [f64; 3]) -> [f64; 3] {
+    let m = magnitude(a);
+    if m == 0.0 { return ZERO; }
+    let a = divide(a, m);
+    scale(a, 1.0 / root(dot(a, a)))
+}
+
+fn nonnegative(value: f64) -> bool {
+    value.is_finite() && value >= 0.0
+}
+
+fn fraction(value: f64) -> bool {
+    value >= 0.0 && value <= 1.0
+}
+
+struct Prepared {
+    light: Light,
+    axis_v: [f64; 3],
+    boundary: Vec<[f64; 3]>, // relative to the light centre
+    spot_drop: f64,
+}
+
+fn prepare(light: &Light) -> Option<Prepared> {
+    if light.kind > LIGHT_SUN || light.role > ROLE_BACK
+        || !coordinate(light.position) || !finite(light.direction) || !finite(light.axis_u)
+        || !nonnegative(light.power) || !finite(light.color)
+        || light.color[0] < 0.0 || light.color[1] < 0.0 || light.color[2] < 0.0
+        || !light.size_u.is_finite() || !light.size_v.is_finite()
+        || !light.spot_angle.is_finite() || !light.spot_blend.is_finite()
+    {
+        return None;
+    }
+    let mut l = light.clone();
+    let mut v = ZERO;
+    let mut boundary = Vec::new();
+    let mut spot_drop = 0.0;
+    if l.kind != LIGHT_POINT {
+        l.direction = unit(l.direction);
+        if l.direction == ZERO { return None; }
+    }
+    if l.kind == LIGHT_SPOT {
+        if l.spot_angle <= 0.0 || l.spot_angle > PI || !fraction(l.spot_blend) {
+            return None;
+        }
+        let s = sine(l.spot_angle * 0.25);
+        spot_drop = 2.0 * s * s;
+        if spot_drop == 0.0 { return None; }
+    }
+    if l.kind == LIGHT_AREA {
+        if l.shape > SHAPE_DISK || l.size_u <= 0.0 || l.size_u > MAX_COORD
+            || (l.shape == SHAPE_RECT && (l.size_v <= 0.0 || l.size_v > MAX_COORD))
+            || area_of(&l) <= 0.0
+        {
+            return None;
+        }
+        let cross_axis = cross(unit(l.axis_u), l.direction);
+        if length(cross_axis) <= 1e-12 { return None; }
+        v = unit(cross_axis);
+        l.axis_u = unit(cross(l.direction, v));
+        boundary = outline(&l, v);
+    }
+    Some(Prepared { light: l, axis_v: v, boundary: boundary, spot_drop: spot_drop })
+}
+
+fn smoothstep(x: f64) -> f64 {
+    let t = x.max(0.0).min(1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+// The boundary is in a local frame so a small light can be far from the origin.
+fn outline(l: &Light, v: [f64; 3]) -> Vec<[f64; 3]> {
+    let u = l.axis_u;
+    let mut out = Vec::new();
+    if l.shape == SHAPE_DISK {
+        let n = 64;
+        let r = 0.5 * l.size_u;
+        let big = r * root(PI / (0.5 * real(n) * sine(TAU / real(n))));
+        for k in 0..n {
+            let a = TAU * real(k) / real(n);
+            out.push(add(scale(u, big * cosine(a)), scale(v, big * sine(a))));
+        }
+    } else {
+        let (hu, hv) = (0.5 * l.size_u, 0.5 * l.size_v);
+        for (su, sv) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+            out.push(add(scale(u, su * hu), scale(v, sv * hv)));
+        }
+    }
+    out
+}
+
+fn area_of(l: &Light) -> f64 {
+    if l.shape == SHAPE_DISK { 0.25 * PI * l.size_u * l.size_u } else { l.size_u * l.size_v }
+}
+
+// Projected solid angle, after clipping at the receiver's tangent plane.
+fn polygon_factor(poly: &Vec<[f64; 3]>, to: [f64; 3], n: [f64; 3]) -> f64 {
+    let mut cut = Vec::new();
+    for k in 0..poly.len() {
+        let a = add(to, poly[k]);
+        let b = add(to, poly[(k + 1) % poly.len()]);
+        let (da, db) = (dot(a, n), dot(b, n));
+        if da >= 0.0 {
+            cut.push(a);
+        }
+        if (da >= 0.0) != (db >= 0.0) {
+            let t = da / (da - db);
+            cut.push(add(a, scale(sub(b, a), t)));
+        }
+    }
+    if cut.len() < 3 {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    for k in 0..cut.len() {
+        let a = unit(cut[k]);
+        let b = unit(cut[(k + 1) % cut.len()]);
+        let c = cross(a, b);
+        let lc = length(c);
+        if lc > 0.0 {
+            sum += angle(lc, dot(a, b)) * dot(n, divide(c, lc));
+        }
+    }
+    0.5 * sum.abs()
+}
+
+fn unshadowed(prep: &Prepared, to: [f64; 3], n: [f64; 3]) -> Option<f64> {
+    let l = &prep.light;
+    if l.kind == LIGHT_SUN {
+        return Some(l.power * dot(n, scale(l.direction, -1.0)).max(0.0).min(1.0));
+    }
+    if l.power == 0.0 || to == ZERO { return Some(0.0); }
+    let e = if l.kind == LIGHT_AREA {
+        if dot(to, l.direction) >= 0.0 {
+            return Some(0.0);
+        }
+        let factor = polygon_factor(&prep.boundary, to, n);
+        l.power * (factor / PI) / area_of(l)
+    } else {
+        let w = unit(to);
+        let cos_r = dot(n, w).max(0.0).min(1.0);
+        if cos_r == 0.0 { return Some(0.0); }
+        let mut att = 1.0;
+        if l.kind == LIGHT_SPOT {
+            // 1 - cos of the angle via squared chord length, stable for narrow cones.
+            let delta = add(w, l.direction);
+            let drop = 0.5 * dot(delta, delta);
+            if drop >= prep.spot_drop { return Some(0.0); }
+            if l.spot_blend > 0.0 {
+                att = smoothstep((1.0 - drop / prep.spot_drop) / l.spot_blend);
+            }
+        }
+        l.power * (cos_r * att / (2.0 * TAU)) / dot(to, to)
+    };
+    if e.is_finite() { Some(e) } else { None }
+}
+
+fn rgb(prep: &Prepared, e: f64) -> Option<[f64; 3]> {
+    let color = scale(prep.light.color, e);
+    if finite(color) { Some(color) } else { None }
+}
+
+/// Direct irradiance per channel, in W/m². Invalid input returns zero.
+pub fn irradiance(l: &Light, p: [f64; 3], n: [f64; 3]) -> [f64; 3] {
+    if !coordinate(p) || !finite(n) || n == ZERO { return ZERO; }
+    let prep = match prepare(l) { Some(value) => value, None => return ZERO };
+    let e = match unshadowed(&prep, sub(l.position, p), unit(n)) {
+        Some(value) => value, None => return ZERO,
+    };
+    rgb(&prep, e).unwrap_or(ZERO)
+}
+
+fn occluded(tree: &bake_bvh::Tree, p: [f64; 3], to: [f64; 3], t_min: f64, skip: usize, work: &mut usize) -> Option<bool> {
+    let extent = magnitude(to);
+    if extent == 0.0 { return Some(false); }
+    // Scale the ray by its largest component and exclude exactly the emitter.
+    let before_light = f64::from_bits(extent.to_bits() - 1);
+    if before_light <= t_min { return Some(false); }
+    tree.blocked_budgeted(p, divide(to, extent), t_min, before_light, skip, work)
+}
+
+fn shadowed(prep: &Prepared, p: [f64; 3], n: [f64; 3], tree: &bake_bvh::Tree,
+            samples: usize, skip: usize, t_min: f64, work: &mut usize) -> Option<[f64; 3]> {
+    bake_bvh::spend(work, 1 + prep.boundary.len())?;
+    let l = &prep.light;
+    let to = sub(l.position, p);
+    let e = unshadowed(prep, to, n)?;
+    if e == 0.0 { return Some(ZERO); }
+    if l.kind == LIGHT_SUN {
+        let toward_light = scale(l.direction, -1.0);
+        let t_min = t_min / magnitude(toward_light);
+        let blocked = tree.blocked_budgeted(p, toward_light, t_min, f64::MAX, skip, work)?;
+        return if blocked { Some(ZERO) } else { rgb(prep, e) };
+    }
+    if l.kind != LIGHT_AREA {
+        let blocked = occluded(tree, p, to, t_min, skip, work)?;
+        return if blocked { Some(ZERO) } else { rgb(prep, e) };
+    }
+    if tree.is_empty() { return rgb(prep, e); }
+    let m = samples.max(1);
+    bake_bvh::spend(work, m * m)?;
+    let mf = real(m);
+    let height = if l.shape == SHAPE_DISK { l.size_u } else { l.size_v };
+    let mut seen = 0.0;
+    let mut all = 0.0;
+    for i in 0..m {
+        let fu = (real(i) + 0.5) / mf - 0.5;
+        for j in 0..m {
+            let fv = (real(j) + 0.5) / mf - 0.5;
+            if l.shape == SHAPE_DISK && fu * fu + fv * fv > 0.25 {
+                continue;
+            }
+            let delta = add(to, add(scale(l.axis_u, fu * l.size_u), scale(prep.axis_v, fv * height)));
+            let w = unit(delta);
+            let cosine = dot(n, w);
+            if cosine <= 0.0 { continue; }
+            let weight = cosine * dot(w, l.direction).min(0.0).abs() / dot(delta, delta);
+            all += weight;
+            if !occluded(tree, p, delta, t_min, skip, work)? {
+                seen += weight;
+            }
+        }
+    }
+    if !all.is_finite() { return None; }
+    if all > 0.0 { return rgb(prep, e * (seen / all)); }
+
+    // A thin visible part of the emitter may fall between every grid point.
+    // Test its point furthest above the receiver's tangent plane.
+    let mut probe = to;
+    let mut best = dot(probe, n);
+    for offset in &prep.boundary {
+        let delta = add(to, *offset);
+        let height = dot(delta, n);
+        if height > best {
+            best = height;
+            probe = delta;
+        }
+    }
+    if best <= 0.0 { return None; }
+    if occluded(tree, p, probe, t_min, skip, work)? { Some(ZERO) } else { rgb(prep, e) }
+}
+
+/// Shadowed irradiance. The receiver triangle index may be skipped, or
+/// usize::MAX may be supplied to skip nothing. One to 64 samples per side
+/// are supported. Zero retains the single-sample behaviour.
+pub fn irradiance_shadowed(l: &Light, p: [f64; 3], n: [f64; 3], tree: &bake_bvh::Tree, samples: usize, skip: usize) -> [f64; 3] {
+    if samples > MAX_SHADOW_SAMPLES || !coordinate(p) || !finite(n) || n == ZERO
+        || (skip != NONE && skip >= tree.source.len())
+    {
+        return ZERO;
+    }
+    let prep = match prepare(l) { Some(value) => value, None => return ZERO };
+    let mut work = MAX_TRACE_WORK;
+    shadowed(&prep, p, unit(n), tree, samples, skip, 0.0, &mut work).unwrap_or(ZERO)
+}
+
+pub struct RigSettings {
+    // Directions as seen from the target, round the up axis from the
+    // camera's side (azimuth, positive to the camera's left) and above the
+    // horizon (elevation), in radians.
+    pub key_azimuth: f64,
+    pub key_elevation: f64,
+    pub fill_azimuth: f64,
+    pub fill_elevation: f64,
+    pub back_azimuth: f64,
+    pub back_elevation: f64,
+    pub distance: f64,        // x the target's radius
+    pub size: f64,            // area light side, x the target's radius
+    pub key_irradiance: f64,  // W/m^2 at the target's centre, facing the key
+    pub fill_ratio: f64,      // fill irradiance / key irradiance
+    pub back_ratio: f64,      // back irradiance / key irradiance
+}
+
+// Key upper left, fill level on the other side, back behind and above.
+pub fn rig_settings() -> RigSettings {
+    RigSettings {
+        key_azimuth: TAU / 8.0,
+        key_elevation: TAU * 35.0 / 360.0,
+        fill_azimuth: -TAU / 6.0,
+        fill_elevation: 0.0,
+        back_azimuth: TAU * 160.0 / 360.0,
+        back_elevation: TAU * 45.0 / 360.0,
+        distance: 3.0,
+        size: 1.0,
+        key_irradiance: PI,
+        fill_ratio: 265.0 / 540.0,
+        back_ratio: 690.0 / 540.0,
+    }
+}
+
+fn place(center: [f64; 3], radius: f64, flat: [f64; 3], up: [f64; 3],
+         az: f64, el: f64, s: &RigSettings, irr: f64, role: usize) -> Option<Light> {
+    let left = unit(cross(flat, up));
+    let horiz = add(scale(flat, cosine(az)), scale(left, sine(az)));
+    let dir_out = unit(add(scale(horiz, cosine(el)), scale(up, sine(el))));
+    let mut l = light(LIGHT_AREA);
+    l.position = add(center, scale(dir_out, s.distance * radius));
+    l.direction = scale(dir_out, -1.0);
+    let u = cross(up, l.direction);
+    l.axis_u = if length(u) > 1e-9 { unit(u) } else { unit(cross(flat, l.direction)) };
+    l.size_u = s.size * radius;
+    l.size_v = l.size_u;
+    l.role = role;
+    l.power = 1.0;
+    let prep = prepare(&l)?;
+    let e = unshadowed(&prep, sub(l.position, center), dir_out)?;
+    if e <= 0.0 { return None; }
+    l.power = irr / e;
+    if l.power.is_finite() { Some(l) } else { None }
+}
+
+fn rig_angles(az: f64, el: f64) -> bool {
+    // The numeric trigonometric helpers support angles within a few turns.
+    az.abs() <= 4.0 * TAU && el.abs() <= PI * 0.5
+}
+
+/// Places key, fill, and back lights. Returns an empty rig if the frame or
+/// requested irradiance is invalid or cannot be represented.
+pub fn three_point(center: [f64; 3], radius: f64, camera: [f64; 3], up: [f64; 3], s: &RigSettings) -> Vec<Light> {
+    if !coordinate(center) || !coordinate(camera) || !finite(up)
+        || !(radius > 0.0 && radius <= MAX_COORD)
+        || !(s.distance > 0.0 && s.distance.is_finite())
+        || !(s.size > 0.0 && s.size.is_finite())
+        || !nonnegative(s.key_irradiance) || !nonnegative(s.fill_ratio) || !nonnegative(s.back_ratio)
+        || !rig_angles(s.key_azimuth, s.key_elevation)
+        || !rig_angles(s.fill_azimuth, s.fill_elevation)
+        || !rig_angles(s.back_azimuth, s.back_elevation)
+    {
+        return Vec::new();
+    }
+    let up = unit(up);
+    let sideways = cross(up, unit(sub(camera, center)));
+    if length(sideways) <= 1e-12 { return Vec::new(); }
+    let flat = unit(cross(sideways, up));
+    let mut rig = Vec::new();
+    for (az, el, ratio, role) in [
+        (s.key_azimuth, s.key_elevation, 1.0, ROLE_KEY),
+        (s.fill_azimuth, s.fill_elevation, s.fill_ratio, ROLE_FILL),
+        (s.back_azimuth, s.back_elevation, s.back_ratio, ROLE_BACK),
+    ] {
+        match place(center, radius, flat, up, az, el, s, s.key_irradiance * ratio, role) {
+            Some(l) => rig.push(l),
+            None => return Vec::new(),
+        }
+    }
+    rig
+}
+
+/// Scales positions and sizes about the pivot and non-sun power by the
+/// square of the scale. Invalid inputs or results return an empty rig.
+pub fn rescale(lights: &Vec<Light>, pivot: [f64; 3], s: f64) -> Vec<Light> {
+    if lights.len() > MAX_LIGHTS || !coordinate(pivot) || !(s > 0.0 && s.is_finite()) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for light in lights {
+        if prepare(light).is_none() { return Vec::new(); }
+        let mut l = light.clone();
+        l.position = add(pivot, scale(sub(l.position, pivot), s));
+        if l.kind != LIGHT_SUN {
+            l.size_u *= s;
+            l.size_v *= s;
+            l.power = l.power * s * s;
+        }
+        if prepare(&l).is_none() || (light.power > 0.0 && l.power == 0.0) { return Vec::new(); }
+        out.push(l);
+    }
+    out
+}
+
+pub struct Camera {
+    pub position: [f64; 3],
+    pub target: [f64; 3],
+    pub up: [f64; 3],
+    pub fov: f64,        // horizontal, radians (perspective)
+    pub width: usize,    // rays across
+    pub height: usize,   // rays down
+}
+
+pub struct LightShare {
+    pub lit: usize,          // visible points it reaches (shadows counted)
+    pub mean: f64,           // mean irradiance (luminance) over the visible points
+    pub share: f64,          // of the total light on the visible points
+    pub peak: f64,
+}
+
+pub struct Report {
+    pub status: usize,
+    pub visible: usize,          // camera rays that hit the mesh
+    pub lights: Vec<LightShare>,
+    pub key: usize,              // index of the key light (role, else the strongest)
+    pub fill_over_key: f64,      // mean fill / mean key on the visible points
+    pub key_shadow: usize,       // visible points the key does not reach
+    pub black: usize,            // of those, points no light reaches above 2 % of the key's mean
+    pub black_facing: [f64; 3],  // the black points' mean normal (unit; zero when none): where light is missing
+    pub outline: usize,          // visible points at the outline (a neighbouring ray misses)
+    pub outline_back: usize,     // of those, points the back light reaches
+    pub over_white: usize,       // points whose diffuse reflection (albedo x E / pi) reaches the view's white
+    pub inside: Vec<usize>,      // lights inside the mesh
+    pub key_not_strongest: bool,
+    pub passed: bool,
+}
+
+pub const STATUS_DONE: usize = 0;
+pub const STATUS_INVALID: usize = 2;
+
+// Scene-linear white reference levels measured at an output value of 0.999.
+pub const WHITE_STANDARD: f64 = 1.0;
+pub const WHITE_AGX: f64 = 16.3;
+pub const WHITE_AGX_MEDIUM_HIGH_CONTRAST: f64 = 7.7;
+pub const WHITE_FILMIC: f64 = 15.8;
+
+pub struct ReportSettings {
+    pub albedo: f64,         // diffuse reflectance taken for "past white" (0.8)
+    pub white: f64,          // scene value the view shows as white (WHITE_AGX)
+    pub shadow_samples: usize,
+    pub black_share: f64,    // a key-shadow point under this x key mean counts as black (0.02)
+    pub outline_share: f64,  // back light must reach this share of the outline (0.3)
+    pub max_fill_over_key: f64, // 1: the fill must not outshine the key
+    pub max_black: f64,      // share of the key shadow allowed black (0.1)
+}
+
+pub fn report_settings() -> ReportSettings {
+    ReportSettings { albedo: 0.8, white: WHITE_AGX, shadow_samples: 4, black_share: 0.02, outline_share: 0.3, max_fill_over_key: 1.0, max_black: 0.1 }
+}
+
+fn luminance(c: [f64; 3]) -> f64 {
+    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+}
+
+fn refuse() -> Report {
+    Report { status: STATUS_INVALID, visible: 0, lights: Vec::new(), key: NONE, fill_over_key: 0.0, key_shadow: 0, black: 0, black_facing: [0.0; 3], outline: 0, outline_back: 0, over_white: 0, inside: Vec::new(), key_not_strongest: false, passed: false }
+}
+
+fn report_inputs(cam: &Camera, s: &ReportSettings) -> Option<(usize, [f64; 3], [f64; 3])> {
+    let pixels = cam.width.checked_mul(cam.height)?;
+    if pixels == 0 || pixels > MAX_PIXELS || !coordinate(cam.position) || !coordinate(cam.target)
+        || !finite(cam.up) || !(cam.fov > 0.0 && cam.fov < PI)
+        || s.shadow_samples > MAX_SHADOW_SAMPLES || !fraction(s.albedo)
+        || !(s.white.is_finite() && s.white > 0.0) || !fraction(s.black_share)
+        || !fraction(s.outline_share) || !fraction(s.max_black) || !nonnegative(s.max_fill_over_key)
+    {
+        return None;
+    }
+    let forward = unit(sub(cam.target, cam.position));
+    let horizontal = cross(forward, unit(cam.up));
+    if length(horizontal) <= 1e-12 { return None; }
+    Some((pixels, forward, unit(horizontal)))
+}
+
+fn on_segment(a: [f64; 2], b: [f64; 2], p: [f64; 2]) -> bool {
+    p[0] >= a[0].min(b[0]) && p[0] <= a[0].max(b[0])
+        && p[1] >= a[1].min(b[1]) && p[1] <= a[1].max(b[1])
+}
+
+fn segments_meet(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
+    let (ac, ad) = (orient2(a, b, c), orient2(a, b, d));
+    let (ca, cb) = (orient2(c, d, a), orient2(c, d, b));
+    (ac == 0.0 && on_segment(a, b, c)) || (ad == 0.0 && on_segment(a, b, d))
+        || (ca == 0.0 && on_segment(c, d, a)) || (cb == 0.0 && on_segment(c, d, b))
+        || (ac * ad < 0.0 && ca * cb < 0.0)
+}
+
+fn face_triangles(positions: &Vec<[f64; 3]>, ids: &[usize], out: &mut Vec<[usize; 3]>) -> Option<()> {
+    if ids.len() == 3 {
+        out.push([ids[0], ids[1], ids[2]]);
+        return Some(());
+    }
+    let base = positions[ids[0]];
+    let mut normal = ZERO;
+    for j in 1..ids.len() - 1 {
+        normal = add(normal, cross(sub(positions[ids[j]], base), sub(positions[ids[j + 1]], base)));
+    }
+    let mut axis = 0;
+    for k in 1..3 {
+        if normal[k].abs() > normal[axis].abs() { axis = k; }
+    }
+    if normal[axis].abs() < MIN_TRIANGLE_AREA2 { return None; }
+    let mut a = (axis + 1) % 3;
+    let mut b = (axis + 2) % 3;
+    if normal[axis] < 0.0 { (a, b) = (b, a); }
+    let mut loop_ = Vec::new();
+    let mut poly = Vec::new();
+    for j in 0..ids.len() {
+        let p = sub(positions[ids[j]], base);
+        loop_.push(j);
+        poly.push([p[a], p[b]]);
+    }
+    for j in 0..poly.len() {
+        let k = (j + 1) % poly.len();
+        let prev = poly[(j + poly.len() - 1) % poly.len()];
+        if poly[j] == poly[k] || (orient2(prev, poly[j], poly[k]) == 0.0
+            && (on_segment(prev, poly[j], poly[k]) || on_segment(poly[j], poly[k], prev)))
+        {
+            return None;
+        }
+        for l in j + 2..poly.len() {
+            let m = (l + 1) % poly.len();
+            if m != j && segments_meet(poly[j], poly[k], poly[l], poly[m]) { return None; }
+        }
+    }
+    for t in ear_clip(&poly, &loop_)? {
+        out.push([ids[t[0]], ids[t[1]], ids[t[2]]]);
+    }
+    Some(())
+}
+
+fn triangles(positions: &Vec<[f64; 3]>, starts: &Vec<usize>, corners: &Vec<usize>) -> Option<Vec<[usize; 3]>> {
+    if starts.len() < 2 || starts.len() - 1 > bake_bvh::MAX_TRIANGLES || starts[0] != 0
+        || starts[starts.len() - 1] != corners.len() || positions.len() > 3 * bake_bvh::MAX_TRIANGLES
+        || corners.len() > 3 * bake_bvh::MAX_TRIANGLES
+    {
+        return None;
+    }
+    for p in positions {
+        if !coordinate(*p) { return None; }
+    }
+    let mut face_work = MAX_FACE_WORK;
+    let mut count = 0;
+    for f in 0..starts.len() - 1 {
+        let size = starts[f + 1].checked_sub(starts[f])?;
+        if size < 3 || size > MAX_FACE_CORNERS || starts[f + 1] > corners.len() { return None; }
+        if size > 3 {
+            bake_bvh::spend(&mut face_work, size * size * size)?;
+        }
+        count += size - 2;
+        if count > bake_bvh::MAX_TRIANGLES { return None; }
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(count).ok()?;
+    for f in 0..starts.len() - 1 {
+        let ids = &corners[starts[f]..starts[f + 1]];
+        for &i in ids {
+            if i >= positions.len() { return None; }
+        }
+        face_triangles(positions, ids, &mut out)?;
+    }
+    Some(out)
+}
+
+fn root_of(parent: &mut Vec<usize>, mut i: usize) -> usize {
+    while parent[i] != i {
+        parent[i] = parent[parent[i]];
+        i = parent[i];
+    }
+    i
+}
+
+fn edge_end(edges: &Vec<(usize, usize, usize)>, i: usize) -> usize {
+    let (a, b, _) = edges[i];
+    let mut j = i + 1;
+    while j < edges.len() && edges[j].0 == a && edges[j].1 == b {
+        j += 1;
+    }
+    j
+}
+
+fn off_plane(plane: [usize; 3], tri: [usize; 3], positions: &Vec<[f64; 3]>) -> bool {
+    let [a, b, c] = [positions[plane[0]], positions[plane[1]], positions[plane[2]]];
+    for axis in 0..3 {
+        if a[axis] == b[axis] && a[axis] == c[axis] {
+            return tri.iter().any(|&i| positions[i][axis] != a[axis]);
+        }
+    }
+    tri.iter().any(|&i| !plane.contains(&i) && orient3(a, b, c, positions[i]) != 0.0)
+}
+
+// Only a closed, edge-manifold component with noncoplanar vertices can
+// contain a light. All triangles still participate in visibility and shadows.
+fn closed_triangles(ids: &Vec<[usize; 3]>, positions: &Vec<[f64; 3]>) -> Option<Vec<bool>> {
+    let mut edges = Vec::new();
+    edges.try_reserve_exact(3 * ids.len()).ok()?;
+    let mut parent = Vec::new();
+    parent.try_reserve_exact(ids.len()).ok()?;
+    let mut size = Vec::new();
+    size.try_reserve_exact(ids.len()).ok()?;
+    let mut closed = Vec::new();
+    closed.try_reserve_exact(ids.len()).ok()?;
+    for i in 0..ids.len() {
+        parent.push(i);
+        size.push(1usize);
+        closed.push(true);
+        for k in 0..3 {
+            let a = ids[i][k];
+            let b = ids[i][(k + 1) % 3];
+            edges.push((a.min(b), a.max(b), i));
+        }
+    }
+    edges.sort_unstable();
+    let mut i = 0;
+    while i < edges.len() {
+        let j = edge_end(&edges, i);
+        let mut root = root_of(&mut parent, edges[i].2);
+        for k in i + 1..j {
+            let mut other = root_of(&mut parent, edges[k].2);
+            if root == other { continue; }
+            if size[root] < size[other] { (root, other) = (other, root); }
+            parent[other] = root;
+            size[root] += size[other];
+        }
+        i = j;
+    }
+    i = 0;
+    while i < edges.len() {
+        let j = edge_end(&edges, i);
+        if j - i != 2 { closed[root_of(&mut parent, edges[i].2)] = false; }
+        i = j;
+    }
+    let mut spans_volume = Vec::new();
+    spans_volume.try_reserve_exact(ids.len()).ok()?;
+    spans_volume.resize(ids.len(), false);
+    for i in 0..ids.len() {
+        let root = root_of(&mut parent, i);
+        if closed[root] && !spans_volume[root] && i != root {
+            spans_volume[root] = off_plane(ids[root], ids[i], positions);
+        }
+    }
+    for i in 0..ids.len() {
+        let root = root_of(&mut parent, i);
+        closed[i] = spans_volume[root];
+    }
+    Some(closed)
+}
+
+fn is_inside(tree: &bake_bvh::Tree, position: [f64; 3], work: &mut usize) -> Option<bool> {
+    for d in [[0.5773, 0.5774, 0.5775], [-0.713, 0.659, 0.239], [0.27, -0.81, 0.51]] {
+        // Include t == 0 to distinguish a point on a shell from a point inside.
+        let mut from = -f64::from_bits(1);
+        let mut odd = false;
+        loop {
+            let hit = tree.closest_budgeted(position, d, from, f64::MAX, NONE, work)?;
+            if hit.index == NONE { return Some(odd); }
+            if hit.t == 0.0 { return Some(false); }
+            // Retry if a ray meets a shared edge or vertex, where parity is ambiguous.
+            if hit.b1.min(hit.b2).min(1.0 - hit.b1 - hit.b2) <= 1e-12 { break; }
+            from = hit.t;
+            odd = !odd;
+        }
+    }
+    None
+}
+
+fn inside_lights(tree: &bake_bvh::Tree, tris: &Vec<[[f64; 3]; 3]>, ids: &Vec<[usize; 3]>,
+                 positions: &Vec<[f64; 3]>, lights: &Vec<Prepared>, work: &mut usize) -> Option<Vec<usize>> {
+    let mut inside = Vec::new();
+    if lights.iter().all(|l| l.light.kind == LIGHT_SUN) { return Some(inside); }
+    let closed = closed_triangles(ids, positions)?;
+    let count = closed.iter().filter(|&&yes| yes).count();
+    if count == 0 { return Some(inside); }
+    let subset;
+    let mut test_tree = tree;
+    if count != tris.len() {
+        let mut shells = Vec::new();
+        shells.try_reserve_exact(count).ok()?;
+        for i in 0..tris.len() {
+            if closed[i] { shells.push(tris[i]); }
+        }
+        subset = bake_bvh::build_checked(&shells)?;
+        test_tree = &subset;
+    }
+    for i in 0..lights.len() {
+        let l = &lights[i].light;
+        if l.kind != LIGHT_SUN && is_inside(test_tree, l.position, work)? {
+            inside.push(i);
+        }
+    }
+    Some(inside)
+}
+
+
+struct ViewHit {
+    triangle: usize,
+    b1: f64,
+    b2: f64,
+}
+
+fn camera_hits(cam: &Camera, origin: [f64; 3], count: usize, forward: [f64; 3], right: [f64; 3],
+               tree: &bake_bvh::Tree, work: &mut usize) -> Option<Vec<ViewHit>> {
+    let up = cross(right, forward);
+    let half_w = sine(0.5 * cam.fov) / cosine(0.5 * cam.fov);
+    let half_h = half_w * real(cam.height) / real(cam.width);
+    if !(half_w.is_finite() && half_w > 0.0 && half_h.is_finite() && half_h > 0.0) { return None; }
+    let mut hits = Vec::new();
+    hits.try_reserve_exact(count).ok()?;
+    for y in 0..cam.height {
+        let sy = (1.0 - (real(y) + 0.5) / real(cam.height) * 2.0) * half_h;
+        for x in 0..cam.width {
+            let sx = ((real(x) + 0.5) / real(cam.width) * 2.0 - 1.0) * half_w;
+            let d = unit(add(forward, add(scale(right, sx), scale(up, sy))));
+            let hit = tree.closest_budgeted(origin, d, 0.0, f64::MAX, NONE, work)?;
+            hits.push(ViewHit { triangle: hit.index, b1: hit.b1, b2: hit.b2 });
+        }
+    }
+    Some(hits)
+}
+
+fn surface(hit: &ViewHit, tris: &Vec<[[f64; 3]; 3]>, camera: [f64; 3]) -> ([f64; 3], [f64; 3], f64) {
+    let t = tris[hit.triangle];
+    let e1 = sub(t[1], t[0]);
+    let e2 = sub(t[2], t[0]);
+    let p = add(t[0], add(scale(e1, hit.b1), scale(e2, hit.b2)));
+    let mut n = unit(cross(e1, e2));
+    if dot(n, sub(camera, t[0])) < 0.0 { n = scale(n, -1.0); }
+    // Allow for receiver interpolation round-off in its own local scale.
+    let bias = 2e-15 * magnitude(e1).max(magnitude(e2));
+    (p, n, bias)
+}
+
+fn pixel_outline(hits: &Vec<ViewHit>, j: usize, w: usize, h: usize) -> bool {
+    let (x, y) = (j % w, j / w);
+    x == 0 || hits[j - 1].triangle == NONE || x + 1 == w || hits[j + 1].triangle == NONE
+        || y == 0 || hits[j - w].triangle == NONE || y + 1 == h || hits[j + w].triangle == NONE
+}
+
+fn make_report(positions: &Vec<[f64; 3]>, face_starts: &Vec<usize>, corners: &Vec<usize>,
+               lights: &Vec<Light>, cam: &Camera, s: &ReportSettings) -> Option<Report> {
+    let (count, forward, right) = report_inputs(cam, s)?;
+    if lights.is_empty() || lights.len() > MAX_LIGHTS { return None; }
+    // Work near the subject so fractional hit positions do not round to
+    // the spacing of world coordinates before a visibility or lighting query.
+    let center = cam.target;
+    let eye = sub(cam.position, center);
+    let mut prepared = Vec::new();
+    let (mut key, mut fill, mut back) = (NONE, NONE, NONE);
+    for i in 0..lights.len() {
+        let l = &lights[i];
+        let mut prep = prepare(l)?;
+        prep.light.position = sub(l.position, center);
+        prepared.push(prep);
+        if l.role == ROLE_KEY && key == NONE { key = i; }
+        if l.role == ROLE_FILL && fill == NONE { fill = i; }
+        if l.role == ROLE_BACK && back == NONE { back = i; }
+    }
+    let ids = triangles(positions, face_starts, corners)?;
+    let mut tris = Vec::new();
+    tris.try_reserve_exact(ids.len()).ok()?;
+    for t in &ids {
+        let t = [sub(positions[t[0]], center), sub(positions[t[1]], center), sub(positions[t[2]], center)];
+        let n = cross(sub(t[1], t[0]), sub(t[2], t[0]));
+        if magnitude(n) < MIN_TRIANGLE_AREA2 { return None; }
+        tris.push(t);
+    }
+    let tree = bake_bvh::build_checked(&tris)?;
+    let mut work = MAX_TRACE_WORK;
+    let mut r = refuse();
+    r.inside = inside_lights(&tree, &tris, &ids, positions, &prepared, &mut work)?;
+    let hits = camera_hits(cam, eye, count, forward, right, &tree, &mut work)?;
+
+    let nl = lights.len();
+    let mut sums = vec![0.0; nl];
+    let mut peaks = vec![0.0f64; nl];
+    let mut lit = vec![0usize; nl];
+    let mut point_energy = Vec::new();
+    let visible = hits.iter().filter(|hit| hit.triangle != NONE).count();
+    point_energy.try_reserve_exact(visible).ok()?;
+    r.status = STATUS_DONE;
+    r.visible = visible;
+    if nl == 1 { key = 0; }
+    let known_key = key != NONE;
+    for j in 0..hits.len() {
+        let hit = &hits[j];
+        if hit.triangle == NONE { continue; }
+        let edge = pixel_outline(&hits, j, cam.width, cam.height);
+        if edge { r.outline += 1; }
+        let (p, n, bias) = surface(hit, &tris, eye);
+        let mut total = 0.0;
+        let mut key_energy = 0.0;
+        for k in 0..nl {
+            let e = luminance(shadowed(&prepared[k], p, n, &tree, s.shadow_samples, hit.triangle, bias, &mut work)?);
+            if !e.is_finite() { return None; }
+            sums[k] += e;
+            peaks[k] = peaks[k].max(e);
+            if e > 0.0 {
+                lit[k] += 1;
+                if k == back && edge { r.outline_back += 1; }
+            }
+            if k == key { key_energy = e; }
+            total += e;
+        }
+        if !total.is_finite() { return None; }
+        if (s.albedo / PI) * total >= s.white { r.over_white += 1; }
+        point_energy.push((total, key_energy));
+    }
+
+    let mut all = 0.0;
+    let mut strongest = 0;
+    for k in 0..nl {
+        all += sums[k];
+        if sums[k] > sums[strongest] { strongest = k; }
+    }
+    if !all.is_finite() { return None; }
+    if key == NONE { key = strongest; }
+    r.key = key;
+    let divisor = real(visible.max(1));
+    for k in 0..nl {
+        r.lights.push(LightShare { lit: lit[k], mean: sums[k] / divisor,
+            share: if all > 0.0 { sums[k] / all } else { 0.0 }, peak: peaks[k] });
+        if k != back && sums[k] > sums[key] * (1.0 + 1e-9) { r.key_not_strongest = true; }
+    }
+    if fill != NONE && sums[key] > 0.0 {
+        r.fill_over_key = sums[fill] / sums[key];
+        if !r.fill_over_key.is_finite() { return None; }
+    }
+    let key_mean = sums[key] / divisor;
+    let mut i = 0;
+    for hit in &hits {
+        if hit.triangle == NONE { continue; }
+        let (total, mut key_energy) = point_energy[i];
+        i += 1;
+        // A rig without an explicit key only needs to trace the winning light again.
+        if !known_key {
+            let (p, n, bias) = surface(hit, &tris, eye);
+            key_energy = luminance(shadowed(&prepared[key], p, n, &tree, s.shadow_samples, hit.triangle, bias, &mut work)?);
+        }
+        if key_energy <= 0.0 {
+            r.key_shadow += 1;
+            if total == 0.0 || total < s.black_share * key_mean {
+                r.black += 1;
+                let (_, n, _) = surface(hit, &tris, eye);
+                r.black_facing = add(r.black_facing, n);
+            }
+        }
+    }
+    r.black_facing = if length(r.black_facing) > 1e-12 { unit(r.black_facing) } else { ZERO };
+    let outline_ok = back == NONE || real(r.outline_back) >= s.outline_share * real(r.outline);
+    let black_ok = real(r.black) <= s.max_black * real(r.key_shadow);
+    r.passed = visible > 0 && key_mean > 0.0 && !r.key_not_strongest
+        && r.fill_over_key <= s.max_fill_over_key && black_ok && outline_ok
+        && r.over_white == 0 && r.inside.is_empty();
+    Some(r)
+}
+
+/// Reports direct lighting of visible surfaces. The limits include 4,194,304
+/// camera rays, 64 lights, 64 shadow samples per side, and 96 corners per face.
+/// Invalid input, allocation failure, or exhausted work returns STATUS_INVALID.
+/// A completed view with no hits returns STATUS_DONE and does not pass.
+pub fn report(positions: &Vec<[f64; 3]>, face_starts: &Vec<usize>, corners: &Vec<usize>,
+              lights: &Vec<Light>, cam: &Camera, s: &ReportSettings) -> Report {
+    match make_report(positions, face_starts, corners, lights, cam, s) {
+        Some(result) => result,
+        None => refuse(),
+    }
+}
+
+pub(crate) mod light_io {
+    use crate::bake_bvh;
+    use crate::bake_io::{push_real, Input, InputResult};
+    use super::{Camera, Light, Report, ReportSettings};
+
+    const MAX_BYTES: usize = 8 * 1024 * 1024;
+    const MAX_VERTICES: usize = 65_536;
+    const MAX_FACES: usize = 21_845;
+    const MAX_CORNERS: usize = 196_608;
+    const MAX_TRIANGLES: usize = 65_536;
+    const MAX_SIDE: usize = 512;
+    const MAX_PIXELS: usize = 65_536;
+
+    fn scalar(input: &mut Input) -> InputResult<f64> {
+        let word = input.word()?;
+        if word.len() != 16 {
+            return Err("real");
+        }
+        let mut bits = 0u64;
+        for b in word.bytes() {
+            let digit = match b {
+                b'0'..=b'9' => b - b'0',
+                b'a'..=b'f' => b - b'a' + 10,
+                _ => return Err("real"),
+            };
+            bits = (bits << 4) | digit as u64;
+        }
+        let value = f64::from_bits(bits);
+        if !value.is_finite() {
+            return Err("real");
+        }
+        Ok(value)
+    }
+
+    fn vector(input: &mut Input) -> InputResult<[f64; 3]> {
+        Ok([scalar(input)?, scalar(input)?, scalar(input)?])
+    }
+
+    fn point(input: &mut Input) -> InputResult<[f64; 3]> {
+        let value = vector(input)?;
+        if !super::coordinate(value) {
+            return Err("coordinate");
+        }
+        Ok(value)
+    }
+
+    fn reserve<T>(count: usize) -> InputResult<Vec<T>> {
+        let mut values = Vec::new();
+        values.try_reserve_exact(count).map_err(|_| "allocation")?;
+        Ok(values)
+    }
+
+    fn read_light(input: &mut Input) -> InputResult<Light> {
+        let light = Light {
+            kind: input.count(super::LIGHT_SUN)?,
+            position: point(input)?,
+            direction: vector(input)?,
+            axis_u: vector(input)?,
+            shape: input.count(super::SHAPE_DISK)?,
+            size_u: scalar(input)?,
+            size_v: scalar(input)?,
+            power: scalar(input)?,
+            color: vector(input)?,
+            spot_angle: scalar(input)?,
+            spot_blend: scalar(input)?,
+            role: input.count(super::ROLE_BACK)?,
+        };
+        if super::prepare(&light).is_none() {
+            return Err("light_value");
+        }
+        Ok(light)
+    }
+
+    fn read_lights(input: &mut Input) -> InputResult<Vec<Light>> {
+        let count = input.count(super::MAX_LIGHTS)?;
+        let mut lights = reserve(count)?;
+        for _ in 0..count {
+            lights.push(read_light(input)?);
+        }
+        Ok(lights)
+    }
+
+    struct Mesh {
+        positions: Vec<[f64; 3]>,
+        starts: Vec<usize>,
+        corners: Vec<usize>,
+        triangles: usize,
+    }
+
+    fn read_mesh(input: &mut Input) -> InputResult<Mesh> {
+        let nv = input.count(MAX_VERTICES)?;
+        let nf = input.count(MAX_FACES)?;
+        let nc = input.count(MAX_CORNERS)?;
+        if nv < 3 || nf == 0 || nc < 3 * nf || nc > super::MAX_FACE_CORNERS * nf {
+            return Err("mesh_counts");
+        }
+        let triangles = nc - 2 * nf;
+        if triangles > MAX_TRIANGLES {
+            return Err("work_limit");
+        }
+        if 51 * nv + 2 * (nf + nc) > input.remaining + 1 {
+            return Err("truncated");
+        }
+        let mut positions = reserve(nv)?;
+        let mut starts = reserve(nf + 1)?;
+        let mut corners = reserve(nc)?;
+        let mut seen = reserve(nv)?;
+        seen.resize(nv, nf);
+        for _ in 0..nv {
+            positions.push(point(input)?);
+        }
+        starts.push(0);
+        let mut work = super::MAX_FACE_WORK;
+        for face in 0..nf {
+            let size = input.count(super::MAX_FACE_CORNERS)?;
+            if size < 3 || size > nc - corners.len() {
+                return Err("face_size");
+            }
+            if size > 3 && bake_bvh::spend(&mut work, size * size * size).is_none() {
+                return Err("work_limit");
+            }
+            for _ in 0..size {
+                let v = input.count(nv - 1)?;
+                if seen[v] == face {
+                    return Err("repeated_vertex");
+                }
+                seen[v] = face;
+                corners.push(v);
+            }
+            starts.push(corners.len());
+        }
+        if corners.len() != nc {
+            return Err("corner_count");
+        }
+        Ok(Mesh { positions, starts, corners, triangles })
+    }
+
+    fn values(out: &mut String, numbers: &[f64]) {
+        for &v in numbers {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            push_real(out, v);
+        }
+    }
+
+    fn emit_lights(lights: &Vec<Light>) {
+        println!("lights {}", lights.len());
+        let mut frame = String::with_capacity(152);
+        let mut parameters = String::with_capacity(135);
+        for l in lights {
+            frame.clear();
+            parameters.clear();
+            values(&mut frame, &l.position);
+            values(&mut frame, &l.direction);
+            values(&mut frame, &l.axis_u);
+            values(&mut parameters, &[l.size_u, l.size_v, l.power]);
+            values(&mut parameters, &l.color);
+            values(&mut parameters, &[l.spot_angle, l.spot_blend]);
+            println!("l {} {} {} {} {}", l.kind, frame, l.shape, parameters, l.role);
+        }
+    }
+
+    fn rig(input: &mut Input) -> InputResult<()> {
+        let center = point(input)?;
+        let radius = scalar(input)?;
+        let camera = point(input)?;
+        let up = vector(input)?;
+        let s = super::RigSettings {
+            key_azimuth: scalar(input)?,
+            key_elevation: scalar(input)?,
+            fill_azimuth: scalar(input)?,
+            fill_elevation: scalar(input)?,
+            back_azimuth: scalar(input)?,
+            back_elevation: scalar(input)?,
+            distance: scalar(input)?,
+            size: scalar(input)?,
+            key_irradiance: scalar(input)?,
+            fill_ratio: scalar(input)?,
+            back_ratio: scalar(input)?,
+        };
+        input.end()?;
+        let lights = super::three_point(center, radius, camera, up, &s);
+        if lights.len() != 3 {
+            return Err("rig");
+        }
+        emit_lights(&lights);
+        Ok(())
+    }
+
+    fn rescale(input: &mut Input) -> InputResult<()> {
+        let pivot = point(input)?;
+        let factor = scalar(input)?;
+        if factor <= 0.0 {
+            return Err("scale");
+        }
+        let lights = read_lights(input)?;
+        input.end()?;
+        let resized = super::rescale(&lights, pivot, factor);
+        if resized.len() != lights.len() {
+            return Err("scale");
+        }
+        emit_lights(&resized);
+        Ok(())
+    }
+
+    fn emit_report(r: &Report, pixels: usize, lights: usize) -> InputResult<()> {
+        if r.status != super::STATUS_DONE || r.lights.len() != lights || r.key >= lights
+            || r.visible > pixels || r.key_shadow > r.visible || r.black > r.key_shadow
+            || r.outline > r.visible || r.outline_back > r.outline || r.over_white > r.visible
+            || !super::nonnegative(r.fill_over_key) || !super::finite(r.black_facing)
+            || r.inside.len() > lights || r.inside.iter().any(|&i| i >= lights)
+            || r.lights.iter().any(|s| s.lit > r.visible || !super::nonnegative(s.mean)
+                || !super::nonnegative(s.peak) || !super::fraction(s.share)) {
+            return Err("result");
+        }
+        let mut line = String::with_capacity(256);
+        values(&mut line, &[r.fill_over_key]);
+        let mut facing = String::with_capacity(50);
+        values(&mut facing, &r.black_facing);
+        println!("report {} {} {} {} {} {} {} {} {} {} {} {} {}", r.visible, r.key, line,
+                 r.key_shadow, r.black, facing, r.outline, r.outline_back, r.over_white,
+                 r.key_not_strongest as usize, r.passed as usize, r.lights.len(), r.inside.len());
+        for s in &r.lights {
+            line.clear();
+            values(&mut line, &[s.mean, s.share, s.peak]);
+            println!("s {} {}", s.lit, line);
+        }
+        line.clear();
+        line.push_str("inside");
+        for i in &r.inside {
+            line.push(' ');
+            line.push_str(&i.to_string());
+        }
+        println!("{}", line);
+        Ok(())
+    }
+
+    fn report(input: &mut Input) -> InputResult<()> {
+        let cam = Camera {
+            position: point(input)?,
+            target: point(input)?,
+            up: vector(input)?,
+            fov: scalar(input)?,
+            width: input.count(MAX_SIDE)?,
+            height: input.count(MAX_SIDE)?,
+        };
+        let pixels = cam.width * cam.height;
+        if pixels == 0 || pixels > MAX_PIXELS {
+            return Err("image_size");
+        }
+        let s = ReportSettings {
+            albedo: scalar(input)?,
+            white: scalar(input)?,
+            shadow_samples: input.count(super::MAX_SHADOW_SAMPLES)?,
+            black_share: scalar(input)?,
+            outline_share: scalar(input)?,
+            max_fill_over_key: scalar(input)?,
+            max_black: scalar(input)?,
+        };
+        if !super::fraction(s.albedo) || s.white <= 0.0 || !super::fraction(s.black_share)
+            || !super::fraction(s.outline_share) || !super::fraction(s.max_black) || s.max_fill_over_key < 0.0 {
+            return Err("settings");
+        }
+        if super::report_inputs(&cam, &s).is_none() {
+            return Err("camera");
+        }
+        let lights = read_lights(input)?;
+        if lights.is_empty() {
+            return Err("light_value");
+        }
+        let mesh = read_mesh(input)?;
+        input.end()?;
+        let r = super::report(&mesh.positions, &mesh.starts, &mesh.corners, &lights, &cam, &s);
+        if r.status == super::STATUS_INVALID {
+            return Err("report");
+        }
+        emit_report(&r, pixels, lights.len())
+    }
+
+    fn shadow_tree(mesh: &Mesh, origin: [f64; 3]) -> InputResult<bake_bvh::Tree> {
+        let ids = super::triangles(&mesh.positions, &mesh.starts, &mesh.corners).ok_or("geometry")?;
+        let mut tris = reserve(mesh.triangles)?;
+        for t in ids {
+            let a = super::sub(mesh.positions[t[0]], origin);
+            let b = super::sub(mesh.positions[t[1]], origin);
+            let c = super::sub(mesh.positions[t[2]], origin);
+            let cross = super::cross(super::sub(b, a), super::sub(c, a));
+            if super::magnitude(cross) < super::MIN_TRIANGLE_AREA2 {
+                return Err("geometry");
+            }
+            tris.push([a, b, c]);
+        }
+        bake_bvh::build_checked(&tris).ok_or("allocation")
+    }
+
+    fn irradiance(input: &mut Input) -> InputResult<()> {
+        let p = point(input)?;
+        let n = super::unit(vector(input)?);
+        if n == super::ZERO {
+            return Err("normal");
+        }
+        let samples = input.count(super::MAX_SHADOW_SAMPLES)?;
+        let has_mesh = input.count(1)? == 1;
+        let light = read_light(input)?;
+        let mesh = if has_mesh { Some(read_mesh(input)?) } else { None };
+        input.end()?;
+        let mut prep = super::prepare(&light).ok_or("light_value")?;
+        let rgb = if let Some(mesh) = mesh {
+            let tree = shadow_tree(&mesh, p)?;
+            prep.light.position = super::sub(prep.light.position, p);
+            let mut work = super::MAX_TRACE_WORK;
+            super::shadowed(&prep, super::ZERO, n, &tree, samples, super::NONE, 0.0, &mut work)
+        } else {
+            let energy = super::unshadowed(&prep, super::sub(light.position, p), n);
+            energy.and_then(|e| super::rgb(&prep, e))
+        }.ok_or("irradiance")?;
+        let mut line = String::with_capacity(50);
+        values(&mut line, &rgb);
+        println!("irradiance {}", line);
+        Ok(())
+    }
+
+    fn run(source: &str, header: &str, operation: Option<&str>) -> InputResult<()> {
+        if source.len() > MAX_BYTES {
+            return Err("request_size");
+        }
+        let bytes = source.as_bytes();
+        for i in 0..bytes.len() {
+            match bytes[i] {
+                b' '..=b'~' | b'\n' | b'\t' => (),
+                b'\r' if bytes.get(i + 1) == Some(&b'\n') => (),
+                _ => return Err("request_layout"),
+            }
+        }
+        let mut words = header.split_ascii_whitespace();
+        let _ = words.next();
+        if words.next() != Some("1") {
+            return Err("version");
+        }
+        if words.next().is_some() {
+            return Err("request_layout");
+        }
+        let mut op = operation.ok_or("truncated")?.split_ascii_whitespace();
+        let name = op.next().ok_or("operation")?;
+        if op.next().is_some() {
+            return Err("request_layout");
+        }
+        let mut input = Input { words: source.split_ascii_whitespace(), remaining: source.len() };
+        input.word()?;
+        input.word()?;
+        input.word()?;
+        match name {
+            "rig" => rig(&mut input),
+            "report" => report(&mut input),
+            "rescale" => rescale(&mut input),
+            "irradiance" => irradiance(&mut input),
+            _ => Err("operation"),
+        }
+    }
+
+    pub(crate) fn dispatch(source: &str) -> bool {
+        let mut lines = source.lines();
+        let header = lines.next().unwrap_or("");
+        if header.split_ascii_whitespace().next() != Some("light") {
+            return false;
+        }
+        if let Err(reason) = run(source, header, lines.next()) {
+            println!("rejected {}", reason);
+        }
+        true
+    }
+}

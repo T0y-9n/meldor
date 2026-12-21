@@ -1,0 +1,155 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use crate::bake_io::{push_real, valid_real32};
+use crate::glb_check_read::f32_value;
+use crate::material_glare::{self, Glare, GlareSettings};
+use crate::material_io::{encode, pixel_bits};
+
+const MAX_SIDE: usize = 2048;
+const MAX_PIXELS: usize = 1_048_576;
+const MAX_RESPONSE: usize = 96 * 1024 * 1024;
+const HEADER: usize = 88;
+const BATCH: usize = 512;
+const RGBA_BYTES: usize = 16;
+const PAIR_BYTES: usize = 2 * RGBA_BYTES;
+
+fn word(data: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]])
+}
+
+fn real(data: &[u8], at: usize) -> f64 {
+    let lo = word(data, at) as u64;
+    let hi = word(data, at + 4) as u64;
+    f64::from_bits(lo | (hi << 32))
+}
+
+fn emit(g: &Glare, width: usize, height: usize, highlights: usize, non_lights: usize) -> bool {
+    let count = width * height;
+    if g.width != width || g.height != height || g.image.len() != count || g.glare.len() != count
+        || g.highlight_pixels > highlights || g.spill > non_lights || g.spill_source > non_lights
+        || !valid_real32(g.threshold_for_lights_only) || g.threshold_for_lights_only < 0.0
+        || (non_lights == 0 && g.threshold_for_lights_only != 0.0)
+    {
+        return false;
+    }
+    for i in 0..count {
+        let image = g.image[i];
+        let glare = g.glare[i];
+        if image[3] < 0.0 || glare[3] != 1.0 {
+            return false;
+        }
+        for k in 0..4 {
+            if !valid_real32(image[k]) || !valid_real32(glare[k]) {
+                return false;
+            }
+        }
+    }
+    let mut threshold = String::new();
+    push_real(&mut threshold, g.threshold_for_lights_only);
+    println!("bloom done {} {} {} {} {} {} {}", width, height, g.levels, g.highlight_pixels,
+             g.spill, g.spill_source, threshold);
+    let mut bytes = Vec::with_capacity(BATCH * PAIR_BYTES);
+    let mut start = 0;
+    while start < count {
+        let stop = (start + BATCH).min(count);
+        bytes.clear();
+        for image in [&g.image, &g.glare] {
+            for rgba in &image[start..stop] {
+                for &value in rgba {
+                    let bits = pixel_bits(value);
+                    for byte in 0..4 {
+                        bytes.push((bits >> (8 * byte)) as u8);
+                    }
+                }
+            }
+        }
+        println!("pixels {} {}", start, encode(&bytes));
+        start = stop;
+    }
+    true
+}
+
+// Little endian. Four u32 words (width, height, quality, flags) followed by nine
+// f64 settings (threshold, smoothness, maximum, strength, saturation, tint RGB,
+// size), bottom-up RGBA32F pixels, then optional mask bytes (0 or 1).
+// Flags bit 0 enables clamp. Bit 1 indicates the mask.
+pub fn binary(data: &[u8]) {
+    if data.len() < HEADER || data.len() > HEADER + MAX_PIXELS * (RGBA_BYTES + 1) {
+        println!("rejected input packet");
+        return;
+    }
+    let width = word(data, 0) as usize;
+    let height = word(data, 4) as usize;
+    if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE || width > MAX_PIXELS / height {
+        println!("rejected input dimensions");
+        return;
+    }
+    let quality = word(data, 8) as usize;
+    let flags = word(data, 12);
+    if quality > material_glare::QUALITY_LOW || flags > 3 {
+        println!("rejected input settings");
+        return;
+    }
+    let count = width * height;
+    let mask_at = HEADER + count * RGBA_BYTES;
+    let has_mask = (flags & 2) != 0;
+    let mask_size = if has_mask { count } else { 0 };
+    if data.len() != mask_at + mask_size {
+        println!("rejected input packet");
+        return;
+    }
+    let batches = (count + BATCH - 1) / BATCH;
+    if 4 * ((PAIR_BYTES * count + 2) / 3) + 32 * batches + 512 > MAX_RESPONSE {
+        println!("rejected input response_size");
+        return;
+    }
+    let mut values = [0.0; 9];
+    for i in 0..values.len() {
+        values[i] = real(data, 16 + i * 8);
+        if !valid_real32(values[i]) {
+            println!("rejected input settings");
+            return;
+        }
+    }
+    let s = GlareSettings {
+        threshold: values[0], smoothness: values[1], clamp: (flags & 1) != 0,
+        maximum: values[2], strength: values[3], saturation: values[4],
+        tint: [values[5], values[6], values[7]], size: values[8], quality,
+    };
+
+    let mut mask = Vec::with_capacity(mask_size);
+    let mut non_lights = 0;
+    for &flag in &data[mask_at..] {
+        if flag > 1 {
+            println!("rejected input mask");
+            return;
+        }
+        mask.push(flag == 1);
+        non_lights += (flag == 0) as usize;
+    }
+    let mut pixels = Vec::with_capacity(count);
+    for i in 0..count {
+        let at = HEADER + i * RGBA_BYTES;
+        let mut rgba = [0.0; 4];
+        for k in 0..4 {
+            let bits = word(data, at + 4 * k);
+            if bits & 0x7f80_0000 == 0x7f80_0000 {
+                println!("rejected input pixels");
+                return;
+            }
+            rgba[k] = f32_value(bits);
+        }
+        pixels.push(rgba);
+    }
+    let g = material_glare::glare_bloom(&pixels, width, height, &s, &mask);
+    if g.status != material_glare::STATUS_DONE {
+        println!("rejected kernel numeric_range");
+        return;
+    }
+    let factor = 1usize << quality;
+    let highlights = ((width + factor - 1) / factor) * ((height + factor - 1) / factor);
+    if !emit(&g, width, height, highlights, non_lights) {
+        println!("rejected output result");
+    }
+}

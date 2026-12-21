@@ -1,0 +1,511 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Bloom for linear RGBA images stored from the bottom row up.
+// Extract highlights, build a downsampled pyramid, and add the filtered
+// levels back at full size with adjustable strength, tint, and saturation.
+
+pub const QUALITY_HIGH: usize = 0;
+pub const QUALITY_MEDIUM: usize = 1;
+pub const QUALITY_LOW: usize = 2;
+
+// Match the pixel budget of the material baker. Full-size RGBA outputs
+// require 64 bytes per pixel together, even at reduced quality.
+const MAX_SIDE: usize = 16_384;
+const MAX_PIXELS: usize = 4_194_304;
+const MAX_CHANNEL: f64 = 3.4028234663852886e38;
+
+pub struct GlareSettings {
+    pub threshold: f64,
+    pub smoothness: f64,
+    pub clamp: bool,
+    pub maximum: f64,
+    pub strength: f64,
+    pub saturation: f64,
+    pub tint: [f64; 3],
+    pub size: f64,     // 0..1
+    pub quality: usize,
+}
+
+pub fn glare_settings() -> GlareSettings {
+    GlareSettings { threshold: 1.0, smoothness: 0.1, clamp: false, maximum: 10.0, strength: 1.0, saturation: 1.0, tint: [1.0, 1.0, 1.0], size: 0.5, quality: QUALITY_MEDIUM }
+}
+
+pub const STATUS_DONE: usize = 0;
+pub const STATUS_INVALID: usize = 2;
+
+pub struct Glare {
+    pub status: usize,
+    pub width: usize,
+    pub height: usize,
+    pub image: Vec<[f64; 4]>,  // the image with the glare added
+    pub glare: Vec<[f64; 4]>,  // the glare alone at full size
+    pub levels: usize,         // requested pyramid levels (0 and 1 both use highlights directly)
+    pub highlight_pixels: usize, // glare-size pixels with any highlight
+    // With a mask of the lights' own pixels:
+    pub spill: usize,          // other pixels the glare brightens by over 1 % of their value (and over 0.001)
+    pub spill_source: usize,   // non-light pixels that pass highlight extraction at full resolution
+    pub threshold_for_lights_only: f64, // brightest non-light pixel; a soft threshold needs additional headroom
+}
+
+fn refuse() -> Glare {
+    Glare { status: STATUS_INVALID, width: 0, height: 0, image: Vec::new(), glare: Vec::new(), levels: 0, highlight_pixels: 0, spill: 0, spill_source: 0, threshold_for_lights_only: 0.0 }
+}
+
+// RGB to HSV with value equal to the largest channel.
+pub fn rgb_to_hsv(c: [f64; 3]) -> [f64; 3] {
+    let (mut r, mut g, mut b) = (c[0], c[1], c[2]);
+    let mut k = 0.0;
+    if g < b {
+        let t = g;
+        g = b;
+        b = t;
+        k = -1.0;
+    }
+    let mut min_gb = b;
+    if r < g {
+        let t = r;
+        r = g;
+        g = t;
+        k = -2.0 / 6.0 - k;
+        min_gb = g.min(b);
+    }
+    let chroma = r - min_gb;
+    [(k + (g - b) / (6.0 * chroma + 1e-20)).abs(), chroma / (r + 1e-20), r]
+}
+
+pub fn hsv_to_rgb(c: [f64; 3]) -> [f64; 3] {
+    let (h, s, v) = (c[0], c[1], c[2]);
+    let nr = ((h * 6.0 - 3.0).abs() - 1.0).max(0.0).min(1.0);
+    let ng = (2.0 - (h * 6.0 - 2.0).abs()).max(0.0).min(1.0);
+    let nb = (2.0 - (h * 6.0 - 4.0).abs()).max(0.0).min(1.0);
+    [((nr - 1.0) * s + 1.0) * v, ((ng - 1.0) * s + 1.0) * v, ((nb - 1.0) * s + 1.0) * v]
+}
+
+fn smooth_min(a: f64, b: f64, k: f64) -> f64 {
+    if k == 0.0 {
+        return a.min(b);
+    }
+    let h = (k - (a - b).abs()).max(0.0) / k;
+    a.min(b) - h * h * k * 0.25
+}
+
+fn smooth_clamp(x: f64, lo: f64, hi: f64, smooth: f64) -> f64 {
+    let range = (hi - lo).abs();
+    let k_lo = smooth.min(lo.abs().min(range));
+    let k_hi = smooth.min(hi.abs().min(range));
+    smooth_min(hi, -smooth_min(-lo, -x, k_lo), k_hi)
+}
+
+struct Img {
+    w: usize,
+    h: usize,
+    px: Vec<[f64; 3]>,
+}
+
+// Bilinear reads along one axis, worked out once per row or column: for
+// each output position and offset, the two input indices (edge pixels
+// extended) and the weight of the second. `us` are normalized coordinates
+// (pixel centres at (i + 0.5) / size), the same numbers a per-pixel read
+// would compute, so the result is the same to the last bit.
+struct Axis {
+    i0: Vec<usize>,
+    i1: Vec<usize>,
+    f: Vec<f64>,
+}
+
+fn axis(us: &Vec<f64>, n: usize) -> Axis {
+    let mut a = Axis { i0: Vec::with_capacity(us.len()), i1: Vec::with_capacity(us.len()), f: Vec::with_capacity(us.len()) };
+    let last = n as i64 - 1;
+    for k in 0..us.len() {
+        let x = us[k] * crate::numeric::real(n) - 0.5;
+        let x0 = crate::material_hash::floor_i(x);
+        a.f.push(x - crate::material_hash::signed_real(x0));
+        a.i0.push(x0.max(0).min(last) as usize);
+        a.i1.push((x0 + 1).max(0).min(last) as usize);
+    }
+    a
+}
+
+// Coordinates of output pixel i of `count` moved by `step x d` for each d.
+fn offsets(count: usize, step: f64, ds: &[f64]) -> Vec<f64> {
+    let mut us = Vec::with_capacity(count * ds.len());
+    for i in 0..count {
+        let u = (crate::numeric::real(i) + 0.5) / crate::numeric::real(count);
+        for k in 0..ds.len() {
+            us.push(u + step * ds[k]);
+        }
+    }
+    us
+}
+
+fn blend(a: &[f64], b: &[f64], c: &[f64], d: &[f64], fx: f64, fy: f64) -> [f64; 3] {
+    let mut out = [0.0; 3];
+    for k in 0..3 {
+        out[k] = (1.0 - fy) * ((1.0 - fx) * a[k] + fx * b[k]) + fy * ((1.0 - fx) * c[k] + fx * d[k]);
+    }
+    out
+}
+
+fn read_input(pixels: &Vec<[f64; 4]>, width: usize, ax: &Axis, ay: &Axis, kx: usize, ky: usize) -> [f64; 3] {
+    let r0 = ay.i0[ky] * width;
+    let r1 = ay.i1[ky] * width;
+    let (x0, x1) = (ax.i0[kx], ax.i1[kx]);
+    blend(&pixels[r0 + x0], &pixels[r0 + x1], &pixels[r1 + x0], &pixels[r1 + x1], ax.f[kx], ay.f[ky])
+}
+
+fn read(img: &Img, ax: &Axis, ay: &Axis, kx: usize, ky: usize) -> [f64; 3] {
+    let (fx, fy) = (ax.f[kx], ay.f[ky]);
+    let r0 = ay.i0[ky] * img.w;
+    let r1 = ay.i1[ky] * img.w;
+    let (x0, x1) = (ax.i0[kx], ax.i1[kx]);
+    blend(&img.px[r0 + x0], &img.px[r0 + x1], &img.px[r1 + x0], &img.px[r1 + x1], fx, fy)
+}
+
+fn acc(out: &mut [f64; 3], c: [f64; 3], w: f64) {
+    for k in 0..3 {
+        out[k] += c[k] * w;
+    }
+}
+
+fn karis(c: [[f64; 3]; 4]) -> [f64; 3] {
+    let mut sum = [0.0; 3];
+    let mut wsum = 0.0;
+    for i in 0..4 {
+        let b = c[i][0].max(c[i][1]).max(c[i][2]);
+        let w = 1.0 / (b + 1.0);
+        wsum += w;
+        for k in 0..3 {
+            sum[k] += c[i][k] * w;
+        }
+    }
+    let r = if wsum != 0.0 { 1.0 / wsum } else { 0.0 };
+    [sum[0] * r, sum[1] * r, sum[2] * r]
+}
+
+// A 1-D filter of bilinear taps, merged per output index into a short
+// list of input indices and weights (edge pixels extended): the taps at
+// offsets `ds` (x `step` in normalized units) weighted `ws`.
+struct Taps {
+    start: Vec<usize>,
+    idx: Vec<usize>,
+    wt: Vec<f64>,
+}
+
+fn taps(count: usize, n: usize, step: f64, ds: &[f64], ws: &[f64]) -> Taps {
+    let mut t = Taps { start: vec![0], idx: Vec::new(), wt: Vec::new() };
+    let last = n as i64 - 1;
+    for i in 0..count {
+        let u = (crate::numeric::real(i) + 0.5) / crate::numeric::real(count);
+        let first = t.idx.len();
+        for k in 0..ds.len() {
+            let x = (u + step * ds[k]) * crate::numeric::real(n) - 0.5;
+            let x0 = crate::material_hash::floor_i(x);
+            let f = x - crate::material_hash::signed_real(x0);
+            let pairs = [(x0.max(0).min(last) as usize, ws[k] * (1.0 - f)), ((x0 + 1).max(0).min(last) as usize, ws[k] * f)];
+            for e in 0..2 {
+                let mut found = false;
+                for m in first..t.idx.len() {
+                    if t.idx[m] == pairs[e].0 {
+                        t.wt[m] += pairs[e].1;
+                        found = true;
+                    }
+                }
+                if !found {
+                    t.idx.push(pairs[e].0);
+                    t.wt.push(pairs[e].1);
+                }
+            }
+        }
+        t.start.push(t.idx.len());
+    }
+    t
+}
+
+// Filters every row (to `t.start.len() - 1` columns).
+fn rows(img: &Img, t: &Taps) -> Img {
+    let w = t.start.len() - 1;
+    let mut px = vec![[0.0; 3]; w * img.h];
+    for y in 0..img.h {
+        let row = y * img.w;
+        for x in 0..w {
+            let mut o = [0.0; 3];
+            for m in t.start[x]..t.start[x + 1] {
+                let c = img.px[row + t.idx[m]];
+                let wt = t.wt[m];
+                o[0] += c[0] * wt;
+                o[1] += c[1] * wt;
+                o[2] += c[2] * wt;
+            }
+            px[y * w + x] = o;
+        }
+    }
+    Img { w: w, h: img.h, px: px }
+}
+
+// Filters every column (to `t.start.len() - 1` rows) and adds the result
+// into `out` (same width).
+fn columns_add(img: &Img, t: &Taps, out: &mut Img) {
+    let w = img.w;
+    for y in 0..out.h {
+        for m in t.start[y]..t.start[y + 1] {
+            let row = t.idx[m] * w;
+            let wt = t.wt[m];
+            for x in 0..w {
+                let c = img.px[row + x];
+                let o = &mut out.px[y * w + x];
+                o[0] += c[0] * wt;
+                o[1] += c[1] * wt;
+                o[2] += c[2] * wt;
+            }
+        }
+    }
+}
+
+fn downsample(input: &Img, karis_first: bool) -> Img {
+    let (w, h) = (input.w / 2, input.h / 2);
+    if karis_first {
+        return downsample_karis(input);
+    }
+    // The 13 taps (weights / 32: centre and the four inner corners 4, the
+    // four sides 2, the outer corners 1) are the sum of two separable
+    // filters: (1, 2, 1) at -2, 0, 2 in both directions, and 4 x (1, 1) at
+    // -1, 1 in both. Each tap is bilinear, also separable.
+    let (pw, ph) = (1.0 / crate::numeric::real(input.w), 1.0 / crate::numeric::real(input.h));
+    let mut out = Img { w: w, h: h, px: vec![[0.0; 3]; w * h] };
+    let a = rows(input, &taps(w, input.w, pw, &[-2.0, 0.0, 2.0], &[1.0, 2.0, 1.0]));
+    columns_add(&a, &taps(h, input.h, ph, &[-2.0, 0.0, 2.0], &[1.0 / 32.0, 2.0 / 32.0, 1.0 / 32.0]), &mut out);
+    let b = rows(input, &taps(w, input.w, pw, &[-1.0, 1.0], &[1.0, 1.0]));
+    columns_add(&b, &taps(h, input.h, ph, &[-1.0, 1.0], &[4.0 / 32.0, 4.0 / 32.0]), &mut out);
+    out
+}
+
+const DOWN: [f64; 5] = [-2.0, -1.0, 0.0, 1.0, 2.0];
+
+// The first halving: the 13 taps in five groups of four, each group
+// weighed by 1 / (1 + its brightest channel) (not separable).
+fn downsample_karis(input: &Img) -> Img {
+    let (w, h) = (input.w / 2, input.h / 2);
+    let mut px = vec![[0.0; 3]; w * h];
+    let ax = axis(&offsets(w, 1.0 / crate::numeric::real(input.w), &DOWN), input.w);
+    let ay = axis(&offsets(h, 1.0 / crate::numeric::real(input.h), &DOWN), input.h);
+    for y in 0..h {
+        let (m2, m1, c0, p1, p2) = (5 * y, 5 * y + 1, 5 * y + 2, 5 * y + 3, 5 * y + 4);
+        for x in 0..w {
+            let (l2, l1, cx, r1, r2) = (5 * x, 5 * x + 1, 5 * x + 2, 5 * x + 3, 5 * x + 4);
+            let center = read(input, &ax, &ay, cx, c0);
+            let (uln, urn, lln, lrn) = (read(input, &ax, &ay, l1, p1), read(input, &ax, &ay, r1, p1), read(input, &ax, &ay, l1, m1), read(input, &ax, &ay, r1, m1));
+            let (lf, rf, uf, df) = (read(input, &ax, &ay, l2, c0), read(input, &ax, &ay, r2, c0), read(input, &ax, &ay, cx, p2), read(input, &ax, &ay, cx, m2));
+            let (ulf, urf, llf, lrf) = (read(input, &ax, &ay, l2, p2), read(input, &ax, &ay, r2, p2), read(input, &ax, &ay, l2, m2), read(input, &ax, &ay, r2, m2));
+            let mut o = [0.0; 3];
+            acc(&mut o, karis([uln, urn, lrn, lln]), 0.5);
+            acc(&mut o, karis([ulf, uf, center, lf]), 0.125);
+            acc(&mut o, karis([uf, urf, rf, center]), 0.125);
+            acc(&mut o, karis([center, rf, lrf, df]), 0.125);
+            acc(&mut o, karis([lf, center, df, llf]), 0.125);
+            px[y * w + x] = o;
+        }
+    }
+    Img { w: w, h: h, px: px }
+}
+
+// Add a 3 x 3 tent upsample of input at the target size. The
+// tent (1, 2, 1) / 4 at -1, 0, 1 output pixels in each direction, each tap
+// bilinear, done as two 1-D passes.
+fn upsample_add(input: &Img, output: &mut Img) {
+    let (w, h) = (output.w, output.h);
+    let a = rows(input, &taps(w, input.w, 1.0 / crate::numeric::real(w), &[-1.0, 0.0, 1.0], &[0.25, 0.5, 0.25]));
+    columns_add(&a, &taps(h, input.h, 1.0 / crate::numeric::real(h), &[-1.0, 0.0, 1.0], &[0.25, 0.5, 0.25]), output);
+}
+
+// Whole part of log2(x) for x >= 1.
+fn log2_floor(x: f64) -> usize {
+    let mut n = 0;
+    let mut p = 2.0;
+    while p <= x {
+        n += 1;
+        p *= 2.0;
+    }
+    n
+}
+
+// Reject nonfinite values and values outside the finite float image range.
+fn channel_valid(x: f64) -> bool {
+    x.is_finite() && x.abs() <= MAX_CHANNEL
+}
+
+// An empty mask disables statistics. Otherwise, one flag per input pixel.
+pub fn glare_bloom(pixels: &Vec<[f64; 4]>, width: usize, height: usize, s: &GlareSettings, lights: &Vec<bool>) -> Glare {
+    if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE || width > MAX_PIXELS / height {
+        return refuse();
+    }
+    let pixel_count = width * height;
+    if pixels.len() != pixel_count || (!lights.is_empty() && lights.len() != pixel_count) || s.quality > QUALITY_LOW {
+        return refuse();
+    }
+    let settings = [s.threshold, s.smoothness, s.maximum, s.strength, s.saturation, s.tint[0], s.tint[1], s.tint[2], s.size];
+    for k in 0..settings.len() {
+        if !channel_valid(settings[k]) {
+            return refuse();
+        }
+    }
+    for j in 0..pixel_count {
+        for k in 0..4 {
+            if !channel_valid(pixels[j][k]) {
+                return refuse();
+            }
+        }
+    }
+    let threshold = s.threshold.max(0.0);
+    let smooth = s.smoothness.max(0.0);
+    let max_b = if s.clamp { threshold + s.maximum.max(0.0) } else { MAX_CHANNEL };
+    if !channel_valid(max_b) {
+        return refuse();
+    }
+    let strength = s.strength.max(0.0);
+    let raw_tint = [s.tint[0] * strength, s.tint[1] * strength, s.tint[2] * strength];
+    for k in 0..3 {
+        if !channel_valid(raw_tint[k]) {
+            return refuse();
+        }
+    }
+    let factor = 1usize << s.quality;
+    let (gw, gh) = ((width + factor - 1) / factor, (height + factor - 1) / factor);
+    let mut hl = Img { w: gw, h: gh, px: vec![[0.0; 3]; gw * gh] };
+    let mut highlight_pixels = 0;
+    let (iw, ih) = (crate::numeric::real(width), crate::numeric::real(height));
+    // Where Medium and Low read the image (the same expressions per pixel).
+    let mut ux: Vec<f64> = Vec::new();
+    let mut uy: Vec<f64> = Vec::new();
+    if s.quality == QUALITY_MEDIUM {
+        for x in 0..gw {
+            ux.push((crate::numeric::real(x) * 2.0 + 1.0) / iw);
+        }
+        for y in 0..gh {
+            uy.push((crate::numeric::real(y) * 2.0 + 1.0) / ih);
+        }
+    } else if s.quality == QUALITY_LOW {
+        for x in 0..gw {
+            ux.push((crate::numeric::real(x) * 4.0 + 1.0) / iw);
+            ux.push((crate::numeric::real(x) * 4.0 + 3.0) / iw);
+        }
+        for y in 0..gh {
+            uy.push((crate::numeric::real(y) * 4.0 + 1.0) / ih);
+            uy.push((crate::numeric::real(y) * 4.0 + 3.0) / ih);
+        }
+    }
+    let ax = axis(&ux, width);
+    let ay = axis(&uy, height);
+    for y in 0..gh {
+        for x in 0..gw {
+            let c = if s.quality == QUALITY_HIGH {
+                let p = pixels[y * width + x];
+                [p[0], p[1], p[2]]
+            } else if s.quality == QUALITY_MEDIUM {
+                read_input(pixels, width, &ax, &ay, x, y)
+            } else {
+                let mut m = [0.0; 3];
+                acc(&mut m, read_input(pixels, width, &ax, &ay, 2 * x, 2 * y), 0.25);
+                acc(&mut m, read_input(pixels, width, &ax, &ay, 2 * x + 1, 2 * y), 0.25);
+                acc(&mut m, read_input(pixels, width, &ax, &ay, 2 * x, 2 * y + 1), 0.25);
+                acc(&mut m, read_input(pixels, width, &ax, &ay, 2 * x + 1, 2 * y + 1), 0.25);
+                m
+            };
+            let mut hsv = rgb_to_hsv(c);
+            hsv[2] = smooth_clamp(hsv[2], threshold, max_b, smooth) - threshold;
+            if hsv[2] == 0.0 {
+                continue;
+            }
+            let rgb = hsv_to_rgb(hsv);
+            for k in 0..3 {
+                if !channel_valid(rgb[k]) {
+                    return refuse();
+                }
+            }
+            if rgb[0] > 0.0 || rgb[1] > 0.0 || rgb[2] > 0.0 {
+                highlight_pixels += 1;
+            }
+            hl.px[y * gw + x] = rgb;
+        }
+    }
+    let smaller = crate::numeric::real(gw.min(gh));
+    let chain = log2_floor((smaller * s.size.max(0.0).min(1.0)).max(1.0));
+    let glare_small = if chain < 2 {
+        hl
+    } else {
+        let mut levels: Vec<Img> = vec![hl];
+        for i in 0..chain - 1 {
+            let next = downsample(&levels[i], i == 0);
+            levels.push(next);
+        }
+        let mut k = chain - 1;
+        while k > 0 {
+            let (lo, hi) = levels.split_at_mut(k);
+            upsample_add(&hi[0], &mut lo[k - 1]);
+            k -= 1;
+        }
+        levels.swap_remove(0)
+    };
+    let norm = if chain < 1 { 1.0 } else { crate::numeric::real(chain) };
+    let tint = [raw_tint[0] / norm, raw_tint[1] / norm, raw_tint[2] / norm];
+    let sat = s.saturation.max(0.0);
+    let mut out = refuse();
+    out.status = STATUS_DONE;
+    out.width = width;
+    out.height = height;
+    out.levels = chain;
+    out.highlight_pixels = highlight_pixels;
+    out.image = vec![[0.0; 4]; pixel_count];
+    out.glare = vec![[0.0; 4]; pixel_count];
+    let mut fx: Vec<f64> = Vec::with_capacity(width);
+    for x in 0..width {
+        fx.push((crate::numeric::real(x) + 0.5) / iw);
+    }
+    let mut fy: Vec<f64> = Vec::with_capacity(height);
+    for y in 0..height {
+        fy.push((crate::numeric::real(y) + 0.5) / ih);
+    }
+    let gx = axis(&fx, glare_small.w);
+    let gy = axis(&fy, glare_small.h);
+    for y in 0..height {
+        for x in 0..width {
+            let j = y * width + x;
+            let g = read(&glare_small, &gx, &gy, x, y);
+            let mut hsv = rgb_to_hsv(g);
+            hsv[1] = (hsv[1] * sat).max(0.0).min(1.0);
+            let rgb = hsv_to_rgb(hsv);
+            let add = [rgb[0] * tint[0], rgb[1] * tint[1], rgb[2] * tint[2]];
+            let p = pixels[j];
+            let base = [p[0].max(0.0), p[1].max(0.0), p[2].max(0.0), p[3].max(0.0)];
+            let combined = [base[0] + add[0], base[1] + add[1], base[2] + add[2], base[3]];
+            for k in 0..3 {
+                if !channel_valid(add[k]) || !channel_valid(combined[k]) {
+                    return refuse();
+                }
+            }
+            out.glare[j] = [add[0], add[1], add[2], 1.0];
+            out.image[j] = combined;
+        }
+    }
+    if !lights.is_empty() {
+        let mut top: f64 = 0.0;
+        for j in 0..pixels.len() {
+            if lights[j] {
+                continue;
+            }
+            let v = pixels[j][0].max(pixels[j][1]).max(pixels[j][2]);
+            top = top.max(v);
+            // This diagnostic measures each original pixel in isolation.
+            // Reduced quality can mix light and non-light pixels before extraction.
+            if smooth_clamp(v, threshold, max_b, smooth) > threshold {
+                out.spill_source += 1;
+            }
+            let before = v.max(0.0);
+            let added = out.glare[j][0].max(out.glare[j][1]).max(out.glare[j][2]);
+            if added > 0.001 && added > 0.01 * before {
+                out.spill += 1;
+            }
+        }
+        out.threshold_for_lights_only = top;
+    }
+    out
+}

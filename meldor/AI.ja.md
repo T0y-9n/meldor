@@ -77,3 +77,24 @@ build(Path(sys.argv[sys.argv.index("--") + 1]).resolve())
 | 保存したGLBを調べる | `m.check_glb(path.read_bytes(), compare_levels=False)` | 部品ごとの形状、材質、検査できなかった項目 |
 
 検査が途中で止まったときは、分かった範囲と未確認の箇所を分けて返します。形状の合格だけでは、材質の見え方やゲーム内での表示までは保証できません。
+
+## 三灯を追加する前に陰影を確かめる
+
+オブジェクトモードで照らしたいメッシュをアクティブにします。カメラは透視投影に設定します。シーンにカメラがなければ、対象が収まるように検査範囲を決めます。次の例は検査に合格した場合だけ、主光、補助光、背面光を新しいコレクションに作ります。
+
+```python
+import bpy
+import meldor as m
+
+obj = bpy.context.active_object
+plan = m.plan_object_lights(obj, width=96, height=72)
+report = plan["report"]
+if report["status"] != "done" or not report["passed"]:
+    raise RuntimeError(report)
+
+result = m.apply_object_lights(obj, width=96, height=72)
+print("MELDOR_LIGHTS", result["collection"].name,
+      report["visible"], report["over_white"])
+```
+
+`visible` は検査した画面のうち対象が写った点の数、`over_white` は白飛びのしきい値を超えた点の数です。計算が完了しても `passed` が偽なら、光量やカメラの向きを調整して再検査します。検査の後で対象が変わることもあるため、追加時にもう一度計算します。追加を繰り返すと別の三灯が作られます。

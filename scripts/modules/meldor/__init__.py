@@ -53,6 +53,9 @@ from .mesh_material import bake_materials
 from .material_nodes import graph_for_material
 from .material_object import bake_material_object
 from .material_apply import bake_material_copy
+from .mesh_light import lighting_report, light_irradiance, three_point_lights, rescale_lights
+from .mesh_bloom import bloom_image
+from .light_object import plan_object_lights, apply_object_lights
 __version__ = VERSION
 _MAX_INPUT = 4 * 1024 * 1024
 

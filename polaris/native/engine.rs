@@ -76,6 +76,13 @@ pub unsafe extern "C" fn polaris_evaluate_binary(
     if !command.bytes().all(|c| (32..=126).contains(&c)) {
         return std::ptr::null_mut();
     }
+    if command == "bloom 1" {
+        let input = std::slice::from_raw_parts(data, len);
+        return run_reply(reply, || {
+            material_bloom_io::binary(input);
+            println!("end");
+        });
+    }
     if command == "materialmaps 1" {
         let input = std::slice::from_raw_parts(data, len);
         return run_reply(reply, || {

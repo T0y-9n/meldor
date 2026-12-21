@@ -9,7 +9,7 @@ from bpy.types import (
     Panel,
     SurfaceCurve
 )
-from bl_operators import meldor_assembly, meldor_audit, meldor_mesh_ui
+from bl_operators import meldor_assembly, meldor_audit, meldor_mesh_ui, meldor_light
 from bl_ui.properties_paint_common import (
     UnifiedPaintPanel,
     brush_basic_texpaint_settings,
@@ -1565,6 +1565,7 @@ class VIEW3D_MT_view(Menu):
         layout.separator()
 
         layout.menu("VIEW3D_MT_view_cameras", text="Cameras")
+        meldor_light.draw_check_lights(self, context)
 
         layout.separator()
         layout.menu("VIEW3D_MT_view_viewpoint")
@@ -2732,6 +2733,7 @@ class VIEW3D_MT_light_add(Menu):
 
         layout.operator_context = 'INVOKE_REGION_WIN'
         layout.operator_enum("object.light_add", "type")
+        meldor_light.draw_add_lights(self, _context)
 
 
 class VIEW3D_MT_lightprobe_add(Menu):

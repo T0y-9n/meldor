@@ -52,6 +52,7 @@ _modules = [
     "meldor_generating",
     "meldor_cleanup",
     "meldor_material",
+    "meldor_light",
     "presets",
     "render",
     "rigidbody",
