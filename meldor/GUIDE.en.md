@@ -474,3 +474,7 @@ Use F3 to search by the original command names. Menu labels such as **Bevel a Co
 Add assemblies from **Add**. Use **Object** to edit their dimensions or browse revisions. **View** contains review shots and **File** contains the GLB check. Press N to see the selected assembly and recent results in the Item tab.
 
 For a headless workflow, follow the [guide for AI agents](AI.en.md).
+
+## Fixed a crash after removing a rigid body world
+
+Save the file before removing its rigid body world if you want to keep the simulation. Scripts that call `bpy.ops.rigidbody.world_remove()` after saving can now exit without first removing each constraint by hand. The fix changes only the order of cleanup. Existing files need no conversion or rebaking.

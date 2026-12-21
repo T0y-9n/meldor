@@ -128,6 +128,9 @@ void BKE_rigidbody_free_world(Scene *scene)
           if (rbc->physics_constraint) {
             RB_dworld_remove_constraint(rbw->shared->runtime->physics_world,
                                         static_cast<rbConstraint *>(rbc->physics_constraint));
+            /* RB_constraint_delete accesses both bodies, so they must still be alive. */
+            RB_constraint_delete(static_cast<rbConstraint *>(rbc->physics_constraint));
+            rbc->physics_constraint = nullptr;
           }
         }
       }
