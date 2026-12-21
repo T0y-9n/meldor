@@ -1,0 +1,55 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Task 06: how far each right-hand socket sits from the mirror image of its
+// left-hand partner.
+//
+// Only the chosen axis is reflected: p[axis] = 2 * plane - a[axis]. The
+// reflected value may leave the input range and is never clamped. All
+// arithmetic is in i64: the reflected coordinate is within +-300,000,000,
+// each difference within +-400,000,000, each square within 1.6e17 and the
+// sum within 4.8e17, below i64's limit of about 9.2e18.
+//
+// Time is O(pairs); the only allocation is the result (4 i64 per pair).
+
+const MAX_PAIRS: usize = 262_144;
+const MAX_COORD: i32 = 100_000_000;
+const MIN_COORD: i32 = -100_000_000;
+const AXES: usize = 3;
+
+pub fn inspect(axis: usize, plane: i32, a: &[[i32; 3]], b: &[[i32; 3]]) -> Option<Vec<[i64; 4]>> {
+    if axis >= AXES || plane < MIN_COORD || plane > MAX_COORD {
+        return None;
+    }
+    let pairs = a.len();
+    if pairs == 0 || pairs > MAX_PAIRS || b.len() != pairs {
+        return None;
+    }
+    for k in 0..pairs {
+        if !in_range(&a[k]) || !in_range(&b[k]) {
+            return None;
+        }
+    }
+
+    let mirror = 2 * plane as i64;
+    let mut result: Vec<[i64; 4]> = Vec::with_capacity(pairs);
+    for k in 0..pairs {
+        let mut row: [i64; 4] = [0, 0, 0, 0];
+        for c in 0..AXES {
+            let expected = if c == axis { mirror - a[k][c] as i64 } else { a[k][c] as i64 };
+            let d = b[k][c] as i64 - expected;
+            row[c] = d;
+            row[AXES] += d * d;
+        }
+        result.push(row);
+    }
+    Some(result)
+}
+
+fn in_range(point: &[i32; 3]) -> bool {
+    for c in 0..AXES {
+        if point[c] < MIN_COORD || point[c] > MAX_COORD {
+            return false;
+        }
+    }
+    true
+}

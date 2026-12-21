@@ -1,0 +1,73 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Task 03: per-fixture coverage differences between two fixture-ID images.
+//
+// One pass over the pixels updates at most two fixture rows per pixel, and
+// the result is preallocated with one row per fixture, so time is
+// O(width * height + count) and the only allocation is the result itself
+// (6 words per fixture).
+
+const MAX_SIDE: usize = 4096;
+const MAX_FIXTURES: usize = 4096;
+
+// Column order within a result row.
+const REFERENCE: usize = 0;
+const CANDIDATE: usize = 1;
+const RETAINED: usize = 2;
+const FIRST_LOST: usize = 3;
+const FIRST_GAINED: usize = 4;
+const REPLACED: usize = 5;
+
+pub fn compare(width: usize, height: usize, count: usize, a: &[u16], b: &[u16]) -> Option<Vec<[usize; 6]>> {
+    if width == 0 || width > MAX_SIDE || height == 0 || height > MAX_SIDE {
+        return None;
+    }
+    if count == 0 || count > MAX_FIXTURES {
+        return None;
+    }
+    // Both sides are at most 4096, so the product cannot overflow.
+    let n = width * height;
+    if a.len() != n || b.len() != n {
+        return None;
+    }
+    for i in 0..n {
+        if a[i] as usize > count || b[i] as usize > count {
+            return None;
+        }
+    }
+
+    // "Absent" first positions are width * height.
+    let mut rows: Vec<[usize; 6]> = Vec::with_capacity(count);
+    for _ in 0..count {
+        rows.push([0, 0, 0, n, n, 0]);
+    }
+
+    for i in 0..n {
+        let before = a[i] as usize;
+        let after = b[i] as usize;
+        if before != 0 {
+            let r = before - 1;
+            rows[r][REFERENCE] += 1;
+            if after == before {
+                rows[r][RETAINED] += 1;
+            } else {
+                // Pixels are visited in increasing order, so the first
+                // assignment is the smallest index.
+                if rows[r][FIRST_LOST] == n {
+                    rows[r][FIRST_LOST] = i;
+                }
+                if after != 0 {
+                    rows[r][REPLACED] += 1;
+                }
+            }
+        }
+        if after != 0 {
+            let r = after - 1;
+            rows[r][CANDIDATE] += 1;
+            if after != before && rows[r][FIRST_GAINED] == n {
+                rows[r][FIRST_GAINED] = i;
+            }
+        }
+    }
+    Some(rows)
+}

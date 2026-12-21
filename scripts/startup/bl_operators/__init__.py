@@ -38,6 +38,7 @@ _modules = [
     "meldor_reduce",
     "meldor_subdivide",
     "meldor_normals",
+    "meldor_audit",
     "presets",
     "render",
     "rigidbody",

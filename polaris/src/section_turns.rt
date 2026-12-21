@@ -1,0 +1,57 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Task 09: where a hull section turns the other way or doubles back.
+//
+// For vertex i with incoming u = p[i] - p[i-1] and outgoing v = p[i+1] - p[i]
+// returns [i, u x v, u . v], with x the signed 2D cross product
+// x1*y2 - y1*x2. An open path skips both endpoints; a closed path wraps and
+// reports every vertex in input order. Straight and reversing vertices are
+// kept.
+//
+// Coordinates are within +-1,000,000, so each difference is within
+// +-2,000,000, each product within +-4e12 and each result within +-8e12 in
+// i64. Time is O(points); the only allocation is the result (3 i64 per
+// reported vertex).
+
+const MIN_POINTS: usize = 3;
+const MAX_POINTS: usize = 262_144;
+const MAX_COORD: i32 = 1_000_000;
+const MIN_COORD: i32 = -1_000_000;
+
+pub fn inspect(points: &[[i32; 2]], closed: bool) -> Option<Vec<[i64; 3]>> {
+    let n = points.len();
+    if n < MIN_POINTS || n > MAX_POINTS {
+        return None;
+    }
+    for i in 0..n {
+        let p = points[i];
+        if p[0] < MIN_COORD || p[0] > MAX_COORD || p[1] < MIN_COORD || p[1] > MAX_COORD {
+            return None;
+        }
+        if i + 1 < n && same(p, points[i + 1]) {
+            return None;
+        }
+    }
+    if closed && same(points[n - 1], points[0]) {
+        return None;
+    }
+
+    let mut result: Vec<[i64; 3]> = Vec::with_capacity(n);
+    let first = if closed { 0 } else { 1 };
+    let last = if closed { n } else { n - 1 };
+    for i in first..last {
+        let prev = points[(i + n - 1) % n];
+        let here = points[i];
+        let next = points[(i + 1) % n];
+        let ux = here[0] as i64 - prev[0] as i64;
+        let uy = here[1] as i64 - prev[1] as i64;
+        let vx = next[0] as i64 - here[0] as i64;
+        let vy = next[1] as i64 - here[1] as i64;
+        result.push([i as i64, ux * vy - uy * vx, ux * vx + uy * vy]);
+    }
+    Some(result)
+}
+
+fn same(a: [i32; 2], b: [i32; 2]) -> bool {
+    a[0] == b[0] && a[1] == b[1]
+}

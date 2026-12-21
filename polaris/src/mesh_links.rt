@@ -1,0 +1,74 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Task 05: find linked placements that were split apart, and distinct
+// placements that were merged, after the mesh IDs were renumbered.
+//
+// Split witness of i: the smallest j with before[j] == before[i] and
+// after[j] != after[i]. Within one original group, let f be its first
+// placement. If after[i] differs from after[f], the answer is f (no smaller
+// index is in the group). Otherwise the answer is the first placement of the
+// group whose output differs from after[f], or n. The merge witness is the
+// same with the roles of before and after exchanged.
+//
+// Two passes per direction over the placements, so time is O(n). Temporary
+// memory is two usize tables of n entries per direction, reused for the
+// second direction: 2 words per placement, plus the result (2 words each).
+
+const MAX_PLACEMENTS: usize = 1_048_576;
+
+pub fn inspect(before: &[usize], after: &[usize]) -> Option<Vec<[usize; 2]>> {
+    let n = before.len();
+    if n == 0 || n > MAX_PLACEMENTS || after.len() != n {
+        return None;
+    }
+    for i in 0..n {
+        if before[i] >= n || after[i] >= n {
+            return None;
+        }
+    }
+
+    let mut result: Vec<[usize; 2]> = Vec::with_capacity(n);
+    for _ in 0..n {
+        result.push([n, n]);
+    }
+    let mut first: Vec<usize> = Vec::with_capacity(n);
+    let mut other: Vec<usize> = Vec::with_capacity(n);
+    first.resize(n, n);
+    other.resize(n, n);
+
+    witnesses(before, after, &mut first, &mut other, &mut result, 0);
+    witnesses(after, before, &mut first, &mut other, &mut result, 1);
+    Some(result)
+}
+
+// Fills column `slot` of `result`: for each i, the smallest j in the same
+// `group` whose `value` differs from value[i], or n.
+fn witnesses(
+    group: &[usize],
+    value: &[usize],
+    first: &mut Vec<usize>,
+    other: &mut Vec<usize>,
+    result: &mut Vec<[usize; 2]>,
+    slot: usize,
+) {
+    let n = group.len();
+    for g in 0..n {
+        first[g] = n;
+        other[g] = n;
+    }
+    // first[g]: earliest placement of group g; other[g]: earliest placement
+    // of group g whose value differs from that of first[g].
+    for j in 0..n {
+        let g = group[j];
+        if first[g] == n {
+            first[g] = j;
+        } else if other[g] == n && value[j] != value[first[g]] {
+            other[g] = j;
+        }
+    }
+    for i in 0..n {
+        let g = group[i];
+        let f = first[g];
+        result[i][slot] = if value[i] != value[f] { f } else { other[g] };
+    }
+}

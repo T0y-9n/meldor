@@ -11,6 +11,7 @@ _OPERATORS = (
     ("OBJECT_OT_meldor_reduce", "reduce_object"),
     ("OBJECT_OT_meldor_subdivide", "subdivide_object"),
     ("OBJECT_OT_meldor_normals", "bake_object"),
+    ("OBJECT_OT_meldor_audit", "audit_mesh"),
 )
 _ERRORS = (ValueError, RuntimeError, TypeError, ReferenceError, AttributeError,
            ArithmeticError, KeyError, IndexError, OSError)

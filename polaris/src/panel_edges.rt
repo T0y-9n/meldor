@@ -1,0 +1,62 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Task 07: direction and offset of paired armor (AB) and backing (CD) edges.
+//
+// Per row, with u = B - A and v = D - C, returns
+// [u.u, u.v, u x v, u x (C - A), u x (D - A)] where x is the signed 2D
+// cross product x1*y2 - y1*x2. No division or square root is used.
+//
+// Every coordinate is within +-1,000,000, so each difference is within
+// +-2,000,000, each product within +-4e12 and each sum of two products
+// within +-8e12, far below i64's limit. Time is O(rows); the only allocation
+// is the result (5 i64 per row).
+
+const MAX_ROWS: usize = 262_144;
+const MAX_COORD: i32 = 1_000_000;
+const MIN_COORD: i32 = -1_000_000;
+
+pub fn inspect(edges: &[[i32; 8]]) -> Option<Vec<[i64; 5]>> {
+    let rows = edges.len();
+    if rows == 0 || rows > MAX_ROWS {
+        return None;
+    }
+    for r in 0..rows {
+        let e = &edges[r];
+        for k in 0..8 {
+            if e[k] < MIN_COORD || e[k] > MAX_COORD {
+                return None;
+            }
+        }
+        // A zero-length edge on either side makes the whole input invalid.
+        if (e[0] == e[2] && e[1] == e[3]) || (e[4] == e[6] && e[5] == e[7]) {
+            return None;
+        }
+    }
+
+    let mut result: Vec<[i64; 5]> = Vec::with_capacity(rows);
+    for r in 0..rows {
+        let e = &edges[r];
+        let ax = e[0] as i64;
+        let ay = e[1] as i64;
+        let ux = e[2] as i64 - ax;
+        let uy = e[3] as i64 - ay;
+        let vx = e[6] as i64 - e[4] as i64;
+        let vy = e[7] as i64 - e[5] as i64;
+        let cx = e[4] as i64 - ax;
+        let cy = e[5] as i64 - ay;
+        let dx = e[6] as i64 - ax;
+        let dy = e[7] as i64 - ay;
+        result.push([
+            ux * ux + uy * uy,
+            ux * vx + uy * vy,
+            cross(ux, uy, vx, vy),
+            cross(ux, uy, cx, cy),
+            cross(ux, uy, dx, dy),
+        ]);
+    }
+    Some(result)
+}
+
+fn cross(x1: i64, y1: i64, x2: i64, y2: i64) -> i64 {
+    x1 * y2 - y1 * x2
+}

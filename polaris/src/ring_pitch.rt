@@ -1,0 +1,58 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Task 08: support gaps around one turn of a ring, including the closing
+// joint from the last mark back to the first.
+//
+// A valid sequence is increasing except for exactly one strict descent,
+// counted cyclically (the step from the last mark to the first included),
+// with no step between equal values. Such a sequence visits every position
+// once around the turn, so it also has no duplicates anywhere.
+//
+// For each mark the positive gap g to the next mark is next - mark, plus
+// turn when the step wraps. The deviation numerator g * marks - turn keeps
+// fractional ideal pitches exact. g <= 1e9 and marks <= 262,144, so the
+// product stays below 2.7e14 in i64. Time is O(marks), independent of turn;
+// the only allocation is the result (2 i64 per mark).
+
+const MIN_TURN: i32 = 2;
+const MAX_TURN: i32 = 1_000_000_000;
+const MIN_MARKS: usize = 2;
+const MAX_MARKS: usize = 262_144;
+
+pub fn inspect(turn: i32, marks: &[i32]) -> Option<Vec<[i64; 2]>> {
+    if turn < MIN_TURN || turn > MAX_TURN {
+        return None;
+    }
+    let count = marks.len();
+    if count < MIN_MARKS || count > MAX_MARKS {
+        return None;
+    }
+    let mut descents: usize = 0;
+    for i in 0..count {
+        let here = marks[i];
+        if here < 0 || here >= turn {
+            return None;
+        }
+        let next = marks[(i + 1) % count];
+        if next == here {
+            return None;
+        }
+        if next < here {
+            descents += 1;
+        }
+    }
+    if descents != 1 {
+        return None;
+    }
+
+    let full = turn as i64;
+    let n = count as i64;
+    let mut result: Vec<[i64; 2]> = Vec::with_capacity(count);
+    for i in 0..count {
+        let here = marks[i] as i64;
+        let next = marks[(i + 1) % count] as i64;
+        let gap = if next > here { next - here } else { next + full - here };
+        result.push([gap, gap * n - full]);
+    }
+    Some(result)
+}

@@ -86,3 +86,20 @@ m.save_normal(image, Path.home() / "detail.png")
 ```
 
 Inspect the result in the Image Editor. The original materials stay intact. The map uses +Y tangent space based on each target triangle’s geometric normal and UVs. A renderer using smooth vertex normals as its reference can shade the result differently. Keep UVs inside one 0–1 tile without overlap. The limits are 2,048 pixels per side and 1,048,576 pixels in total. Array operations include `m.bake_normal_map`, `m.smooth_normals`, `m.tangent_frame` and `m.to_tangent`.
+
+## Inspect mesh geometry
+
+Select a mesh in Object Mode and run the audit in the Meldor panel. It measures the evaluated mesh, including modifiers. Dimensions use metres and volume uses cubic metres. An open boundary loop is a ring of edges with a face on one side only. A through-hole in a closed solid has no such boundary.
+
+```python
+import bpy, meldor as m
+report = m.audit_mesh(bpy.context.active_object)
+print(report["status"], report["topology"], report["volume_m3"])
+print(report["self_intersections"], report["issue_codes"])
+```
+
+The intersection check excludes triangles sharing a vertex and does not certify coplanar overlaps. If there are too many candidates the report marks the check as incomplete. Volume is available only for a single closed shell with consistent winding when the checks permit it. Use `m.measures` to compare mirrored positions, angular spacing, silhouettes, openings and UV orientation.
+
+### Fixes in the Rattle implementation
+
+In Blender 5.3.1 the Exact Boolean solver dropped one cube from a union and returned an empty difference when two cubes touched at a single vertex. The Rattle implementation fixes both cases. A union of cubes touching along an edge also retains two closed shells without creating a non-manifold edge.

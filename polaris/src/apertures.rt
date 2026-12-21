@@ -1,0 +1,113 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Task 02: is a protected opening still open in a binary projection?
+//
+// For each seed, the 4-connected background component that holds it is
+// found with an explicit stack (no recursion). Each component is flooded at
+// most once and remembered by a label, so repeated or merged seeds reuse the
+// earlier result. Total time is O(width * height + seeds).
+//
+// Temporary memory: a u32 label per pixel (4 bytes) and a u32 stack that is
+// reserved once at width * height entries (4 bytes), so 8 bytes per pixel,
+// plus 3 words per flooded component.
+
+const MAX_SIDE: usize = 4096;
+const MAX_SEEDS: usize = 4096;
+
+const BLOCKED: usize = 0;
+const OPEN: usize = 1;
+const ENCLOSED: usize = 2;
+
+pub fn inspect(width: usize, height: usize, mask: &[u8], seeds: &[usize]) -> Option<Vec<[usize; 3]>> {
+    if width == 0 || width > MAX_SIDE || height == 0 || height > MAX_SIDE {
+        return None;
+    }
+    // Both sides are at most 4096, so the product cannot overflow.
+    let n = width * height;
+    if mask.len() != n || seeds.len() == 0 || seeds.len() > MAX_SEEDS {
+        return None;
+    }
+    for i in 0..n {
+        if mask[i] > 1 {
+            return None;
+        }
+    }
+    for k in 0..seeds.len() {
+        if seeds[k] >= n {
+            return None;
+        }
+    }
+
+    // label 0 means not flooded yet; component c is stored as label c + 1.
+    let mut label: Vec<u32> = Vec::with_capacity(n);
+    label.resize(n, 0);
+    let mut stack: Vec<u32> = Vec::with_capacity(n);
+    let mut found: Vec<[usize; 3]> = Vec::new();
+
+    let mut result: Vec<[usize; 3]> = Vec::with_capacity(seeds.len());
+    for k in 0..seeds.len() {
+        let seed = seeds[k];
+        if mask[seed] == 1 {
+            result.push([BLOCKED, 0, 0]);
+            continue;
+        }
+        if label[seed] == 0 {
+            let id = (found.len() + 1) as u32;
+            found.push(flood(width, height, mask, seed, id, &mut label, &mut stack));
+        }
+        let c = (label[seed] - 1) as usize;
+        result.push(found[c]);
+    }
+    Some(result)
+}
+
+fn visit(mask: &[u8], label: &mut Vec<u32>, stack: &mut Vec<u32>, i: usize, id: u32) {
+    if mask[i] == 0 && label[i] == 0 {
+        label[i] = id;
+        stack.push(i as u32);
+    }
+}
+
+// Labels the background component holding `seed` and returns
+// [state, area, smallest pixel index].
+fn flood(
+    width: usize,
+    height: usize,
+    mask: &[u8],
+    seed: usize,
+    id: u32,
+    label: &mut Vec<u32>,
+    stack: &mut Vec<u32>,
+) -> [usize; 3] {
+    stack.clear();
+    visit(mask, label, stack, seed, id);
+    let mut area: usize = 0;
+    let mut lowest: usize = seed;
+    let mut touches_frame = false;
+    while let Some(top) = stack.pop() {
+        let i = top as usize;
+        area += 1;
+        if i < lowest {
+            lowest = i;
+        }
+        let x = i % width;
+        let y = i / width;
+        if x == 0 || y == 0 || x + 1 == width || y + 1 == height {
+            touches_frame = true;
+        }
+        if x > 0 {
+            visit(mask, label, stack, i - 1, id);
+        }
+        if x + 1 < width {
+            visit(mask, label, stack, i + 1, id);
+        }
+        if y > 0 {
+            visit(mask, label, stack, i - width, id);
+        }
+        if y + 1 < height {
+            visit(mask, label, stack, i + width, id);
+        }
+    }
+    let state = if touches_frame { OPEN } else { ENCLOSED };
+    [state, area, lowest]
+}

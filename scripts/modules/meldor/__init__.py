@@ -22,6 +22,8 @@ from .subdivision import refine
 from .mesh_object import subdivide_object
 from .shading import smooth_normals, tangent_frame, to_tangent, bake_normal_map
 from .normal_image import bake_object, save_normal
+from . import measures
+from .audit_mesh import audit_mesh
 __version__ = VERSION
 _MAX_INPUT = 4 * 1024 * 1024
 

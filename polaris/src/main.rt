@@ -1,5 +1,6 @@
 #![dialect(Rust)]
 // SPDX-License-Identifier: GPL-3.0-or-later
+mod apertures;
 mod bend;
 mod bevel;
 mod bevel_build;
@@ -22,6 +23,7 @@ mod decimate_collapse;
 mod decimate_mesh;
 mod decimate_planar;
 mod decimate_unsubdivide;
+mod emission;
 mod emit;
 mod fillet_io;
 mod fit;
@@ -31,10 +33,14 @@ mod loft;
 mod loft_exact;
 mod loft_profile;
 mod loft_skin;
+mod measures;
 mod mesh;
+mod mesh_links;
+mod mirror_pairs;
 mod modifiers;
 mod normal_bake;
 mod numeric;
+mod panel_edges;
 mod profiles;
 mod projection;
 mod proximity;
@@ -44,10 +50,13 @@ mod refine;
 mod relief;
 mod reshape;
 mod rims;
+mod ring_pitch;
+mod section_turns;
 mod sector;
 mod sew;
 mod shading_io;
 mod sight;
+mod silhouette;
 mod simplify;
 mod smooth;
 mod smooth_normals;
@@ -62,6 +71,7 @@ mod swell;
 mod tangent_frame;
 mod taper;
 mod twist;
+mod uv_winding;
 use emit::{contact, emit, place, ring, row};
 use mesh::{bezier, Mesh, TAU, V};
 use sector::Sector;
@@ -276,6 +286,7 @@ fn evaluate(src: &str) -> std::process::ExitCode {
             "reduce" if a.get(1) == Some(&"mesh") => reduce_io::run(&a[1..]),
             "subdivide" => subdivide_io::run(&a[1..]),
             "shading" => shading_io::run(&a[1..]),
+            "measure" => measures::run(&a[1..]),
             "modify" | "reduce" | "fillet" | "triangulate" => {
                 assert!(!solid.is_empty());
                 if !tools.is_empty() {

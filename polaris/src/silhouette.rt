@@ -1,0 +1,247 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Task 01: worst outer-silhouette deviation between two binary masks.
+//
+// Method (see README.md / README.en.md for details):
+// 1. Validate sizes before any multiplication or allocation.
+// 2. For each mask, flood-fill the exterior background from the frame edge
+//    with 4-connectivity, then mark foreground pixels that touch the
+//    exterior (or the frame edge) as outer boundary pixels.
+// 3. Exact squared Euclidean distance transform of one boundary set
+//    (column pass + Meijster's lower-envelope row pass, integers only),
+//    evaluated at the other set's boundary pixels. O(width * height).
+//
+// Temporary memory: two u8 state maps plus one u32 buffer that is first the
+// flood-fill stack and then the column distance map, i.e. 6 bytes per pixel,
+// plus O(width) per-row buffers.
+
+const MAX_SIDE: usize = 4096;
+
+// Pixel states in a state map.
+const BACKGROUND: u8 = 0;
+const FOREGROUND: u8 = 1;
+const OUTSIDE: u8 = 2;
+const EDGE: u8 = 3;
+
+pub fn compare(width: usize, height: usize, a: &[u8], b: &[u8]) -> Option<[usize; 6]> {
+    if width == 0 || width > MAX_SIDE || height == 0 || height > MAX_SIDE {
+        return None;
+    }
+    // Both sides are at most 4096, so the product cannot overflow.
+    let n = width * height;
+    if a.len() != n || b.len() != n {
+        return None;
+    }
+    if !binary_with_foreground(a) || !binary_with_foreground(b) {
+        return None;
+    }
+
+    // Reserved once: the flood-fill stack never exceeds n entries and the
+    // distance map is exactly n entries, so the buffer never reallocates.
+    let mut buffer: Vec<u32> = Vec::with_capacity(n);
+    let state_a = outer_boundary(width, height, a, &mut buffer);
+    let state_b = outer_boundary(width, height, b, &mut buffer);
+    let ab = farthest(width, height, &state_a, &state_b, &mut buffer);
+    let ba = farthest(width, height, &state_b, &state_a, &mut buffer);
+    Some([ab[0], ab[1], ab[2], ba[0], ba[1], ba[2]])
+}
+
+// True when every value is 0 or 1 and at least one value is 1.
+fn binary_with_foreground(mask: &[u8]) -> bool {
+    let mut found = false;
+    for i in 0..mask.len() {
+        let v = mask[i];
+        if v > 1 {
+            return false;
+        }
+        if v == 1 {
+            found = true;
+        }
+    }
+    found
+}
+
+fn reach(state: &mut Vec<u8>, stack: &mut Vec<u32>, i: usize) {
+    if state[i] == BACKGROUND {
+        state[i] = OUTSIDE;
+        stack.push(i as u32);
+    }
+}
+
+// Returns a state map where outer boundary pixels are EDGE.
+// `stack` is reused scratch space; it holds at most width * height entries
+// because a pixel is pushed only when it changes to OUTSIDE.
+fn outer_boundary(width: usize, height: usize, mask: &[u8], stack: &mut Vec<u32>) -> Vec<u8> {
+    let n = width * height;
+    let mut state: Vec<u8> = Vec::with_capacity(n);
+    for i in 0..n {
+        // Values are already validated as 0 (BACKGROUND) or 1 (FOREGROUND).
+        state.push(mask[i]);
+    }
+
+    // The virtual background border touches every pixel on the frame edge.
+    stack.clear();
+    for x in 0..width {
+        reach(&mut state, stack, x);
+        reach(&mut state, stack, (height - 1) * width + x);
+    }
+    for y in 0..height {
+        reach(&mut state, stack, y * width);
+        reach(&mut state, stack, y * width + width - 1);
+    }
+    while let Some(top) = stack.pop() {
+        let i = top as usize;
+        let x = i % width;
+        let y = i / width;
+        if x > 0 {
+            reach(&mut state, stack, i - 1);
+        }
+        if x + 1 < width {
+            reach(&mut state, stack, i + 1);
+        }
+        if y > 0 {
+            reach(&mut state, stack, i - width);
+        }
+        if y + 1 < height {
+            reach(&mut state, stack, i + width);
+        }
+    }
+
+    for y in 0..height {
+        for x in 0..width {
+            let i = y * width + x;
+            if state[i] != FOREGROUND {
+                continue;
+            }
+            let on_frame = x == 0 || y == 0 || x + 1 == width || y + 1 == height;
+            if on_frame
+                || state[i - 1] == OUTSIDE
+                || state[i + 1] == OUTSIDE
+                || state[i - width] == OUTSIDE
+                || state[i + width] == OUTSIDE
+            {
+                state[i] = EDGE;
+            }
+        }
+    }
+    state
+}
+
+// For every EDGE pixel of `from`, the squared distance to the nearest EDGE
+// pixel of `to`. Returns [maximum, x, y] with ties broken by smallest y, then
+// smallest x. Both maps must contain at least one EDGE pixel.
+fn farthest(width: usize, height: usize, from: &[u8], to: &[u8], g: &mut Vec<u32>) -> [usize; 3] {
+    let n = width * height;
+    // Larger than any real vertical distance; INF^2 exceeds every real
+    // squared distance, (width-1)^2 + (height-1)^2.
+    let inf = (width + height) as u32;
+
+    // Column pass: vertical distance to the nearest `to` edge pixel.
+    g.clear();
+    g.resize(n, 0);
+    for x in 0..width {
+        g[x] = if to[x] == EDGE { 0 } else { inf };
+    }
+    for y in 1..height {
+        for x in 0..width {
+            let i = y * width + x;
+            if to[i] == EDGE {
+                g[i] = 0;
+            } else {
+                let up = g[i - width];
+                g[i] = if up >= inf { inf } else { up + 1 };
+            }
+        }
+    }
+    let mut y = height - 1;
+    while y > 0 {
+        y -= 1;
+        for x in 0..width {
+            let i = y * width + x;
+            let down = g[i + width] + 1;
+            if down < g[i] {
+                g[i] = down;
+            }
+        }
+    }
+
+    // Row pass (Meijster et al.): lower envelope of parabolas
+    // f_i(x) = (x - i)^2 + g_i^2, kept as segment owners `s` starting at `t`.
+    let mut s: Vec<usize> = Vec::with_capacity(width);
+    let mut t: Vec<usize> = Vec::with_capacity(width);
+    s.resize(width, 0);
+    t.resize(width, 0);
+
+    let mut best: i64 = -1;
+    let mut best_x: usize = 0;
+    let mut best_y: usize = 0;
+    for y in 0..height {
+        let base = y * width;
+        let mut wanted = false;
+        for x in 0..width {
+            if from[base + x] == EDGE {
+                wanted = true;
+                break;
+            }
+        }
+        if !wanted {
+            continue;
+        }
+
+        let mut k: usize = 1;
+        s[0] = 0;
+        t[0] = 0;
+        for u in 1..width {
+            let gu = g[base + u] as i64;
+            let ui = u as i64;
+            while k > 0 {
+                let sq = s[k - 1] as i64;
+                let tq = t[k - 1] as i64;
+                let gs = g[base + s[k - 1]] as i64;
+                let old = (tq - sq) * (tq - sq) + gs * gs;
+                let new = (tq - ui) * (tq - ui) + gu * gu;
+                if old > new {
+                    k -= 1;
+                } else {
+                    break;
+                }
+            }
+            if k == 0 {
+                s[0] = u;
+                t[0] = 0;
+                k = 1;
+            } else {
+                let i = s[k - 1] as i64;
+                let gi = g[base + s[k - 1]] as i64;
+                // Non-negative here: the surviving segment start t[k-1] >= 0
+                // is not closer to u than to s[k-1].
+                let num = ui * ui - i * i + gu * gu - gi * gi;
+                let start = 1 + num / (2 * (ui - i));
+                if start < width as i64 {
+                    s[k] = u;
+                    t[k] = start as usize;
+                    k += 1;
+                }
+            }
+        }
+
+        let mut j: usize = 0;
+        for x in 0..width {
+            while j + 1 < k && t[j + 1] <= x {
+                j += 1;
+            }
+            if from[base + x] != EDGE {
+                continue;
+            }
+            let dx = x as i64 - s[j] as i64;
+            let gs = g[base + s[j]] as i64;
+            let d = dx * dx + gs * gs;
+            if d > best {
+                best = d;
+                best_x = x;
+                best_y = y;
+            }
+        }
+    }
+    [best as usize, best_x, best_y]
+}

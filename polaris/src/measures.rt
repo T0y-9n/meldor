@@ -1,0 +1,142 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use crate::{apertures, emission, mesh_links, mirror_pairs, panel_edges, ring_pitch};
+use crate::{section_turns, silhouette, uv_winding};
+
+const MAX_SIDE: i32 = 4096;
+const MAX_FACES: usize = 1_048_576;
+const MAX_ROWS: usize = 262_144;
+const COORD: (i32, i32) = (-1_000_000, 1_000_000);
+const MIRROR_COORD: (i32, i32) = (-100_000_000, 100_000_000);
+
+// After the command and operation name, scalars occupy one token each. Each
+// array occupies one comma-separated token. Flatten rows in input order.
+// Reply with "ok " and an integer JSON array, or "error invalid_input".
+pub fn run(items: &[&str]) {
+    if execute(items).is_none() {
+        println!("error invalid_input");
+    }
+}
+
+fn execute(items: &[&str]) -> Option<()> {
+    match items {
+        ["silhouette", width, height, before, after] => {
+            let (w, h) = dimensions(width, height)?;
+            let a = mask(before, w * h)?;
+            let b = mask(after, w * h)?;
+            reply(silhouette::compare(w, h, &a, &b))
+        }
+        ["apertures", width, height, pixels, seeds] => {
+            let (w, h) = dimensions(width, height)?;
+            let mask = mask(pixels, w * h)?;
+            let seeds = rows(seeds, 1, (1, 4096), (0, (w * h - 1) as i32), |r| r[0] as usize)?;
+            reply(apertures::inspect(w, h, &mask, &seeds))
+        }
+        ["emission", width, height, count, before, after] => {
+            let (w, h) = dimensions(width, height)?;
+            let count = integer(count, (1, 4096))?;
+            let pixels = (w * h, w * h);
+            let a = rows(before, 1, pixels, (0, count), |r| r[0] as u16)?;
+            let b = rows(after, 1, pixels, (0, count), |r| r[0] as u16)?;
+            reply(emission::compare(w, h, count as usize, &a, &b))
+        }
+        ["uv_winding", before, after] => {
+            let uv = |r: &[i32]| [r[0], r[1], r[2], r[3], r[4], r[5]];
+            let a = rows(before, 6, (1, MAX_FACES), COORD, uv)?;
+            let b = rows(after, 6, (a.len(), a.len()), COORD, uv)?;
+            reply(uv_winding::inspect(&a, &b))
+        }
+        ["mesh_links", before, after] => {
+            let limit = (0, MAX_FACES as i32 - 1);
+            let a = rows(before, 1, (1, MAX_FACES), limit, |r| r[0] as usize)?;
+            let b = rows(after, 1, (a.len(), a.len()), (0, a.len() as i32 - 1), |r| r[0] as usize)?;
+            reply(mesh_links::inspect(&a, &b))
+        }
+        ["mirror_pairs", axis, plane, before, after] => {
+            let axis = integer(axis, (0, 2))? as usize;
+            let plane = integer(plane, MIRROR_COORD)?;
+            let point = |r: &[i32]| [r[0], r[1], r[2]];
+            let a = rows(before, 3, (1, MAX_ROWS), MIRROR_COORD, point)?;
+            let b = rows(after, 3, (a.len(), a.len()), MIRROR_COORD, point)?;
+            reply(mirror_pairs::inspect(axis, plane, &a, &b))
+        }
+        ["panel_edges", edges] => {
+            let edges = rows(edges, 8, (1, MAX_ROWS), COORD, |r| {
+                [r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]]
+            })?;
+            reply(panel_edges::inspect(&edges))
+        }
+        ["ring_pitch", turn, marks] => {
+            let turn = integer(turn, (2, 1_000_000_000))?;
+            let marks = rows(marks, 1, (2, MAX_ROWS), (0, turn - 1), |r| r[0])?;
+            reply(ring_pitch::inspect(turn, &marks))
+        }
+        ["section_turns", closed, points] => {
+            let closed = integer(closed, (0, 1))? == 1;
+            let points = rows(points, 2, (3, MAX_ROWS), COORD, |r| [r[0], r[1]])?;
+            reply(section_turns::inspect(&points, closed))
+        }
+        _ => None,
+    }
+}
+
+fn dimensions(width: &str, height: &str) -> Option<(usize, usize)> {
+    Some((
+        integer(width, (1, MAX_SIDE))? as usize,
+        integer(height, (1, MAX_SIDE))? as usize,
+    ))
+}
+
+fn mask(text: &str, count: usize) -> Option<Vec<u8>> {
+    rows(text, 1, (count, count), (0, 1), |r| r[0] as u8)
+}
+
+fn integer(text: &str, bounds: (i32, i32)) -> Option<i32> {
+    if text.len() > 11 {
+        return None;
+    }
+    let value = text.parse::<i32>().ok()?;
+    if value < bounds.0 || value > bounds.1 {
+        return None;
+    }
+    Some(value)
+}
+
+fn rows<T>(
+    text: &str,
+    width: usize,
+    count: (usize, usize),
+    bounds: (i32, i32),
+    convert: impl Fn(&[i32]) -> T,
+) -> Option<Vec<T>> {
+    // An i32 has at most 11 characters. Bound the token before examining
+    // it, then validate the number of values before reserving memory.
+    if text.len() > count.1 * width * 12 {
+        return None;
+    }
+    let fields = text.split(',').count();
+    if fields % width != 0 || fields / width < count.0 || fields / width > count.1 {
+        return None;
+    }
+    let mut result = Vec::with_capacity(fields / width);
+    let mut row = [0; 8];
+    let mut column = 0;
+    for field in text.split(',') {
+        row[column] = integer(field, bounds)?;
+        column += 1;
+        if column == width {
+            result.push(convert(&row[..width]));
+            column = 0;
+        }
+    }
+    Some(result)
+}
+
+fn reply<T: std::fmt::Debug>(value: Option<T>) -> Option<()> {
+    // Every caller returns fixed-width arrays of integers. Rust's array
+    // debug representation is JSON for those types.
+    let values = value?;
+    println!("ok {:?}", values);
+    Some(())
+}

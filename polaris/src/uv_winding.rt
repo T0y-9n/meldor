@@ -1,0 +1,67 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Task 04: tell collapsed UV triangles from flipped ones.
+//
+// Each face is checked once, so time is O(faces) and the only allocation is
+// the result (3 i64 per face). Double areas are computed in i64: every
+// coordinate is within +-1,000,000, so each difference is within
+// +-2,000,000, each product within +-4e12 and the double area within +-8e12,
+// far below i64's limit of about 9.2e18. No floats are used.
+
+const MAX_FACES: usize = 1_048_576;
+const MAX_COORD: i32 = 1_000_000;
+const MIN_COORD: i32 = -1_000_000;
+
+const KEPT: i64 = 0;
+const FLIPPED: i64 = 1;
+const COLLAPSED: i64 = 2;
+const DEGENERATE_SOURCE: i64 = 3;
+
+pub fn inspect(before: &[[i32; 6]], after: &[[i32; 6]]) -> Option<Vec<[i64; 3]>> {
+    let faces = before.len();
+    if faces == 0 || faces > MAX_FACES || after.len() != faces {
+        return None;
+    }
+    for f in 0..faces {
+        if !in_range(&before[f]) || !in_range(&after[f]) {
+            return None;
+        }
+    }
+
+    let mut result: Vec<[i64; 3]> = Vec::with_capacity(faces);
+    for f in 0..faces {
+        let old = double_area(&before[f]);
+        let new = double_area(&after[f]);
+        let status = if old == 0 {
+            DEGENERATE_SOURCE
+        } else if new == 0 {
+            COLLAPSED
+        } else if (old > 0) != (new > 0) {
+            FLIPPED
+        } else {
+            KEPT
+        };
+        result.push([old, new, status]);
+    }
+    Some(result)
+}
+
+fn in_range(face: &[i32; 6]) -> bool {
+    for k in 0..6 {
+        if face[k] < MIN_COORD || face[k] > MAX_COORD {
+            return false;
+        }
+    }
+    true
+}
+
+// (u1 - u0) * (v2 - v0) - (v1 - v0) * (u2 - u0) for [u0,v0,u1,v1,u2,v2].
+fn double_area(face: &[i32; 6]) -> i64 {
+    let u0 = face[0] as i64;
+    let v0 = face[1] as i64;
+    let u1 = face[2] as i64;
+    let v1 = face[3] as i64;
+    let u2 = face[4] as i64;
+    let v2 = face[5] as i64;
+    (u1 - u0) * (v2 - v0) - (v1 - v0) * (u2 - u0)
+}
