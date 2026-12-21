@@ -469,7 +469,7 @@ fn eval_all(g: &Vec<Node>, p: &Point, bumps: bool, want: &Vec<u8>) -> Option<Vec
             out[0] = [c1[0] * (1.0 - f) + m[0] * f, c1[1] * (1.0 - f) + m[1] * f, c1[2] * (1.0 - f) + m[2] * f, 1.0];
             out[1] = [f, f, f, 1.0];
         } else if n.kind == RAMP {
-            let c = ramp(&n.stops, as_value(g, &vals, &n.inputs[0]));
+            let c = ramp_sampled(&n.stops, as_value(g, &vals, &n.inputs[0]));
             out[0] = c;
             out[1] = [c[3], c[3], c[3], 1.0];
         } else if n.kind == MAP_RANGE {

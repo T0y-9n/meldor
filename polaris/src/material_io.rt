@@ -30,7 +30,8 @@ impl From<&'static str> for Failure {
     }
 }
 
-fn read_node(input: &mut Input, graph: &Vec<Node>) -> InputResult<Node> {
+fn read_node(input: &mut Input, graph: &Vec<Node>, g: usize,
+             bindings: Option<&crate::material_texture::Textures>) -> InputResult<Node> {
     let kind = input.count(material::PRINCIPLED)?;
     let (ni, _, np) = material::shape(kind);
     let entries = input.count(ni)?;
@@ -40,7 +41,8 @@ fn read_node(input: &mut Input, graph: &Vec<Node>) -> InputResult<Node> {
     let mut seen = [false; 10];
     for _ in 0..entries {
         let socket = input.count(ni - 1)?;
-        if seen[socket] {
+        if seen[socket] || (kind == material::PRINCIPLED
+            && bindings.map_or(false, |images| images.bound(g, socket))) {
             return Err("duplicate_socket");
         }
         seen[socket] = true;
@@ -87,7 +89,7 @@ fn work_per_sample(graph: &Vec<Node>) -> u64 {
     let mut units = 0;
     let mut bumps = 0;
     for node in graph {
-        let mut cost = 1;
+        let mut cost = if node.kind == material::RAMP { 2 } else { 1 };
         if node.kind == material::BUMP {
             bumps += 1;
         }
@@ -268,7 +270,7 @@ fn emit(maps: &Maps, s: &Settings, faces: usize, count: usize) -> Result<(), Fai
     Ok(())
 }
 
-fn run(source: &str) -> Result<(), Failure> {
+fn run(source: &str, textures: Option<&crate::material_texture::Textures>) -> Result<(), Failure> {
     let mut input = Input { words: source.split_ascii_whitespace(), remaining: source.len() };
     if input.word()? != "bakematerial" || input.count(1)? != 1 {
         return Err(Failure::Input("operation"));
@@ -294,6 +296,11 @@ fn run(source: &str) -> Result<(), Failure> {
     if count == 0 {
         return Err(Failure::Input("graph_count"));
     }
+    if let Some(images) = textures {
+        if !images.accepts(count, geo.mesh.uvs.len()) {
+            return Err(Failure::Input("texture_packet"));
+        }
+    }
     let mut graphs = Vec::with_capacity(count);
     let mut weights = Vec::with_capacity(count);
     let mut total = 0;
@@ -305,10 +312,10 @@ fn run(source: &str) -> Result<(), Failure> {
         }
         let mut graph = Vec::with_capacity(nodes);
         for at in 0..nodes {
-            let node = read_node(&mut input, &graph).map_err(|e| Failure::Graph(g, at, e))?;
+            let node = read_node(&mut input, &graph, g, textures).map_err(|e| Failure::Graph(g, at, e))?;
             graph.push(node);
         }
-        weights.push(work_per_sample(&graph));
+        weights.push(work_per_sample(&graph) + textures.map_or(0, |images| images.cost(g) as u64));
         graphs.push(graph);
     }
     let faces = geo.mesh.face_starts.len() - 1;
@@ -319,7 +326,7 @@ fn run(source: &str) -> Result<(), Failure> {
     }
     input.end()?;
     check_work(&geo, &weights, &face_material, &s)?;
-    let maps = material_bake::bake_materials(&geo.mesh, &graphs, &face_material, &s);
+    let maps = material_bake::bake_materials_impl(&geo.mesh, &graphs, &face_material, &s, textures);
     if maps.status != material_bake::STATUS_DONE {
         return Err(Failure::Kernel(maps.invalid, maps.bad, maps.bad_material, maps.graph_reason));
     }
@@ -344,8 +351,21 @@ pub fn dispatch(source: &str) -> bool {
     } else if lines != 1 || !source.is_ascii() || source.as_bytes().contains(&0) {
         Err(Failure::Input("request_layout"))
     } else {
-        run(source)
+        run(source, None)
     };
+    finish(result);
+    true
+}
+
+pub fn binary(data: &[u8]) {
+    let result = match crate::material_texture::decode(data, MAX_REQUEST, MAX_GRAPHS) {
+        Some((source, textures)) => run(source, Some(&textures)),
+        None => Err(Failure::Input("texture_packet")),
+    };
+    finish(result);
+}
+
+fn finish(result: Result<(), Failure>) {
     match result {
         Ok(()) => {}
         Err(Failure::Input(reason)) => println!("rejected input {}", reason),
@@ -357,5 +377,4 @@ pub fn dispatch(source: &str) -> bool {
         }
         Err(Failure::Output(reason)) => println!("rejected output {}", reason),
     }
-    true
 }

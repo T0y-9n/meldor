@@ -380,6 +380,20 @@ pub fn brick(co: [f64; 3], s: &BrickSettings) -> (f64, f64) {
     (tint, mortar)
 }
 
+// Evaluate only the two adjacent samples from a 256-interval colour ramp.
+pub fn ramp_sampled(stops: &Vec<(f64, [f64; 4])>, f: f64) -> [f64; 4] {
+    if !f.is_finite() { return ramp(stops, f); }
+    let t = f32_round(f.max(0.0).min(1.0)) * 256.0;
+    let i = floor_f(t);
+    let mut a = ramp(stops, i / 256.0);
+    let b = if t == i || i >= 256.0 { a } else { ramp(stops, (i + 1.0) / 256.0) };
+    let w = t - i;
+    for k in 0..4 {
+        a[k] = f32_round(f32_round((1.0 - w) * f32_round(a[k])) + f32_round(w * f32_round(b[k])));
+    }
+    a
+}
+
 // Colour ramp with linear interpolation between stops (position, rgba).
 pub fn ramp(stops: &Vec<(f64, [f64; 4])>, f: f64) -> [f64; 4] {
     if f.is_nan() {

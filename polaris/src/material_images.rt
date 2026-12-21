@@ -1,0 +1,185 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use crate::material_hash::{floor_i, signed_real, whole_real};
+
+const MAX_SIDE: usize = 8192;
+const MAX_PIXELS: usize = 16777216;
+const PIXEL_BYTES: usize = 16;
+const ZERO: [f64; 4] = [0.0; 4];
+
+/// Validated, tightly packed little-endian RGBA32F. The first row is the bottom row.
+pub struct Image<'a> {
+    width: usize,
+    height: usize,
+    bytes: &'a [u8],
+}
+
+impl Image<'_> {
+    pub(crate) fn same_grid(&self, width: usize, height: usize) -> bool {
+        self.width == width && self.height == height
+    }
+
+    pub(crate) fn texel(&self, index: usize) -> [f64; 4] {
+        pixel(self, (index % self.width) as i64, (index / self.width) as i64, 2)
+    }
+}
+
+fn word(bytes: &[u8], offset: usize) -> u32 {
+    (bytes[offset] as u32)
+        | ((bytes[offset + 1] as u32) << 8)
+        | ((bytes[offset + 2] as u32) << 16)
+        | ((bytes[offset + 3] as u32) << 24)
+}
+
+/// Borrows a single image after validating dimensions, byte length and every channel.
+/// The caller enforces the combined image count and pixel budget.
+pub fn image<'a>(width: usize, height: usize, bytes: &'a [u8]) -> Option<Image<'a>> {
+    if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
+        return None;
+    }
+    let pixels = width * height;
+    if pixels > MAX_PIXELS || bytes.len() != pixels * PIXEL_BYTES {
+        return None;
+    }
+    let mut offset = 0;
+    while offset < bytes.len() {
+        // The magnitude bits also reject infinities and NaNs.
+        if word(bytes, offset) & 0x7fff_ffff > 0x4974_2400
+            || word(bytes, offset + 4) & 0x7fff_ffff > 0x4974_2400
+            || word(bytes, offset + 8) & 0x7fff_ffff > 0x4974_2400
+        {
+            return None;
+        }
+        let alpha = word(bytes, offset + 12);
+        if alpha > 0x3f80_0000 && alpha != 0x8000_0000 {
+            return None;
+        }
+        offset += PIXEL_BYTES;
+    }
+    Some(Image { width, height, bytes })
+}
+
+// Widen a validated float32 exactly, including subnormals and signed zero,
+// using the IEEE representation to avoid a float cast.
+fn channel(bits: u32) -> f64 {
+    let sign = ((bits >> 31) as u64) << 63;
+    let exponent = (bits >> 23) & 0xff;
+    let mantissa = (bits & 0x007f_ffff) as u64;
+    if exponent == 0 {
+        let value = whole_real(mantissa) * f64::from_bits(874u64 << 52); // 2^-149
+        return f64::from_bits(value.to_bits() | sign);
+    }
+    f64::from_bits(sign | (((exponent as u64) + 896) << 52) | (mantissa << 29))
+}
+
+// Remove whole periods in UV space before scaling to texels. Both periods
+// are powers of two, so their integer multiples can be masked out exactly.
+fn periodic_uv(uv: f64, period_log: i64) -> f64 {
+    let bits = uv.to_bits();
+    let exponent = (((bits >> 52) & 0x7ff) as i64) - 1023;
+    if exponent < period_log {
+        return uv;
+    }
+    let mut phase = 0.0;
+    if exponent < 52 + period_log {
+        let phase_bits = (52 + period_log - exponent) as u32;
+        let mask = (1u64 << phase_bits) - 1;
+        phase = uv - f64::from_bits(bits & !mask);
+    }
+    // Retain the negative side of an exact seam for closest sampling.
+    if phase == 0.0 && uv < 0.0 {
+        return -whole_real(1u64 << (period_log as u32));
+    }
+    phase
+}
+
+fn texel_coordinate(uv: f64, side: usize, extension: usize) -> f64 {
+    let bounded = match extension {
+        0 => periodic_uv(uv, 0),
+        1 => uv.max(0.0).min(1.0),
+        3 => periodic_uv(uv, 1),
+        _ => uv, // Clip coordinates have already been bounded.
+    };
+    bounded * whole_real(side as u64)
+}
+
+fn texel_index(index: i64, size: i64, extension: usize) -> i64 {
+    match extension {
+        0 => {
+            let index = index % size;
+            if index < 0 { index + size } else { index }
+        }
+        1 => {
+            if index < 0 { 0 } else if index >= size { size - 1 } else { index }
+        }
+        3 => {
+            let period = 2 * size;
+            let index = index % period;
+            let index = if index < 0 { index + period } else { index };
+            if index >= size { period - index - 1 } else { index }
+        }
+        _ => index,
+    }
+}
+
+fn pixel(image: &Image, x: i64, y: i64, extension: usize) -> [f64; 4] {
+    let width = image.width as i64;
+    let height = image.height as i64;
+    let x = texel_index(x, width, extension);
+    let y = texel_index(y, height, extension);
+    if x < 0 || x >= width || y < 0 || y >= height {
+        return ZERO;
+    }
+    let offset = ((y as usize) * image.width + (x as usize)) * PIXEL_BYTES;
+    [
+        channel(word(image.bytes, offset)),
+        channel(word(image.bytes, offset + 4)),
+        channel(word(image.bytes, offset + 8)),
+        channel(word(image.bytes, offset + 12)),
+    ]
+}
+
+fn closest_index(texel: f64) -> i64 {
+    let index = floor_i(texel);
+    // An exact negative texel boundary belongs to the preceding texel.
+    if texel < 0.0 && signed_real(index) == texel { index - 1 } else { index }
+}
+
+/// Samples linear RGBA at normalized UV coordinates.
+/// Interpolation is linear (0) or closest (1). Extension is repeat (0),
+/// extend (1), clip (2), or mirror (3). Clip uses transparent black per tap.
+/// Invalid modes and non-finite coordinates return transparent black.
+pub fn sample(image: &Image, uv: [f64; 2], interpolation: usize, extension: usize) -> [f64; 4] {
+    if interpolation > 1 || extension > 3 || !uv[0].is_finite() || !uv[1].is_finite() {
+        return ZERO;
+    }
+    if extension == 2 && (uv[0] < -1.0 || uv[0] > 2.0 || uv[1] < -1.0 || uv[1] > 2.0) {
+        return ZERO;
+    }
+    let x = texel_coordinate(uv[0], image.width, extension);
+    let y = texel_coordinate(uv[1], image.height, extension);
+    if interpolation == 1 {
+        return pixel(image, closest_index(x), closest_index(y), extension);
+    }
+
+    let x = x - 0.5;
+    let y = y - 0.5;
+    let ix = floor_i(x);
+    let iy = floor_i(y);
+    let tx = x - signed_real(ix);
+    let ty = y - signed_real(iy);
+    let bottom_left = pixel(image, ix, iy, extension);
+    let bottom_right = pixel(image, ix + 1, iy, extension);
+    let top_left = pixel(image, ix, iy + 1, extension);
+    let top_right = pixel(image, ix + 1, iy + 1, extension);
+    let mut result = ZERO;
+    let mut c = 0;
+    while c < 4 {
+        let bottom = bottom_left[c] * (1.0 - tx) + bottom_right[c] * tx;
+        let top = top_left[c] * (1.0 - tx) + top_right[c] * tx;
+        result[c] = bottom * (1.0 - ty) + top * ty;
+        c += 1;
+    }
+    result
+}

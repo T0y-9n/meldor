@@ -422,7 +422,7 @@ When seam completion stalls, Meldor can retry once from the original seams, cutt
 
 ## Bake materials into four maps
 
-Select a mesh in Object Mode and choose **Meldor Bake Material** in Mesh Tools. Leave UV Map blank to use the active layer. Set each side to 1–1,024 pixels and the margin to 0–64 pixels. Keep UVs in the 0–1 tile. If a shader uses implicit UV coordinates, choose its render UV map.
+Select a mesh in Object Mode and choose **Meldor Bake Material** in Mesh Tools. Leave UV Map blank to use the active layer. Set each side to 1–1,024 pixels and the margin to 0–64 pixels. Keep UVs in the 0–1 tile. Image textures without linked coordinates use the render UV map.
 
 A successful bake packs four maps into the file. The metallic-roughness map uses green for roughness and blue for metallic. Normals use tangent space with positive Y. When any emission component exceeds 1, a separate multiplier preserves its intensity.
 
@@ -440,6 +440,29 @@ print(list(zip(result["material_slots"], result["checks"]["material_pixels"])))
 
 `bake_material_object` returns the images and result without assigning a new material. Both object operations discard incomplete images on failure. Read the exception message and its `report` when available. For arrays, call `bake_materials(mesh, graphs, face_material)`. A `status` of `done` means the computation finished. Check `accepted` before using the maps. The `checks` dictionary reports UV overlap, final pixel counts per material, missing material indices, turned normals and seam jumps. Pixel counts exclude padding. A sample of pixels is checked for detail too fine to reproduce.
 
-Use procedural materials with a single Principled BSDF. Supported settings cover texture coordinates, Mapping, Noise, Voronoi, Brick, Color Ramp, Map Range, Mix, Separate Color in HSV mode, Math and Bump. Image Texture and Normal Map inputs, displacement and volume shaders are outside this set. Image baking uses the evaluated geometry. Creating a copy requires a static mesh without modifiers or shape keys. If the shader uses transmission or a custom index of refraction, the four maps cannot reproduce it and the copy operation stops.
+Use a single Principled BSDF. Supported settings cover texture coordinates, Mapping, Noise, Voronoi, Brick, Color Ramp, Map Range, Mix, Separate Color in HSV mode, Math and Bump. The next section covers Image Texture and Normal Map inputs. Displacement and volume shaders are outside this set. Image baking uses the evaluated geometry. Creating a copy requires a static mesh without modifiers or shape keys. If the shader uses transmission or a custom index of refraction, the four maps cannot reproduce it and the copy operation stops.
 
 The mesh can have up to 65,536 vertices and 65,536 face corners, with up to 32 corners per face. Use up to 128 materials and 128 nodes per material, with 2,048 nodes in total. Split the mesh into smaller parts if the workload reaches the limit or the UV check cannot finish.
+
+## Transfer textures to another UV map
+
+Keep the render UV map and create a second UV map for the output. Choose the destination in Bake Material and enable Connect Maps on a Copy. Compare the copy with the original mesh and images.
+
+Connect the image Color output to Base Color or Emission Color. For roughness and metallic, use a grayscale image or select one RGB channel with Separate Color. Use a tangent-space normal map with positive Y in green. Its UV map must match the one used to read the image. Coat weight, roughness, IOR and tint can be constants.
+
+Use flat projection with linear or closest interpolation. Repeat, Extend, Clip and Mirror are supported. Use up to 128 images, each side up to 8,192 pixels, with a combined limit of 16,777,216 pixels. Materials can share a single image. The four UV layers include the destination. Load or pack external images before baking.
+
+A collapsed source UV cannot define a normal direction. Repair the reported face and try again. Face numbers start at zero. A color texture can still be sampled at a single point. All destination faces need positive area and must be free of overlaps.
+
+For array input, pass `images` and `bindings` to `bake_materials`. Each image has a width, height and flat linear RGBA pixel array named `pixels`, starting with the bottom row. This example reads color and normals from the second UV layer and bakes them into the first.
+
+```python
+bindings = [{
+    "base_color": {"image": 0, "uv_set": 1},
+    "normal": {"image": 1, "uv_set": 1, "strength": 0.8},
+}]
+result = m.bake_materials(mesh, graphs, face_material, uv_set=0,
+                          images=images, bindings=bindings)
+```
+
+Provide one binding dictionary per material. Omit image-bound sockets from the final Principled node's `inputs`.

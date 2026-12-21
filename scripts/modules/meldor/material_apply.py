@@ -16,7 +16,7 @@ def _texture(tree, uv, image, x, y):
     return node.outputs["Color"]
 
 
-def _shader(material, layer, images, strength):
+def _shader(material, layer, images, strength, coat):
     material.use_nodes = True
     tree = material.node_tree
     nodes = tree.nodes
@@ -29,6 +29,8 @@ def _shader(material, layer, images, strength):
     output.location = 350, 200
     bsdf = nodes.new('ShaderNodeBsdfPrincipled')
     bsdf.location = 0, 200
+    for name, value in coat.items():
+        bsdf.inputs[name].default_value = value
     link(bsdf.outputs["BSDF"], output.inputs["Surface"])
     color = _texture(tree, uv, images["base_color"], -840, 670)
     packed = _texture(tree, uv, images["metal_rough"], -840, 320)
@@ -56,18 +58,30 @@ def _shader(material, layer, images, strength):
 def _publish(obj, context, images, report):
     if not report["accepted"] or not report["checks"]["passed"]:
         raise ValueError(_text("The material did not pass its checks.", "材質が検査に合格しませんでした。"))
-    mesh = material = copy = None
+    mesh = copy = None
+    materials = []
     try:
         mesh = obj.data.copy()
         layer = mesh.uv_layers[report["uv_map"]]
         layer.active_render = True
         mesh.uv_layers.active = layer
         label = obj.name + _text(" · Baked PBR", " · 焼付済みPBR")
-        material = bpy.data.materials.new(label)
-        _shader(material, layer.name, images, report["emission_scale"])
+        # Share all four images. Only the coat settings can require
+        # distinct shaders on the output mesh.
+        if len(mesh.polygons) != len(report["face_material"]):
+            raise ValueError(_text("The evaluated face count changed.", "評価後に面数が変わりました。"))
         mesh.materials.clear()
-        mesh.materials.append(material)
-        mesh.polygons.foreach_set("material_index", [0] * len(mesh.polygons))
+        indices, groups = [], {}
+        for coat in report["coats"]:
+            key = tuple(sorted(coat.items()))
+            if key not in groups:
+                groups[key] = len(materials)
+                material = bpy.data.materials.new(label)
+                materials.append(material)
+                _shader(material, layer.name, images, report["emission_scale"], coat)
+                mesh.materials.append(material)
+            indices.append(groups[key])
+        mesh.polygons.foreach_set("material_index", [indices[i] for i in report["face_material"]])
         mesh.update()
         copy = bpy.data.objects.new(label, mesh)
         context.scene.collection.objects.link(copy)
@@ -91,8 +105,9 @@ def _publish(obj, context, images, report):
             bpy.data.objects.remove(copy, do_unlink=True)
         if mesh is not None and not mesh.users:
             bpy.data.meshes.remove(mesh)
-        if material is not None and not material.users:
-            bpy.data.materials.remove(material)
+        for material in materials:
+            if not material.users:
+                bpy.data.materials.remove(material)
         raise
 
 
@@ -100,7 +115,7 @@ def bake_material_copy(obj, *, uv_map=None, width=512, height=512, margin=8,
                        edges="nearest", context=None):
     """Return (hidden copy, images, report) for a static mesh. Leave the source intact.
 
-    The copy uses one opaque metallic-roughness material. Its normal map
+    Opaque materials with the same coat share a shader. The normal map
     is tangent-space +Y. Keep the source for transmission and custom IOR.
     """
     context = context or bpy.context

@@ -1,0 +1,254 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Immutable source textures and their links to the surface inputs. Each
+// image is stored once even when several materials share it.
+use crate::bake::Mesh;
+use crate::material::{cross, Point, Surface, P_BASE_COLOR, P_EMISSION_COLOR,
+                      P_METALLIC, P_NORMAL, P_ROUGHNESS};
+use crate::material_images::{image, sample, Image};
+use crate::numeric::root;
+
+const MAX_IMAGES: usize = 128;
+const MAX_PIXELS: usize = 16_777_216;
+pub(crate) const MAX_PACKET: usize = 32 * 1024 * 1024 + 16 * MAX_PIXELS + 24 * 1024;
+
+struct Reader<'a> {
+    remaining: &'a [u8],
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
+        let next = self.remaining.get(..len)?;
+        self.remaining = &self.remaining[len..];
+        Some(next)
+    }
+
+    fn number(&mut self) -> Option<usize> {
+        let b = self.take(4)?;
+        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
+    }
+
+    fn strength(&mut self) -> Option<f64> {
+        let b = self.take(8)?;
+        let bits = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        let value = f64::from_bits(bits);
+        let magnitude = bits & 0x7fff_ffff_ffff_ffff;
+        if (magnitude == 0 || magnitude >= 0x0010_0000_0000_0000)
+            && (0.0..=10.0).contains(&value) {
+            Some(value)
+        } else {
+            None
+        }
+    }
+}
+
+struct Binding {
+    socket: usize,
+    image: usize,
+    layer: usize,
+    interpolation: usize,
+    extension: usize,
+    channel: usize,
+    strength: f64,
+}
+
+pub(crate) struct Textures<'a> {
+    links: Vec<Vec<Binding>>,
+    images: Vec<Image<'a>>,
+}
+
+// A short text command precedes per-material binding lists and the float
+// images. The host retains ownership of the bytes throughout the bake.
+pub(crate) fn decode(packet: &[u8], max_text: usize, max_graphs: usize) -> Option<(&str, Textures<'_>)> {
+    if packet.len() > MAX_PACKET {
+        return None;
+    }
+    let mut reader = Reader { remaining: packet };
+    let size = reader.number()?;
+    let count = reader.number()?;
+    let graphs = reader.number()?;
+    if size == 0 || size > max_text || count == 0 || count > MAX_IMAGES
+        || graphs == 0 || graphs > max_graphs {
+        return None;
+    }
+    let command = std::str::from_utf8(reader.take(size)?).ok()?;
+    if !command.bytes().all(|b| (32..=126).contains(&b)) {
+        return None;
+    }
+    let mut links = Vec::with_capacity(graphs);
+    let mut assigned = false;
+    for _ in 0..graphs {
+        let n = reader.number()?;
+        if n > 5 {
+            return None;
+        }
+        let mut used = [false; 7];
+        let mut group = Vec::with_capacity(n);
+        for _ in 0..n {
+            let socket = reader.number()?;
+            let image = reader.number()?;
+            let layer = reader.number()?;
+            let interpolation = reader.number()?;
+            let extension = reader.number()?;
+            let channel = reader.number()?;
+            let strength = reader.strength()?;
+            if !matches!(socket, P_BASE_COLOR | P_METALLIC | P_ROUGHNESS | P_NORMAL | P_EMISSION_COLOR)
+                || used[socket] || image >= count || layer >= 4 || interpolation > 1 || extension > 3
+                || channel > 2 || (channel != 0 && socket != P_METALLIC && socket != P_ROUGHNESS)
+                || (socket != P_NORMAL && strength != 1.0) {
+                return None;
+            }
+            used[socket] = true;
+            assigned = true;
+            group.push(Binding { socket, image, layer, interpolation, extension, channel, strength });
+        }
+        links.push(group);
+    }
+    if !assigned {
+        return None;
+    }
+    let mut images = Vec::with_capacity(count);
+    let mut left = MAX_PIXELS;
+    for _ in 0..count {
+        let width = reader.number()?;
+        let height = reader.number()?;
+        if width == 0 || height == 0 || width > 8192 || height > 8192 || width * height > left {
+            return None;
+        }
+        left -= width * height;
+        images.push(image(width, height, reader.take(width * height * 16)?)?);
+    }
+    if !reader.remaining.is_empty() {
+        return None;
+    }
+    Some((command, Textures { links, images }))
+}
+
+pub(crate) struct RasterPoint {
+    pub width: usize,
+    pub height: usize,
+    pub pixel: usize,
+    pub weights: [f64; 3],
+    pub normal: [f64; 3],
+}
+
+impl Textures<'_> {
+    pub(crate) fn accepts(&self, count: usize, layers: usize) -> bool {
+        count == self.links.len() && self.links.iter().all(|list| list.iter().all(|b| b.layer < layers))
+    }
+
+    pub(crate) fn bound(&self, graph: usize, input: usize) -> bool {
+        self.links[graph].iter().any(|b| b.socket == input)
+    }
+
+    pub(crate) fn cost(&self, graph: usize) -> usize {
+        8 * self.links[graph].len()
+    }
+
+    pub(crate) fn normal_uv(&self, graph: usize) -> Option<usize> {
+        for b in &self.links[graph] {
+            if b.socket == P_NORMAL && b.strength > 0.0 {
+                return Some(b.layer);
+            }
+        }
+        None
+    }
+
+    // Keep each source tangent basis distinct from the target. Only layers
+    // needed by a normal texture incur the tangent calculation.
+    pub(crate) fn bases(&self, mesh: &Mesh, normals: &Vec<[f64; 3]>,
+                        big: &Vec<Vec<[usize; 3]>>, target: usize) -> Option<Vec<Vec<[f64; 4]>>> {
+        let mut result = vec![Vec::new(); mesh.uvs.len()];
+        for g in 0..self.links.len() {
+            if let Some(layer) = self.normal_uv(g) {
+                if layer != target && result[layer].is_empty() {
+                    let tg = crate::bake_tangent::tangents(&mesh.positions, &mesh.face_starts,
+                        &mesh.corners, normals, &mesh.uvs[layer], big);
+                    if tg.len() != mesh.corners.len() {
+                        return None;
+                    }
+                    result[layer] = tg;
+                }
+            }
+        }
+        Some(result)
+    }
+
+    pub(crate) fn apply(&self, graph: usize, mesh: &Mesh, tri: [usize; 3], weights: [f64; 3],
+                        point: &Point, normal: [f64; 3], target: usize,
+                        raster: Option<&RasterPoint>, target_tangent: &[[f64; 4]],
+                        bases: &[Vec<[f64; 4]>], surface: &mut Surface) -> bool {
+        for b in &self.links[graph] {
+            if b.socket == P_NORMAL && b.strength == 0.0 {
+                surface.normal = point.normal;
+                continue;
+            }
+            let image = &self.images[b.image];
+            // Preserve the exact source pixel for a one-to-one transfer.
+            // Sub-pixel and seam probes still sample the continuous texture.
+            let (rgba, weights, normal) = match raster {
+                Some(r) if b.layer == target && image.same_grid(r.width, r.height) =>
+                    (image.texel(r.pixel), r.weights, r.normal),
+                _ => {
+                    let uv = &mesh.uvs[b.layer];
+                    let mut co = [0.0; 2];
+                    for i in 0..3 {
+                        for k in 0..2 {
+                            co[k] += weights[i] * uv[tri[i]][k];
+                        }
+                    }
+                    if !co[0].is_finite() || !co[1].is_finite() {
+                        return false;
+                    }
+                    (sample(image, co, b.interpolation, b.extension), weights, normal)
+                }
+            };
+            match b.socket {
+                P_BASE_COLOR => surface.base_color = [rgba[0], rgba[1], rgba[2]],
+                P_EMISSION_COLOR => surface.emission_color = [rgba[0], rgba[1], rgba[2]],
+                P_METALLIC => surface.metallic = rgba[b.channel],
+                P_ROUGHNESS => surface.roughness = rgba[b.channel],
+                P_NORMAL => {
+                    let tangents = if b.layer == target { target_tangent } else { &bases[b.layer] };
+                    surface.normal = mapped_normal(tangents, tri, weights, normal, rgba, b.strength)
+                        .unwrap_or(point.normal);
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+
+fn unit(v: [f64; 3]) -> Option<[f64; 3]> {
+    let sq = v[0]*v[0] + v[1]*v[1] + v[2]*v[2];
+    if sq < f64::MIN_POSITIVE || !sq.is_finite() {
+        return None;
+    }
+    let len = root(sq);
+    Some([v[0] / len, v[1] / len, v[2] / len])
+}
+
+// Decode tangent-space normals in the original UV frame. The ordinary
+// output path projects this surface normal onto the new tangent frame.
+fn mapped_normal(tangents: &[[f64; 4]], tri: [usize; 3], weights: [f64; 3],
+                 normal: [f64; 3], rgba: [f64; 4], strength: f64) -> Option<[f64; 3]> {
+    let mut tangent = [0.0; 4];
+    for i in 0..3 {
+        for k in 0..4 {
+            tangent[k] += weights[i] * tangents[tri[i]][k];
+        }
+    }
+    // The tangent and normal are interpolated before normalization.
+    // Strength scales the slope. Above one it leaves the depth unchanged.
+    let t = [tangent[0], tangent[1], tangent[2]];
+    let bt = cross(normal, t);
+    let x = strength * (2.0 * rgba[0] - 1.0);
+    let y = strength * tangent[3] * (2.0 * rgba[1] - 1.0);
+    let z = 1.0 + strength.min(1.0) * (2.0 * rgba[2] - 2.0);
+    let mut out = [0.0; 3];
+    for k in 0..3 {
+        out[k] = x * t[k] + y * bt[k] + z * normal[k];
+    }
+    unit(out)
+}

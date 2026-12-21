@@ -187,9 +187,12 @@ def _settings(node, kind, spec):
 
 
 class _Graph:
-    def __init__(self, tree, uv_map, render_uv):
+    def __init__(self, tree, uv_map, render_uv, textures=None):
         self.render_uv = render_uv
         self.uv_map = uv_map
+        self.textures = textures
+        self.image_inputs = {}
+        self.coat = {}
         self.links = {}
         for link in tree.links:
             self.links.setdefault(link.to_socket.as_pointer(), []).append(link)
@@ -264,6 +267,13 @@ class _Graph:
         for name, sock in by_id.items():
             linked = sock.as_pointer() in self.links
             if name not in input_number:
+                # A constant coat is a property of the receiving shader.
+                # Keep it outside the four baked texture channels.
+                if (kind == "principled" and self.textures is not None and not linked
+                        and name in ("Coat Weight", "Coat Roughness", "Coat IOR", "Coat Tint")):
+                    if not _is_default(node, sock, _PRINCIPLED_DEFAULTS[name]):
+                        self.coat[name] = _default(node, sock)
+                    continue
                 if linked or (not sock.is_unavailable and
                               (kind != "principled" or name not in _PRINCIPLED_DEFAULTS
                                or not _is_default(node, sock, _PRINCIPLED_DEFAULTS[name]))):
@@ -272,7 +282,14 @@ class _Graph:
                 continue
             number = input_number[name]
             if linked:
-                deps[number] = self.source(node, sock)
+                upstream = self.source(node, sock)
+                if kind == "principled" and self.textures is not None:
+                    use = self.textures._resolve(name, upstream, self.source)
+                    if use is not None:
+                        key, binding = use
+                        self.image_inputs[key] = binding
+                        continue
+                deps[number] = upstream
             elif not sock.is_unavailable:
                 value = _default(node, sock)
                 # The kernel supplies Generated for an unlinked texture vector,
@@ -332,21 +349,32 @@ class _Graph:
         return self.nodes
 
 
-def graph_for_material(material, *, uv_map, render_uv=None):
+def graph_for_material(material, *, uv_map, render_uv=None, textures=None):
     """Translate one material without mutating its nodes or the scene.
 
     Set render_uv to the name of the active render UV map to resolve implicit
     coordinates. With both names omitted or None, only implicit UVs are allowed.
     IOR and Transmission Weight are preserved in the graph. The four
     baked maps do not encode those properties or a displacement/volume shader.
+    A TextureSet collects image bindings instead of those Principled inputs.
+    Emission Strength stays in the graph, including for an emission image.
 
     明示UVは UV Map ノードと同じ名前を指定します。既定UVを参照する場合は
     render_uv にレンダー用UVの名前を渡してください。
+    TextureSet を渡した場合、対応する画像入力をグラフから外して登録します。
+    発光画像を使う場合も、発光の強さはグラフに残ります。
     """
     for name in (uv_map, render_uv):
         if name is not None and (not isinstance(name, str) or not name.strip()
                                   or "\0" in name or len(name.encode("utf-8")) > 63):
             _fail("uv", "Expected a UV map name or None", "UVマップ名か None を指定してください")
+    if textures is not None:
+        from .material_textures import TextureSet
+
+        if not isinstance(textures, TextureSet):
+            _fail("image", "Supply a TextureSet to collect image inputs",
+                  "画像入力を読み取る場合は TextureSet を指定してください")
+        uv_map, render_uv = textures._names(uv_map, render_uv)
     tree = material.node_tree if material is not None and getattr(material, "use_nodes", False) else None
     if tree is None or tree.bl_idname != "ShaderNodeTree":
         _fail("material", "A node-based material is required", "ノードを使用する材質を指定してください")
@@ -360,7 +388,7 @@ def graph_for_material(material, *, uv_map, render_uv=None):
     if output.mute:
         _fail("setting", "Muted material output is unsupported", "材質出力のミュートには対応していません",
               node=output)
-    graph = _Graph(tree, uv_map, render_uv)
+    graph = _Graph(tree, uv_map, render_uv, textures)
     surface = None
     for sock in output.inputs:
         if sock.identifier == "Surface":
@@ -371,4 +399,8 @@ def graph_for_material(material, *, uv_map, render_uv=None):
     if surface is None or surface[0].bl_idname != "ShaderNodeBsdfPrincipled" or surface[1].identifier != "BSDF":
         _fail("surface", "Surface must use a single Principled BSDF",
               "サーフェスにはプリンシプルBSDFを一つ接続してください", node=output, socket="Surface")
-    return graph.build(surface[0])
+    nodes = graph.build(surface[0])
+    if textures is not None:
+        textures._append(graph.image_inputs)
+        textures.coats.append(graph.coat)
+    return nodes

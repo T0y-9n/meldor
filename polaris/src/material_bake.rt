@@ -63,6 +63,7 @@ pub const INVALID_GRAPH: usize = 10; // + material.rt's reason: see `graph_reaso
 pub const INVALID_SETTINGS: usize = 1;
 pub const INVALID_MESH: usize = 2;
 pub const INVALID_TOO_BIG: usize = 3;
+pub const INVALID_NORMAL_UV: usize = 4;
 pub const UV_OVERLAP_NONE: usize = 0;
 pub const UV_OVERLAP_FOUND: usize = 1;
 pub const UV_OVERLAP_UNKNOWN: usize = 2;
@@ -448,17 +449,25 @@ fn check_uv_overlap(tris: &Vec<[usize; 3]>, uv: &Vec<[f64; 2]>) -> usize {
 
 // One material over the whole mesh.
 pub fn bake_material(m: &Mesh, graph: &Vec<Node>, s: &Settings) -> Maps {
-    bake_materials_impl(m, std::slice::from_ref(graph), &[], s)
+    bake_materials_impl(m, std::slice::from_ref(graph), &[], s, None)
 }
 
 // Several materials: face f uses graphs[face_material[f]] (an empty
 // face_material: every face the first). The maps hold every material;
 // a seam between faces of different materials is not compared.
 pub fn bake_materials(m: &Mesh, graphs: &Vec<Vec<Node>>, face_material: &Vec<usize>, s: &Settings) -> Maps {
-    bake_materials_impl(m, graphs, face_material, s)
+    bake_materials_impl(m, graphs, face_material, s, None)
 }
 
-fn bake_materials_impl(m: &Mesh, graphs: &[Vec<Node>], face_material: &[usize], s: &Settings) -> Maps {
+pub(crate) fn bake_materials_impl(m: &Mesh, graphs: &[Vec<Node>], face_material: &[usize],
+                                  s: &Settings, textures: Option<&crate::material_texture::Textures>) -> Maps {
+    if let Some(images) = textures {
+        if !images.accepts(graphs.len(), m.uvs.len()) || m.uvs.len() > 4
+            || m.uvs.iter().any(|layer| layer.len() != m.corners.len()
+                || layer.iter().any(|uv| uv.iter().any(|x| !(x.abs() <= crate::bake::MAX_COORD)))) {
+            return refuse(INVALID_MESH, NONE_USIZE, 0);
+        }
+    }
     if s.width == 0 || s.height == 0 || s.width > MAX_SIDE || s.height > MAX_SIDE
         || s.margin > 1024 || s.edges > EDGES_AS_BLENDER {
         return refuse(INVALID_SETTINGS, NONE_USIZE, 0);
@@ -490,13 +499,15 @@ fn bake_materials_impl(m: &Mesh, graphs: &[Vec<Node>], face_material: &[usize], 
             work += match node.kind {
                 VORONOI => 128,
                 NOISE => 16,
+                RAMP => 2,
                 _ => 1,
             };
             if node.kind == BUMP {
                 bumps += 1;
             }
         }
-        let work = work.saturating_mul(1 + 2 * bumps);
+        let work = work.saturating_mul(1 + 2 * bumps)
+            .saturating_add(textures.map_or(0, |images| images.cost(k)));
         if work > MAX_WORK_PER_SAMPLE {
             let mut r = refuse(INVALID_TOO_BIG, NONE_USIZE, 0);
             r.bad_material = k;
@@ -538,12 +549,24 @@ fn bake_materials_impl(m: &Mesh, graphs: &[Vec<Node>], face_material: &[usize], 
         if t.is_empty() || fnm == [0.0; 3] {
             return refuse(INVALID_MESH, f, 0);
         }
+        // A flat source UV still gives a valid constant colour. It cannot
+        // define the direction of a tangent-space normal on that face.
+        let frame = textures.and_then(|images| images.normal_uv(material_of(f)));
         let mut uv_sign = 0.0;
+        let mut source_sign = 0.0;
         for &[a, b, c] in &t {
             let p = m.positions[m.corners[a]];
             let q = m.positions[m.corners[b]];
             let r = m.positions[m.corners[c]];
             let normal = cross(sub(q, p), sub(r, p));
+            if let Some(set) = frame {
+                let coords = &m.uvs[set];
+                let det = area2(coords[a], coords[b], coords[c]);
+                if det == 0.0 || !(1.0 / det).is_finite() || source_sign * det < 0.0 {
+                    return refuse(INVALID_NORMAL_UV, f, 0);
+                }
+                source_sign = if det > 0.0 { 1.0 } else { -1.0 };
+            }
             let (a, b, c) = (corner_px(a), corner_px(b), corner_px(c));
             let area = area2(a, b, c);
             if dot(normal, normal) < f64::MIN_POSITIVE || area == 0.0
@@ -571,6 +594,14 @@ fn bake_materials_impl(m: &Mesh, graphs: &[Vec<Node>], face_material: &[usize], 
     if tangent.len() != m.corners.len() {
         return refuse(INVALID_MESH, NONE_USIZE, 0);
     }
+    let bases = if let Some(images) = textures {
+        match images.bases(m, &cnormal, &big, s.uv_set) {
+            Some(t) => t,
+            None => return refuse(INVALID_MESH, NONE_USIZE, 0),
+        }
+    } else {
+        Vec::new()
+    };
     // Generated coordinates: Blender's texture space (bounds, flat axes 1).
     let mut lo = [f64::MAX; 3];
     let mut hi = [f64::MIN; 3];
@@ -696,12 +727,25 @@ fn bake_materials_impl(m: &Mesh, graphs: &[Vec<Node>], face_material: &[usize], 
         }
     }
     let mut sample_work = MAX_SAMPLE_WORK;
-    let mut sample = |f: usize, p: &Point| -> Result<Surface, Maps> {
+    let mut sample = |i: usize, bw: [f64; 3], p: &Point, pixel: Option<usize>| -> Result<Surface, Maps> {
+        let f = tri_face[i];
         let k = material_of(f);
         if spend(&mut sample_work, work_per_sample[k]).is_none() {
             return Err(refuse(INVALID_TOO_BIG, f, 0));
         }
-        if let Some(sf) = evaluate_checked(&graphs[k], p) {
+        if let Some(mut sf) = evaluate_checked(&graphs[k], p) {
+            if let Some(images) = textures {
+                let t = tris[i];
+                let normal_at = |w| if !m.flat.is_empty() && m.flat[f] { tri_ng[i] }
+                    else { mix3(cnormal[t[0]], cnormal[t[1]], cnormal[t[2]], w) };
+                let raster = pixel.map(|j| crate::material_texture::RasterPoint {
+                    width: w, height: h, pixel: j, weights: pix_w[j], normal: normal_at(pix_w[j]),
+                });
+                if !images.apply(k, m, t, bw, p, normal_at(bw), s.uv_set, raster.as_ref(),
+                                 &tangent, &bases, &mut sf) {
+                    return Err(refuse(INVALID_MESH, f, 0));
+                }
+            }
             let emission_ok = sf.emission_color.iter().all(|c| (c * sf.emission_strength).abs() <= MAX_MAP_VALUE);
             if sf.base_color.iter().all(|c| c.abs() <= MAX_MAP_VALUE) && emission_ok
                 && sf.metallic.abs() <= MAX_MAP_VALUE && sf.roughness.abs() <= MAX_MAP_VALUE
@@ -779,7 +823,7 @@ fn bake_materials_impl(m: &Mesh, graphs: &[Vec<Node>], face_material: &[usize], 
         }
         let point = point_of(i, bw);
         let ns = point.normal;
-        let sf = match sample(tri_face[i], &point) { Ok(sf) => sf, Err(r) => return r };
+        let sf = match sample(i, bw, &point, Some(j)) { Ok(sf) => sf, Err(r) => return r };
         maps.checks.material_pixels[material_of(tri_face[i])] += 1;
         maps.checks.covered += 1;
         maps.mask[j] = crate::bake_margin::BAKED;
@@ -821,8 +865,9 @@ fn bake_materials_impl(m: &Mesh, graphs: &[Vec<Node>], face_material: &[usize], 
                     inside = false;
                     break;
                 }
-                let q = point_of(i, [u, v, 1.0 - u - v]);
-                let other = match sample(tri_face[i], &q) { Ok(sf) => sf, Err(r) => return r };
+                let sub_pixel = [u, v, 1.0 - u - v];
+                let q = point_of(i, sub_pixel);
+                let other = match sample(i, sub_pixel, &q, None) { Ok(sf) => sf, Err(r) => return r };
                 got[k] = sense(&other, q.normal);
                 sum += got[k];
                 k += 1;
@@ -892,7 +937,7 @@ fn bake_materials_impl(m: &Mesh, graphs: &[Vec<Node>], face_material: &[usize], 
             tri_of_face[tri_face[i]] = i;
         }
     }
-    let side = |f: usize, ka: usize, kb: usize, t: f64| -> Option<Point> {
+    let side = |f: usize, ka: usize, kb: usize, t: f64| -> Option<(usize, [f64; 3])> {
         // The triangle of face f holding both corners, and the weights.
         let mut i = tri_of_face[f];
         while i < nt && tri_face[i] == f {
@@ -911,7 +956,7 @@ fn bake_materials_impl(m: &Mesh, graphs: &[Vec<Node>], face_material: &[usize], 
                 let mut bw = [0.0; 3];
                 bw[wa] = 1.0 - t;
                 bw[wb] = t;
-                return Some(point_of(i, bw));
+                return Some((i, bw));
             }
             i += 1;
         }
@@ -960,13 +1005,13 @@ fn bake_materials_impl(m: &Mesh, graphs: &[Vec<Node>], face_material: &[usize], 
                 let mut jump: f64 = 0.0;
                 for q in 0..3 {
                     let t = 0.25 * whole_real((q + 1) as u64);
-                    let (pa, pb) = match (side(fa, a0, a1, t), side(fb, c0, c1, t)) {
+                    let ((ia, wa), (ib, wb)) = match (side(fa, a0, a1, t), side(fb, c0, c1, t)) {
                         (Some(pa), Some(pb)) => (pa, pb),
                         (None, _) => return refuse(INVALID_MESH, fa, 0),
                         (_, None) => return refuse(INVALID_MESH, fb, 0),
                     };
-                    let sa = match sample(fa, &pa) { Ok(sf) => sf, Err(r) => return r };
-                    let sb = match sample(fb, &pb) { Ok(sf) => sf, Err(r) => return r };
+                    let sa = match sample(ia, wa, &point_of(ia, wa), None) { Ok(sf) => sf, Err(r) => return r };
+                    let sb = match sample(ib, wb, &point_of(ib, wb), None) { Ok(sf) => sf, Err(r) => return r };
                     for c in 0..3 {
                         jump = jump.max((sa.base_color[c] - sb.base_color[c]).abs());
                         let ea = sa.emission_color[c] * sa.emission_strength;

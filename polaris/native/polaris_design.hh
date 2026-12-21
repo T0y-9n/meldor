@@ -62,7 +62,7 @@ static PyObject *bpy_polaris_evaluate_binary(PyObject * /*self*/, PyObject *args
     return nullptr;
   }
   if (!PyBytes_CheckExact(bytes)) {
-    PyErr_SetString(PyExc_TypeError, "Expected immutable GLB bytes");
+    PyErr_SetString(PyExc_TypeError, "Expected an immutable bytes object");
     return nullptr;
   }
   Py_ssize_t len;
@@ -72,7 +72,7 @@ static PyObject *bpy_polaris_evaluate_binary(PyObject * /*self*/, PyObject *args
   }
   const Py_ssize_t size = PyBytes_GET_SIZE(bytes);
   if (len <= 0 || len > 270336 || size > 512 * 1024 * 1024) {
-    PyErr_SetString(PyExc_ValueError, "GLB inspection request exceeds the size limit");
+    PyErr_SetString(PyExc_ValueError, "Binary request exceeds the size limit");
     return nullptr;
   }
   // The argument tuple owns both immutable objects until this call returns.

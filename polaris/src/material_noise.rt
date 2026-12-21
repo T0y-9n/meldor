@@ -242,7 +242,13 @@ pub fn noise_texture_parts(co: [f64; 3], s: &NoiseSettings, color: bool) -> (f64
     if s.distortion != 0.0 {
         let mut d = [0.0; 4];
         for k in 0..dims {
-            let q = shift(p, k as i64, dims, dims == 3);
+            let mut q = shift(p, k as i64, dims, dims == 3);
+            if dims == 3 {
+                // The translated coordinate is a float vector before the noise lookup.
+                for axis in 0..3 {
+                    q[axis] = f32_round(q[axis]);
+                }
+            }
             d[k] = if dims == 4 { snoise4(q) } else { snoise3([q[0], q[1], q[2]]) } * s.distortion;
         }
         for k in 0..dims {

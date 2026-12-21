@@ -9,7 +9,8 @@ from struct import Struct
 from sys import byteorder
 
 from . import baking
-from .dispatch import query
+from .dispatch import binary_query, query
+from .material_packet import packet
 
 _MAX_SIDE = 1024
 _MAX_GRAPHS = 128
@@ -41,7 +42,7 @@ _INPUT_REASONS = {
     "coordinate", "real", "truncated", "integer", "range", "mesh_counts", "face_size",
     "repeated_vertex", "corner_count", "trailing_data", "image_size", "operation",
     "response_size", "request_size", "request_layout", "mesh_attributes", "graph_count",
-    "work_limit",
+    "work_limit", "texture_packet",
 }
 _GRAPH_REASONS = {
     "coordinate", "real", "truncated", "integer", "range", "duplicate_socket",
@@ -186,10 +187,11 @@ def _rejection(parts, graphs, faces):
     elif stage == "kernel":
         _require(len(parts) == 6, "kernel rejection")
         invalid = _integer(parts[2], 1, 10, "kernel reason")
-        _require(invalid in (1, 2, 3, 10), "kernel reason")
+        _require(invalid in (1, 2, 3, 4, 10), "kernel reason")
         g = _integer(parts[4], -1, len(graphs) - 1, "kernel graph")
         reason = _integer(parts[5], 0, 4, "graph reason")
-        _require((g >= 0 and reason > 0) if invalid == 10 else (g == -1 and reason == 0),
+        _require((g >= 0 and reason > 0) if invalid == 10 else
+                 (reason == 0 and (g == -1 or invalid == 3)),
                  "kernel diagnostic")
         maximum = len(graphs[g]) - 1 if g >= 0 else faces - 1
         bad = _integer(parts[3], -1, maximum, "kernel item")
@@ -197,6 +199,15 @@ def _rejection(parts, graphs, faces):
                     graph=None if g < 0 else g, graph_reason=reason)
     else:
         _require(False, "rejection")
+    if diag.get("invalid") == 4:
+        face = diag["bad"]
+        _require(face is not None, "normal map face")
+        raise _error(f"Face {face} needs a non-collapsed, consistently oriented source UV for its normal map.",
+                     f"面 {face} の法線マップ用の元UVがつぶれているか、面内で向きが反転しています。",
+                     **diag, face=face)
+    if diag.get("reason") == "texture_packet":
+        raise _error("Check the image pixels, dimensions, material bindings and UV layers.",
+                     "画像の画素、寸法、材質との対応、UV層を確認してください。", **diag)
     detail = ", ".join(f"{key}={value}" for key, value in diag.items())
     raise _error(f"Material bake was rejected ({detail}).", f"材質の焼き付けを受け付けられません（{detail}）。",
                  **diag)
@@ -295,7 +306,7 @@ def _response(response, width, height, margin, graphs, assignment):
 
 
 def bake_materials(mesh, graphs, face_material, *, width=512, height=512, uv_set=0,
-                   margin=8, edges="nearest"):
+                   margin=8, edges="nearest", images=None, bindings=None):
     """Bake graphs indexed per face into four linear RGBA float arrays.
 
     Mesh coordinates are local. UVs and optional normals are per corner in
@@ -303,7 +314,11 @@ def bake_materials(mesh, graphs, face_material, *, width=512, height=512, uv_set
     use the kernel defaults. Three-component inputs are vectors, four-component
     inputs are colors. A link is a pair of previous node and output indices.
 
-    Each image side is at most 1024. Rows run from the bottom up. Mask values
+    Source images have width, height and bottom-up linear RGBA pixels.
+    Each binding dictionary maps surface inputs to image and uv_set indices.
+    Normal maps use a tangent frame from their own UV layer.
+
+    Each output image side is at most 1024. Rows run from the bottom up. Mask values
     are 0 empty, 1 baked and 2 margin. Multiply emission RGB by emission_scale
     to recover its magnitude. The accepted flag covers the reported material
     checks. It requires a completed overlap check, no overlapping UVs and
@@ -312,13 +327,16 @@ def bake_materials(mesh, graphs, face_material, *, width=512, height=512, uv_set
     """
     try:
         command = _request(mesh, graphs, face_material, width, height, uv_set, margin, edges)
+        payload = None
+        if images is not None or bindings is not None:
+            payload = packet(command, images, bindings, graphs, len(mesh["uvs"]))
     except ValueError as exc:
         if hasattr(exc, "diagnostic"):
             raise
         raise _error(str(exc), "メッシュまたは焼き付け設定を確認してください。",
                      stage="input", reason=str(exc)) from exc
     try:
-        response = query(command)
+        response = query(command) if payload is None else binary_query("materialmaps 1", payload)
     except (ValueError, RuntimeError) as exc:
         reason = str(exc)
         raise _error("Material bake transport failed.", "材質の焼き付け通信に失敗しました。",

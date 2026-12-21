@@ -7,7 +7,7 @@ from math import isfinite
 
 import bpy
 
-from . import baking, material_nodes, mesh_material
+from . import baking, material_nodes, material_textures, mesh_material
 
 
 _MAX_MESH_ITEMS = 65_536
@@ -144,7 +144,22 @@ def _read(obj, context, uv_map):
         if mesh is None:
             raise _error("The evaluated object has no mesh surface.",
                          "評価後のオブジェクトにメッシュの面がありません。", "mesh")
-        return _mesh_data(mesh, evaluated.material_slots, uv_map)
+        data, layer, render_uv, materials, assignment = _mesh_data(mesh, evaluated.material_slots, uv_map)
+        uv_check = _check_uv(data)
+        names = [layer] + [uv.name for uv in mesh.uv_layers if uv.name != layer]
+        textures = material_textures.TextureSet(names, render_uv)
+        graphs = _graphs(materials, layer, render_uv, textures)
+        # Read only referenced layers while the evaluated mesh is alive.
+        for name in textures.layers[1:]:
+            source = mesh.uv_layers[name].uv
+            coords = [tuple(item.vector) for item in source]
+            if (len(coords) != len(mesh.loops)
+                    or any(not -1e6 <= value <= 1e6 for pair in coords for value in pair)):
+                raise _error(f"Invalid source coordinates on UV map {name}.",
+                             f"元のUVマップ {name} に不正な座標があります。", "uv", uv_map=name)
+            data["uvs"].append(coords)
+        slots = [slot for slot, _ in materials]
+        return data, layer, slots, assignment, uv_check, graphs, textures
     finally:
         evaluated.to_mesh_clear()
 
@@ -183,14 +198,15 @@ def _check_uv(mesh):
     return report
 
 
-def _graphs(materials, uv_map, render_uv):
+def _graphs(materials, uv_map, render_uv, textures):
     if len(materials) > mesh_material._MAX_GRAPHS:
         raise _error("Use at most 128 materials per mesh.", "1メッシュの材質は128個までです。", "material")
     graphs = []
     nodes = 0
     for slot, material in materials:
         try:
-            graph = material_nodes.graph_for_material(material, uv_map=uv_map, render_uv=render_uv)
+            graph = material_nodes.graph_for_material(material, uv_map=uv_map, render_uv=render_uv,
+                                                      textures=textures)
         except (ValueError, RuntimeError) as cause:
             raise _error(f"Could not read material slot {slot}. {_reason(cause)}",
                          f"材質スロット {slot} を読み取れませんでした。{_reason(cause)}",
@@ -278,19 +294,19 @@ def bake_material_object(obj, *, uv_map=None, width=512, height=512, margin=8,
     if context is None:
         context = bpy.context
     try:
-        mesh, layer, render_uv, materials, face_material = _read(obj, context, uv_map)
+        mesh, layer, slots, face_material, uv_check, graphs, textures = _read(obj, context, uv_map)
     except (RuntimeError, ReferenceError) as cause:
         raise _error(f"Could not read the evaluated mesh. {cause}",
                      f"評価後のメッシュを読み取れませんでした。{_reason(cause)}",
                      "mesh", detail=str(cause)) from cause
-    uv_check = _check_uv(mesh)
-    graphs = _graphs(materials, layer, render_uv)
-    omitted = [slot for (slot, _), graph in zip(materials, graphs)
+    omitted = [slot for slot, graph in zip(slots, graphs)
                if graph[-1]["inputs"].get(3, 1.5) != 1.5 or graph[-1]["inputs"].get(5, 0.0) != 0.0]
-    diagnostics = {"uv_map": layer, "uv_check": uv_check}
+    diagnostics = {"uv_map": layer, "uv_check": uv_check,
+                   "texture_layers": textures.layers, "source_images": len(textures.images)}
+    inputs = {"images": textures.images, "bindings": textures.bindings} if textures.images else {}
     try:
         result = mesh_material.bake_materials(mesh, graphs, face_material, width=width, height=height,
-                                              uv_set=0, margin=margin, edges=edges)
+                                              uv_set=0, margin=margin, edges=edges, **inputs)
     except (ValueError, RuntimeError) as cause:
         raise _error(f"Could not bake the object materials. {_reason(cause)}",
                      f"オブジェクトの材質を焼き付けられませんでした。{_reason(cause)}",
@@ -299,11 +315,12 @@ def bake_material_object(obj, *, uv_map=None, width=512, height=512, margin=8,
     if not isinstance(result, dict):
         raise _error("The material baker did not return a result.",
                      "材質の焼き付け結果が返りませんでした。", "bake", **diagnostics)
-    slots = [slot for slot, _ in materials]
     lost = (result.get("checks") or {}).get("missing_indices", ())
     diagnostics["missing_slots"] = [slots[i] for i in lost]
     _validate_result(result, width, height, diagnostics)
     result = {**result, "uv_map": layer, "uv_check": uv_check, "optical_slots": omitted,
-              "material_slots": slots}
+              "material_slots": slots, "face_material": face_material, "coats": textures.coats,
+              "texture_layers": textures.layers,
+              "source_images": len(textures.images)}
     images = _pack_images(obj.name, width, height, result, diagnostics)
     return images, result
