@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import bmesh
 import bpy
 
-from . import batch_editing, editing
+from . import batch_editing, editing, edit_options
 
 
 _MESH_ATTRIBUTES = {
@@ -55,7 +55,7 @@ def _point(row, size):
     return tuple(row)
 
 
-def _check_attributes(mesh):
+def _check_attributes(mesh, allow_marks):
     if len(mesh.uv_layers) > 1:
         raise ValueError(_text("Only one UV map can be preserved", "保持できるUVマップは1枚です"))
     if mesh.shape_keys or mesh.has_custom_normals:
@@ -68,6 +68,8 @@ def _check_attributes(mesh):
             flags[prefix + layer.name] = "CORNER"
     for attr in mesh.attributes:
         kind = (attr.domain, attr.data_type)
+        if allow_marks and attr.name == "crease_edge" and kind == ("EDGE", "FLOAT"):
+            continue
         if _MESH_ATTRIBUTES.get(attr.name) == kind:
             continue
         if layer is not None and attr.name == layer.name and kind == ("CORNER", "FLOAT2"):
@@ -77,14 +79,19 @@ def _check_attributes(mesh):
         raise ValueError(_text(f"Cannot preserve mesh attribute: {attr.name}",
                                f"保持できないメッシュ属性です（{attr.name}）"))
     for name, domain in flags.items():
+        if allow_marks and name in {"uv_seam", "sharp_edge"}:
+            continue
         attr = mesh.attributes.get(name)
         if (attr is not None and ((attr.domain, attr.data_type) != (domain, "BOOLEAN")
                                   or any(item.value for item in attr.data))):
             raise ValueError(_text(f"Cannot preserve mesh attribute: {name}",
                                    f"保持できないメッシュ属性です（{name}）"))
     if (any(v.hide for v in mesh.vertices)
-            or any(e.hide or e.use_seam or e.use_edge_sharp for e in mesh.edges)
+            or any(e.hide or (not allow_marks and (e.use_seam or e.use_edge_sharp))
+                   for e in mesh.edges)
             or any(f.hide for f in mesh.polygons)):
+        if allow_marks:
+            raise ValueError(_text("Unhide all mesh elements first", "メッシュの全要素を表示してください"))
         raise ValueError(_text("Hidden elements, seams and sharp edges cannot be preserved",
                                "非表示の要素、シーム、シャープ辺は保持できません"))
 
@@ -116,7 +123,23 @@ def _read_mesh(obj, slots, ordered_selection):
             bpy.data.meshes.remove(snapshot)
 
 
-def _source(obj, context, explicit):
+def _edge_marks(mesh):
+    seams, sharp, creases = [], [], []
+    weights = mesh.attributes.get("crease_edge")
+    for edge in mesh.edges:
+        pair = _pair(edge.vertices)
+        if edge.use_seam:
+            seams.append(pair)
+        if edge.use_edge_sharp:
+            sharp.append(pair)
+        if weights is not None:
+            value = weights.data[edge.index].value
+            if value != 0.0:
+                creases.append((*pair, value))
+    return dict(seams=seams, sharp=sharp, creases=creases)
+
+
+def _source(obj, context, explicit, *, allow_marks=False):
     if (obj is None or obj.type != 'MESH' or obj.data is None
             or (obj.mode, context.mode) not in {('OBJECT', 'OBJECT'), ('EDIT', 'EDIT_MESH')}):
         raise ValueError(_text("Choose a mesh in Object or Edit Mode",
@@ -135,11 +158,11 @@ def _source(obj, context, explicit):
         raise ValueError(_text("The object transform is not finite", "オブジェクトの変換が有限ではありません"))
 
     slots = tuple(slot.material for slot in obj.material_slots)
-    _check_attributes(obj.data)
+    _check_attributes(obj.data, allow_marks)
     modes = context.tool_settings.mesh_select_mode if obj.mode == 'EDIT' else (True, True, True)
     with _read_mesh(obj, slots, explicit is None and modes[0]) as (mesh, history):
         if mesh is not obj.data:
-            _check_attributes(mesh)
+            _check_attributes(mesh, allow_marks)
         positions = tuple(_point(tuple(v.co), 3) for v in mesh.vertices)
         faces = tuple(tuple(face.vertices) for face in mesh.polygons)
         layer = mesh.uv_layers.active
@@ -166,7 +189,7 @@ def _source(obj, context, explicit):
             name=obj.name, matrix=matrix, collection=collection, slots=slots,
             uv_name=None if layer is None else layer.name, smooth=smooth,
             positions=positions, faces=faces, uvs=uvs, materials=indices if slots else (),
-            loose=loose, selection=selection,
+            loose=loose, selection=selection, marks=_edge_marks(mesh) if allow_marks else {},
         )
 
 
@@ -222,8 +245,35 @@ def _checked_mesh(fields, selection, source, vertex_source, face_source):
     if not selected[1] <= edges:
         raise ValueError(_text("A selected edge is missing from the result",
                                "選択された辺が結果にありません"))
+    marks = _checked_marks(fields, count, edges)
     return SimpleNamespace(positions=positions, faces=faces, uvs=uvs, materials=materials,
-                           loose=loose, edges=edges, smooth=smooth, selection=selected)
+                           loose=loose, edges=edges, smooth=smooth, selection=selected, marks=marks)
+
+
+def _checked_marks(fields, count, edges):
+    seams = {_edge(pair, count) for pair in fields.get("seams", ())}
+    sharp = {_edge(pair, count) for pair in fields.get("sharp", ())}
+    creases = {_edge((a, b), count): weight for a, b, weight in fields.get("creases", ())}
+    if (not (seams | sharp | creases.keys()) <= edges
+            or any(type(v) not in (int, float) or not 0 <= v <= 1 for v in creases.values())):
+        raise ValueError(_text("Invalid result edge marks", "結果の辺の印が不正です"))
+    return seams, sharp, creases
+
+
+def _write_marks(mesh, marks):
+    seams, sharp, creases = marks
+    # Adding an attribute can invalidate an earlier RNA handle. Set the
+    # boolean flags first, then obtain the final crease layer.
+    for edge in mesh.edges:
+        pair = _pair(edge.vertices)
+        edge.use_seam = pair in seams
+        edge.use_edge_sharp = pair in sharp
+    weights = mesh.attributes.get("crease_edge")
+    if weights is None and creases:
+        weights = mesh.attributes.new("crease_edge", 'FLOAT', 'EDGE')
+    if weights is not None:
+        for edge in mesh.edges:
+            weights.data[edge.index].value = creases.get(_pair(edge.vertices), 0.0)
 
 
 def _checked_report(report, source):
@@ -278,6 +328,8 @@ def _stage(source, result, title, meshes, objects):
         edge.select = _pair(edge.vertices) in edges
     for vertex in mesh.vertices:
         vertex.select = vertex.index in points
+    if any(result.marks):
+        _write_marks(mesh, result.marks)
     mesh.update()
 
     obj = bpy.data.objects.new(title, mesh)
@@ -293,7 +345,15 @@ def edit_object(obj, operation, *, vertices=None, edges=None, selected_faces=Non
     order. An explicit selection disables all three screen selections.
     The source and the current object selection stay in place.
     """
-    if {"positions", "faces", "uvs", "materials", "loose_edges"}.intersection(settings):
+    extended = isinstance(operation, str) and operation in edit_options.EDIT
+    source, request = _object_request(obj, vertices, edges, selected_faces, settings, extended)
+    report = editing.edit_mesh(source.positions, source.faces, operation=operation,
+                               locked=locked, **request, **settings)
+    return _publish_edit(source, report)
+
+
+def _object_request(obj, vertices, edges, selected_faces, settings, allow_marks):
+    if {"positions", "faces", "uvs", "materials", "loose_edges", "seams", "sharp", "creases"}.intersection(settings):
         raise ValueError(_text("Geometry and attributes come from the source mesh",
                                "形状と属性は元のメッシュから読み取ります"))
     explicit = None
@@ -303,14 +363,106 @@ def edit_object(obj, operation, *, vertices=None, edges=None, selected_faces=Non
                              for rows in (vertices, edges, selected_faces))
         except TypeError as exc:
             raise ValueError(_text("Selections must be iterable", "選択は要素の列で指定してください")) from exc
-    source = _source(obj, bpy.context, explicit)
+    source = _source(obj, bpy.context, explicit, allow_marks=allow_marks)
     points, edge_selection, faces = source.selection
-    report = editing.edit_mesh(
-        source.positions, source.faces, operation=operation, vertices=points,
-        edges=edge_selection, selected_faces=faces, uvs=source.uvs,
-        materials=source.materials, loose_edges=source.loose, locked=locked, **settings,
-    )
-    return _publish_edit(source, report)
+    request = dict(vertices=points, edges=edge_selection, selected_faces=faces,
+                   uvs=source.uvs, materials=source.materials,
+                   loose_edges=source.loose, **source.marks)
+    return source, request
+
+
+def _check_live_mesh(source, vertices, edges, faces):
+    indices = {v: i for i, v in enumerate(vertices)}
+    pairs = tuple(_pair(indices[v] for v in e.verts) for e in edges)
+    expected = set(source.loose)
+    for row in source.faces:
+        expected.update(_pair((row[i - 1], v)) for i, v in enumerate(row))
+    if (len(vertices) != len(source.positions) or len(pairs) != len(expected)
+            or set(pairs) != expected or len(faces) != len(source.faces)
+            or any(tuple(v.co) != p for v, p in zip(vertices, source.positions))
+            or any(tuple(indices[v] for v in f.verts) != row for f, row in zip(faces, source.faces))):
+        raise RuntimeError(_text("The mesh changed during the query", "選択の計算中にメッシュが変わりました"))
+    return pairs
+
+
+def select_object(obj, operation, *, vertices=None, edges=None, selected_faces=None, **settings):
+    """Replace the live Edit Mode selection after validating the whole query."""
+    if bpy.context.mode != 'EDIT_MESH' or obj is None or obj.mode != 'EDIT':
+        raise ValueError(_text("Select a mesh in Edit Mode", "編集モードでメッシュを選んでください"))
+    source, request = _object_request(obj, vertices, edges, selected_faces, settings, True)
+    report = editing.select_mesh(source.positions, source.faces, operation=operation,
+                                 **request, **settings)
+    live = bmesh.from_edit_mesh(obj.data)
+    verts, lines, polys = tuple(live.verts), tuple(live.edges), tuple(live.faces)
+    pairs = _check_live_mesh(source, verts, lines, polys)
+    chosen = report["selection"]
+    points = set(chosen["vertices"])
+    sides = {_pair(pair) for pair in chosen["edges"]}
+    faces = set(chosen["faces"])
+    if not sides.issubset(pairs):
+        raise RuntimeError(_text("An edge in the result is missing", "選択結果に存在しない辺があります"))
+    changes = [(v, i in points) for i, v in enumerate(verts)]
+    changes.extend((e, pair in sides) for e, pair in zip(lines, pairs))
+    changes.extend((f, i in faces) for i, f in enumerate(polys))
+    previous = [(element, element.select) for element, _ in changes]
+    history, active = tuple(live.select_history), live.faces.active
+    def apply(rows):
+        # Deselecting a face can also clear its sides, so clear first and
+        # then add the requested vertices, edges and faces in that order.
+        for element, _ in reversed(rows):
+            if element.select:
+                element.select_set(False)
+        for element, value in rows:
+            if value:
+                element.select_set(True)
+        if any(element.select != value for element, value in rows):
+            raise RuntimeError(_text("Selection changed during application", "選択の反映中に結果が変わりました"))
+
+    try:
+        live.select_history.clear()
+        apply(changes)
+        live.faces.active = polys[chosen["faces"][-1]] if faces else None
+        bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
+    except Exception:
+        apply(previous)
+        live.faces.active = active
+        live.select_history.clear()
+        for element in history:
+            live.select_history.add(element)
+        bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
+        raise
+    return report
+
+
+def mark_object(obj, operation, *, vertices=None, edges=None, selected_faces=None, **settings):
+    """Return an independent object and the edge mark report. Keep the original intact."""
+    source, request = _object_request(obj, vertices, edges, selected_faces, settings, True)
+    report = editing.mark_mesh(source.positions, source.faces, operation=operation,
+                               **request, **settings)
+    with _read_mesh(obj, source.slots, False) as (snapshot, _):
+        if (tuple(tuple(v.co) for v in snapshot.vertices) != source.positions
+                or tuple(tuple(f.vertices) for f in snapshot.polygons) != source.faces):
+            raise RuntimeError(_text("The source mesh changed", "元のメッシュが変わりました"))
+        topology = {_pair(e.vertices) for e in snapshot.edges}
+        marks = _checked_marks(report, len(snapshot.vertices), topology)
+        mesh = snapshot.copy()
+    result = None
+    try:
+        mesh.name = source.name + _text(" · Edge Marks", "・辺の印")
+        for i, material in enumerate(source.slots):
+            mesh.materials[i] = material
+        _write_marks(mesh, marks)
+        mesh.update()
+        result = bpy.data.objects.new(mesh.name, mesh)
+        result.matrix_world = source.matrix
+        source.collection.objects.link(result)
+        bpy.context.view_layer.update()
+    except Exception:
+        if result is not None:
+            bpy.data.objects.remove(result, do_unlink=True)
+        bpy.data.meshes.remove(mesh)
+        raise
+    return result, report
 
 
 def edit_object_batch(obj, *, steps, locked=()):

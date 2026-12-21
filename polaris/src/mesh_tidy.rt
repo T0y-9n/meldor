@@ -1,0 +1,817 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Face clean-up edits: triangulate, poke and edge subdivide
+// here; triangles to quads and grid fill in mesh_tidy_join.rt.
+//
+// On the basic edits' working copy and checks (edit.rt), as the shape
+// edits: the input is never changed, every vertex and face says where it
+// came from, materials and UVs are carried, and a result that fails the
+// checks is refused.
+//
+// Triangulate (Blender's Triangulate Faces): quads by one of five rules,
+// faces of 5 or more corners by ear clipping (CLIP) and then by turning
+// diagonals while that makes the triangles rounder (BEAUTY). The rules and
+// the measure follow Blender 5.3.1 (worked out from its results, no code
+// copied): BEAUTY keeps the diagonal whose two triangles have the larger
+// sum of area over perimeter, measured in the face's plane; ears are cut
+// from the first corner on, and after each cut the search goes on two
+// corners further, which spreads the cuts round the face.
+//
+// Poke (Blender's Poke Faces): a new vertex at each selected face's centre
+// (weighted median by default: each corner weighted by its two edges'
+// length), moved `offset` along the face normal, and a fan of triangles.
+//
+// Subdivide (Blender's Subdivide, no smoothing): every selected edge gets
+// `cuts` evenly spaced vertices, shared by the faces on both sides. A
+// selected triangle or quad becomes a grid of (cuts + 1)^2 triangles or
+// quads; any other face along a cut edge keeps its shape with the new
+// vertices in its border (as Blender with n-gons allowed).
+
+use crate::edit::*;
+use crate::edit_topo::NONE;
+use crate::numeric::{real, root};
+
+pub const QUAD_BEAUTY: usize = 0;
+pub const QUAD_FIXED: usize = 1;      // along corners 0-2
+pub const QUAD_ALTERNATE: usize = 2;  // along corners 1-3
+pub const QUAD_SHORTEST: usize = 3;
+pub const QUAD_LONGEST: usize = 4;
+
+pub const NGON_BEAUTY: usize = 0;
+pub const NGON_CLIP: usize = 1;
+
+pub const CENTER_MEDIAN_WEIGHTED: usize = 0;
+pub const CENTER_MEAN: usize = 1;
+pub const CENTER_BOUNDS: usize = 2;
+
+pub const MAX_CUTS: usize = 100;
+
+pub const WARN_TRIANGULATE_FALLBACK: usize = 30; // a face with no ear (folded): cut as a fan
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn lerp3(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+}
+
+fn lerp2(a: [f64; 2], b: [f64; 2], t: f64) -> [f64; 2] {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+}
+
+fn len3(a: [f64; 3]) -> f64 {
+    root(dot(a, a))
+}
+
+fn base(allow_damage: bool) -> Settings {
+    let mut b = settings(MOVE);
+    b.allow_damage = allow_damage;
+    b
+}
+
+// Newell normal of a corner list.
+pub(crate) fn mesh_work_units(w: &Work) -> usize {
+    let mut units = w.pos.len().saturating_add(w.faces.len());
+    for f in 0..w.faces.len() {
+        units = units.saturating_add(w.faces[f].len());
+    }
+    units
+}
+
+pub fn normal_of(pos: &Vec<[f64; 3]>, c: &Vec<usize>) -> [f64; 3] {
+    let k = c.len();
+    let mut n = [0.0; 3];
+    for i in 0..k {
+        let a = pos[c[i]];
+        let b = pos[c[(i + 1) % k]];
+        n[0] += (a[1] - b[1]) * (a[2] + b[2]);
+        n[1] += (a[2] - b[2]) * (a[0] + b[0]);
+        n[2] += (a[0] - b[0]) * (a[1] + b[1]);
+    }
+    n
+}
+
+// The face in its own plane: an orthonormal frame round its normal, so
+// lengths and areas are kept, counter-clockwise when seen from in front.
+pub fn flat(pos: &Vec<[f64; 3]>, c: &Vec<usize>) -> Vec<[f64; 2]> {
+    let n = match unit(normal_of(pos, c)) {
+        Some(n) => n,
+        None => [0.0, 0.0, 1.0],
+    };
+    let a = if n[0].abs() <= n[1].abs() && n[0].abs() <= n[2].abs() { [1.0, 0.0, 0.0] } else if n[1].abs() <= n[2].abs() { [0.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0] };
+    let e1 = match unit(cross(n, a)) {
+        Some(e) => e,
+        None => [1.0, 0.0, 0.0],
+    };
+    let e2 = cross(n, e1);
+    let mut out = Vec::with_capacity(c.len());
+    for &v in c {
+        out.push([dot(pos[v], e2), dot(pos[v], e1)]);
+    }
+    // e2 x e1 = -n, so (e2, e1) runs counter-clockwise seen along -n; swap
+    // to make it counter-clockwise seen from in front.
+    for i in 0..out.len() {
+        let t = out[i][0];
+        out[i][0] = out[i][1];
+        out[i][1] = t;
+    }
+    out
+}
+
+fn cross2(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+fn len2(a: [f64; 2], b: [f64; 2]) -> f64 {
+    root((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]))
+}
+
+// For a quad v1 v2 v3 v4 now split along 2-4: below zero when 1-3 is the
+// better split (larger sum of area over perimeter), above when it is not
+// or cannot be used. Splits that would turn a triangle over or leave it
+// without area are never chosen.
+pub fn rotate_measure(v1: [f64; 2], v2: [f64; 2], v3: [f64; 2], v4: [f64; 2]) -> f64 {
+    let eps = 1e-12;
+    let a234 = cross2(v2, v3, v4);
+    let a241 = cross2(v2, v4, v1);
+    let a123 = cross2(v1, v2, v3);
+    let a134 = cross2(v1, v3, v4);
+    if (a123 >= 0.0) != (a134 >= 0.0) || a123.abs() <= eps || a134.abs() <= eps {
+        return f64::MAX; // 1-3 unusable
+    }
+    if (a234 >= 0.0) != (a241 >= 0.0) || a234.abs() <= eps || a241.abs() <= eps {
+        return -f64::MAX; // 2-4 unusable: always turn
+    }
+    let (l12, l23, l34, l41) = (len2(v1, v2), len2(v2, v3), len2(v3, v4), len2(v4, v1));
+    let (l13, l24) = (len2(v1, v3), len2(v2, v4));
+    let f24 = a234.abs() / (l23 + l34 + l24) + a241.abs() / (l41 + l12 + l24);
+    let f13 = a123.abs() / (l12 + l23 + l13) + a134.abs() / (l34 + l41 + l13);
+    f24 - f13
+}
+
+// Triangles of one face as corner positions (0..n), each in the face's
+// winding. `fallback` is set when ears ran out (a folded face).
+pub fn triangles_of(pos: &Vec<[f64; 3]>, c: &Vec<usize>, quad: usize, ngon: usize, fallback: &mut bool) -> Vec<[usize; 3]> {
+    let mut remaining = usize::MAX;
+    match triangles_of_budgeted(pos, c, quad, ngon, fallback, &mut remaining) {
+        Some(tris) => tris,
+        None => Vec::new(),
+    }
+}
+
+fn triangles_of_budgeted(pos: &Vec<[f64; 3]>, c: &Vec<usize>, quad: usize, ngon: usize, fallback: &mut bool, remaining: &mut usize) -> Option<Vec<[usize; 3]>> {
+    let n = c.len();
+    if n == 3 {
+        return Some(vec![[0, 1, 2]]);
+    }
+    let p = flat(pos, c);
+    if n == 4 {
+        let split02 = match quad {
+            QUAD_FIXED => true,
+            QUAD_ALTERNATE => false,
+            QUAD_SHORTEST => len3(sub(pos[c[0]], pos[c[2]])) < len3(sub(pos[c[1]], pos[c[3]])),
+            QUAD_LONGEST => len3(sub(pos[c[0]], pos[c[2]])) > len3(sub(pos[c[1]], pos[c[3]])),
+            _ => rotate_measure(p[0], p[1], p[2], p[3]) < 0.0,
+        };
+        return Some(if split02 { vec![[0, 1, 2], [0, 2, 3]] } else { vec![[1, 2, 3], [1, 3, 0]] });
+    }
+    let mut tris = ear_clip_budgeted(&p, fallback, remaining)?;
+    if ngon == NGON_BEAUTY && !beautify_budgeted(&p, &mut tris, remaining) {
+        return None;
+    }
+    Some(tris)
+}
+
+// Ear clipping: an ear is a corner turning left whose triangle holds no
+// corner that turns right (or straight), inside or on its border.
+fn ear_clip_budgeted(p: &Vec<[f64; 2]>, fallback: &mut bool, remaining: &mut usize) -> Option<Vec<[usize; 3]>> {
+    let n = p.len();
+    let mut next: Vec<usize> = Vec::with_capacity(n);
+    let mut prev: Vec<usize> = Vec::with_capacity(n);
+    for i in 0..n {
+        next.push((i + 1) % n);
+        prev.push((i + n - 1) % n);
+    }
+    let mut alive = vec![true; n];
+    let mut left = n;
+    let mut out: Vec<[usize; 3]> = Vec::with_capacity(n - 2);
+    let mut start = 0;
+    while left > 3 {
+        let mut i = start;
+        let mut found = NONE;
+        for _ in 0..left {
+            if !crate::edit::spend_work(remaining, 1) { return None; }
+            match is_ear_budgeted(p, &next, &prev, &alive, i, remaining) {
+                Some(true) => { found = i; break; }
+                Some(false) => {}
+                None => return None,
+            }
+            i = next[i];
+        }
+        if found == NONE {
+            *fallback = true;
+            let mut j = start;
+            found = start;
+            for _ in 0..left {
+                if !crate::edit::spend_work(remaining, 1) { return None; }
+                if cross2(p[prev[j]], p[j], p[next[j]]) > 0.0 {
+                    found = j;
+                    break;
+                }
+                j = next[j];
+            }
+        }
+        let (a, b) = (prev[found], next[found]);
+        out.push([a, found, b]);
+        alive[found] = false;
+        next[a] = b;
+        prev[b] = a;
+        left -= 1;
+        start = next[b];
+    }
+    let a = start;
+    out.push([prev[a], a, next[a]]);
+    lowest_first(&mut out);
+    Some(out)
+}
+
+fn is_ear_budgeted(p: &Vec<[f64; 2]>, next: &Vec<usize>, prev: &Vec<usize>, alive: &Vec<bool>, i: usize, remaining: &mut usize) -> Option<bool> {
+    let (a, b, c) = (p[prev[i]], p[i], p[next[i]]);
+    if cross2(a, b, c) <= 0.0 {
+        return Some(false);
+    }
+    let mut j = next[next[i]];
+    while j != prev[i] {
+        if !crate::edit::spend_work(remaining, 1) { return None; }
+        if alive[j] && cross2(p[prev[j]], p[j], p[next[j]]) <= 0.0 {
+            let q = p[j];
+            if cross2(a, b, q) >= 0.0 && cross2(b, c, q) >= 0.0 && cross2(c, a, q) >= 0.0 {
+                return Some(false);
+            }
+        }
+        j = next[j];
+    }
+    Some(true)
+}
+
+// Each triangle turned (not reordered) so its lowest corner comes first.
+fn lowest_first(tris: &mut Vec<[usize; 3]>) {
+    for i in 0..tris.len() {
+        let t = tris[i];
+        tris[i] = if t[0] < t[1] && t[0] < t[2] { t } else if t[1] < t[2] { [t[1], t[2], t[0]] } else { [t[2], t[0], t[1]] };
+    }
+}
+
+fn is_ear(p: &Vec<[f64; 2]>, next: &Vec<usize>, prev: &Vec<usize>, alive: &Vec<bool>, i: usize) -> bool {
+    let (a, b, c) = (p[prev[i]], p[i], p[next[i]]);
+    if cross2(a, b, c) <= 0.0 {
+        return false;
+    }
+    let mut j = next[next[i]];
+    while j != prev[i] {
+        if alive[j] && cross2(p[prev[j]], p[j], p[next[j]]) <= 0.0 {
+            let q = p[j];
+            if cross2(a, b, q) >= 0.0 && cross2(b, c, q) >= 0.0 && cross2(c, a, q) >= 0.0 {
+                return false;
+            }
+        }
+        j = next[j];
+    }
+    true
+}
+
+// Turn diagonals while the rotate measure says the turn is better.
+fn beautify_budgeted(p: &Vec<[f64; 2]>, tris: &mut Vec<[usize; 3]>, remaining: &mut usize) -> bool {
+    let n = p.len();
+    for _pass in 0..(4 * n) {
+        let mut turned = false;
+        for i in 0..tris.len() {
+            for j in (i + 1)..tris.len() {
+                if !crate::edit::spend_work(remaining, 1) { return false; }
+                let ti = tris[i];
+                let tj = tris[j];
+                for e in 0..3 {
+                    let x = ti[e];
+                    let y = ti[(e + 1) % 3];
+                    let r = ti[(e + 2) % 3];
+                    let mut s = NONE;
+                    for f in 0..3 {
+                        if tj[f] == y && tj[(f + 1) % 3] == x {
+                            s = tj[(f + 2) % 3];
+                        }
+                    }
+                    if s == NONE { continue; }
+                    if rotate_measure(p[s], p[y], p[r], p[x]) < -1e-12 {
+                        tris[i] = [s, y, r];
+                        tris[j] = [r, x, s];
+                        turned = true;
+                    }
+                    break;
+                }
+            }
+        }
+        if !turned { break; }
+    }
+    lowest_first(tris);
+    true
+}
+
+pub struct TriangulateSettings {
+    pub quad: usize,
+    pub ngon: usize,
+    pub allow_damage: bool,
+}
+
+pub fn triangulate_settings() -> TriangulateSettings {
+    TriangulateSettings { quad: QUAD_BEAUTY, ngon: NGON_BEAUTY, allow_damage: false }
+}
+
+pub fn triangulate(m: &Mesh, sel: &Selection, s: &TriangulateSettings) -> Output {
+    if s.quad > QUAD_LONGEST || s.ngon > NGON_CLIP {
+        return invalid(INVALID_SETTINGS, NONE);
+    }
+    let b = base(s.allow_damage);
+    let mut w = match begin(m, sel, &b) {
+        Ok(w) => w,
+        Err(o) => return o,
+    };
+    let fl = flags(&w, sel);
+    let nf0 = w.faces.len();
+    let mut new_tris = 0;
+    let mut any = false;
+    for f in 0..nf0 {
+        if fl.f[f] {
+            any = true;
+            new_tris += w.faces[f].len() - 3;
+        }
+    }
+    if !any {
+        return invalid(INVALID_EMPTY, NONE);
+    }
+    if nf0 + new_tris > MAX_FACES {
+        return invalid(INVALID_COUNT, NONE);
+    }
+    let mut remaining = crate::edit::MAX_EDIT_WORK;
+    if !crate::edit::spend_work(&mut remaining, mesh_work_units(&w)) {
+        return invalid(INVALID_COUNT, NONE);
+    }
+    let mut fallback = false;
+    w.sel_f.clear();
+    for f in 0..nf0 {
+        if !fl.f[f] {
+            continue;
+        }
+        let c = w.faces[f].clone();
+        let uv = w.fuv[f].clone();
+        if c.len() == 3 {
+            w.sel_f.push(f);
+            continue;
+        }
+        let tris = match triangles_of_budgeted(&w.pos, &c, s.quad, s.ngon, &mut fallback, &mut remaining) {
+            Some(tris) => tris,
+            None => return invalid(INVALID_COUNT, NONE),
+        };
+        let mat = w.fmat[f];
+        for k in 0..tris.len() {
+            let t = tris[k];
+            let cs = vec![c[t[0]], c[t[1]], c[t[2]]];
+            let us = vec![uv[t[0]], uv[t[1]], uv[t[2]]];
+            if k == 0 {
+                w.faces[f] = cs;
+                w.fuv[f] = us;
+                w.sel_f.push(f);
+            } else {
+                let nf = w.add_face(cs, us, mat, f);
+                w.sel_f.push(nf);
+            }
+        }
+    }
+    if fallback {
+        w.warnings.push(WARN_TRIANGULATE_FALLBACK);
+    }
+    finish(m, w, &fl.table, false, &b, false, Vec::new(), Vec::new(), 0)
+}
+
+pub struct PokeSettings {
+    pub offset: f64,
+    pub relative: bool, // offset times the face's mean edge length
+    pub center: usize,
+    pub allow_damage: bool,
+}
+
+pub fn poke_settings() -> PokeSettings {
+    PokeSettings { offset: 0.0, relative: false, center: CENTER_MEDIAN_WEIGHTED, allow_damage: false }
+}
+
+pub fn poke(m: &Mesh, sel: &Selection, s: &PokeSettings) -> Output {
+    if !s.offset.is_finite() || s.offset.abs() > MAX_COORD || s.center > CENTER_BOUNDS {
+        return invalid(INVALID_SETTINGS, NONE);
+    }
+    let b = base(s.allow_damage);
+    let mut w = match begin(m, sel, &b) {
+        Ok(w) => w,
+        Err(o) => return o,
+    };
+    let fl = flags(&w, sel);
+    let nf0 = w.faces.len();
+    let mut count = 0;
+    let mut corners = 0;
+    for f in 0..nf0 {
+        if fl.f[f] {
+            count += 1;
+            corners += w.faces[f].len();
+        }
+    }
+    if count == 0 {
+        return invalid(INVALID_EMPTY, NONE);
+    }
+    if w.pos.len() + count > MAX_VERTICES || nf0 + corners > MAX_FACES {
+        return invalid(INVALID_COUNT, NONE);
+    }
+    let mut remaining = crate::edit::MAX_EDIT_WORK;
+    let poke_work = mesh_work_units(&w).saturating_add(corners.saturating_mul(3));
+    if !crate::edit::spend_work(&mut remaining, poke_work) {
+        return invalid(INVALID_COUNT, NONE);
+    }
+    w.sel_f.clear();
+    w.sel_v.clear();
+    for f in 0..nf0 {
+        if !fl.f[f] {
+            continue;
+        }
+        let c = w.faces[f].clone();
+        let uv = w.fuv[f].clone();
+        let k = c.len();
+        // Weights per corner.
+        let mut wt = vec![1.0; k];
+        let mut sum_len = 0.0;
+        for i in 0..k {
+            let l = len3(sub(w.pos[c[(i + 1) % k]], w.pos[c[i]]));
+            sum_len += l;
+        }
+        if s.center == CENTER_MEDIAN_WEIGHTED {
+            for i in 0..k {
+                let lp = len3(sub(w.pos[c[i]], w.pos[c[(i + k - 1) % k]]));
+                let ln = len3(sub(w.pos[c[(i + 1) % k]], w.pos[c[i]]));
+                wt[i] = lp + ln;
+            }
+        }
+        let mut cen = [0.0; 3];
+        let mut cuv = [0.0; 2];
+        let mut total = 0.0;
+        for i in 0..k {
+            for d in 0..3 {
+                cen[d] += w.pos[c[i]][d] * wt[i];
+            }
+            cuv[0] += uv[i][0] * wt[i];
+            cuv[1] += uv[i][1] * wt[i];
+            total += wt[i];
+        }
+        if total > 0.0 {
+            for d in 0..3 {
+                cen[d] /= total;
+            }
+            cuv = [cuv[0] / total, cuv[1] / total];
+        } else {
+            // A collapsed face has zero edge-length weights. Keep its
+            // weighted center at the mean of its existing corners.
+            for i in 0..k {
+                for d in 0..3 {
+                    cen[d] += w.pos[c[i]][d];
+                }
+                cuv[0] += uv[i][0];
+                cuv[1] += uv[i][1];
+            }
+            let count = real(k);
+            for d in 0..3 {
+                cen[d] /= count;
+            }
+            cuv = [cuv[0] / count, cuv[1] / count];
+        }
+        if s.center == CENTER_BOUNDS {
+            let mut lo = w.pos[c[0]];
+            let mut hi = lo;
+            for i in 1..k {
+                for d in 0..3 {
+                    lo[d] = lo[d].min(w.pos[c[i]][d]);
+                    hi[d] = hi[d].max(w.pos[c[i]][d]);
+                }
+            }
+            cen = [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), 0.5 * (lo[2] + hi[2])];
+        }
+        let nrm = match unit(normal_of(&w.pos, &c)) {
+            Some(n) => n,
+            None => [0.0, 0.0, 0.0],
+        };
+        let off = if s.relative { s.offset * sum_len / real(k) } else { s.offset };
+        let at = [cen[0] + nrm[0] * off, cen[1] + nrm[1] * off, cen[2] + nrm[2] * off];
+        let v = w.add_vertex(at, NONE);
+        w.sel_v.push(v);
+        let mat = w.fmat[f];
+        for i in 0..k {
+            let cs = vec![c[i], c[(i + 1) % k], v];
+            let us = vec![uv[i], uv[(i + 1) % k], cuv];
+            if i == 0 {
+                w.faces[f] = cs;
+                w.fuv[f] = us;
+                w.sel_f.push(f);
+            } else {
+                let nf = w.add_face(cs, us, mat, f);
+                w.sel_f.push(nf);
+            }
+        }
+    }
+    finish(m, w, &fl.table, false, &b, false, Vec::new(), Vec::new(), 0)
+}
+
+pub struct SubdivideSettings {
+    pub cuts: usize,
+    pub allow_damage: bool,
+}
+
+pub fn subdivide_settings() -> SubdivideSettings {
+    SubdivideSettings { cuts: 1, allow_damage: false }
+}
+
+pub fn subdivide_edges(m: &Mesh, sel: &Selection, s: &SubdivideSettings) -> Output {
+    subdivide_traced(m, sel, s, &mut Vec::new())
+}
+
+// For each split edge, keep its table index and the contiguous range of
+// inserted vertices. Interior grid points never inherit boundary marks.
+pub fn subdivide_traced(m: &Mesh, sel: &Selection, s: &SubdivideSettings, paths: &mut Vec<[usize; 3]>) -> Output {
+    paths.clear();
+    if s.cuts < 1 || s.cuts > MAX_CUTS {
+        return invalid(INVALID_SETTINGS, NONE);
+    }
+    let b = base(s.allow_damage);
+    let mut w = match begin(m, sel, &b) {
+        Ok(w) => w,
+        Err(o) => return o,
+    };
+    let fl = flags(&w, sel);
+    let t = &fl.table;
+    let n = s.cuts;
+    let ne = t.count();
+    let mut cut_count = 0;
+    for x in 0..ne {
+        if fl.e[x] {
+            cut_count += 1;
+        }
+    }
+    if cut_count == 0 {
+        return invalid(INVALID_EMPTY, NONE);
+    }
+    let nf0 = w.faces.len();
+    let mut grid_faces = 0usize;
+    for f in 0..nf0 {
+        if fl.f[f] && w.faces[f].len() <= 4 {
+            grid_faces += 1;
+        }
+    }
+    let extra_v = cut_count * n + grid_faces * n * n;
+    let extra_f = grid_faces * (n + 1) * (n + 1);
+    if w.pos.len() + extra_v > MAX_VERTICES || nf0 + extra_f > MAX_FACES {
+        return invalid(INVALID_COUNT, NONE);
+    }
+    let mut remaining = crate::edit::MAX_EDIT_WORK;
+    let subdivide_work = mesh_work_units(&w)
+        .saturating_add(cut_count.saturating_mul(n).saturating_mul(2))
+        .saturating_add(grid_faces.saturating_mul(n + 1).saturating_mul(n + 1));
+    if !crate::edit::spend_work(&mut remaining, subdivide_work) {
+        return invalid(INVALID_COUNT, NONE);
+    }
+    // New vertices along each cut edge, from its lower end.
+    let mut along: Vec<usize> = vec![NONE; ne]; // first new vertex; the others follow in order
+    for x in 0..ne {
+        if !fl.e[x] {
+            continue;
+        }
+        let (a, c) = (t.ends[x][0], t.ends[x][1]);
+        along[x] = w.pos.len();
+        paths.push([x, along[x], n]);
+        for k in 1..(n + 1) {
+            let p = lerp3(w.pos[a], w.pos[c], real(k) / real(n + 1));
+            w.add_vertex(p, a);
+        }
+        // Both endpoints of the edge are recoverable from paths.
+    }
+    // Replace selected loose edges with their ordered segments. Face edges
+    // are rebuilt through face loops below and must not also enter `loose`.
+    let old_loose = std::mem::take(&mut w.loose);
+    for e in old_loose {
+        let x = t.find(e[0], e[1], m.positions.len());
+        if x == NONE || !fl.e[x] || !t.loose[x] {
+            w.loose.push(e);
+            continue;
+        }
+        let (a, c) = (t.ends[x][0], t.ends[x][1]);
+        let mut prev = a;
+        for q in 0..n {
+            let next = along[x] + q;
+            w.loose.push([prev, next]);
+            prev = next;
+        }
+        w.loose.push([prev, c]);
+    }
+    w.sel_v.clear();
+    w.sel_e.clear();
+    w.sel_f.clear();
+    for f in 0..nf0 {
+        let k = w.faces[f].len();
+        // Points along each side of the face, in the face's direction, with
+        // UVs interpolated on this face.
+        let c = w.faces[f].clone();
+        let uv = w.fuv[f].clone();
+        let mut side_pts: Vec<Vec<usize>> = Vec::with_capacity(k);
+        let mut side_uv: Vec<Vec<[f64; 2]>> = Vec::with_capacity(k);
+        let mut all_cut = true;
+        let mut any_cut = false;
+        for i in 0..k {
+            let x = t.edge_of(f, i);
+            let mut pts = Vec::new();
+            let mut us = Vec::new();
+            if x != NONE && fl.e[x] {
+                any_cut = true;
+                let lower_first = c[i] == t.ends[x][0];
+                for q in 0..n {
+                    let idx = if lower_first { q } else { n - 1 - q };
+                    pts.push(along[x] + idx);
+                    us.push(lerp2(uv[i], uv[(i + 1) % k], real(q + 1) / real(n + 1)));
+                }
+            } else {
+                all_cut = false;
+            }
+            side_pts.push(pts);
+            side_uv.push(us);
+        }
+        if !any_cut {
+            continue;
+        }
+        let mat = w.fmat[f];
+        if fl.f[f] && all_cut && (k == 3 || k == 4) {
+            let made = if k == 4 { grid_quad(&mut w, f, &c, &uv, &side_pts, &side_uv, n, mat) } else { grid_tri(&mut w, f, &c, &uv, &side_pts, &side_uv, n, mat) };
+            for x in made {
+                w.sel_f.push(x);
+            }
+        } else {
+            // Keep the face's shape with the new vertices in its border.
+            let mut cs = Vec::new();
+            let mut us = Vec::new();
+            for i in 0..k {
+                cs.push(c[i]);
+                us.push(uv[i]);
+                for q in 0..side_pts[i].len() {
+                    cs.push(side_pts[i][q]);
+                    us.push(side_uv[i][q]);
+                }
+            }
+            w.faces[f] = cs;
+            w.fuv[f] = us;
+            if fl.f[f] {
+                w.sel_f.push(f);
+            }
+        }
+    }
+    // A cut border edge leaves more (shorter) border edges: not a new hole.
+    let mut cuts_border = false;
+    for x in 0..ne {
+        if fl.e[x] && t.faces[x] == 1 {
+            cuts_border = true;
+        }
+    }
+    for x in 0..ne {
+        if fl.e[x] {
+            let (a, c) = (t.ends[x][0], t.ends[x][1]);
+            let mut prev = a;
+            for q in 0..n {
+                w.sel_e.push([prev, along[x] + q]);
+                prev = along[x] + q;
+            }
+            w.sel_e.push([prev, c]);
+        }
+    }
+    finish(m, w, &fl.table, false, &b, cuts_border, Vec::new(), Vec::new(), 0)
+}
+
+// A quad a b c d with n points on each side becomes (n+1)^2 quads. Row r
+// runs from side 3 (d -> a, read backwards) to side 1 (b -> c).
+fn grid_quad(w: &mut Work, f: usize, c: &Vec<usize>, uv: &Vec<[f64; 2]>, sp: &Vec<Vec<usize>>, su: &Vec<Vec<[f64; 2]>>, n: usize, mat: usize) -> Vec<usize> {
+    let m = n + 2; // points per line, corners included
+    // Grid g[r][q]: r along a -> d, q along a -> b.
+    let mut g: Vec<Vec<usize>> = vec![vec![NONE; m]; m];
+    let mut gu: Vec<Vec<[f64; 2]>> = vec![vec![[0.0, 0.0]; m]; m];
+    // Borders: bottom (a -> b) is side 0, right (b -> c) side 1, top (d -> c)
+    // is side 2 reversed, left (a -> d) is side 3 reversed.
+    g[0][0] = c[0];
+    gu[0][0] = uv[0];
+    g[0][m - 1] = c[1];
+    gu[0][m - 1] = uv[1];
+    g[m - 1][m - 1] = c[2];
+    gu[m - 1][m - 1] = uv[2];
+    g[m - 1][0] = c[3];
+    gu[m - 1][0] = uv[3];
+    for q in 0..n {
+        g[0][q + 1] = sp[0][q];
+        gu[0][q + 1] = su[0][q];
+        g[q + 1][m - 1] = sp[1][q];
+        gu[q + 1][m - 1] = su[1][q];
+        g[m - 1][m - 2 - q] = sp[2][q];
+        gu[m - 1][m - 2 - q] = su[2][q];
+        g[m - 2 - q][0] = sp[3][q];
+        gu[m - 2 - q][0] = su[3][q];
+    }
+    for r in 1..(m - 1) {
+        let (l, ru) = (g[r][0], g[r][m - 1]);
+        let (lu, rr) = (gu[r][0], gu[r][m - 1]);
+        for q in 1..(m - 1) {
+            let tq = real(q) / real(m - 1);
+            let p = lerp3(w.pos[l], w.pos[ru], tq);
+            g[r][q] = w.add_vertex(p, NONE);
+            gu[r][q] = lerp2(lu, rr, tq);
+        }
+    }
+    let mut out = Vec::new();
+    for r in 0..(m - 1) {
+        for q in 0..(m - 1) {
+            let cs = vec![g[r][q], g[r][q + 1], g[r + 1][q + 1], g[r + 1][q]];
+            let us = vec![gu[r][q], gu[r][q + 1], gu[r + 1][q + 1], gu[r + 1][q]];
+            if r == 0 && q == 0 {
+                w.faces[f] = cs;
+                w.fuv[f] = us;
+                out.push(f);
+            } else {
+                out.push(w.add_face(cs, us, mat, f));
+            }
+        }
+    }
+    out
+}
+
+// A triangle a b c with n points on each side becomes (n+1)^2 triangles.
+// Rows run from side a -> c (row 0 at a's side ... ) as a lattice
+// p(i, j) = a + i/(n+1) (b - a) + j/(n+1) (c - a), i + j <= n + 1.
+fn grid_tri(w: &mut Work, f: usize, c: &Vec<usize>, uv: &Vec<[f64; 2]>, sp: &Vec<Vec<usize>>, su: &Vec<Vec<[f64; 2]>>, n: usize, mat: usize) -> Vec<usize> {
+    let m = n + 1;
+    let mut g: Vec<Vec<usize>> = Vec::with_capacity(m + 1);
+    let mut gu: Vec<Vec<[f64; 2]>> = Vec::with_capacity(m + 1);
+    for i in 0..(m + 1) {
+        g.push(vec![NONE; m + 1 - i]);
+        gu.push(vec![[0.0, 0.0]; m + 1 - i]);
+    }
+    g[0][0] = c[0];
+    gu[0][0] = uv[0];
+    g[m][0] = c[1];
+    gu[m][0] = uv[1];
+    g[0][m] = c[2];
+    gu[0][m] = uv[2];
+    for q in 0..n {
+        // side 0: a -> b along i; side 1: b -> c (i falls, j rises); side 2: c -> a along j falling.
+        g[q + 1][0] = sp[0][q];
+        gu[q + 1][0] = su[0][q];
+        g[m - 1 - q][q + 1] = sp[1][q];
+        gu[m - 1 - q][q + 1] = su[1][q];
+        g[0][m - 1 - q] = sp[2][q];
+        gu[0][m - 1 - q] = su[2][q];
+    }
+    let (pa, pb, pc) = (w.pos[c[0]], w.pos[c[1]], w.pos[c[2]]);
+    for i in 1..m {
+        for j in 1..(m - i) {
+            let (fi, fj) = (real(i) / real(m), real(j) / real(m));
+            let p = [pa[0] + (pb[0] - pa[0]) * fi + (pc[0] - pa[0]) * fj, pa[1] + (pb[1] - pa[1]) * fi + (pc[1] - pa[1]) * fj, pa[2] + (pb[2] - pa[2]) * fi + (pc[2] - pa[2]) * fj];
+            g[i][j] = w.add_vertex(p, NONE);
+            gu[i][j] = [uv[0][0] + (uv[1][0] - uv[0][0]) * fi + (uv[2][0] - uv[0][0]) * fj, uv[0][1] + (uv[1][1] - uv[0][1]) * fi + (uv[2][1] - uv[0][1]) * fj];
+        }
+    }
+    let mut out = Vec::new();
+    let mut first = true;
+    for i in 0..m {
+        for j in 0..(m - i) {
+            // Upright: (i, j), (i+1, j), (i, j+1).
+            let tris = if i + j + 1 < m { vec![[(i, j), (i + 1, j), (i, j + 1)], [(i + 1, j), (i + 1, j + 1), (i, j + 1)]] } else { vec![[(i, j), (i + 1, j), (i, j + 1)]] };
+            for z in 0..tris.len() {
+                let tr = tris[z];
+                let cs = vec![g[tr[0].0][tr[0].1], g[tr[1].0][tr[1].1], g[tr[2].0][tr[2].1]];
+                let us = vec![gu[tr[0].0][tr[0].1], gu[tr[1].0][tr[1].1], gu[tr[2].0][tr[2].1]];
+                if first {
+                    w.faces[f] = cs;
+                    w.fuv[f] = us;
+                    out.push(f);
+                    first = false;
+                } else {
+                    out.push(w.add_face(cs, us, mat, f));
+                }
+            }
+        }
+    }
+    out
+}

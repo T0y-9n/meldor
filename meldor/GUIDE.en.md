@@ -561,3 +561,13 @@ check s
 Replace `difference` with `union` to join the two solids or `intersect` to keep only their overlap.
 
 `snapped` counts edge pairs that shared a crossing point within rounding error. For this cut the count was 48. The separate `near_pairs` count flags faces that are close but still apart. If you see an unexpected gap, check the dimensions and positions of the parts. A failed check leaves your scene unchanged.
+
+## Restore a round opening
+
+To round out a dented pipe opening, select just the rim edges in Edit Mode. In the Mesh menu, choose Meldor Shape Edit and then Circle. Enter a radius, or leave it at zero to fit the selected loop. Turn on Even Spacing to distribute the vertices around the circle.
+
+The same menu includes Relax, Space Evenly and Flatten. It also contains Spin, Screw, Bisect, Symmetrize, Triangulate, Poke Faces, Subdivide Edges, Triangles to Quads and Grid Fill.
+
+Open Meldor Selection in the Select menu to pick a loop or trace the shortest path. To stay on one side of a seam, select a face on that side in Face Select mode, choose Select Linked and enable Seam as a delimiter. Open Meldor Edge Tools in the Edge menu to set seams, sharp edges or crease weights, slide edges, split or rip. For vertex slides and Shrink/Fatten, open Meldor Vertex Tools in the Vertex menu.
+
+Selection changes apply to the mesh you are editing. Shape and marking operations create a copy at the same position. Switch to Object Mode and hide the original to compare the two. The operation stops if it cannot preserve data such as hidden elements, several UV maps or shape keys. A warning after Bisect can mean a cut was left open. Check the rim before saving.

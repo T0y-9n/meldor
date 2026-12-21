@@ -1,0 +1,319 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Edge marks: seams, sharp edges and creases, kept beside the
+// mesh as lists of edges (the basic edits' mesh has no edge data). Marking
+// the selected edges, clearing them, marking sharp edges by the angle of
+// their faces (Blender's Set Sharpness by Angle), seams on the borders of
+// UV islands (Blender's Seams from Islands), and carrying marks through an
+// edit by where each vertex came from.
+//
+// The answer is a new set of marks with the count of edges that changed;
+// the input marks are never changed. A mark on a pair of vertices that is
+// not an edge of the mesh is refused, naming its first vertex.
+
+use crate::edit::*;
+use crate::edit_topo::{edges, Edges, NONE};
+use crate::mesh_select::{bends_more, newell, topo, Topo};
+use crate::numeric::cosine;
+
+pub const MARK_SEAM: usize = 0;
+pub const MARK_SHARP: usize = 1;
+pub const MARK_CREASE: usize = 2;
+
+pub const WARN_NO_UV: usize = 42; // seams from islands on a mesh without UVs: nothing to compare
+
+// UVs closer than this are the same point.
+const UV_SAME: f64 = 0.000001;
+
+pub struct EdgeMarks {
+    pub seams: Vec<[usize; 2]>,
+    pub sharp: Vec<[usize; 2]>,
+    pub creases: Vec<[usize; 2]>,
+    pub crease_values: Vec<f64>, // 0 .. 1, one per crease
+}
+
+pub fn no_marks() -> EdgeMarks {
+    EdgeMarks { seams: Vec::new(), sharp: Vec::new(), creases: Vec::new(), crease_values: Vec::new() }
+}
+
+pub fn copy_marks(k: &EdgeMarks) -> EdgeMarks {
+    EdgeMarks { seams: k.seams.clone(), sharp: k.sharp.clone(), creases: k.creases.clone(), crease_values: k.crease_values.clone() }
+}
+
+pub struct MarkOutput {
+    pub status: usize,
+    pub invalid: usize,
+    pub bad: usize,
+    pub marks: EdgeMarks,
+    pub changed: usize, // edges whose mark changed
+    pub warnings: Vec<usize>,
+}
+
+fn refused(why: usize, bad: usize) -> MarkOutput {
+    MarkOutput { status: STATUS_INVALID, invalid: why, bad: bad, marks: no_marks(), changed: 0, warnings: Vec::new() }
+}
+
+// Per edge of the table: seam, sharp, crease. Err names the first vertex
+// of a mark that is not an edge (or a crease out of 0 .. 1).
+pub fn mark_flags(t: &Edges, nv: usize, k: &EdgeMarks) -> Result<(Vec<bool>, Vec<bool>, Vec<f64>), usize> {
+    let n = t.count();
+    let mut seam = vec![false; n];
+    let mut sharp = vec![false; n];
+    let mut crease = vec![0.0f64; n];
+    if k.creases.len() != k.crease_values.len() {
+        return Err(NONE);
+    }
+    for i in 0..k.seams.len() {
+        let x = find_edge(t, nv, k.seams[i]);
+        if x == NONE {
+            return Err(k.seams[i][0]);
+        }
+        seam[x] = true;
+    }
+    for i in 0..k.sharp.len() {
+        let x = find_edge(t, nv, k.sharp[i]);
+        if x == NONE {
+            return Err(k.sharp[i][0]);
+        }
+        sharp[x] = true;
+    }
+    for i in 0..k.creases.len() {
+        let x = find_edge(t, nv, k.creases[i]);
+        let c = k.crease_values[i];
+        if x == NONE || !(c >= 0.0) || c > 1.0 {
+            return Err(k.creases[i][0]);
+        }
+        crease[x] = c;
+    }
+    Ok((seam, sharp, crease))
+}
+
+fn find_edge(t: &Edges, nv: usize, e: [usize; 2]) -> usize {
+    if e[0] >= nv || e[1] >= nv || e[0] == e[1] {
+        return NONE;
+    }
+    t.find(e[0], e[1], nv)
+}
+
+// Marks from per-edge flags, in the table's order (lower vertex first).
+pub fn marks_from(t: &Edges, seam: &Vec<bool>, sharp: &Vec<bool>, crease: &Vec<f64>) -> EdgeMarks {
+    let mut k = no_marks();
+    for x in 0..t.count() {
+        if seam[x] {
+            k.seams.push(t.ends[x]);
+        }
+        if sharp[x] {
+            k.sharp.push(t.ends[x]);
+        }
+        if crease[x] > 0.0 {
+            k.creases.push(t.ends[x]);
+            k.crease_values.push(crease[x]);
+        }
+    }
+    k
+}
+
+struct Start {
+    tp: Topo,
+    e: Vec<bool>,
+    seam: Vec<bool>,
+    sharp: Vec<bool>,
+    crease: Vec<f64>,
+}
+
+fn start(m: &Mesh, k: &EdgeMarks, sel: &Selection) -> Result<Start, MarkOutput> {
+    let (tp, _v, e, _f) = match crate::mesh_select::start(m, sel) {
+        Ok(x) => x,
+        Err(q) => return Err(refused(q.invalid, q.bad)),
+    };
+    let (seam, sharp, crease) = match mark_flags(&tp.t, tp.nv, k) {
+        Ok(x) => x,
+        Err(bad) => return Err(refused(INVALID_SELECTION, bad)),
+    };
+    Ok(Start { tp: tp, e: e, seam: seam, sharp: sharp, crease: crease })
+}
+
+fn answer(s: &Start, changed: usize, warnings: Vec<usize>) -> MarkOutput {
+    MarkOutput { status: STATUS_DONE, invalid: INVALID_NONE, bad: NONE, marks: marks_from(&s.tp.t, &s.seam, &s.sharp, &s.crease), changed: changed, warnings: warnings }
+}
+
+fn any(b: &Vec<bool>) -> bool {
+    for i in 0..b.len() {
+        if b[i] {
+            return true;
+        }
+    }
+    false
+}
+
+// Mark (or clear) the selected edges as seams or sharp, or set their
+// crease to `value` (0 .. 1; clearing sets 0) (Blender's Mark Seam, Mark
+// Sharp, Edge Crease).
+pub fn mark(m: &Mesh, k: &EdgeMarks, sel: &Selection, kind: usize, clear: bool, value: f64) -> MarkOutput {
+    if kind > MARK_CREASE || (kind == MARK_CREASE && (!(value >= 0.0) || value > 1.0)) {
+        return refused(INVALID_SETTINGS, NONE);
+    }
+    let mut s = match start(m, k, sel) {
+        Ok(x) => x,
+        Err(o) => return o,
+    };
+    if !any(&s.e) {
+        return refused(INVALID_EMPTY, NONE);
+    }
+    let mut changed = 0;
+    for x in 0..s.e.len() {
+        if !s.e[x] {
+            continue;
+        }
+        if kind == MARK_SEAM {
+            if s.seam[x] == clear {
+                changed += 1;
+            }
+            s.seam[x] = !clear;
+        } else if kind == MARK_SHARP {
+            if s.sharp[x] == clear {
+                changed += 1;
+            }
+            s.sharp[x] = !clear;
+        } else {
+            let c = if clear { 0.0 } else { value };
+            if s.crease[x] != c {
+                changed += 1;
+            }
+            s.crease[x] = c;
+        }
+    }
+    answer(&s, changed, Vec::new())
+}
+
+// Selected edges whose two faces meet at more than `angle` radians become
+// sharp, the other selected edges smooth (unless `extend`, which keeps
+// sharp edges sharp). Edges with one face or three or more are left as
+// they are only with `extend`.
+pub fn sharp_by_angle(m: &Mesh, k: &EdgeMarks, sel: &Selection, angle: f64, extend: bool) -> MarkOutput {
+    if !(angle >= 0.0) || angle > 3.2 {
+        return refused(INVALID_SETTINGS, NONE);
+    }
+    let mut s = match start(m, k, sel) {
+        Ok(x) => x,
+        Err(o) => return o,
+    };
+    if !any(&s.e) {
+        return refused(INVALID_EMPTY, NONE);
+    }
+    let mut raw = Vec::with_capacity(s.tp.faces.len());
+    for f in 0..s.tp.faces.len() {
+        raw.push(newell(&m.positions, &s.tp.faces[f]));
+    }
+    let c = cosine(angle);
+    let mut changed = 0;
+    for x in 0..s.e.len() {
+        if !s.e[x] {
+            continue;
+        }
+        let steep = s.tp.t.faces[x] == 2 && bends_more(raw[s.tp.t.first[x][0]], raw[s.tp.t.first[x][1]], c);
+        let now = steep || (extend && s.sharp[x]);
+        if now != s.sharp[x] {
+            changed += 1;
+        }
+        s.sharp[x] = now;
+    }
+    answer(&s, changed, Vec::new())
+}
+
+// The UV of face f's corner at vertex v.
+fn uv_at(m: &Mesh, f: usize, v: usize) -> [f64; 2] {
+    for c in m.face_starts[f]..m.face_starts[f + 1] {
+        if m.corners[c] == v {
+            return m.uvs[c];
+        }
+    }
+    [0.0, 0.0]
+}
+
+fn uv_apart(a: [f64; 2], b: [f64; 2]) -> bool {
+    (a[0] - b[0]).abs() > UV_SAME || (a[1] - b[1]).abs() > UV_SAME
+}
+
+// Seams (and, with `sharp`, sharp edges) on the borders of UV islands:
+// a selected edge between two faces whose UVs differ at either end is an
+// island border and gets the mark; the other selected edges between two
+// faces lose it. Borders of the mesh are left as they are.
+pub fn seams_from_islands(m: &Mesh, k: &EdgeMarks, sel: &Selection, seams: bool, sharp: bool) -> MarkOutput {
+    if !seams && !sharp {
+        return refused(INVALID_SETTINGS, NONE);
+    }
+    let mut s = match start(m, k, sel) {
+        Ok(x) => x,
+        Err(o) => return o,
+    };
+    if !any(&s.e) {
+        return refused(INVALID_EMPTY, NONE);
+    }
+    if m.uvs.is_empty() {
+        return answer(&s, 0, vec![WARN_NO_UV]);
+    }
+    let mut changed = 0;
+    for x in 0..s.e.len() {
+        if !s.e[x] || s.tp.t.faces[x] != 2 {
+            continue;
+        }
+        let fa = s.tp.t.first[x][0];
+        let fb = s.tp.t.first[x][1];
+        let a = s.tp.t.ends[x][0];
+        let b = s.tp.t.ends[x][1];
+        let border = uv_apart(uv_at(m, fa, a), uv_at(m, fb, a)) || uv_apart(uv_at(m, fa, b), uv_at(m, fb, b));
+        if seams {
+            if s.seam[x] != border {
+                changed += 1;
+            }
+            s.seam[x] = border;
+        }
+        if sharp {
+            if s.sharp[x] != border {
+                changed += 1;
+            }
+            s.sharp[x] = border;
+        }
+    }
+    answer(&s, changed, Vec::new())
+}
+
+// Marks of `before` carried to the result of an edit: an edge of the
+// result whose two vertices came from the two ends of a marked edge keeps
+// the mark (so copies made by splitting or extruding keep it too).
+pub fn carry_marks(before: &Mesh, k: &EdgeMarks, out: &Output) -> MarkOutput {
+    if out.status == STATUS_INVALID {
+        return refused(INVALID_EMPTY, NONE);
+    }
+    let old = topo(before);
+    let (seam, sharp, crease) = match mark_flags(&old.t, old.nv, k) {
+        Ok(x) => x,
+        Err(bad) => return refused(INVALID_SELECTION, bad),
+    };
+    let nm = &out.mesh;
+    let nv = nm.positions.len();
+    let t = edges(nv, &face_lists(nm), &Vec::new(), &nm.loose_edges);
+    let mut ns = vec![false; t.count()];
+    let mut nh = vec![false; t.count()];
+    let mut nc = vec![0.0f64; t.count()];
+    let mut carried = 0;
+    for x in 0..t.count() {
+        let a = out.vertex_source[t.ends[x][0]];
+        let b = out.vertex_source[t.ends[x][1]];
+        if a == NONE || b == NONE || a == b || a >= old.nv || b >= old.nv {
+            continue;
+        }
+        let y = old.t.find(a, b, old.nv);
+        if y == NONE {
+            continue;
+        }
+        ns[x] = seam[y];
+        nh[x] = sharp[y];
+        nc[x] = crease[y];
+        if seam[y] || sharp[y] || crease[y] > 0.0 {
+            carried += 1;
+        }
+    }
+    MarkOutput { status: STATUS_DONE, invalid: INVALID_NONE, bad: NONE, marks: marks_from(&t, &ns, &nh, &nc), changed: carried, warnings: Vec::new() }
+}

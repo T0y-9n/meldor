@@ -699,6 +699,24 @@ pub fn finish(m: &Mesh, w: Work, input: &Edges, same_topology: bool, s: &Setting
         Some(t) => t,
         None => input,
     };
+    // A wire can become the boundary of a new face, including an internal
+    // grid side. Keep unrelated wires in input order and never emit an edge
+    // twice. The result table already contains both kinds of edge.
+    if !same && !out.loose_edges.is_empty() && !fsrc.is_empty() {
+        let mut keep = 0;
+        for i in 0..out.loose_edges.len() {
+            let e = out.loose_edges[i];
+            let x = table.find(e[0], e[1], nvo);
+            if x == NONE {
+                return invalid(INVALID_SELECTION, NONE);
+            }
+            if table.loose[x] {
+                out.loose_edges[keep] = e;
+                keep += 1;
+            }
+        }
+        out.loose_edges.truncate(keep);
+    }
     let mut se = vec![false; table.count()];
     for i in 0..w.sel_v.len() {
         let v = w.sel_v[i];

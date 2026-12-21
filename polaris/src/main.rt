@@ -57,6 +57,7 @@ mod edit_io;
 mod edit_ops;
 mod edit_session;
 mod edit_session_move;
+mod edit_tools;
 mod edit_topo;
 mod emission;
 mod emit;
@@ -80,6 +81,8 @@ mod loft;
 mod loft_exact;
 mod loft_profile;
 mod loft_skin;
+mod loop_shape;
+mod loop_shape_spline;
 mod material;
 mod material_bake;
 mod material_bloom_io;
@@ -94,6 +97,11 @@ mod material_texture;
 mod measures;
 mod mesh;
 mod mesh_links;
+mod mesh_select;
+mod mesh_select_mark;
+mod mesh_select_slide;
+mod mesh_tidy;
+mod mesh_tidy_join;
 mod mirror_pairs;
 mod modifiers;
 mod normal_bake;
@@ -119,6 +127,8 @@ mod section_turns;
 mod sector;
 mod sew;
 mod shading_io;
+mod shape_edit;
+mod shape_edit_bisect;
 mod sight;
 mod silhouette;
 mod simplify;
@@ -256,6 +266,11 @@ fn evaluate(src: &str) -> std::process::ExitCode {
             println!("rejected input 2 -");
             continue;
         }
+        if (command == Some("edittools") || command == Some("editmesh"))
+            && (line.len() > edit_io::MAX_BYTES || line.split_whitespace().take(8_000_001).count() > 8_000_000) {
+            println!("rejected request_size");
+            continue;
+        }
         let a: Vec<&str> = line.split_whitespace().collect();
         if a.is_empty() {
             continue;
@@ -387,6 +402,7 @@ fn evaluate(src: &str) -> std::process::ExitCode {
             "shading" => shading_io::run(&a[1..]),
             "measure" => measures::run(&a[1..]),
             "uvpack" => uv_io::run(&a[1..]),
+            "edittools" => edit_tools::run(&a[1..]),
             "editmesh" => edit_io::run(&a[1..]),
             "arc" => curve_budget::run(&a[1..]),
             "remesh" => remesh_io::run(&a[1..]),

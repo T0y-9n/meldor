@@ -1,0 +1,254 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// One mesh snapshot per request. A query only returns a selection. Marks
+// use pairs of vertex numbers, never Blender's transient edge indices.
+use crate::edit::{self, Mesh, Selection, Output};
+use crate::edit_io::{self, Reader, MeshCounts, ReadResult, MAX_BYTES, MAX_EDGES};
+use crate::mesh_select as select;
+use crate::mesh_select_mark::{self as mark, EdgeMarks};
+use crate::mesh_select_slide as slide;
+use crate::mesh_tidy as tidy;
+use crate::mesh_tidy_join as join;
+use crate::shape_edit as shape;
+use crate::shape_edit_bisect as plane;
+use crate::loop_shape as rings;
+
+fn read_marks(r: &mut Reader, nv: usize, limit: usize) -> ReadResult<EdgeMarks> {
+    let ns = r.count(limit)?;
+    let nh = r.count(limit)?;
+    let nc = r.count(limit)?;
+    if r.remaining() < 2 * ns + 2 * nh + 3 * nc { return Err("layout"); }
+    let mut k = mark::no_marks();
+    for _ in 0..ns { k.seams.push(r.edge(nv)?); }
+    for _ in 0..nh { k.sharp.push(r.edge(nv)?); }
+    for _ in 0..nc {
+        k.creases.push(r.edge(nv)?);
+        k.crease_values.push(r.scalar(0.0, 1.0)?);
+    }
+    Ok(k)
+}
+
+fn marks_size(k: &EdgeMarks) -> ReadResult<usize> {
+    if k.seams.len() > MAX_EDGES || k.sharp.len() > MAX_EDGES ||
+        k.creases.len() > MAX_EDGES || k.crease_values.len() != k.creases.len() {
+        return Err("response_layout");
+    }
+    Ok(128 + 22 * (k.seams.len() + k.sharp.len()) + 44 * k.creases.len())
+}
+
+fn write_marks(k: &EdgeMarks) {
+    println!("marks {} {} {}", k.seams.len(), k.sharp.len(), k.creases.len());
+    for e in &k.seams { println!("seam {} {}", e[0], e[1]); }
+    for e in &k.sharp { println!("sharp {} {}", e[0], e[1]); }
+    for i in 0..k.creases.len() {
+        println!("crease {} {} ~{}", k.creases[i][0], k.creases[i][1], k.crease_values[i].to_bits());
+    }
+}
+
+fn selection(op: &str, m: &Mesh, sel: &Selection, k: &EdgeMarks, r: &mut Reader) -> ReadResult<select::Query> {
+    Ok(match op {
+        "select_loop" => select::select_loop(m, sel, k, r.count(51)?),
+        "select_ring" => select::select_ring(m, sel, k, r.count(15)?),
+        "select_region_border" => select::select_region_border(m, sel),
+        "grow" => select::grow(m, sel, r.count(2)?, r.flag()?),
+        "shrink" => select::shrink(m, sel, r.count(2)?, r.flag()?),
+        "select_linked" => select::select_linked(m, sel, k, r.count(7)?),
+        "select_sharp" => select::select_sharp(m, r.scalar(0.0, crate::numeric::TAU * 0.5)?),
+        "select_non_manifold" => select::select_non_manifold(m, r.count(select::NON_MANIFOLD_ALL)?),
+        "select_similar" => select::select_similar(m, sel, k, r.count(select::SIMILAR_FACE_COPLANAR)?,
+                                                   r.count(select::COMPARE_LESS)?, r.scalar(0.0, edit::MAX_COORD)?),
+        "shortest_path" => select::shortest_path(m, r.index(m.positions.len())?, r.index(m.positions.len())?,
+                                                  r.flag()?, r.flag()?),
+        _ => return Err("operation"),
+    })
+}
+
+fn marking(op: &str, m: &Mesh, sel: &Selection, k: &EdgeMarks, r: &mut Reader) -> ReadResult<mark::MarkOutput> {
+    Ok(match op {
+        "mark" => mark::mark(m, k, sel, r.count(mark::MARK_CREASE)?, r.flag()?, r.coord()?),
+        "sharp_by_angle" => mark::sharp_by_angle(m, k, sel, r.scalar(0.0, 3.2)?, r.flag()?),
+        "seams_from_islands" => mark::seams_from_islands(m, k, sel, r.flag()?, r.flag()?),
+        _ => return Err("operation"),
+    })
+}
+
+fn apply(op: &str, m: &Mesh, sel: &Selection, r: &mut Reader, paths: &mut Vec<[usize; 3]>) -> ReadResult<Output> {
+    Ok(match op {
+        "spin" | "screw" => shape::spin(m, sel, &shape::SpinSettings {
+            steps: r.count(shape::MAX_STEPS)?, angle: r.scalar(-shape::MAX_ANGLE, shape::MAX_ANGLE)?,
+            center: r.point()?, axis: r.point()?, offset: r.coord()?, duplicate: r.flag()?,
+            merge_ends: r.flag()?, merge_axis: r.flag()?, axis_distance: r.scalar(0.0, 1.0)?,
+            keep_outward: r.flag()?, allow_damage: r.flag()?,
+        }),
+        "bisect" => plane::bisect(m, sel, &plane::BisectSettings {
+            point: r.point()?, normal: r.point()?, threshold: r.scalar(0.0, 1.0)?,
+            clear_inner: r.flag()?, clear_outer: r.flag()?, fill: r.flag()?, allow_damage: r.flag()?,
+        }),
+        "symmetrize" => plane::symmetrize(m, sel, &plane::SymmetrizeSettings {
+            direction: r.count(plane::SYM_POS_Z)?, center: r.point()?, threshold: r.scalar(0.0, 1.0)?,
+            allow_damage: r.flag()?,
+        }),
+        "triangulate" => tidy::triangulate(m, sel, &tidy::TriangulateSettings {
+            quad: r.count(tidy::QUAD_LONGEST)?, ngon: r.count(tidy::NGON_CLIP)?, allow_damage: r.flag()?,
+        }),
+        "poke" => tidy::poke(m, sel, &tidy::PokeSettings {
+            offset: r.coord()?, relative: r.flag()?, center: r.count(tidy::CENTER_BOUNDS)?, allow_damage: r.flag()?,
+        }),
+        "subdivide_edges" => tidy::subdivide_traced(m, sel, &tidy::SubdivideSettings {
+            cuts: r.count(tidy::MAX_CUTS)?, allow_damage: r.flag()?,
+        }, paths),
+        "tris_to_quads" => join::tris_to_quads(m, sel, &join::JoinSettings {
+            face_angle: r.scalar(0.0, crate::numeric::TAU * 0.5)?,
+            shape_angle: r.scalar(0.0, crate::numeric::TAU * 0.5)?,
+            compare_materials: r.flag()?, allow_damage: r.flag()?,
+        }),
+        "grid_fill" => join::grid_fill(m, sel, &join::GridFillSettings {
+            span: r.count(edit::MAX_VERTICES)?, offset: r.count(edit::MAX_VERTICES)?, allow_damage: r.flag()?,
+        }),
+        "circle" => rings::circle(m, sel, &rings::CircleSettings {
+            factor: r.scalar(0.0, 1.0)?, fit: r.count(rings::FIT_CONTRACT)?, regular: r.flag()?,
+            angle: r.scalar(-64.0, 64.0)?, radius: r.scalar(0.0, edit::MAX_COORD)?, allow_damage: r.flag()?,
+        }),
+        "relax" => rings::relax(m, sel, &rings::RelaxSettings {
+            iterations: r.count(rings::MAX_ITERATIONS)?, even_spacing: r.flag()?,
+            interpolation: r.count(1)?, allow_damage: r.flag()?,
+        }),
+        "space" => rings::space(m, sel, &rings::SpaceSettings {
+            factor: r.scalar(0.0, 1.0)?, interpolation: r.count(1)?, allow_damage: r.flag()?,
+        }),
+        "flatten" => rings::flatten(m, sel, &rings::FlattenSettings {
+            factor: r.scalar(0.0, 1.0)?, method: r.count(rings::FLATTEN_BLENDER_ORDER)?, allow_damage: r.flag()?,
+        }),
+        "shrink_fatten" => slide::shrink_fatten(m, sel, r.coord()?, r.flag()?, r.flag()?),
+        "edge_slide" => slide::edge_slide(m, sel, r.scalar(-1.0, 1.0)?, r.flag()?, r.flag()?),
+        "vertex_slide" => {
+            let n = r.count(m.positions.len())?;
+            if n == 0 || r.remaining() != 2*n + 2 { return Err("layout"); }
+            let mut pairs = Vec::with_capacity(n);
+            for _ in 0..n { pairs.push(r.edge(m.positions.len())?); }
+            slide::vertex_slide(m, &pairs, r.scalar(0.0,1.0)?, r.flag()?)
+        }
+        "edge_split" => slide::edge_split(m, sel, r.flag()?),
+        "rip" => slide::rip(m, sel, r.flag()?, r.flag()?),
+        _ => return Err("operation"),
+    })
+}
+
+// Subdivision turns one marked edge into an entire chain. Original
+// vertices keep their input numbers and all cut points survive this edit.
+fn split_marks(m: &Mesh, marks: &EdgeMarks, paths: &[[usize; 3]]) -> ReadResult<EdgeMarks> {
+    let old = select::topo(m);
+    let (seam, sharp, crease) = mark::mark_flags(&old.t, old.nv, marks)
+        .map_err(|_| "edge_marks")?;
+    let mut result = mark::no_marks();
+    let mut path = 0;
+    for x in 0..old.t.count() {
+        let [a, b] = old.t.ends[x];
+        let mut first = 0;
+        let mut cuts = 0;
+        if path < paths.len() && paths[path][0] == x {
+            first = paths[path][1];
+            cuts = paths[path][2];
+            path += 1;
+        }
+        if !seam[x] && !sharp[x] && crease[x] == 0.0 { continue; }
+        let mut prev = a;
+        for j in 0..(cuts + 1) {
+            let next = if j == cuts { b } else { first + j };
+            let edge = [prev.min(next), prev.max(next)];
+            if seam[x] { result.seams.push(edge); }
+            if sharp[x] { result.sharp.push(edge); }
+            if crease[x] > 0.0 {
+                result.creases.push(edge);
+                result.crease_values.push(crease[x]);
+            }
+            prev = next;
+        }
+    }
+    if path != paths.len() { return Err("edge_paths"); }
+    Ok(result)
+}
+
+fn reject(code: usize, damage: usize, bad: usize) {
+    println!("rejected engine {} {} {}", code, damage, edit_io::source(bad));
+}
+
+fn request(words: &[&str]) -> ReadResult<()> {
+    let mut bytes = "edittools".len();
+    for word in words {
+        if word.len() >= MAX_BYTES - bytes { return Err("request_size"); }
+        bytes += word.len() + 1;
+    }
+    let mut r = Reader::new(words);
+    let group = r.word()?;
+    let op = r.word()?;
+    let counts = MeshCounts::read(&mut r)?;
+    let limit = (counts.nc + counts.ne).min(MAX_EDGES);
+    let nv = r.count(counts.nv)?;
+    let ne = r.count(limit)?;
+    let nf = r.count(counts.nf)?;
+    if r.remaining() < counts.tokens() + nv + 2 * ne + nf + 3 { return Err("layout"); }
+    let m = edit_io::read_mesh(&mut r, &counts)?;
+    let sel = edit_io::read_selection(&mut r, counts.nv, counts.nf, nv, ne, nf)?;
+    let marks = read_marks(&mut r, counts.nv, limit)?;
+    match group {
+        "select" => {
+            let q = selection(op, &m, &sel, &marks, &mut r)?;
+            if r.remaining()!=0 { return Err("layout"); }
+            if q.status == edit::STATUS_INVALID { reject(q.invalid, 0, q.bad); return Ok(()); }
+            let s = &q.selection;
+            if q.warnings.len() > 6 || !q.length.is_finite() || s.vertices.len() > counts.nv ||
+                s.edges.len() > limit || s.faces.len() > counts.nf { return Err("response_layout"); }
+            if 256+12*s.vertices.len()+22*s.edges.len()+12*s.faces.len()>MAX_BYTES { return Err("response_size"); }
+            println!("selection {} {} {} ~{} {}", s.vertices.len(),s.edges.len(),s.faces.len(),q.length.to_bits(),q.warnings.len());
+            for v in &s.vertices { println!("sv {}", v); }
+            for e in &s.edges { println!("se {} {}",e[0],e[1]); }
+            for f in &s.faces { println!("sf {}", f); }
+            for x in q.warnings { println!("warning {}", x); }
+        }
+        "mark" => {
+            let result = marking(op, &m, &sel, &marks, &mut r)?;
+            if r.remaining()!=0 { return Err("layout"); }
+            if result.status == edit::STATUS_INVALID { reject(result.invalid, 0, result.bad); return Ok(()); }
+            if result.warnings.len() > 6 { return Err("response_layout"); }
+            if 256+marks_size(&result.marks)? > MAX_BYTES { return Err("response_size"); }
+            println!("changes {} {}",result.changed,result.warnings.len());
+            write_marks(&result.marks);
+            for x in result.warnings { println!("warning {}",x); }
+        }
+        "edit" => {
+            let mut paths = Vec::new();
+            let out = apply(op, &m, &sel, &mut r, &mut paths)?;
+            if r.remaining()!=0 { return Err("layout"); }
+            if out.status == edit::STATUS_INVALID {
+                reject(out.invalid, out.damage, out.bad);
+                return Ok(());
+            }
+            let size = edit_io::result_bytes(&out, false)?;
+            if size > MAX_BYTES { return Err("response_size"); }
+            if marks.seams.is_empty() && marks.sharp.is_empty() && marks.creases.is_empty() {
+                edit_io::write_result(&out, false);
+            } else {
+                let result = if paths.is_empty() {
+                    let carried = mark::carry_marks(&m, &marks, &out);
+                    if carried.status == edit::STATUS_INVALID {
+                        reject(carried.invalid, 0, carried.bad);
+                        return Ok(());
+                    }
+                    carried.marks
+                } else {
+                    split_marks(&m, &marks, &paths)?
+                };
+                if size+marks_size(&result)? > MAX_BYTES { return Err("response_size"); }
+                edit_io::write_result(&out, false);
+                write_marks(&result);
+            }
+        }
+        _ => return Err("operation"),
+    }
+    Ok(())
+}
+
+pub fn run(items: &[&str]) {
+    if let Err(reason) = request(items) { println!("rejected {}",reason); }
+}

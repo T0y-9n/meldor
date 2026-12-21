@@ -1,0 +1,675 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Edits that make shapes: spin and screw here; bisect and
+// symmetrize in shape_edit_bisect.rt.
+//
+// Built on the basic edits (edit.rt): the same mesh, selection and output,
+// the same start (`begin`: limits, settings, selection) and the same end
+// (`finish`: renumbering, sources, the selection afterwards and the check
+// against the input). Every result says where each vertex and face came
+// from; the input is never changed.
+//
+// Spin turns the selection about an axis in `steps` steps and joins the
+// copies (Blender's Spin, and with `offset` the Screw modifier):
+// - selected edges that are not part of a selected face sweep walls;
+// - selected faces sweep a solid: walls from their border, the faces
+//   themselves as the start cap (turned over) and a copy as the end cap;
+// - with `duplicate` the copies stay apart (Blender's Spin Duplicate).
+// What it does that Blender's Spin does not (Blender 5.3.1, checked):
+// - vertices on the axis are not copied (`merge_axis`), so the walls meet
+//   there in triangles and a profile from pole to pole closes; Blender's
+//   Spin leaves a copy at every step (16 non-manifold edges for 8 steps);
+// - a full turn of faces makes a ring with no faces left inside; Blender
+//   leaves the copy of the faces at every step inside (24 non-manifold
+//   edges for 6 steps);
+// - the start cap is turned over to match the walls; Blender keeps it as
+//   it was (4 edges run the same way by both faces);
+// - a closed part that came out inside out (negative volume) is turned
+//   over, and a new open part faces away from the axis (`keep_outward`).
+// The angle turns right-handed about the axis (as the Screw modifier;
+// Blender's Spin operator turns the other way).
+
+use crate::edit::*;
+use crate::edit_topo::NONE;
+use crate::numeric::{cosine, real, root, sine, TAU};
+
+pub const MAX_STEPS: usize = 4096;
+pub const MAX_ANGLE: f64 = 64.0; // radians (about 10 turns)
+
+pub const WARN_SPIN_FLIPPED: usize = 20;   // a part was turned over to face out
+pub const WARN_SPIN_SELF_TOUCH: usize = 21; // copies of a vertex off the axis come back to one place (angle a whole number of turns with no offset)
+
+pub struct SpinSettings {
+    pub steps: usize,
+    pub angle: f64,        // radians, right-handed about `axis`
+    pub center: [f64; 3],
+    pub axis: [f64; 3],    // any length
+    pub offset: f64,       // along the axis per whole turn (Screw modifier's screw offset)
+    pub duplicate: bool,   // copies only, not joined
+    pub merge_ends: bool,  // one whole turn with no offset: the last copy is the first
+    pub merge_axis: bool,  // vertices on the axis are not copied
+    pub axis_distance: f64, // how close to the axis counts as on it
+    pub keep_outward: bool,
+    pub allow_damage: bool,
+}
+
+pub fn spin_settings() -> SpinSettings {
+    SpinSettings {
+        steps: 12,
+        angle: TAU,
+        center: [0.0, 0.0, 0.0],
+        axis: [0.0, 0.0, 1.0],
+        offset: 0.0,
+        duplicate: false,
+        merge_ends: true,
+        merge_axis: true,
+        axis_distance: 1e-9,
+        keep_outward: true,
+        allow_damage: false,
+    }
+}
+
+fn finite_within(x: f64, limit: f64) -> bool {
+    x.is_finite() && x.abs() <= limit
+}
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn scale(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+// p turned by `a` radians about the line through c along unit u, then
+// moved `t` along u (Rodrigues).
+pub fn turn(p: [f64; 3], c: [f64; 3], u: [f64; 3], a: f64, t: f64) -> [f64; 3] {
+    let v = sub(p, c);
+    let (s, co) = (sine(a), cosine(a));
+    let k = dot(u, v) * (1.0 - co);
+    let x = cross(u, v);
+    let r = [v[0] * co + x[0] * s + u[0] * k, v[1] * co + x[1] * s + u[1] * k, v[2] * co + x[2] * s + u[2] * k];
+    add(add(c, r), scale(u, t))
+}
+
+pub fn distance_to_axis(p: [f64; 3], c: [f64; 3], u: [f64; 3]) -> f64 {
+    let v = sub(p, c);
+    let along = dot(v, u);
+    let r = sub(v, scale(u, along));
+    root(dot(r, r))
+}
+
+fn check_spin(s: &SpinSettings) -> bool {
+    let vec_ok = |v: [f64; 3]| finite_within(v[0], MAX_COORD) && finite_within(v[1], MAX_COORD) && finite_within(v[2], MAX_COORD);
+    s.steps >= 1 && s.steps <= MAX_STEPS && finite_within(s.angle, MAX_ANGLE) && s.angle != 0.0
+        && vec_ok(s.center) && vec_ok(s.axis) && finite_within(s.offset, MAX_COORD)
+        && finite_within(s.axis_distance, 1.0) && s.axis_distance >= 0.0
+}
+
+fn base_settings(allow_damage: bool) -> Settings {
+    let mut b = settings(MOVE);
+    b.allow_damage = allow_damage;
+    b
+}
+
+// Whether the angle is a whole number of turns (one or more).
+pub fn whole_turns(a: f64) -> bool {
+    let mut r = a.abs();
+    if r < TAU - 1e-9 {
+        return false;
+    }
+    while r > TAU * 0.5 {
+        r -= TAU;
+    }
+    r.abs() <= 1e-9
+}
+
+// Whether the selected angle is one whole turn either way.
+pub fn whole_turn(a: f64) -> bool {
+    (a.abs() - TAU).abs() <= 1e-9
+}
+
+pub struct Rings {
+    slot: Vec<usize>, // per input vertex: its place among the selected, or NONE
+    count: usize,
+    at: Vec<usize>,   // step * count + slot
+}
+
+impl Rings {
+    fn get(&self, k: usize, v: usize) -> usize {
+        self.at[k * self.count + self.slot[v]]
+    }
+}
+
+pub fn spin(m: &Mesh, sel: &Selection, s: &SpinSettings) -> Output {
+    if !check_spin(s) {
+        return invalid(INVALID_SETTINGS, NONE);
+    }
+    let u = match unit(s.axis) {
+        Some(u) => u,
+        None => return invalid(INVALID_SETTINGS, NONE),
+    };
+    let base = base_settings(s.allow_damage);
+    let mut w = match begin(m, sel, &base) {
+        Ok(w) => w,
+        Err(o) => return o,
+    };
+    let fl = flags(&w, sel);
+    let table = &fl.table;
+    let nv0 = w.pos.len();
+    let nf0 = w.faces.len();
+    // Budget before any copy: every selected vertex once per step, and
+    // walls and caps within the edit limits.
+    let mut sel_v: usize = 0;
+    for v in 0..nv0 {
+        if fl.v[v] {
+            sel_v += 1;
+        }
+    }
+    if sel_v == 0 {
+        return invalid(INVALID_EMPTY, NONE);
+    }
+    if sel_v.saturating_mul(s.steps + 1) > MAX_VERTICES {
+        return invalid(INVALID_COUNT, NONE);
+    }
+    let mut sel_e: usize = 0;
+    for x in 0..table.count() {
+        if fl.e[x] {
+            sel_e += 1;
+            if table.faces[x] > 2 {
+                return invalid(INVALID_SELECTION, table.ends[x][0]);
+            }
+        }
+    }
+    if sel_e.saturating_mul(s.steps) > MAX_FACES {
+        return invalid(INVALID_COUNT, NONE);
+    }
+    let mut selected_corners = 0usize;
+    for f in 0..nf0 {
+        if fl.f[f] {
+            selected_corners = selected_corners.saturating_add(w.faces[f].len());
+        }
+    }
+    let mut work = crate::edit::MAX_EDIT_WORK;
+    let mut base_work = nv0.saturating_add(nf0);
+    for f in 0..nf0 { base_work = base_work.saturating_add(w.faces[f].len()); }
+    let spin_work = sel_v.saturating_mul(s.steps.saturating_add(1))
+        .saturating_add(sel_e.saturating_mul(s.steps).saturating_mul(4))
+        .saturating_add(selected_corners.saturating_mul(s.steps).saturating_mul(2));
+    if !crate::edit::spend_work(&mut work, base_work) || !crate::edit::spend_work(&mut work, spin_work) {
+        return invalid(INVALID_COUNT, NONE);
+    }
+    let closing = !s.duplicate && s.merge_ends && whole_turn(s.angle) && s.offset == 0.0;
+    let n = s.steps;
+    let step = s.angle / real(n);
+    let rise = s.offset * step.abs() / TAU;
+    // Vertices on the axis stay single.
+    let mut on_axis = vec![false; nv0];
+    if s.merge_axis && !s.duplicate && s.offset == 0.0 {
+        for v in 0..nv0 {
+            if fl.v[v] && distance_to_axis(w.pos[v], s.center, u) <= s.axis_distance {
+                on_axis[v] = true;
+            }
+        }
+    }
+    if !closing && s.offset == 0.0 && whole_turns(s.angle) {
+        w.warnings.push(WARN_SPIN_SELF_TOUCH);
+    }
+    // Roles: region border edges, interior region vertices, profile edges.
+    let mut in_region = vec![false; nv0];
+    for f in 0..nf0 {
+        if fl.f[f] {
+            for &v in &w.faces[f] {
+                in_region[v] = true;
+            }
+        }
+    }
+    // Directed border edges of the region (as the selected face runs them),
+    // with that face; profile edges oriented along chains.
+    let mut border: Vec<([usize; 2], usize)> = Vec::new();
+    let mut border_attached = 0;
+    for f in 0..nf0 {
+        if !fl.f[f] {
+            continue;
+        }
+        let k = w.faces[f].len();
+        for i in 0..k {
+            let x = table.edge_of(f, i);
+            let a = w.faces[f][i];
+            let b = w.faces[f][(i + 1) % k];
+            let fs = table.first[x];
+            let other = if fs[0] == f { fs[1] } else { fs[0] };
+            if other != NONE && fl.f[other] {
+                continue; // inside the region
+            }
+            if other != NONE {
+                border_attached += 1;
+            }
+            border.push(([a, b], f));
+        }
+    }
+    if border_attached != 0 && border_attached != border.len() {
+        // Part of the region's border is held by other faces and part is
+        // open: there is no single start cap to make.
+        return invalid(INVALID_SELECTION, NONE);
+    }
+    let start_cap = !closing && border_attached == 0;
+    let mut on_border = vec![false; nv0];
+    for i in 0..border.len() {
+        on_border[border[i].0[0]] = true;
+        on_border[border[i].0[1]] = true;
+    }
+    let profile = oriented_profile(&w, &fl, nv0);
+    // Rings: the copy of each selected vertex at each step, flat:
+    // rings.at(k, v). Step 0 is the vertex itself.
+    let mut rings = Rings { slot: vec![NONE; nv0], count: sel_v, at: vec![NONE; sel_v * (n + 1)] };
+    let mut active = Vec::with_capacity(sel_v);
+    for v in 0..nv0 {
+        if fl.v[v] {
+            rings.slot[v] = active.len();
+            rings.at[active.len()] = v;
+            active.push(v);
+        }
+    }
+    for k in 1..(n + 1) {
+        let last = k == n;
+        for j in 0..active.len() {
+            let v = active[j];
+            let here = k * sel_v + rings.slot[v];
+            if on_axis[v] || (closing && last) {
+                rings.at[here] = v;
+                continue;
+            }
+            // Region vertices off the border only for the end cap (or every
+            // copy when duplicating).
+            let inner = in_region[v] && !on_border[v];
+            if !s.duplicate && inner && !last {
+                continue;
+            }
+            let p = turn(w.pos[v], s.center, u, step * real(k), rise * real(k));
+            rings.at[here] = w.add_vertex(p, v);
+        }
+    }
+    if s.duplicate {
+        w.sel_f.clear();
+        w.sel_e.clear();
+        w.sel_v.clear();
+        duplicate_copies(&mut w, &fl, &rings, &profile, nf0, n);
+        let out = finish(m, w, &fl.table, false, &base, false, Vec::new(), Vec::new(), 0);
+        return out;
+    }
+    let mut new_faces: Vec<usize> = Vec::new();
+    // Walls from profile edges and region borders.
+    let lengths = profile_lengths(&w, &profile);
+    for i in 0..profile.len() {
+        walls(&mut w, &rings, profile[i].0, profile[i].1, n, lengths[i], &mut new_faces);
+    }
+    for i in 0..border.len() {
+        let (e, f) = border[i];
+        walls(&mut w, &rings, e, f, n, [0.0, 1.0], &mut new_faces);
+    }
+    // Caps.
+    if !closing {
+        for f in 0..nf0 {
+            if !fl.f[f] {
+                continue;
+            }
+            // End cap: the faces at the last copy, as they ran.
+            let mut c = Vec::new();
+            for &v in &w.faces[f] {
+                c.push(rings.get(n, v));
+            }
+            let uv = w.fuv[f].clone();
+            let mat = w.fmat[f];
+            let nf = w.add_face(c, uv, mat, f);
+            new_faces.push(nf);
+            if start_cap {
+                // Start cap: the faces themselves, turned over.
+                reverse_face(&mut w, f);
+            } else {
+                w.falive[f] = false;
+            }
+        }
+    } else {
+        for f in 0..nf0 {
+            if fl.f[f] {
+                w.falive[f] = false;
+            }
+        }
+    }
+    // Selection afterwards: the new walls and caps (Blender keeps the
+    // last copy selected; the whole sweep is more useful to an AI).
+    w.sel_v.clear();
+    w.sel_e.clear();
+    w.sel_f = new_faces.clone();
+    let mut flipped = 0;
+    if s.keep_outward {
+        flipped = face_out(&mut w, &fl.f, s.center, u, nf0);
+        if flipped > 0 {
+            w.warnings.push(WARN_SPIN_FLIPPED);
+        }
+    }
+    // Walls swept from edges are open where the profile is: the check
+    // then allows new borders. A region alone must come out as closed as
+    // it went in.
+    let opening = !profile.is_empty();
+    finish(m, w, &fl.table, false, &base, opening, Vec::new(), Vec::new(), flipped)
+}
+
+// Selected edges outside selected faces, each oriented so that edges
+// meeting at a vertex run on through it, and so that an edge used by one
+// (unselected) face runs against that face (the new wall then continues
+// that face's surface). Returns (edge a -> b, the face to take material
+// and source from, or NONE).
+fn oriented_profile(w: &Work, fl: &Flags, nv: usize) -> Vec<([usize; 2], usize)> {
+    let t = &fl.table;
+    let mut list: Vec<usize> = Vec::new();
+    for x in 0..t.count() {
+        if !fl.e[x] {
+            continue;
+        }
+        let fs = t.first[x];
+        let in_sel_face = (fs[0] != NONE && fl.f[fs[0]]) || (fs[1] != NONE && fl.f[fs[1]]);
+        if !in_sel_face {
+            list.push(x);
+        }
+    }
+    let mut at: Vec<Vec<usize>> = vec![Vec::new(); nv];
+    for i in 0..list.len() {
+        let e = t.ends[list[i]];
+        at[e[0]].push(i);
+        at[e[1]].push(i);
+    }
+    let mut dir: Vec<[usize; 2]> = vec![[NONE, NONE]; list.len()];
+    // Seeds: edges with one face first, so chains follow the faces.
+    let mut order: Vec<usize> = Vec::new();
+    for i in 0..list.len() {
+        if t.faces[list[i]] == 1 {
+            order.push(i);
+        }
+    }
+    for i in 0..list.len() {
+        if t.faces[list[i]] != 1 {
+            order.push(i);
+        }
+    }
+    for oi in 0..order.len() {
+        let seed = order[oi];
+        if dir[seed][0] != NONE {
+            continue;
+        }
+        let x = list[seed];
+        let e = t.ends[x];
+        dir[seed] = if t.faces[x] == 1 { against_face(w, t.first[x][0], e) } else { e };
+        let mut stack = vec![seed];
+        loop {
+            let i = match stack.pop() {
+                Some(i) => i,
+                None => break,
+            };
+            let d = dir[i];
+            for end in 0..2 {
+                let v = d[end];
+                for q in 0..at[v].len() {
+                    let j = at[v][q];
+                    if dir[j][0] != NONE {
+                        continue;
+                    }
+                    let ej = t.ends[list[j]];
+                    let other = if ej[0] == v { ej[1] } else { ej[0] };
+                    // On from where i arrives (end 1), into where i leaves (end 0).
+                    dir[j] = if end == 1 { [v, other] } else { [other, v] };
+                    stack.push(j);
+                }
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(list.len());
+    for i in 0..list.len() {
+        let x = list[i];
+        let f = if t.faces[x] >= 1 { t.first[x][0] } else { NONE };
+        out.push((dir[i], f));
+    }
+    out
+}
+
+fn against_face(w: &Work, f: usize, e: [usize; 2]) -> [usize; 2] {
+    let k = w.faces[f].len();
+    for i in 0..k {
+        let a = w.faces[f][i];
+        let b = w.faces[f][(i + 1) % k];
+        if a == e[0] && b == e[1] {
+            return [e[1], e[0]];
+        }
+        if a == e[1] && b == e[0] {
+            return [e[0], e[1]];
+        }
+    }
+    e
+}
+
+// Length along each profile chain at both ends of each edge, 0..1 per
+// chain: the walls' V (U runs along the turn).
+fn profile_lengths(w: &Work, profile: &Vec<([usize; 2], usize)>) -> Vec<[f64; 2]> {
+    let n = profile.len();
+    let mut t = vec![[0.0f64, 1.0f64]; n];
+    if n == 0 {
+        return t;
+    }
+    let nv = w.pos.len();
+    let mut from = vec![NONE; nv]; // the edge leaving each vertex
+    let mut has_prev = vec![false; nv];
+    for i in 0..n {
+        let d = profile[i].0;
+        if from[d[0]] == NONE {
+            from[d[0]] = i;
+        }
+        has_prev[d[1]] = true;
+    }
+    let mut done = vec![false; n];
+    // Chains from their starts first, then loops.
+    for pass in 0..2 {
+        for i in 0..n {
+            let start = profile[i].0[0];
+            if done[i] || (pass == 0 && has_prev[start]) {
+                continue;
+            }
+            let mut chain: Vec<usize> = Vec::new();
+            let mut v = start;
+            while from[v] != NONE && !done[from[v]] {
+                let j = from[v];
+                done[j] = true;
+                chain.push(j);
+                v = profile[j].0[1];
+                if v == start {
+                    break;
+                }
+            }
+            if chain.is_empty() {
+                done[i] = true;
+                chain.push(i);
+            }
+            let mut total = 0.0;
+            let mut acc: Vec<f64> = Vec::with_capacity(chain.len() + 1);
+            acc.push(0.0);
+            for c in 0..chain.len() {
+                let e = profile[chain[c]].0;
+                let d = sub(w.pos[e[1]], w.pos[e[0]]);
+                total += root(dot(d, d));
+                acc.push(total);
+            }
+            let len = chain.len();
+            for c in 0..len {
+                t[chain[c]] = if total > 0.0 { [acc[c] / total, acc[c + 1] / total] } else { [real(c) / real(len), real(c + 1) / real(len)] };
+            }
+        }
+    }
+    t
+}
+
+// Walls for edge a -> b between consecutive rings: [a_{k-1}, b_{k-1}, b_k,
+// a_k], a corner dropped where a vertex stays on the axis.
+fn walls(w: &mut Work, rings: &Rings, e: [usize; 2], f: usize, n: usize, t: [f64; 2], out: &mut Vec<usize>) {
+    let (a, b) = (e[0], e[1]);
+    let mat = if f != NONE { w.fmat[f] } else { 0 };
+    for k in 1..(n + 1) {
+        let u0 = real(k - 1) / real(n);
+        let u1 = real(k) / real(n);
+        let c = [rings.get(k - 1, a), rings.get(k - 1, b), rings.get(k, b), rings.get(k, a)];
+        let uv = [[u0, t[0]], [u0, t[1]], [u1, t[1]], [u1, t[0]]];
+        let mut cs: Vec<usize> = Vec::new();
+        let mut us: Vec<[f64; 2]> = Vec::new();
+        for i in 0..4 {
+            if !cs.contains(&c[i]) {
+                cs.push(c[i]);
+                us.push(uv[i]);
+            }
+        }
+        if cs.len() >= 3 {
+            let nf = w.add_face(cs, us, mat, f);
+            out.push(nf);
+        }
+    }
+}
+
+// Copies at every step, joined to nothing: the selected faces and the
+// profile edges (as loose edges). The copies are the selection afterwards.
+fn duplicate_copies(w: &mut Work, fl: &Flags, rings: &Rings, profile: &Vec<([usize; 2], usize)>, nf0: usize, n: usize) {
+    let mut selected = Vec::new();
+    for f in 0..nf0 {
+        if fl.f[f] {
+            selected.push(f);
+        }
+    }
+    for k in 1..(n + 1) {
+        for i in 0..selected.len() {
+            let f = selected[i];
+            let mut c = Vec::new();
+            for &v in &w.faces[f] {
+                c.push(rings.get(k, v));
+            }
+            let uv = w.fuv[f].clone();
+            let mat = w.fmat[f];
+            let nf = w.add_face(c, uv, mat, f);
+            w.sel_f.push(nf);
+        }
+        for i in 0..profile.len() {
+            let e = profile[i].0;
+            let pair = [rings.get(k, e[0]), rings.get(k, e[1])];
+            w.loose.push(pair);
+            w.sel_e.push(pair);
+        }
+    }
+}
+
+// Turn over each part made only of new faces (and the selected faces
+// reused as its start cap) when it faces in: a closed
+// part with negative volume; an open part whose faces point on average
+// toward the axis. Parts holding unselected input faces are left as they
+// are (the walls continue those faces). Returns the faces turned.
+fn face_out(w: &mut Work, selected: &Vec<bool>, c: [f64; 3], u: [f64; 3], nf0: usize) -> usize {
+    let nv = w.pos.len();
+    let mut parent: Vec<usize> = Vec::with_capacity(nv);
+    for v in 0..nv {
+        parent.push(v);
+    }
+    let nf = w.faces.len();
+    for f in 0..nf {
+        if !w.falive[f] {
+            continue;
+        }
+        let k = w.faces[f].len();
+        for i in 1..k {
+            let a = crate::edit_topo::find(&mut parent, w.faces[f][0]);
+            let b = crate::edit_topo::find(&mut parent, w.faces[f][i]);
+            if a != b {
+                parent[a] = b;
+            }
+        }
+    }
+    // Per root: holds an input face, volume, outwardness, closed.
+    let mut has_input = vec![false; nv];
+    let mut vol = vec![0.0f64; nv];
+    let mut outward = vec![0.0f64; nv];
+    for f in 0..nf {
+        if !w.falive[f] {
+            continue;
+        }
+        let r = crate::edit_topo::find(&mut parent, w.faces[f][0]);
+        if f < nf0 && !selected[f] {
+            has_input[r] = true;
+        }
+        let k = w.faces[f].len();
+        let p0 = w.pos[w.faces[f][0]];
+        let mut nrm = [0.0; 3];
+        let mut cen = [0.0; 3];
+        for i in 0..k {
+            let a = w.pos[w.faces[f][i]];
+            let b = w.pos[w.faces[f][(i + 1) % k]];
+            nrm = add(nrm, cross(a, b));
+            cen = add(cen, a);
+        }
+        cen = scale(cen, 1.0 / real(k));
+        for i in 1..k - 1 {
+            let a = w.pos[w.faces[f][i]];
+            let b = w.pos[w.faces[f][i + 1]];
+            vol[r] += dot(p0, cross(a, b)) / 6.0;
+        }
+        let v = sub(cen, c);
+        let radial = sub(v, scale(u, dot(v, u)));
+        outward[r] += dot(scale(nrm, 0.5), radial);
+    }
+    let closed_root = closed_parts(w, &mut parent);
+    let mut flip_root = vec![false; nv];
+    for r in 0..nv {
+        if has_input[r] {
+            continue;
+        }
+        flip_root[r] = if closed_root[r] { vol[r] < 0.0 } else { outward[r] < 0.0 };
+    }
+    let mut turned = 0;
+    for f in 0..nf {
+        if !w.falive[f] {
+            continue;
+        }
+        let r = crate::edit_topo::find(&mut parent, w.faces[f][0]);
+        if flip_root[r] {
+            reverse_face(w, f);
+            turned += 1;
+        }
+    }
+    turned
+}
+
+fn closed_parts(w: &Work, parent: &mut Vec<usize>) -> Vec<bool> {
+    let nv = w.pos.len();
+    let table = w.edge_table();
+    let mut open = vec![false; nv];
+    for x in 0..table.count() {
+        if table.loose[x] {
+            continue;
+        }
+        if !table.manifold(x) {
+            let r = crate::edit_topo::find(parent, table.ends[x][0]);
+            open[r] = true;
+        }
+    }
+    let mut closed = vec![false; nv];
+    for v in 0..nv {
+        let r = crate::edit_topo::find(parent, v);
+        closed[r] = !open[r];
+    }
+    closed
+}

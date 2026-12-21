@@ -185,3 +185,30 @@ if 'FINISHED' not in result:
 `FINISHED` は再生を開始したという意味です。最後まで処理したことは完成したコレクションの台本と検査結果で確かめてください。再生を止めるには `bpy.ops.wm.meldor_stop_script()` を使います。
 
 画面なしで動かす場合は `meldor-command.exe` にUTF-8の台本を標準入力またはファイルで渡します。終了値は成功が0、造形の拒否が1、構文や入力の誤りが2、ファイルの読み書きや出力先の問題が3です。行ごとの `passed` は形状の判定です。終了値が0でも、形状を採用する前に各行の判定と `check` を確認します。
+
+## 辺を細分割して印の引き継ぎを確かめる
+
+頂点番号は0から数えます。辺は両端の頂点番号で指定します。以下の例では、長さ3の辺にシームを付け、2点を加えて3本に分割します。シーンは変わりません。
+
+```python
+import meldor as m
+
+points = [(0, 0, 0), (3, 0, 0), (3, 2, 0), (0, 2, 0)]
+faces = [(0, 1, 2, 3)]
+path = m.select_mesh(points, faces, operation="shortest_path", start=0, end=1)
+assert path["selection"]["edges"] == [(0, 1)]
+assert abs(path["length"] - 3.0) < 1e-9
+
+marks = m.mark_mesh(points, faces, operation="mark", kind=0,
+                    edges=path["selection"]["edges"])
+assert marks["changed"] == 1
+result = m.edit_mesh(points, faces, operation="subdivide_edges",
+                     edges=marks["seams"], seams=marks["seams"], cuts=2)
+assert result["status"] == "done" and not result["warnings"]
+assert len(result["mesh"]["seams"]) == 3
+assert len(result["mesh"]["positions"]) == 6
+```
+
+`select_mesh` の `selection` には `vertices`、`edges`、`faces` が入ります。`mark_mesh` で指定する `kind` はシームが0、シャープが1、クリースが2です。クリースの `value` は0から1の範囲です。UV島の境界から印を作る場合は `operation="seams_from_islands"` と `mark_seams`、`mark_sharp` を使います。既存の `seams` と `sharp` は辺の組、`creases` は両端と重みの3値で渡します。
+
+シーンでは `select_object` が編集モードの選択を置き換えます。`mark_object` はコピーと報告、`edit_object` はコピー、分離先または `None`、報告の順で返します。座標と距離はメッシュのローカル座標系で指定し、角度にはラジアンを使います。切断後は `warnings` に22が含まれていないか確認します。22は切断面を埋められなかったことを表します。

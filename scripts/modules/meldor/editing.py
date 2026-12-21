@@ -7,6 +7,7 @@ import struct
 from collections.abc import Sequence
 
 from .dispatch import query
+from . import edit_options as options
 
 _MAX_VERTICES = 250_000
 _MAX_FACES = 250_000
@@ -207,10 +208,13 @@ def _write_mesh(add, positions, face_rows, uvs, materials, loose_rows, locked):
 
 
 def _request(positions, faces, operation, vertices, edges, selected_faces,
-             uvs, materials, loose_edges, locked, settings):
-    _require(isinstance(operation, str) and operation in _OPERATIONS,
+             uvs, materials, loose_edges, locked, settings, *, group="edit",
+             seams=(), sharp=(), creases=()):
+    allowed = {"select": options.SELECT, "mark": options.MARK, "edit": _OPERATIONS | options.EDIT}
+    _require(isinstance(operation, str) and operation in allowed[group],
              "Unsupported editing operation", "未対応の編集操作です")
-    fields, path = _setting_tokens(settings)
+    extended = operation in options.OPERATIONS
+    fields, path = (options.tokens(operation, settings), ()) if extended else _setting_tokens(settings)
     counts, face_rows, loose_rows, locked, mesh_edges = _mesh_fields(
         positions, faces, uvs, materials, loose_edges, locked)
     nv, nf, nc, _, _, ne, _ = counts
@@ -223,8 +227,13 @@ def _request(positions, faces, operation, vertices, edges, selected_faces,
     vertices = _indices(vertices, "vertices", nv)
     selected_faces = _indices(selected_faces, "selected_faces", nf)
     stream = io.StringIO()
-    stream.write(" ".join(("editmesh", operation, *fields,
-                           *map(str, (*counts, sv, se, sf, len(path))))))
+    if extended:
+        header = ("edittools", group, operation, *map(str, (*counts, sv, se, sf)))
+    else:
+        _require(not seams and not sharp and not creases,
+                 "This operation cannot preserve marked edges", "この操作では辺の印を保持できません")
+        header = ("editmesh", operation, *fields, *map(str, (*counts, sv, se, sf, len(path))))
+    stream.write(" ".join(header))
 
     def add(words):
         row = " " + " ".join(words)
@@ -241,6 +250,26 @@ def _request(positions, faces, operation, vertices, edges, selected_faces,
         add((str(i),))
     for point in path:
         add(_coords(point, "path point", 3))
+    if extended:
+        limit = len(mesh_edges)
+        add([str(_size(values, label, limit)) for values, label in
+             ((seams, "seams"), (sharp, "sharp"), (creases, "creases"))])
+        for values, label in ((seams, "seams"), (sharp, "sharp"), (creases, "creases")):
+            seen = set()
+            for row in values:
+                width = 3 if label == "creases" else 2
+                _size(row, label, width, width)
+                a, b = _indices(row[:2], label, nv)
+                pair = _edge(a, b)
+                _require(pair in mesh_edges and pair not in seen, "Invalid or duplicate edge mark",
+                         "印を付けた辺が存在しないか重複しています")
+                seen.add(pair)
+                value = [_float_token(_real(row[2], label, 0.0, 1.0))] if width == 3 else []
+                add((str(a), str(b), *value))
+        if fields:
+            add(fields)
+    if group != "edit":
+        return stream.getvalue(), mesh_edges
     return stream.getvalue()
 
 
@@ -359,7 +388,34 @@ def _uv_repair_faces(mesh, created):
     return result
 
 
-def _decode(text, positions, faces, loose_edges, locked, operation, *,
+def _read_marks(lines, edges):
+    result = {}
+    counts = _row(lines, "marks", 3)
+    for field, tag, size, count in zip(("seams", "sharp", "creases"),
+                                       ("seam", "sharp", "crease"), (2, 2, 3), counts):
+        rows, seen = [], set()
+        for _ in range(_count(count, len(edges))):
+            words = _row(lines, tag, size)
+            pair = _edge(*(_count(x, _MAX_VERTICES - 1) for x in words[:2]))
+            _check(pair in edges and pair not in seen, tag)
+            seen.add(pair)
+            if size == 3:
+                weight = _float(words[2], 1.0)
+                _check(weight >= 0, tag)
+                rows.append((*pair, weight))
+            else:
+                rows.append(pair)
+        result[field] = rows
+    return result
+
+
+def _warnings(lines, count):
+    values = [_count(_row(lines, "warning", 1)[0], 51) for _ in range(count)]
+    _check(set(values) <= {0, 1, 2, 3, 4, 5, 20, 21, 22, 23, 30, 31, 40, 41, 42, 50, 51}, "warning")
+    return values
+
+
+def _decode(text, positions, faces, loose_edges, locked, operation, *, marked=False,
             mesh_limits=(_MAX_VERTICES, _MAX_FACES, _MAX_CORNERS, _MAX_LOOSE)):
     _check(isinstance(text, str) and len(text) <= _MAX_BYTES and text.isascii(), "size")
     lines = io.StringIO(text)
@@ -404,14 +460,16 @@ def _decode(text, positions, faces, loose_edges, locked, operation, *,
                   for _ in range(nse)]
     selected_f = [_count(_row(lines, "sf", 1)[0], len(mesh["faces"]) - 1) for _ in range(nsf)]
     _check(all(_edge(a, b) in mesh_edges for a, b in selected_e), "selection")
-    warnings = [_count(_row(lines, "warning", 1)[0], 5) for _ in range(nw)]
+    warnings = _warnings(lines, nw)
     skipped, skipped_why = [], []
     for _ in range(ns):
         i, why = _row(lines, "skip", 2)
         skipped.append(_count(i, max(nv, nf) - 1))
-        reason = _count(why, 3)
-        _check(reason > 0, "skip")
+        reason = _count(why, 10)
+        _check(reason in (1, 2, 3, 10), "skip")
         skipped_why.append(reason)
+    if marked:
+        mesh.update(_read_marks(lines, mesh_edges))
     _check(lines.read(1) == "", "response tail")
     return dict(status=status, mesh=mesh, separated=separated,
                 selection=dict(vertices=selected_v, edges=selected_e, faces=selected_f),
@@ -424,16 +482,57 @@ def _decode(text, positions, faces, loose_edges, locked, operation, *,
 
 
 def edit_mesh(positions, faces, *, operation, vertices=(), edges=(), selected_faces=(),
-              uvs=(), materials=(), loose_edges=(), locked=(), **settings):
+              uvs=(), materials=(), loose_edges=(), locked=(), seams=(), sharp=(), creases=(), **settings):
     """Edit a mesh without changing the input / 入力を保持してメッシュを編集する.
 
     UVs are flat in face-corner order. Distances are in input coordinate units
     and angles are in radians. Diagnostic codes follow the editing kernel.
     """
     command = _request(positions, faces, operation, vertices, edges, selected_faces,
-                       uvs, materials, loose_edges, locked, settings)
+                       uvs, materials, loose_edges, locked, settings,
+                       seams=seams, sharp=sharp, creases=creases)
     try:
         response = query(command)
     except (ValueError, RuntimeError) as exc:
         raise RuntimeError(_text("The editing kernel did not complete", "編集の計算が完了しませんでした")) from exc
-    return _decode(response, positions, faces, loose_edges, locked, operation)
+    return _decode(response, positions, faces, loose_edges, locked, operation,
+                   marked=bool(seams or sharp or creases))
+
+def _inspect(group, positions, faces, *, operation, vertices=(), edges=(), selected_faces=(),
+             uvs=(), materials=(), loose_edges=(), seams=(), sharp=(), creases=(), **settings):
+    command, topology = _request(positions, faces, operation, vertices, edges, selected_faces,
+                                 uvs, materials, loose_edges, (), settings, group=group,
+                                 seams=seams, sharp=sharp, creases=creases)
+    text = query(command)
+    _check(isinstance(text, str) and len(text) <= _MAX_BYTES and text.isascii(), "size")
+    lines = io.StringIO(text)
+    header = lines.readline(1024).split()
+    if header[:1] == ["rejected"]:
+        _check(lines.read(1) == "", "rejection tail")
+        _reject(header)
+    if group == "mark":
+        _check(len(header) == 3 and header[0] == "changes", "mark header")
+        result = _read_marks(lines, topology)
+        result["changed"] = _count(header[1], len(topology))
+    else:
+        _check(len(header) == 6 and header[0] == "selection", "selection header")
+        nv, nf = len(positions), len(faces)
+        sv = [_count(_row(lines, "sv", 1)[0], nv-1) for _ in range(_count(header[1], nv))]
+        se = [_edge(*(_count(i, nv-1) for i in _row(lines, "se", 2)))
+              for _ in range(_count(header[2], len(topology)))]
+        sf = [_count(_row(lines, "sf", 1)[0], nf-1) for _ in range(_count(header[3], nf))]
+        _check(set(se) <= topology and all(len(set(v)) == len(v) for v in (sv, se, sf)), "selection")
+        result = {"selection": dict(vertices=sv, edges=se, faces=sf), "length": _float(header[4])}
+    result.update(status="done", warnings=_warnings(lines, _count(header[-1], 6)))
+    _check(lines.read(1) == "", "response tail")
+    return result
+
+
+def select_mesh(positions, faces, *, operation, **settings):
+    """Query vertex, edge or face indices without modifying the supplied mesh."""
+    return _inspect("select", positions, faces, operation=operation, **settings)
+
+
+def mark_mesh(positions, faces, *, operation, **settings):
+    """Return seam and sharp edge pairs and (a, b, weight) crease triples."""
+    return _inspect("mark", positions, faces, operation=operation, **settings)

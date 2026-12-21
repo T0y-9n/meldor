@@ -1,0 +1,206 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Splines through points of an edge loop, for spacing and relaxing loops
+// (loop_shape.rt, Issue #78).
+//
+// Cubic splines with C2 joins, one per coordinate, over a parameter (the
+// running length along the loop): natural (zero curvature at both ends)
+// for an open run of points, periodic for a closed one. LINEAR is the same
+// with straight pieces. Points beyond the ends of an open spline are
+// taken from its end pieces.
+
+pub const INTERPOLATION_CUBIC: usize = 0;
+pub const INTERPOLATION_LINEAR: usize = 1;
+
+pub fn spline_work_units(n: usize, closed: bool, interpolation: usize) -> usize {
+    let mut width = 1usize; let mut log = 0usize;
+    while width < n { width = width.saturating_mul(2); log = log.saturating_add(1); if width == usize::MAX { break; } }
+    let factor = if interpolation == INTERPOLATION_CUBIC { 24usize.saturating_add(log).saturating_add(if closed { 8 } else { 0 }) } else { 8usize.saturating_add(log) };
+    n.saturating_mul(factor)
+}
+
+pub struct Spline {
+    pub t: Vec<f64>,
+    pub y: Vec<[f64; 3]>,
+    pub m: Vec<[f64; 3]>, // second derivatives at the knots (zero when linear)
+    pub closed: bool,
+    pub period: f64,
+}
+
+// Solve a tridiagonal system (sub a, diagonal b, super c, right side d),
+// in place of d. a[0] and c[n-1] are not used.
+fn tridiagonal(a: &Vec<f64>, b: &Vec<f64>, c: &Vec<f64>, d: &mut Vec<f64>) {
+    let n = d.len();
+    if n == 0 {
+        return;
+    }
+    let mut cp = vec![0.0f64; n];
+    let mut bp = b[0];
+    if bp == 0.0 {
+        bp = 1e-300;
+    }
+    cp[0] = c[0] / bp;
+    d[0] = d[0] / bp;
+    for i in 1..n {
+        let mut den = b[i] - a[i] * cp[i - 1];
+        if den == 0.0 {
+            den = 1e-300;
+        }
+        cp[i] = if i + 1 < n { c[i] / den } else { 0.0 };
+        d[i] = (d[i] - a[i] * d[i - 1]) / den;
+    }
+    let mut i = n - 1;
+    while i > 0 {
+        i -= 1;
+        d[i] = d[i] - cp[i] * d[i + 1];
+    }
+}
+
+// Second derivatives of the natural spline through (t, v).
+fn natural_m(t: &Vec<f64>, v: &Vec<f64>) -> Vec<f64> {
+    let n = t.len();
+    let mut m = vec![0.0f64; n];
+    if n < 3 {
+        return m;
+    }
+    let k = n - 2;
+    let mut a = vec![0.0f64; k];
+    let mut b = vec![0.0f64; k];
+    let mut c = vec![0.0f64; k];
+    let mut d = vec![0.0f64; k];
+    for j in 0..k {
+        let i = j + 1;
+        let h0 = t[i] - t[i - 1];
+        let h1 = t[i + 1] - t[i];
+        a[j] = h0;
+        b[j] = 2.0 * (h0 + h1);
+        c[j] = h1;
+        d[j] = 6.0 * ((v[i + 1] - v[i]) / h1 - (v[i] - v[i - 1]) / h0);
+    }
+    tridiagonal(&a, &b, &c, &mut d);
+    for j in 0..k {
+        m[j + 1] = d[j];
+    }
+    m
+}
+
+// Second derivatives of the periodic spline through (t, v) closed by
+// `period` (the last knot joins the first after it), by Sherman-Morrison.
+fn periodic_m(t: &Vec<f64>, v: &Vec<f64>, period: f64) -> Vec<f64> {
+    let n = t.len();
+    if n < 3 {
+        return vec![0.0f64; n];
+    }
+    let mut h = vec![0.0f64; n];
+    for i in 0..n {
+        h[i] = if i + 1 < n { t[i + 1] - t[i] } else { t[0] + period - t[n - 1] };
+    }
+    let mut a = vec![0.0f64; n];
+    let mut b = vec![0.0f64; n];
+    let mut c = vec![0.0f64; n];
+    let mut d = vec![0.0f64; n];
+    for i in 0..n {
+        let hp = h[(i + n - 1) % n];
+        let hi = h[i];
+        a[i] = hp;
+        b[i] = 2.0 * (hp + hi);
+        c[i] = hi;
+        d[i] = 6.0 * ((v[(i + 1) % n] - v[i]) / hi - (v[i] - v[(i + n - 1) % n]) / hp);
+    }
+    // Corners: a[0] couples to n-1, c[n-1] couples to 0.
+    let alpha = c[n - 1];
+    let beta = a[0];
+    let gamma = -b[0];
+    let mut bb = b.clone();
+    bb[0] = b[0] - gamma;
+    bb[n - 1] = b[n - 1] - alpha * beta / gamma;
+    let mut x = d.clone();
+    tridiagonal(&a, &bb, &c, &mut x);
+    let mut u = vec![0.0f64; n];
+    u[0] = gamma;
+    u[n - 1] = alpha;
+    tridiagonal(&a, &bb, &c, &mut u);
+    let fact = (x[0] + beta * x[n - 1] / gamma) / (1.0 + u[0] + beta * u[n - 1] / gamma);
+    for i in 0..n {
+        x[i] = x[i] - fact * u[i];
+    }
+    x
+}
+
+pub fn spline(t: Vec<f64>, y: Vec<[f64; 3]>, closed: bool, period: f64, interpolation: usize) -> Spline {
+    let n = t.len();
+    let mut m = vec![[0.0f64; 3]; n];
+    if interpolation == INTERPOLATION_CUBIC {
+        for c in 0..3 {
+            let mut v = Vec::with_capacity(n);
+            for i in 0..n {
+                v.push(y[i][c]);
+            }
+            let mc = if closed { periodic_m(&t, &v, period) } else { natural_m(&t, &v) };
+            for i in 0..n {
+                m[i][c] = mc[i];
+            }
+        }
+    }
+    Spline { t: t, y: y, m: m, closed: closed, period: period }
+}
+
+impl Spline {
+    pub fn at(&self, x0: f64) -> [f64; 3] {
+        let n = self.t.len();
+        if n == 0 {
+            return [0.0; 3];
+        }
+        if n == 1 {
+            return self.y[0];
+        }
+        let mut x = x0;
+        // Constant-time normalization avoids a loop that cannot progress for huge x.
+        if self.closed && self.period > 0.0 && self.period.is_finite() {
+            if !x.is_finite() { return self.y[0]; }
+            x = self.t[0] + (x - self.t[0]).rem_euclid(self.period);
+        }
+        // The piece: [t[i], t[i+1]], or for a closed spline the last piece
+        // from t[n-1] back round to t[0] + period.
+        let (i, j, t0, t1) = if self.closed {
+            let k = self.piece(x);
+            if k + 1 < n {
+                (k, k + 1, self.t[k], self.t[k + 1])
+            } else {
+                (n - 1, 0, self.t[n - 1], self.t[0] + self.period)
+            }
+        } else {
+            let mut k = self.piece(x);
+            if k + 1 >= n {
+                k = n - 2;
+            }
+            (k, k + 1, self.t[k], self.t[k + 1])
+        };
+        let h = t1 - t0;
+        if !(h > 0.0) {
+            return self.y[i];
+        }
+        let a = (t1 - x) / h;
+        let b = (x - t0) / h;
+        let mut out = [0.0; 3];
+        for c in 0..3 {
+            out[c] = a * self.y[i][c] + b * self.y[j][c] + ((a * a * a - a) * self.m[i][c] + (b * b * b - b) * self.m[j][c]) * h * h / 6.0;
+        }
+        out
+    }
+    // The last knot at or before x (0 when before the first).
+    fn piece(&self, x: f64) -> usize {
+        let n = self.t.len();
+        let mut lo = 0;
+        let mut hi = n;
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2;
+            if self.t[mid] <= x {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+}

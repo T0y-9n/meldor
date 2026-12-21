@@ -1,0 +1,471 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Triangles to quads and grid fill, on the basic edits'
+// working copy and checks (edit.rt), as mesh_tidy.rt.
+//
+// Triangles to quads (Blender's Tris to Quads): every edge between two
+// selected triangles is a candidate when the triangles' normals differ by
+// no more than `face_angle`, the quad they make is convex, and none of its
+// corners is further than `shape_angle` from a right angle. Candidates are
+// joined best first by an error that adds how far the two ways of
+// splitting the quad bend, how far its corners are from right angles and
+// how much the two splits differ in area (the measure Blender 5.3.1 uses,
+// as its results show); a triangle joins once. Joins can be held back where
+// the faces differ in material (`compare_materials`).
+//
+// Grid fill (Blender's Grid Fill): one closed loop of selected open edges
+// becomes a grid of quads. The loop is read as four sides from corner
+// `offset` on: `span` edges, then the rest of half the loop, again `span`,
+// and the rest. Inner points blend the four sides (a Coons patch), so a
+// flat loop gives a flat grid and a bent one a smooth one.
+
+use crate::edit::*;
+use crate::edit_topo::NONE;
+use crate::mesh_tidy::normal_of;
+use crate::numeric::{angle, real, root, TAU};
+
+pub const WARN_GRID_NO_LOOP: usize = 31; // grid fill: the selected open edges are not one closed loop of even length
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn len3(a: [f64; 3]) -> f64 {
+    root(dot(a, a))
+}
+
+// Angle between two vectors (0..pi), 0 when either has no length.
+fn between(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let c = cross(a, b);
+    let s = len3(c);
+    let d = dot(a, b);
+    if s == 0.0 && d == 0.0 {
+        return 0.0;
+    }
+    angle(s, d)
+}
+
+fn tri_normal(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> [f64; 3] {
+    cross(sub(b, a), sub(c, a))
+}
+
+fn tri_area(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
+    0.5 * len3(tri_normal(a, b, c))
+}
+
+fn base(allow_damage: bool) -> Settings {
+    let mut b = settings(MOVE);
+    b.allow_damage = allow_damage;
+    b
+}
+
+// How bad a quad v1 v2 v3 v4 would be (0 is a flat square).
+pub fn quad_error(v1: [f64; 3], v2: [f64; 3], v3: [f64; 3], v4: [f64; 3]) -> f64 {
+    let quarter = TAU * 0.25;
+    let mut error = 0.0;
+    // The two ways of splitting it bend.
+    let a = between(tri_normal(v1, v2, v3), tri_normal(v1, v3, v4));
+    let b = between(tri_normal(v2, v3, v4), tri_normal(v4, v1, v2));
+    error += (a + b) / TAU;
+    // Corners away from right angles.
+    let e = [sub(v1, v2), sub(v2, v3), sub(v3, v4), sub(v4, v1)];
+    let mut skew = 0.0;
+    for i in 0..4 {
+        skew += (between(e[i], e[(i + 1) % 4]) - quarter).abs();
+    }
+    error += skew / TAU;
+    // The two splits cover different areas (a dent).
+    let a13 = tri_area(v1, v2, v3) + tri_area(v1, v3, v4);
+    let a24 = tri_area(v2, v3, v4) + tri_area(v4, v1, v2);
+    let (lo, hi) = if a13 < a24 { (a13, a24) } else { (a24, a13) };
+    error += if hi > 0.0 { 1.0 - lo / hi } else { 1.0 };
+    error
+}
+
+// Convex: every corner turns the same way about the quad's normal.
+fn convex(v: [[f64; 3]; 4]) -> bool {
+    let n = cross(sub(v[2], v[0]), sub(v[3], v[1]));
+    for i in 0..4 {
+        let a = v[(i + 3) % 4];
+        let b = v[i];
+        let c = v[(i + 1) % 4];
+        if dot(cross(sub(b, a), sub(c, b)), n) <= 0.0 {
+            return false;
+        }
+    }
+    true
+}
+
+pub struct JoinSettings {
+    pub face_angle: f64,  // radians
+    pub shape_angle: f64, // radians
+    pub compare_materials: bool,
+    pub allow_damage: bool,
+}
+
+pub fn join_settings() -> JoinSettings {
+    JoinSettings { face_angle: 40.0 * TAU / 360.0, shape_angle: 40.0 * TAU / 360.0, compare_materials: false, allow_damage: false }
+}
+
+pub fn tris_to_quads(m: &Mesh, sel: &Selection, s: &JoinSettings) -> Output {
+    if !(s.face_angle >= 0.0 && s.face_angle <= TAU * 0.5 && s.shape_angle >= 0.0 && s.shape_angle <= TAU * 0.5) {
+        return invalid(INVALID_SETTINGS, NONE);
+    }
+    let b = base(s.allow_damage);
+    let mut w = match begin(m, sel, &b) {
+        Ok(w) => w,
+        Err(o) => return o,
+    };
+    let fl = flags(&w, sel);
+    let t = &fl.table;
+    let mut selected_tris = 0usize;
+    for f in 0..w.faces.len() {
+        if fl.f[f] && w.faces[f].len() == 3 {
+            selected_tris = selected_tris.saturating_add(1);
+        }
+    }
+    let max_candidates = selected_tris.saturating_mul(3) / 2;
+    let mut levels = 0usize;
+    let mut run = 1usize;
+    while run < max_candidates {
+        run = run.saturating_mul(2);
+        levels = levels.saturating_add(1);
+        if run == usize::MAX { break; }
+    }
+    let mut remaining = crate::edit::MAX_EDIT_WORK;
+    let join_work = crate::mesh_tidy::mesh_work_units(&w)
+        .saturating_add(t.count())
+        .saturating_add(max_candidates.saturating_mul(levels.saturating_add(1)));
+    if !crate::edit::spend_work(&mut remaining, join_work) {
+        return invalid(INVALID_COUNT, NONE);
+    }
+    let quarter = TAU * 0.25;
+    // Candidates: (error, edge).
+    let mut cand: Vec<(f64, usize)> = Vec::new();
+    for x in 0..t.count() {
+        if !t.manifold(x) {
+            continue;
+        }
+        let fa = t.first[x][0];
+        let fb = t.first[x][1];
+        if !fl.f[fa] || !fl.f[fb] || w.faces[fa].len() != 3 || w.faces[fb].len() != 3 {
+            continue;
+        }
+        if s.compare_materials && w.fmat[fa] != w.fmat[fb] {
+            continue;
+        }
+        let q = quad_of(&w, fa, fb, t.ends[x]);
+        let v = [w.pos[q[0]], w.pos[q[1]], w.pos[q[2]], w.pos[q[3]]];
+        let na = normal_of(&w.pos, &w.faces[fa]);
+        let nb = normal_of(&w.pos, &w.faces[fb]);
+        if between(na, nb) > s.face_angle {
+            continue;
+        }
+        if !convex(v) {
+            continue;
+        }
+        let mut worst = 0.0f64;
+        for i in 0..4 {
+            let a = sub(v[(i + 3) % 4], v[i]);
+            let c = sub(v[(i + 1) % 4], v[i]);
+            worst = worst.max((between(a, c) - quarter).abs());
+        }
+        if worst > s.shape_angle {
+            continue;
+        }
+        cand.push((quad_error(v[0], v[1], v[2], v[3]), x));
+    }
+    // Best first (ties by edge, so the result does not depend on order).
+    let mut order: Vec<usize> = Vec::with_capacity(cand.len());
+    for i in 0..cand.len() {
+        order.push(i);
+    }
+    sort_by_error(&mut order, &cand);
+    let mut used = vec![false; w.faces.len()];
+    let mut joined = 0;
+    for k in 0..order.len() {
+        let x = cand[order[k]].1;
+        let fa = t.first[x][0];
+        let fb = t.first[x][1];
+        if used[fa] || used[fb] {
+            continue;
+        }
+        used[fa] = true;
+        used[fb] = true;
+        let q = quad_of(&w, fa, fb, t.ends[x]);
+        let mut uv = Vec::with_capacity(4);
+        for i in 0..4 {
+            uv.push(uv_at(&w, fa, fb, q[i]));
+        }
+        w.faces[fa] = q.to_vec();
+        w.fuv[fa] = uv;
+        w.falive[fb] = false;
+        joined += 1;
+    }
+    let _ = joined;
+    w.sel_f.clear();
+    for f in 0..w.faces.len() {
+        if fl.f[f] && w.falive[f] {
+            w.sel_f.push(f);
+        }
+    }
+    finish(m, w, &fl.table, false, &b, false, Vec::new(), Vec::new(), 0)
+}
+
+// Merge sort of candidate indices by (error, edge).
+fn sort_by_error(order: &mut Vec<usize>, cand: &Vec<(f64, usize)>) {
+    let n = order.len();
+    if n < 2 {
+        return;
+    }
+    let mut buf = order.clone();
+    let mut width = 1;
+    while width < n {
+        let mut lo = 0;
+        while lo < n {
+            let mid = (lo + width).min(n);
+            let hi = (lo + 2 * width).min(n);
+            let (mut i, mut j, mut k) = (lo, mid, lo);
+            while i < mid && j < hi {
+                let a = cand[order[i]];
+                let b = cand[order[j]];
+                if a.0 < b.0 || (a.0 == b.0 && a.1 <= b.1) {
+                    buf[k] = order[i];
+                    i += 1;
+                } else {
+                    buf[k] = order[j];
+                    j += 1;
+                }
+                k += 1;
+            }
+            while i < mid {
+                buf[k] = order[i];
+                i += 1;
+                k += 1;
+            }
+            while j < hi {
+                buf[k] = order[j];
+                j += 1;
+                k += 1;
+            }
+            lo = hi;
+        }
+        for i in 0..n {
+            order[i] = buf[i];
+        }
+        width *= 2;
+    }
+}
+
+// The quad of two triangles across edge (p, q), in fa's winding:
+// fa runs a -> b over the edge; the quad is a, (fb's far corner), b, (fa's far corner).
+fn quad_of(w: &Work, fa: usize, fb: usize, e: [usize; 2]) -> [usize; 4] {
+    let ca = &w.faces[fa];
+    let mut a = NONE;
+    let mut bb = NONE;
+    let mut ra = NONE;
+    for i in 0..3 {
+        let x = ca[i];
+        let y = ca[(i + 1) % 3];
+        if (x == e[0] && y == e[1]) || (x == e[1] && y == e[0]) {
+            a = x;
+            bb = y;
+            ra = ca[(i + 2) % 3];
+        }
+    }
+    let mut rb = NONE;
+    for &v in &w.faces[fb] {
+        if v != a && v != bb {
+            rb = v;
+        }
+    }
+    [a, rb, bb, ra]
+}
+
+fn uv_at(w: &Work, fa: usize, fb: usize, v: usize) -> [f64; 2] {
+    for i in 0..w.faces[fa].len() {
+        if w.faces[fa][i] == v {
+            return w.fuv[fa][i];
+        }
+    }
+    for i in 0..w.faces[fb].len() {
+        if w.faces[fb][i] == v {
+            return w.fuv[fb][i];
+        }
+    }
+    [0.0, 0.0]
+}
+
+pub struct GridFillSettings {
+    pub span: usize,   // 0: a quarter of the loop (as near as it goes)
+    pub offset: usize, // the loop's corner where the first side starts
+    pub allow_damage: bool,
+}
+
+pub fn grid_fill_settings() -> GridFillSettings {
+    GridFillSettings { span: 0, offset: 0, allow_damage: false }
+}
+
+pub fn grid_fill(m: &Mesh, sel: &Selection, s: &GridFillSettings) -> Output {
+    let b = base(s.allow_damage);
+    let mut w = match begin(m, sel, &b) {
+        Ok(w) => w,
+        Err(o) => return o,
+    };
+    let fl = flags(&w, sel);
+    let t = &fl.table;
+    let nv = w.pos.len();
+    // The loop: selected edges with at most one face, each vertex on two.
+    let mut nb: Vec<[usize; 2]> = vec![[NONE, NONE]; nv];
+    let mut count = 0;
+    let mut bad = false;
+    let mut held = NONE; // an edge with a face, to set the loop's direction
+    for x in 0..t.count() {
+        if !fl.e[x] || t.faces[x] > 1 {
+            continue;
+        }
+        let (p, q) = (t.ends[x][0], t.ends[x][1]);
+        let pair = [[p, q], [q, p]];
+        for z in 0..2 {
+            let (u, v) = (pair[z][0], pair[z][1]);
+            if nb[u][0] == NONE {
+                nb[u][0] = v;
+            } else if nb[u][1] == NONE {
+                nb[u][1] = v;
+            } else {
+                bad = true;
+            }
+        }
+        if t.faces[x] == 1 && held == NONE {
+            held = x;
+        }
+        count += 1;
+    }
+    if count == 0 {
+        return invalid(INVALID_EMPTY, NONE);
+    }
+    let mut start = NONE;
+    for v in 0..nv {
+        if nb[v][0] != NONE {
+            start = v;
+            break;
+        }
+    }
+    let mut ring: Vec<usize> = vec![start];
+    let mut prev = start;
+    let mut v = nb[start][0];
+    while v != NONE && v != start && ring.len() <= count {
+        ring.push(v);
+        let n2 = if nb[v][0] == prev { nb[v][1] } else { nb[v][0] };
+        prev = v;
+        v = n2;
+    }
+    if held != NONE {
+        // Run against the face that holds the edge.
+        let (p, q) = (t.ends[held][0], t.ends[held][1]);
+        let (from, to) = against(&w, t.first[held][0], p, q);
+        let n = ring.len();
+        let mut forward = false;
+        for i in 0..n {
+            if ring[i] == from && ring[(i + 1) % n] == to {
+                forward = true;
+            }
+        }
+        if !forward {
+            ring.reverse();
+        }
+    }
+    let l = ring.len();
+    if bad || v != start || l != count || l % 2 != 0 || l < 4 {
+        // Not one closed loop of even length.
+        return invalid(INVALID_SELECTION, NONE);
+    }
+    let half = l / 2;
+    let span = if s.span == 0 { (l / 4).max(1) } else { s.span };
+    if span < 1 || span >= half {
+        return invalid(INVALID_SETTINGS, NONE);
+    }
+    let rows = half - span;
+    if nv + (span - 1) * (rows - 1) > MAX_VERTICES || w.faces.len() + span * rows > MAX_FACES {
+        return invalid(INVALID_COUNT, NONE);
+    }
+    let mut remaining = crate::edit::MAX_EDIT_WORK;
+    let grid_work = crate::mesh_tidy::mesh_work_units(&w)
+        .saturating_add(l)
+        .saturating_add(span.saturating_mul(rows).saturating_mul(4));
+    if !crate::edit::spend_work(&mut remaining, grid_work) {
+        return invalid(INVALID_COUNT, NONE);
+    }
+    let off = s.offset % l;
+    let at = |i: usize| ring[(off + i) % l];
+    // Grid g[r][c], r = 0..rows, c = 0..span. Bottom (r = 0): ring 0..span;
+    // right (c = span): ring span..span+rows; top (r = rows): ring
+    // span+rows..2span+rows backwards; left (c = 0): the rest backwards.
+    let mut g: Vec<Vec<usize>> = vec![vec![NONE; span + 1]; rows + 1];
+    for c in 0..(span + 1) {
+        g[0][c] = at(c);
+        g[rows][c] = at(2 * span + rows - c);
+    }
+    for r in 0..(rows + 1) {
+        g[r][span] = at(span + r);
+        g[r][0] = at((l - r) % l);
+    }
+    for r in 1..rows {
+        for c in 1..span {
+            let u = real(c) / real(span);
+            let vv = real(r) / real(rows);
+            let (p0, p1) = (w.pos[g[0][c]], w.pos[g[rows][c]]);
+            let (q0, q1) = (w.pos[g[r][0]], w.pos[g[r][span]]);
+            let (c00, c10, c01, c11) = (w.pos[g[0][0]], w.pos[g[0][span]], w.pos[g[rows][0]], w.pos[g[rows][span]]);
+            let mut p = [0.0; 3];
+            for d in 0..3 {
+                p[d] = (1.0 - vv) * p0[d] + vv * p1[d] + (1.0 - u) * q0[d] + u * q1[d]
+                    - ((1.0 - u) * (1.0 - vv) * c00[d] + u * (1.0 - vv) * c10[d] + (1.0 - u) * vv * c01[d] + u * vv * c11[d]);
+            }
+            g[r][c] = w.add_vertex(p, NONE);
+        }
+    }
+    // Faces run the way the ring does (the ring already runs against any
+    // neighbour), UVs over the grid, material of a neighbour.
+    let mut mat = 0;
+    for x in 0..t.count() {
+        if fl.e[x] && t.faces[x] == 1 {
+            mat = w.fmat[t.first[x][0]];
+            break;
+        }
+    }
+    w.sel_f.clear();
+    w.sel_e.clear();
+    w.sel_v.clear();
+    for r in 0..rows {
+        for c in 0..span {
+            let cs = vec![g[r][c], g[r][c + 1], g[r + 1][c + 1], g[r + 1][c]];
+            let us = vec![[real(c) / real(span), real(r) / real(rows)], [real(c + 1) / real(span), real(r) / real(rows)], [real(c + 1) / real(span), real(r + 1) / real(rows)], [real(c) / real(span), real(r + 1) / real(rows)]];
+            let nf = w.add_face(cs, us, mat, NONE);
+            w.sel_f.push(nf);
+        }
+    }
+    // A loop of loose edges becomes the border of a new open patch.
+    let opening = held == NONE;
+    finish(m, w, &fl.table, false, &b, opening, Vec::new(), Vec::new(), 0)
+}
+
+// An open edge p-q of face f, run against the face.
+fn against(w: &Work, f: usize, p: usize, q: usize) -> (usize, usize) {
+    let c = &w.faces[f];
+    let k = c.len();
+    for i in 0..k {
+        if c[i] == p && c[(i + 1) % k] == q {
+            return (q, p);
+        }
+    }
+    (p, q)
+}

@@ -62,6 +62,8 @@ from .mesh_curve_shape import curve_path, sample_curve_path, fit_curve, deform_c
 from .curve_object import evaluate_curve_object, sweep_curve_object, bevel_curve_object
 from .object_curve_path import deform_curve_object, fit_curve_object, taper_curve_object
 from .recipe import command_preview, create_recipe, replace_recipe, recipe_text, append_command
+from .editing import select_mesh, mark_mesh
+from .edit_object import select_object, mark_object
 __version__ = VERSION
 _MAX_INPUT = 4 * 1024 * 1024
 

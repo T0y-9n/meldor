@@ -1,0 +1,1160 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Shaping edge loops: circle, relax, space and flatten, as
+// Blender 5.3.1's Circularize, Relax Edge Loops, Space Edge Loops Evenly
+// and Flatten (the tools the the loop editing tools add-on brought, now built in).
+//
+// On the basic edits' working copy and checks (edit.rt): only positions
+// change, the input is never changed, and a result that fails the checks
+// is refused unless allow_damage is set. Every result is blended with the
+// input by `factor` (1 is the full change).
+//
+// The rules follow Blender 5.3.1, worked out from its results (no code
+// copied; see work/loop_shape/README.md):
+// - Loops are the runs of selected edges (a vertex with three or more
+//   selected edges is refused). Their order starts from the loop's edge
+//   that comes first in the mesh (loose edges first, then the faces'
+//   edges as their corners meet them), at its lower vertex, and runs away
+//   from its other vertex.
+// - Circle: each loop (an open run is closed for it; with faces
+//   selected, the border of each region) is put on the circle in the
+//   loop's best-fitting plane (Newell normal, through the centroid) that
+//   fits its points best (least squares of the distance to the circle).
+//   With CONTRACT the circle is centred on the loop's length-weighted
+//   middle with its radius the nearest point. Regular spacing keeps the
+//   loop's turn on average; otherwise each point goes straight out to the
+//   circle.
+// - Space: points evenly by length along the spline through the loop
+//   (natural for an open run, whose ends stay; periodic for a closed one,
+//   whose first point stays).
+// - Relax: every other point is moved half way to the spline through the
+//   others, and then the rest, as in the alternating relaxation method (odd closed loops split
+//   as it does), each pass from the positions the last left.
+// - Flatten: each connected part of the selection onto its plane through
+//   its centroid: a single closed edge loop's Newell normal; otherwise
+//   the least-squares plane (BEST_FIT); the faces' summed normals
+//   (NORMAL); or, as Blender's BEST_FIT does for anything but a loop, the
+//   Newell normal of the points in order of their angle round the
+//   centroid (BLENDER_ORDER), which can tip a symmetric patch.
+
+use crate::edit::*;
+use crate::edit_topo::{Edges, NONE};
+use crate::loop_shape_spline::*;
+use crate::numeric::{angle, cosine, real, root, sine, TAU};
+
+pub const FIT_LEAST_SQUARES: usize = 0;
+pub const FIT_CONTRACT: usize = 1;
+
+pub const FLATTEN_BEST_FIT: usize = 0;      // least-squares plane (a single closed loop: its Newell normal)
+pub const FLATTEN_NORMAL: usize = 1;        // the faces' summed normals
+pub const FLATTEN_BLENDER_ORDER: usize = 2; // as Blender's BEST_FIT: Newell normal of the points in angle order
+
+pub const MAX_ITERATIONS: usize = 100;
+
+pub const WARN_TOO_FEW: usize = 50;  // a loop or part with too few points to shape was left
+pub const WARN_NO_PLANE: usize = 51; // a part with no plane (all points on a line, or no faces for NORMAL) was left
+
+pub struct CircleSettings {
+    pub factor: f64,
+    pub fit: usize,
+    pub regular: bool,
+    pub angle: f64,           // radians, turns the regular spacing
+    pub radius: f64,          // 0: fitted
+    pub allow_damage: bool,
+}
+
+pub fn circle_settings() -> CircleSettings {
+    CircleSettings { factor: 1.0, fit: FIT_LEAST_SQUARES, regular: true, angle: 0.0, radius: 0.0, allow_damage: false }
+}
+
+pub struct RelaxSettings {
+    pub iterations: usize,
+    pub even_spacing: bool,
+    pub interpolation: usize,
+    pub allow_damage: bool,
+}
+
+pub fn relax_settings() -> RelaxSettings {
+    RelaxSettings { iterations: 1, even_spacing: true, interpolation: INTERPOLATION_CUBIC, allow_damage: false }
+}
+
+pub struct SpaceSettings {
+    pub factor: f64,
+    pub interpolation: usize,
+    pub allow_damage: bool,
+}
+
+pub fn space_settings() -> SpaceSettings {
+    SpaceSettings { factor: 1.0, interpolation: INTERPOLATION_CUBIC, allow_damage: false }
+}
+
+pub struct FlattenSettings {
+    pub factor: f64,
+    pub method: usize,
+    pub allow_damage: bool,
+}
+
+pub fn flatten_settings() -> FlattenSettings {
+    FlattenSettings { factor: 1.0, method: FLATTEN_BEST_FIT, allow_damage: false }
+}
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn scale(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn len3(a: [f64; 3]) -> f64 {
+    root(dot(a, a))
+}
+
+fn unit3(a: [f64; 3]) -> Option<[f64; 3]> {
+    let l = len3(a);
+    if l > 0.0 && l.is_finite() { Some(scale(a, 1.0 / l)) } else { None }
+}
+
+fn blend(p: [f64; 3], q: [f64; 3], f: f64) -> [f64; 3] {
+    add(p, scale(sub(q, p), f))
+}
+
+fn base(allow_damage: bool) -> Settings {
+    let mut b = settings(MOVE);
+    b.allow_damage = allow_damage;
+    b
+}
+
+fn loop_face_corners(w: &Work) -> usize {
+    let mut count = 0usize;
+    for f in 0..w.faces.len() { count = count.saturating_add(w.faces[f].len()); }
+    count
+}
+
+fn loop_mesh_work(w: &Work) -> usize {
+    w.pos.len().saturating_add(w.faces.len()).saturating_add(w.loose.len()).saturating_add(loop_face_corners(w))
+}
+
+fn log_work(n: usize) -> usize {
+    let mut width = 1usize; let mut levels = 0usize;
+    while width < n { width = width.saturating_mul(2); levels = levels.saturating_add(1); if width == usize::MAX { break; } }
+    levels
+}
+
+fn newell_of(pos: &Vec<[f64; 3]>, c: &Vec<usize>) -> [f64; 3] {
+    let mut n = [0.0; 3];
+    for i in 0..c.len() {
+        let a = pos[c[i]];
+        let b = pos[c[(i + 1) % c.len()]];
+        n[0] += (a[1] - b[1]) * (a[2] + b[2]);
+        n[1] += (a[2] - b[2]) * (a[0] + b[0]);
+        n[2] += (a[0] - b[0]) * (a[1] + b[1]);
+    }
+    n
+}
+
+// --- Loops -----------------------------------------------------------
+
+// Each edge's place in Blender's edge order (loose edges first, then the
+// faces' edges as their corners meet them) and the vertex it starts at.
+fn mesh_order(w: &Work, t: &Edges) -> (Vec<usize>, Vec<usize>) {
+    let nv = w.pos.len();
+    let mut rank = vec![NONE; t.count()];
+    let mut first = vec![NONE; t.count()];
+    let mut next = 0;
+    for i in 0..w.loose.len() {
+        let x = t.find(w.loose[i][0], w.loose[i][1], nv);
+        if x != NONE && rank[x] == NONE {
+            rank[x] = next;
+            first[x] = w.loose[i][0];
+            next += 1;
+        }
+    }
+    for f in 0..w.faces.len() {
+        if !w.falive[f] {
+            continue;
+        }
+        let n = w.faces[f].len();
+        for i in 0..n {
+            let x = t.edge_of(f, i);
+            if x != NONE && rank[x] == NONE {
+                rank[x] = next;
+                first[x] = w.faces[f][i];
+                next += 1;
+            }
+        }
+    }
+    (rank, first)
+}
+
+pub struct Loop {
+    pub v: Vec<usize>,
+    pub closed: bool,
+}
+
+// The loops of the marked edges, each in Blender's order. Err names a
+// vertex with three or more marked edges.
+fn loops_of(w: &Work, t: &Edges, e: &Vec<bool>) -> Result<Vec<Loop>, usize> {
+    let nv = w.pos.len();
+    let mut deg = vec![0usize; nv];
+    let mut at = vec![[NONE, NONE]; nv];
+    for x in 0..e.len() {
+        if !e[x] {
+            continue;
+        }
+        for k in 0..2 {
+            let v = t.ends[x][k];
+            if deg[v] >= 2 {
+                return Err(v);
+            }
+            at[v][deg[v]] = x;
+            deg[v] += 1;
+        }
+    }
+    let (rank, first) = mesh_order(w, t);
+    // Edges by rank, so each loop starts from its first edge.
+    let mut by_rank: Vec<usize> = Vec::new();
+    let mut slot = vec![NONE; t.count() + 1];
+    for x in 0..e.len() {
+        if e[x] && rank[x] != NONE && rank[x] < slot.len() {
+            slot[rank[x]] = x;
+        }
+    }
+    for r in 0..slot.len() {
+        if slot[r] != NONE {
+            by_rank.push(slot[r]);
+        }
+    }
+    let other = |x: usize, v: usize| -> usize { if t.ends[x][0] == v { t.ends[x][1] } else { t.ends[x][0] } };
+    let next_edge = |v: usize, came: usize| -> usize {
+        if at[v][0] == came { at[v][1] } else { at[v][0] }
+    };
+    let mut used = vec![false; t.count()];
+    let mut out = Vec::new();
+    for k in 0..by_rank.len() {
+        let x0 = by_rank[k];
+        if used[x0] {
+            continue;
+        }
+        // Blender keeps an edge's lower vertex first.
+        let a = if t.ends[x0][0] < t.ends[x0][1] { t.ends[x0][0] } else { t.ends[x0][1] };
+        let b = other(x0, a);
+        let _ = first[x0];
+        // Walk from a away from b, then from b away from a.
+        let mut back: Vec<usize> = Vec::new();
+        let mut closed = false;
+        used[x0] = true;
+        let mut v = a;
+        let mut came = x0;
+        loop {
+            let x = next_edge(v, came);
+            if x == NONE {
+                break;
+            }
+            if x == x0 || used[x] {
+                closed = x == x0 || closed;
+                break;
+            }
+            used[x] = true;
+            v = other(x, v);
+            came = x;
+            if v == b {
+                closed = true;
+                break;
+            }
+            back.push(v);
+        }
+        let mut fwd: Vec<usize> = Vec::new();
+        if !closed {
+            let mut v = b;
+            let mut came = x0;
+            loop {
+                let x = next_edge(v, came);
+                if x == NONE || used[x] {
+                    break;
+                }
+                used[x] = true;
+                v = other(x, v);
+                came = x;
+                fwd.push(v);
+            }
+        }
+        // The walk a, b, fwd... and back... beyond a. Blender's order runs
+        // against the first edge: closed loops from a (a, back..., b);
+        // open runs from the far end on b's side to the far end on a's.
+        let mut order = Vec::new();
+        if closed {
+            order.push(a);
+            for i in 0..back.len() {
+                order.push(back[i]);
+            }
+            order.push(b);
+        } else {
+            let mut i = fwd.len();
+            while i > 0 {
+                i -= 1;
+                order.push(fwd[i]);
+            }
+            order.push(b);
+            order.push(a);
+            for i in 0..back.len() {
+                order.push(back[i]);
+            }
+        }
+        out.push(Loop { v: order, closed: closed });
+    }
+    Ok(out)
+}
+
+// Selected edges that are not loose and have no selected face, for loop
+// tools; Err when faces are selected.
+fn selected_loops(w: &Work, fl: &Flags) -> Result<Vec<Loop>, Output> {
+    for f in 0..fl.f.len() {
+        if fl.f[f] {
+            return Err(invalid(INVALID_SELECTION, w.faces[f][0]));
+        }
+    }
+    if !any(&fl.e) {
+        return Err(invalid(INVALID_EMPTY, NONE));
+    }
+    match loops_of(w, &fl.table, &fl.e) {
+        Ok(l) => Ok(l),
+        Err(v) => Err(invalid(INVALID_SELECTION, v)),
+    }
+}
+
+fn any(b: &Vec<bool>) -> bool {
+    for i in 0..b.len() {
+        if b[i] {
+            return true;
+        }
+    }
+    false
+}
+
+fn locked_in(m: &Mesh, moving: &Vec<bool>) -> usize {
+    for i in 0..m.locked.len() {
+        if moving[m.locked[i]] {
+            return m.locked[i];
+        }
+    }
+    NONE
+}
+
+fn done(m: &Mesh, mut w: Work, t: &Edges, s: &Settings, sel: &Selection, moved: Vec<[f64; 3]>, warnings: Vec<usize>) -> Output {
+    let mut moving = vec![false; w.pos.len()];
+    for v in 0..moved.len() {
+        if moved[v] != w.pos[v] {
+            moving[v] = true;
+        }
+    }
+    let bad = locked_in(m, &moving);
+    if bad != NONE {
+        return invalid(INVALID_LOCKED, bad);
+    }
+    w.pos = moved;
+    w.sel_v = sel.vertices.clone();
+    w.sel_e = sel.edges.clone();
+    w.sel_f = sel.faces.clone();
+    for i in 0..warnings.len() {
+        w.warnings.push(warnings[i]);
+    }
+    finish(m, w, t, true, s, false, Vec::new(), Vec::new(), 0)
+}
+
+fn factor_ok(f: f64) -> bool {
+    f >= 0.0 && f <= 1.0
+}
+
+// --- Circle ----------------------------------------------------------
+
+// The circle through 2D points that fits best: least squares of the
+// distance to it (Gauss-Newton from the algebraic fit).
+fn fit_circle(p: &Vec<[f64; 2]>) -> ([f64; 2], f64) {
+    let n = p.len();
+    let nn = real(n);
+    // Algebraic fit: x^2 + y^2 + D x + E y + F = 0, from centred points.
+    let mut mx = 0.0;
+    let mut my = 0.0;
+    for i in 0..n {
+        mx += p[i][0];
+        my += p[i][1];
+    }
+    mx /= nn;
+    my /= nn;
+    let mut suu = 0.0;
+    let mut svv = 0.0;
+    let mut suv = 0.0;
+    let mut suuu = 0.0;
+    let mut svvv = 0.0;
+    let mut suvv = 0.0;
+    let mut svuu = 0.0;
+    for i in 0..n {
+        let u = p[i][0] - mx;
+        let v = p[i][1] - my;
+        suu += u * u;
+        svv += v * v;
+        suv += u * v;
+        suuu += u * u * u;
+        svvv += v * v * v;
+        suvv += u * v * v;
+        svuu += v * u * u;
+    }
+    let det = suu * svv - suv * suv;
+    let (mut cx, mut cy) = if det.abs() > 1e-300 {
+        let r1 = 0.5 * (suuu + suvv);
+        let r2 = 0.5 * (svvv + svuu);
+        (mx + (r1 * svv - r2 * suv) / det, my + (suu * r2 - suv * r1) / det)
+    } else {
+        (mx, my)
+    };
+    // Gauss-Newton on the centre, with the radius the mean distance.
+    for _ in 0..100 {
+        let mut d = vec![0.0f64; n];
+        let mut r = 0.0;
+        for i in 0..n {
+            d[i] = root((p[i][0] - cx) * (p[i][0] - cx) + (p[i][1] - cy) * (p[i][1] - cy));
+            r += d[i];
+        }
+        r /= nn;
+        // Residual d_i - r; Jacobian rows (-(x-cx)/d, -(y-cy)/d, -1).
+        let mut a = [[0.0f64; 3]; 3];
+        let mut g = [0.0f64; 3];
+        for i in 0..n {
+            if d[i] == 0.0 {
+                continue;
+            }
+            let j = [-(p[i][0] - cx) / d[i], -(p[i][1] - cy) / d[i], -1.0];
+            let res = d[i] - r;
+            for k in 0..3 {
+                for l in 0..3 {
+                    a[k][l] += j[k] * j[l];
+                }
+                g[k] += j[k] * res;
+            }
+        }
+        let step = match solve3(a, [-g[0], -g[1], -g[2]]) {
+            Some(s) => s,
+            None => break,
+        };
+        cx += step[0];
+        cy += step[1];
+        if step[0].abs() + step[1].abs() < 1e-15 * (1.0 + cx.abs() + cy.abs()) {
+            break;
+        }
+    }
+    let mut r = 0.0;
+    for i in 0..n {
+        r += root((p[i][0] - cx) * (p[i][0] - cx) + (p[i][1] - cy) * (p[i][1] - cy));
+    }
+    ([cx, cy], r / nn)
+}
+
+fn solve3(a: [[f64; 3]; 3], b: [f64; 3]) -> Option<[f64; 3]> {
+    let mut m = [[a[0][0], a[0][1], a[0][2], b[0]], [a[1][0], a[1][1], a[1][2], b[1]], [a[2][0], a[2][1], a[2][2], b[2]]];
+    for i in 0..3 {
+        let mut piv = i;
+        for r in i + 1..3 {
+            if m[r][i].abs() > m[piv][i].abs() {
+                piv = r;
+            }
+        }
+        if m[piv][i].abs() < 1e-300 {
+            return None;
+        }
+        let t = m[i];
+        m[i] = m[piv];
+        m[piv] = t;
+        for r in 0..3 {
+            if r != i {
+                let f = m[r][i] / m[i][i];
+                for c in i..4 {
+                    m[r][c] -= f * m[i][c];
+                }
+            }
+        }
+    }
+    Some([m[0][3] / m[0][0], m[1][3] / m[1][1], m[2][3] / m[2][2]])
+}
+
+// Two unit vectors across the normal n.
+fn basis(n: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let a = if n[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+    let u = match unit3(cross(n, a)) {
+        Some(u) => u,
+        None => [1.0, 0.0, 0.0],
+    };
+    let v = cross(n, u);
+    (u, v)
+}
+
+// The new points of one loop on its circle (in loop order).
+fn circle_loop(pos: &Vec<[f64; 3]>, lp: &Vec<usize>, s: &CircleSettings) -> Option<Vec<[f64; 3]>> {
+    let n = lp.len();
+    if n < 3 {
+        return None;
+    }
+    // The normal of the loop as Blender walks it (against our order), so
+    // the turn by `angle` goes the same way; our order runs backwards
+    // round it.
+    let nrm = match unit3(scale(newell_of(pos, lp), -1.0)) {
+        Some(x) => x,
+        None => return None,
+    };
+    let mut c = [0.0; 3];
+    for i in 0..n {
+        c = add(c, pos[lp[i]]);
+    }
+    c = scale(c, 1.0 / real(n));
+    let (u, v) = basis(nrm);
+    let mut p2 = Vec::with_capacity(n);
+    for i in 0..n {
+        let d = sub(pos[lp[i]], c);
+        p2.push([dot(d, u), dot(d, v)]);
+    }
+    let (ctr, mut r) = if s.fit == FIT_CONTRACT {
+        // Centre: the middle of the loop's edges weighted by length.
+        let mut sx = 0.0;
+        let mut sy = 0.0;
+        let mut sl = 0.0;
+        for i in 0..n {
+            let a = p2[i];
+            let b = p2[(i + 1) % n];
+            let l = root((b[0] - a[0]) * (b[0] - a[0]) + (b[1] - a[1]) * (b[1] - a[1]));
+            sx += (a[0] + b[0]) * 0.5 * l;
+            sy += (a[1] + b[1]) * 0.5 * l;
+            sl += l;
+        }
+        if !(sl > 0.0) {
+            return None;
+        }
+        let cc = [sx / sl, sy / sl];
+        let mut rr = f64::INFINITY;
+        for i in 0..n {
+            let d = root((p2[i][0] - cc[0]) * (p2[i][0] - cc[0]) + (p2[i][1] - cc[1]) * (p2[i][1] - cc[1]));
+            if d < rr {
+                rr = d;
+            }
+        }
+        (cc, rr)
+    } else {
+        fit_circle(&p2)
+    };
+    if s.radius > 0.0 {
+        r = s.radius;
+    }
+    if !(r > 0.0) || !r.is_finite() {
+        return None;
+    }
+    let step = -TAU / real(n);
+    let mut angles = Vec::with_capacity(n);
+    for i in 0..n {
+        angles.push(angle(p2[i][1] - ctr[1], p2[i][0] - ctr[0]));
+    }
+    let mut out = Vec::with_capacity(n);
+    if s.regular {
+        // Turn so the points move least on average: the mean direction of
+        // (angle - place * step).
+        let mut sx = 0.0;
+        let mut sy = 0.0;
+        for i in 0..n {
+            let a = angles[i] - real(i) * step;
+            sx += cosine(a);
+            sy += sine(a);
+        }
+        let a0 = angle(sy, sx) + s.angle;
+        for i in 0..n {
+            let a = a0 + real(i) * step;
+            out.push([ctr[0] + r * cosine(a), ctr[1] + r * sine(a)]);
+        }
+    } else {
+        for i in 0..n {
+            out.push([ctr[0] + r * cosine(angles[i]), ctr[1] + r * sine(angles[i])]);
+        }
+    }
+    let mut res = Vec::with_capacity(n);
+    for i in 0..n {
+        res.push(add(c, add(scale(u, out[i][0]), scale(v, out[i][1]))));
+    }
+    Some(res)
+}
+
+// Circle (Blender's Circularize): each selected loop, or the border of
+// each region of selected faces, onto a circle.
+pub fn circle(m: &Mesh, sel: &Selection, s: &CircleSettings) -> Output {
+    if !factor_ok(s.factor) || s.fit > FIT_CONTRACT || !s.angle.is_finite() || s.angle.abs() > 64.0 || !(s.radius >= 0.0) || s.radius > MAX_COORD {
+        return invalid(INVALID_SETTINGS, NONE);
+    }
+    let b = base(s.allow_damage);
+    let w = match begin(m, sel, &b) {
+        Ok(w) => w,
+        Err(o) => return o,
+    };
+    let fl = flags(&w, sel);
+    let t = &fl.table;
+    let mut work_left = crate::edit::MAX_EDIT_WORK;
+    if !crate::edit::spend_work(&mut work_left, loop_mesh_work(&w)) { return invalid(INVALID_COUNT, NONE); }
+    // With faces: the borders of the regions (edges of exactly one selected face).
+    let mut e = fl.e.clone();
+    if any(&fl.f) {
+        let mut used = vec![0usize; t.count()];
+        for f in 0..fl.f.len() {
+            if fl.f[f] {
+                for i in 0..w.faces[f].len() {
+                    let x = t.edge_of(f, i);
+                    if x != NONE {
+                        used[x] += 1;
+                    }
+                }
+            }
+        }
+        for x in 0..e.len() {
+            e[x] = used[x] == 1;
+        }
+    }
+    if !any(&e) {
+        return invalid(INVALID_EMPTY, NONE);
+    }
+    let loops = match loops_of(&w, t, &e) {
+        Ok(l) => l,
+        Err(v) => return invalid(INVALID_SELECTION, v),
+    };
+    for k in 0..loops.len() {
+        let per_point = if s.fit == FIT_LEAST_SQUARES { 112usize } else { 24usize };
+        if !crate::edit::spend_work(&mut work_left, loops[k].v.len().saturating_mul(per_point)) {
+            return invalid(INVALID_COUNT, NONE);
+        }
+    }
+    let mut moved = w.pos.clone();
+    let mut warnings = Vec::new();
+    for k in 0..loops.len() {
+        match circle_loop(&w.pos, &loops[k].v, s) {
+            Some(q) => {
+                for i in 0..q.len() {
+                    let v = loops[k].v[i];
+                    moved[v] = blend(w.pos[v], q[i], s.factor);
+                }
+            }
+            None => {
+                if warnings.is_empty() {
+                    warnings.push(WARN_TOO_FEW);
+                }
+            }
+        }
+    }
+    done(m, w, t, &b, sel, moved, warnings)
+}
+
+// --- Space -----------------------------------------------------------
+
+fn running(pos: &Vec<[f64; 3]>, lp: &Vec<usize>) -> Vec<f64> {
+    let mut t = Vec::with_capacity(lp.len());
+    let mut s = 0.0;
+    t.push(0.0);
+    for i in 1..lp.len() {
+        s += len3(sub(pos[lp[i]], pos[lp[i - 1]]));
+        t.push(s);
+    }
+    t
+}
+
+// Space (Blender's Space Edge Loops Evenly): the points of each loop
+// evenly by length along the spline through them.
+pub fn space(m: &Mesh, sel: &Selection, s: &SpaceSettings) -> Output {
+    if !factor_ok(s.factor) || s.interpolation > INTERPOLATION_LINEAR {
+        return invalid(INVALID_SETTINGS, NONE);
+    }
+    let b = base(s.allow_damage);
+    let w = match begin(m, sel, &b) {
+        Ok(w) => w,
+        Err(o) => return o,
+    };
+    let fl = flags(&w, sel);
+    let mut work_left = crate::edit::MAX_EDIT_WORK;
+    if !crate::edit::spend_work(&mut work_left, loop_mesh_work(&w)) { return invalid(INVALID_COUNT, NONE); }
+    let loops = match selected_loops(&w, &fl) {
+        Ok(l) => l,
+        Err(o) => return o,
+    };
+    for lp in &loops {
+        if !crate::edit::spend_work(&mut work_left, spline_work_units(lp.v.len(), lp.closed, s.interpolation)) {
+            return invalid(INVALID_COUNT, NONE);
+        }
+    }
+    let mut moved = w.pos.clone();
+    let mut warnings = Vec::new();
+    for k in 0..loops.len() {
+        let lp = &loops[k].v;
+        let n = lp.len();
+        if n < 3 {
+            if warnings.is_empty() {
+                warnings.push(WARN_TOO_FEW);
+            }
+            continue;
+        }
+        let t = running(&w.pos, lp);
+        let mut y = Vec::with_capacity(n);
+        for i in 0..n {
+            y.push(w.pos[lp[i]]);
+        }
+        let closed = loops[k].closed;
+        let total = t[n - 1] + if closed { len3(sub(w.pos[lp[0]], w.pos[lp[n - 1]])) } else { 0.0 };
+        if !(total > 0.0) {
+            continue;
+        }
+        let sp = spline(t, y, closed, total, s.interpolation);
+        let parts = if closed { real(n) } else { real(n - 1) };
+        for i in 0..n {
+            if !closed && (i == 0 || i == n - 1) {
+                continue;
+            }
+            let q = sp.at(total * real(i) / parts);
+            moved[lp[i]] = blend(w.pos[lp[i]], q, s.factor);
+        }
+    }
+    done(m, w, &fl.table, &b, sel, moved, warnings)
+}
+
+// --- Relax -----------------------------------------------------------
+
+// The two sets of a loop of n points (places in the loop): for each, the
+// knots the spline goes through and the points it moves, as the loop editing tools
+// splits them.
+fn relax_sets(n: usize, closed: bool) -> Vec<(Vec<usize>, Vec<usize>)> {
+    let mut lp: Vec<usize> = Vec::with_capacity(n + 2);
+    for i in 0..n {
+        lp.push(i);
+    }
+    let ext: [usize; 6] = if closed {
+        if n % 2 == 1 { [0, 1, 0, 1, 0, 1] } else { [1, 0, 0, 1, 1, 2] }
+    } else {
+        [0, 0, 0, 1, 1, 2]
+    };
+    let mut sets = Vec::new();
+    for j in 0..2 {
+        if ext[j] == 1 {
+            let last = lp[lp.len() - 1];
+            let first = lp[0];
+            let mut grown = vec![last];
+            for i in 0..lp.len() {
+                grown.push(lp[i]);
+            }
+            grown.push(first);
+            lp = grown;
+        }
+        let mut knots = Vec::new();
+        let mut points: Vec<usize> = Vec::new();
+        let mut i = ext[2 + 2 * j];
+        while i < lp.len() {
+            knots.push(lp[i]);
+            i += 2;
+        }
+        let mut i = ext[3 + 2 * j];
+        let last = lp[lp.len() - 1];
+        while i < lp.len() {
+            let p = lp[i];
+            i += 2;
+            if p == last && !closed {
+                continue;
+            }
+            if points.is_empty() || p != points[0] {
+                points.push(p);
+            }
+        }
+        if closed && !knots.is_empty() && knots[0] != knots[knots.len() - 1] {
+            let k0 = knots[0];
+            knots.push(k0);
+        }
+        if !points.is_empty() && knots.len() >= 2 {
+            sets.push((knots, points));
+        }
+    }
+    sets
+}
+
+// Running lengths of a set's knots and points along the loop, in the
+// order knot, point, knot, ... (the last place is the last knot).
+fn set_params(pos: &Vec<[f64; 3]>, lp: &Vec<usize>, knots: &Vec<usize>, points: &Vec<usize>, even: bool) -> (Vec<f64>, Vec<f64>) {
+    let amount = knots.len() + points.len();
+    let mut tk = Vec::new();
+    let mut tp = Vec::new();
+    let mut total = 0.0;
+    let mut prev = NONE;
+    for j in 0..amount {
+        let (is_knot, place) = if j % 2 == 0 {
+            let k = if j / 2 < knots.len() { j / 2 } else { knots.len() - 1 };
+            (true, knots[k])
+        } else if j == amount - 1 {
+            (true, knots[knots.len() - 1])
+        } else {
+            (false, points[j / 2])
+        };
+        let v = lp[place];
+        if prev != NONE {
+            total += len3(sub(pos[v], pos[prev]));
+        }
+        prev = v;
+        if is_knot {
+            tk.push(total);
+        } else {
+            tp.push(total);
+        }
+    }
+    if even {
+        tp = Vec::new();
+        for p in 0..points.len() {
+            let a = if p < tk.len() { tk[p] } else { tk[tk.len() - 1] };
+            let b = if p + 1 < tk.len() { tk[p + 1] } else { tk[tk.len() - 1] };
+            tp.push((a + b) / 2.0);
+        }
+    }
+    (tk, tp)
+}
+
+// Relax (Blender's Relax Edge Loops).
+pub fn relax(m: &Mesh, sel: &Selection, s: &RelaxSettings) -> Output {
+    if s.iterations == 0 || s.iterations > MAX_ITERATIONS || s.interpolation > INTERPOLATION_LINEAR {
+        return invalid(INVALID_SETTINGS, NONE);
+    }
+    let b = base(s.allow_damage);
+    let w = match begin(m, sel, &b) {
+        Ok(w) => w,
+        Err(o) => return o,
+    };
+    let fl = flags(&w, sel);
+    let mut work_left = crate::edit::MAX_EDIT_WORK;
+    if !crate::edit::spend_work(&mut work_left, loop_mesh_work(&w)) { return invalid(INVALID_COUNT, NONE); }
+    let loops = match selected_loops(&w, &fl) {
+        Ok(l) => l,
+        Err(o) => return o,
+    };
+    for lp in &loops {
+        let units = spline_work_units(lp.v.len(), lp.closed, s.interpolation).saturating_mul(s.iterations);
+        if !crate::edit::spend_work(&mut work_left, units) { return invalid(INVALID_COUNT, NONE); }
+    }
+    let mut pos = w.pos.clone();
+    let mut warnings = Vec::new();
+    for k in 0..loops.len() {
+        let lp = &loops[k].v;
+        let n = lp.len();
+        if n < 3 {
+            if warnings.is_empty() {
+                warnings.push(WARN_TOO_FEW);
+            }
+            continue;
+        }
+        let sets = relax_sets(n, loops[k].closed);
+        for _ in 0..s.iterations {
+            for si in 0..sets.len() {
+                let knots = &sets[si].0;
+                let points = &sets[si].1;
+                let (tk, tp) = set_params(&pos, lp, knots, points, s.even_spacing);
+                let closed_set = knots.len() > 2 && knots[0] == knots[knots.len() - 1];
+                let sp = if closed_set {
+                    let mut t = Vec::new();
+                    let mut y = Vec::new();
+                    for j in 0..knots.len() - 1 {
+                        t.push(tk[j]);
+                        y.push(pos[lp[knots[j]]]);
+                    }
+                    let period = tk[tk.len() - 1] - tk[0];
+                    spline(t, y, true, period, s.interpolation)
+                } else {
+                    let mut y = Vec::new();
+                    for j in 0..knots.len() {
+                        y.push(pos[lp[knots[j]]]);
+                    }
+                    spline(tk.clone(), y, false, 0.0, s.interpolation)
+                };
+                // All of this set from the same positions, then applied.
+                let mut new = Vec::with_capacity(points.len());
+                for j in 0..points.len() {
+                    let v = lp[points[j]];
+                    let q = sp.at(tp[j]);
+                    new.push(blend(pos[v], q, 0.5));
+                }
+                for j in 0..points.len() {
+                    pos[lp[points[j]]] = new[j];
+                }
+            }
+        }
+    }
+    done(m, w, &fl.table, &b, sel, pos, warnings)
+}
+
+// --- Flatten ---------------------------------------------------------
+
+// The unit eigenvector of the smallest eigenvalue of a symmetric 3x3
+// matrix (Jacobi rotations).
+fn smallest_axis(c: [[f64; 3]; 3]) -> Option<[f64; 3]> {
+    let mut a = c;
+    let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    for _ in 0..64 {
+        let off = a[0][1] * a[0][1] + a[0][2] * a[0][2] + a[1][2] * a[1][2];
+        let size = a[0][0] * a[0][0] + a[1][1] * a[1][1] + a[2][2] * a[2][2] + off;
+        if off <= 1e-30 * size || off == 0.0 {
+            break;
+        }
+        for pq in 0..3 {
+            let (p, q) = if pq == 0 { (0, 1) } else if pq == 1 { (0, 2) } else { (1, 2) };
+            if a[p][q] == 0.0 {
+                continue;
+            }
+            let theta = (a[q][q] - a[p][p]) / (2.0 * a[p][q]);
+            let sign = if theta >= 0.0 { 1.0 } else { -1.0 };
+            let tt = sign / (theta.abs() + root(theta * theta + 1.0));
+            let cs = 1.0 / root(tt * tt + 1.0);
+            let sn = tt * cs;
+            for k in 0..3 {
+                let akp = a[k][p];
+                let akq = a[k][q];
+                a[k][p] = cs * akp - sn * akq;
+                a[k][q] = sn * akp + cs * akq;
+            }
+            for k in 0..3 {
+                let apk = a[p][k];
+                let aqk = a[q][k];
+                a[p][k] = cs * apk - sn * aqk;
+                a[q][k] = sn * apk + cs * aqk;
+            }
+            for k in 0..3 {
+                let vkp = v[k][p];
+                let vkq = v[k][q];
+                v[k][p] = cs * vkp - sn * vkq;
+                v[k][q] = sn * vkp + cs * vkq;
+            }
+        }
+    }
+    let mut best = 0;
+    for i in 1..3 {
+        if a[i][i] < a[best][best] {
+            best = i;
+        }
+    }
+    // The plane is defined only when the other two axes spread.
+    let mut others = 0;
+    for i in 0..3 {
+        if i != best && a[i][i] > 1e-24 * (a[0][0].abs() + a[1][1].abs() + a[2][2].abs()) {
+            others += 1;
+        }
+    }
+    if others < 2 {
+        return None;
+    }
+    unit3([v[0][best], v[1][best], v[2][best]])
+}
+
+// Places 0..n in increasing order of `keys` (merge sort, stable).
+fn order_by(keys: &Vec<f64>) -> Vec<usize> {
+    let n = keys.len();
+    let mut a: Vec<usize> = Vec::with_capacity(n);
+    for i in 0..n {
+        a.push(i);
+    }
+    let mut b = vec![0usize; n];
+    let mut width = 1;
+    while width < n {
+        let mut start = 0;
+        while start < n {
+            let mid = if start + width < n { start + width } else { n };
+            let end = if start + 2 * width < n { start + 2 * width } else { n };
+            let mut i = start;
+            let mut j = mid;
+            let mut k = start;
+            while i < mid && j < end {
+                if keys[a[j]] < keys[a[i]] {
+                    b[k] = a[j];
+                    j += 1;
+                } else {
+                    b[k] = a[i];
+                    i += 1;
+                }
+                k += 1;
+            }
+            while i < mid {
+                b[k] = a[i];
+                i += 1;
+                k += 1;
+            }
+            while j < end {
+                b[k] = a[j];
+                j += 1;
+                k += 1;
+            }
+            start = end;
+        }
+        let t = a;
+        a = b;
+        b = t;
+        width *= 2;
+    }
+    a
+}
+
+// Flatten (Blender's Flatten): each connected part of the selected
+// vertices onto a plane through its centroid.
+pub fn flatten(m: &Mesh, sel: &Selection, s: &FlattenSettings) -> Output {
+    if !factor_ok(s.factor) || s.method > FLATTEN_BLENDER_ORDER {
+        return invalid(INVALID_SETTINGS, NONE);
+    }
+    let b = base(s.allow_damage);
+    let w = match begin(m, sel, &b) {
+        Ok(w) => w,
+        Err(o) => return o,
+    };
+    let fl = flags(&w, sel);
+    let mut work_left = crate::edit::MAX_EDIT_WORK;
+    if !crate::edit::spend_work(&mut work_left, loop_mesh_work(&w)) { return invalid(INVALID_COUNT, NONE); }
+    if !any(&fl.v) {
+        return invalid(INVALID_EMPTY, NONE);
+    }
+    let t = &fl.table;
+    let nv = w.pos.len();
+    // Parts: selected vertices joined by selected edges.
+    let mut parent: Vec<usize> = Vec::with_capacity(nv);
+    for v in 0..nv {
+        parent.push(v);
+    }
+    for x in 0..t.count() {
+        if fl.e[x] {
+            let a = crate::edit_topo::find(&mut parent, t.ends[x][0]);
+            let c = crate::edit_topo::find(&mut parent, t.ends[x][1]);
+            if a != c {
+                parent[a] = c;
+            }
+        }
+    }
+    let mut root_of = vec![NONE; nv];
+    let mut roots: Vec<usize> = Vec::new();
+    for v in 0..nv {
+        if fl.v[v] {
+            let r = crate::edit_topo::find(&mut parent, v);
+            if root_of[r] == NONE {
+                root_of[r] = roots.len();
+                roots.push(r);
+            }
+        }
+    }
+    let parts = roots.len();
+    let selected_vertices = fl.v.iter().filter(|&&v| v).count();
+    let units = if s.method == FLATTEN_NORMAL {
+        parts.saturating_mul(nv.saturating_add(w.faces.len()).saturating_add(loop_face_corners(&w)))
+    } else {
+        let factor = if s.method == FLATTEN_BLENDER_ORDER { 20usize.saturating_add(log_work(selected_vertices)) } else { 24usize };
+        selected_vertices.saturating_mul(factor).saturating_add(parts.saturating_mul(256))
+    };
+    if !crate::edit::spend_work(&mut work_left, units) { return invalid(INVALID_COUNT, NONE); }
+    let mut members: Vec<Vec<usize>> = Vec::with_capacity(parts);
+    for _ in 0..parts {
+        members.push(Vec::new());
+    }
+    for v in 0..nv {
+        if fl.v[v] {
+            let r = crate::edit_topo::find(&mut parent, v);
+            members[root_of[r]].push(v);
+        }
+    }
+    // A part that is one closed loop of selected edges, with no face.
+    let no_faces = !any(&fl.f);
+    let loops = if no_faces && s.method != FLATTEN_NORMAL {
+        match loops_of(&w, t, &fl.e) {
+            Ok(l) => l,
+            Err(_) => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+    let mut moved = w.pos.clone();
+    let mut warnings = Vec::new();
+    for k in 0..parts {
+        let mv = &members[k];
+        if mv.len() < 3 {
+            continue;
+        }
+        let mut c = [0.0; 3];
+        for i in 0..mv.len() {
+            c = add(c, w.pos[mv[i]]);
+        }
+        c = scale(c, 1.0 / real(mv.len()));
+        let mut normal: Option<[f64; 3]> = None;
+        if s.method == FLATTEN_NORMAL {
+            let mut sum = [0.0; 3];
+            let mut inside = vec![false; nv];
+            for i in 0..mv.len() {
+                inside[mv[i]] = true;
+            }
+            for f in 0..w.faces.len() {
+                if fl.f[f] && inside[w.faces[f][0]] {
+                    sum = add(sum, newell_of(&w.pos, &w.faces[f]));
+                }
+            }
+            normal = unit3(sum);
+        } else {
+            for l in 0..loops.len() {
+                if loops[l].closed && loops[l].v.len() == mv.len() && crate::edit_topo::find(&mut parent, loops[l].v[0]) == roots[k] {
+                    normal = unit3(newell_of(&w.pos, &loops[l].v));
+                }
+            }
+            if normal.is_none() {
+                // The least-squares plane; with BLENDER_ORDER, as Blender,
+                // the points in order of their angle round the centroid in
+                // it, and that polygon's Newell normal.
+                let mut cv = [[0.0f64; 3]; 3];
+                for i in 0..mv.len() {
+                    let d = sub(w.pos[mv[i]], c);
+                    for a in 0..3 {
+                        for bb in 0..3 {
+                            cv[a][bb] += d[a] * d[bb];
+                        }
+                    }
+                }
+                normal = smallest_axis(cv);
+                if s.method == FLATTEN_BLENDER_ORDER {
+                if let Some(n0) = normal {
+                    let (u, v) = basis(n0);
+                    let mut keys = Vec::with_capacity(mv.len());
+                    for i in 0..mv.len() {
+                        let d = sub(w.pos[mv[i]], c);
+                        keys.push(angle(dot(d, v), dot(d, u)));
+                    }
+                    let order = order_by(&keys);
+                    let mut ring = Vec::with_capacity(mv.len());
+                    for i in 0..order.len() {
+                        ring.push(mv[order[i]]);
+                    }
+                    if let Some(n1) = unit3(newell_of(&w.pos, &ring)) {
+                        normal = Some(n1);
+                    }
+                }
+                }
+            }
+        }
+        let nrm = match normal {
+            Some(x) => x,
+            None => {
+                if warnings.is_empty() {
+                    warnings.push(WARN_NO_PLANE);
+                }
+                continue;
+            }
+        };
+        for i in 0..mv.len() {
+            let p = w.pos[mv[i]];
+            let q = sub(p, scale(nrm, dot(sub(p, c), nrm)));
+            moved[mv[i]] = blend(p, q, s.factor);
+        }
+    }
+    done(m, w, t, &b, sel, moved, warnings)
+}

@@ -1,0 +1,1611 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Selection queries: edge loops and rings, the border of a
+// face region, growing and shrinking, linked parts, sharp edges,
+// non-manifold places, similar elements and the shortest path. Marks
+// (seams, sharp edges, creases) are in mesh_select_mark.rt; sliding,
+// shrink/fatten, edge split and rip in mesh_select_slide.rt.
+//
+// A query never changes the mesh. It answers with a selection in the
+// mesh's own numbering, flushed the way an editor shows it (in vertex
+// mode the edges and faces the vertices close, in edge mode the faces the
+// edges close, in face mode the faces' edges and vertices), so the answer
+// can go straight into an edit.
+//
+// The rules follow Blender 5.3.1 (worked out from its results, no code
+// copied; see work/mesh_select/README.md):
+// - Loop: through a vertex with four edges, each used by two faces, the
+//   loop goes on along the edge that shares no face with the one it came
+//   by; through a vertex with two edges it goes on along the other. An
+//   edge on the border of the mesh follows the border (by default it stops
+//   at an outer corner, a border vertex with one face). An edge between a
+//   quad (or triangle) and a face of five or more corners follows that
+//   face's border through vertices with three edges. Optional stops: at a
+//   vertex with a seam or sharp edge, at inner corners.
+// - Ring: across each quad to its opposite edge, and on through the next
+//   face; by default it stops at a face that is not a quad, or, with
+//   NGONS off, crosses a face with an even number of corners to the
+//   middle edge opposite. Optional stops after a seam or sharp edge, or
+//   before a face of another material.
+// - Similar: lengths are compared squared (as Blender does), angles of
+//   normals and directions as a part of a half turn (threshold 0.1 is
+//   18 degrees), coplanar faces by angle in radians and by distance.
+
+use crate::edit::*;
+use crate::edit_topo::{edges, Edges, NONE};
+use crate::mesh_select_mark::{mark_flags, EdgeMarks};
+use crate::numeric::{angle, cosine, real, root, TAU};
+
+pub const MODE_VERTEX: usize = 0;
+pub const MODE_EDGE: usize = 1;
+pub const MODE_FACE: usize = 2;
+
+// Stops for loops, rings and linked parts (added together).
+pub const DELIMIT_SEAM: usize = 1;
+pub const DELIMIT_SHARP: usize = 2;
+pub const DELIMIT_MATERIAL: usize = 4;      // ring, linked
+pub const DELIMIT_NGONS: usize = 8;         // ring: do not cross faces of 6 or more corners
+pub const DELIMIT_INNER_CORNERS: usize = 16; // loop along a border: stop at a vertex with 3 or more faces
+pub const DELIMIT_OUTER_CORNERS: usize = 32; // loop along a border: stop at a vertex with one face
+
+pub const LOOP_DEFAULT: usize = DELIMIT_OUTER_CORNERS;
+pub const RING_DEFAULT: usize = DELIMIT_NGONS;
+pub const LINKED_DEFAULT: usize = DELIMIT_SEAM;
+
+pub const COMPARE_EQUAL: usize = 0;
+pub const COMPARE_GREATER: usize = 1;
+pub const COMPARE_LESS: usize = 2;
+
+pub const SIMILAR_VERT_EDGES: usize = 0;    // number of edges
+pub const SIMILAR_VERT_FACES: usize = 1;    // number of faces
+pub const SIMILAR_VERT_NORMAL: usize = 2;
+pub const SIMILAR_EDGE_LENGTH: usize = 3;
+pub const SIMILAR_EDGE_DIR: usize = 4;
+pub const SIMILAR_EDGE_FACES: usize = 5;
+pub const SIMILAR_EDGE_FACE_ANGLE: usize = 6;
+pub const SIMILAR_EDGE_SEAM: usize = 7;
+pub const SIMILAR_EDGE_SHARP: usize = 8;
+pub const SIMILAR_EDGE_CREASE: usize = 9;
+pub const SIMILAR_FACE_MATERIAL: usize = 10;
+pub const SIMILAR_FACE_AREA: usize = 11;
+pub const SIMILAR_FACE_SIDES: usize = 12;
+pub const SIMILAR_FACE_PERIMETER: usize = 13;
+pub const SIMILAR_FACE_NORMAL: usize = 14;
+pub const SIMILAR_FACE_COPLANAR: usize = 15;
+
+pub const WARN_NO_PATH: usize = 40;        // shortest path: the two vertices are not connected
+pub const WARN_NOT_A_LOOP: usize = 41;     // loop or ring: an edge used by no face or more than two (left as it is)
+
+// Floats within this (relative) count as equal: Blender compares in single
+// precision, so a value it sees as equal may differ in the last places.
+const SAME: f64 = 0.000001;
+
+pub struct Query {
+    pub status: usize,
+    pub invalid: usize,
+    pub bad: usize,
+    pub selection: Selection,
+    pub warnings: Vec<usize>,
+    pub length: f64, // shortest path: its length (edges counted as 1 with topology)
+}
+
+pub fn refused(why: usize, bad: usize) -> Query {
+    Query { status: STATUS_INVALID, invalid: why, bad: bad, selection: empty_selection(), warnings: Vec::new(), length: 0.0 }
+}
+
+// Faces, edges and who uses what, built once per query.
+pub struct Topo {
+    pub nv: usize,
+    pub faces: Vec<Vec<usize>>,
+    pub t: Edges,
+    pub ve_first: Vec<usize>, // edges of vertex v: ve[ve_first[v]..ve_first[v + 1]]
+    pub ve: Vec<usize>,
+    pub vfaces: Vec<usize>,   // faces using each vertex
+    pub mats: Vec<usize>,
+}
+
+pub fn topo(m: &Mesh) -> Topo {
+    let nv = m.positions.len();
+    let faces = face_lists(m);
+    let t = edges(nv, &faces, &Vec::new(), &m.loose_edges);
+    let mut count = vec![0usize; nv + 1];
+    for x in 0..t.count() {
+        count[t.ends[x][0] + 1] += 1;
+        count[t.ends[x][1] + 1] += 1;
+    }
+    for v in 0..nv {
+        count[v + 1] += count[v];
+    }
+    let mut fill = count.clone();
+    let mut ve = vec![0usize; count[nv]];
+    for x in 0..t.count() {
+        for k in 0..2 {
+            let v = t.ends[x][k];
+            ve[fill[v]] = x;
+            fill[v] += 1;
+        }
+    }
+    let mut vfaces = vec![0usize; nv];
+    for f in 0..faces.len() {
+        for i in 0..faces[f].len() {
+            vfaces[faces[f][i]] += 1;
+        }
+    }
+    let mut mats = vec![0usize; faces.len()];
+    if !m.materials.is_empty() {
+        for f in 0..faces.len() {
+            mats[f] = m.materials[f];
+        }
+    }
+    Topo { nv: nv, faces: faces, t: t, ve_first: count, ve: ve, vfaces: vfaces, mats: mats }
+}
+
+impl Topo {
+    pub fn degree(&self, v: usize) -> usize {
+        self.ve_first[v + 1] - self.ve_first[v]
+    }
+    pub fn edge_at(&self, v: usize, k: usize) -> usize {
+        self.ve[self.ve_first[v] + k]
+    }
+    pub fn other(&self, x: usize, v: usize) -> usize {
+        if self.t.ends[x][0] == v { self.t.ends[x][1] } else { self.t.ends[x][0] }
+    }
+    // Does edge x border face f (one of its first two faces)?
+    pub fn borders(&self, x: usize, f: usize) -> bool {
+        f != NONE && (self.t.first[x][0] == f || self.t.first[x][1] == f)
+    }
+    pub fn share_face(&self, a: usize, b: usize) -> bool {
+        self.borders(b, self.t.first[a][0]) || self.borders(b, self.t.first[a][1])
+    }
+    // Position of edge x in face f (the corner it starts at), or NONE.
+    pub fn place(&self, f: usize, x: usize) -> usize {
+        for i in 0..self.faces[f].len() {
+            if self.t.edge_of(f, i) == x {
+                return i;
+            }
+        }
+        NONE
+    }
+    pub fn other_face(&self, x: usize, f: usize) -> usize {
+        if self.t.faces[x] != 2 {
+            return NONE;
+        }
+        if self.t.first[x][0] == f { self.t.first[x][1] } else { self.t.first[x][0] }
+    }
+}
+
+// Check the mesh once and build its topology. A prepared topology can be
+// used for many queries (the `_on` forms) while the mesh keeps its faces
+// and edges; moving vertices does not change it.
+pub fn prepare(m: &Mesh) -> Result<Topo, Query> {
+    let (why, bad) = check_mesh(m);
+    if why != INVALID_NONE {
+        return Err(refused(why, bad));
+    }
+    Ok(topo(m))
+}
+
+// The selection's flags on a prepared topology (refused when the topology
+// is not this mesh's, by its counts).
+pub fn picked(tp: &Topo, m: &Mesh, sel: &Selection) -> Result<(Vec<bool>, Vec<bool>, Vec<bool>), Query> {
+    if tp.nv != m.positions.len() || tp.faces.len() + 1 != m.face_starts.len() || tp.mats.len() != tp.faces.len() {
+        return Err(refused(INVALID_COUNT, NONE));
+    }
+    if !selection_in_budget(sel) {
+        return Err(refused(INVALID_COUNT, NONE));
+    }
+    let (why, bad) = selection_indices(tp.nv, tp.faces.len(), sel);
+    if why != INVALID_NONE {
+        return Err(refused(why, bad));
+    }
+    let (why, bad) = selection_edges(tp.nv, &tp.t, sel);
+    if why != INVALID_NONE {
+        return Err(refused(why, bad));
+    }
+    Ok(flags_from(tp.nv, &tp.faces, &tp.t, sel))
+}
+
+// Check the mesh and selection; the topology and the selection's flags.
+pub fn start(m: &Mesh, sel: &Selection) -> Result<(Topo, Vec<bool>, Vec<bool>, Vec<bool>), Query> {
+    let tp = match prepare(m) {
+        Ok(t) => t,
+        Err(q) => return Err(q),
+    };
+    let (v, e, f) = match picked(&tp, m, sel) {
+        Ok(x) => x,
+        Err(q) => return Err(q),
+    };
+    Ok((tp, v, e, f))
+}
+
+fn marks_of(tp: &Topo, marks: &EdgeMarks) -> Result<(Vec<bool>, Vec<bool>, Vec<f64>), Query> {
+    match mark_flags(&tp.t, tp.nv, marks) {
+        Ok(x) => Ok(x),
+        Err(bad) => Err(refused(INVALID_SELECTION, bad)),
+    }
+}
+
+fn done(tp: &Topo, v: Vec<bool>, e: Vec<bool>, f: Vec<bool>, warnings: Vec<usize>, length: f64) -> Query {
+    let mut s = empty_selection();
+    for i in 0..v.len() {
+        if v[i] {
+            s.vertices.push(i);
+        }
+    }
+    for x in 0..e.len() {
+        if e[x] {
+            s.edges.push(tp.t.ends[x]);
+        }
+    }
+    for i in 0..f.len() {
+        if f[i] {
+            s.faces.push(i);
+        }
+    }
+    Query { status: STATUS_DONE, invalid: INVALID_NONE, bad: NONE, selection: s, warnings: warnings, length: length }
+}
+
+// Vertex mode: the edges and faces the vertices close.
+fn by_vertices(tp: &Topo, v: Vec<bool>, warnings: Vec<usize>, length: f64) -> Query {
+    let mut e = vec![false; tp.t.count()];
+    for x in 0..tp.t.count() {
+        e[x] = v[tp.t.ends[x][0]] && v[tp.t.ends[x][1]];
+    }
+    let mut f = vec![false; tp.faces.len()];
+    for i in 0..tp.faces.len() {
+        let mut all = true;
+        for k in 0..tp.faces[i].len() {
+            if !v[tp.faces[i][k]] {
+                all = false;
+                break;
+            }
+        }
+        f[i] = all;
+    }
+    done(tp, v, e, f, warnings, length)
+}
+
+// Edge mode: the edges' vertices, and the faces the edges close.
+fn by_edges(tp: &Topo, e: Vec<bool>, warnings: Vec<usize>, length: f64) -> Query {
+    let mut v = vec![false; tp.nv];
+    for x in 0..e.len() {
+        if e[x] {
+            v[tp.t.ends[x][0]] = true;
+            v[tp.t.ends[x][1]] = true;
+        }
+    }
+    let mut f = vec![false; tp.faces.len()];
+    for i in 0..tp.faces.len() {
+        let mut all = true;
+        for k in 0..tp.faces[i].len() {
+            let x = tp.t.edge_of(i, k);
+            if x == NONE || !e[x] {
+                all = false;
+                break;
+            }
+        }
+        f[i] = all;
+    }
+    done(tp, v, e, f, warnings, length)
+}
+
+// Face mode: the faces' edges and vertices.
+fn by_faces(tp: &Topo, f: Vec<bool>, warnings: Vec<usize>) -> Query {
+    let mut v = vec![false; tp.nv];
+    let mut e = vec![false; tp.t.count()];
+    for i in 0..f.len() {
+        if !f[i] {
+            continue;
+        }
+        for k in 0..tp.faces[i].len() {
+            v[tp.faces[i][k]] = true;
+            let x = tp.t.edge_of(i, k);
+            if x != NONE {
+                e[x] = true;
+            }
+        }
+    }
+    done(tp, v, e, f, warnings, 0.0)
+}
+
+fn any_selected(b: &Vec<bool>) -> bool {
+    for i in 0..b.len() {
+        if b[i] {
+            return true;
+        }
+    }
+    false
+}
+
+// --- Loops -----------------------------------------------------------
+
+const WALK_STANDARD: usize = 0;
+const WALK_BORDER: usize = 1; // along the mesh border
+const WALK_RIM: usize = 2;    // along the border of one face of 5 or more corners
+
+fn stops_at(tp: &Topo, v: usize, came: usize, seam: &Vec<bool>, sharp: &Vec<bool>, delimit: usize) -> bool {
+    if delimit & (DELIMIT_SEAM | DELIMIT_SHARP) == 0 {
+        return false;
+    }
+    for k in 0..tp.degree(v) {
+        let x = tp.edge_at(v, k);
+        if x == came {
+            continue;
+        }
+        if (delimit & DELIMIT_SEAM != 0 && seam[x]) || (delimit & DELIMIT_SHARP != 0 && sharp[x]) {
+            return true;
+        }
+    }
+    false
+}
+
+fn loop_step(tp: &Topo, v: usize, came: usize, walk: usize, rim: usize, delimit: usize) -> usize {
+    let n = tp.degree(v);
+    if walk == WALK_BORDER {
+        let mut next = NONE;
+        let mut border = 0;
+        for k in 0..n {
+            let x = tp.edge_at(v, k);
+            if tp.t.faces[x] == 1 {
+                border += 1;
+                if x != came {
+                    next = x;
+                }
+            }
+        }
+        if border != 2 {
+            return NONE;
+        }
+        if delimit & DELIMIT_OUTER_CORNERS != 0 && tp.vfaces[v] == 1 {
+            return NONE;
+        }
+        if delimit & DELIMIT_INNER_CORNERS != 0 && tp.vfaces[v] >= 3 {
+            return NONE;
+        }
+        return next;
+    }
+    if walk == WALK_RIM {
+        if n != 3 {
+            return NONE;
+        }
+        for k in 0..n {
+            let x = tp.edge_at(v, k);
+            if x != came && tp.t.faces[x] == 2 && tp.borders(x, rim) {
+                return x;
+            }
+        }
+        return NONE;
+    }
+    if n == 2 {
+        for k in 0..n {
+            let x = tp.edge_at(v, k);
+            if x != came && tp.t.faces[x] == 2 {
+                return x;
+            }
+        }
+        return NONE;
+    }
+    if n != 4 {
+        return NONE;
+    }
+    let mut next = NONE;
+    for k in 0..n {
+        let x = tp.edge_at(v, k);
+        if tp.t.faces[x] != 2 {
+            return NONE;
+        }
+        if x != came && !tp.share_face(came, x) {
+            if next != NONE {
+                return NONE;
+            }
+            next = x;
+        }
+    }
+    next
+}
+
+fn walk_loop(tp: &Topo, e0: usize, seam: &Vec<bool>, sharp: &Vec<bool>, delimit: usize, out: &mut Vec<bool>) -> bool {
+    out[e0] = true;
+    let nf = tp.t.faces[e0];
+    let mut walk = WALK_STANDARD;
+    let mut rim = NONE;
+    if nf == 1 {
+        walk = WALK_BORDER;
+    } else if nf == 2 {
+        let a = tp.t.first[e0][0];
+        let b = tp.t.first[e0][1];
+        let big_a = tp.faces[a].len() >= 5;
+        let big_b = tp.faces[b].len() >= 5;
+        if big_a != big_b {
+            walk = WALK_RIM;
+            rim = if big_a { a } else { b };
+        }
+    } else {
+        return false;
+    }
+    for end in 0..2 {
+        let mut v = tp.t.ends[e0][end];
+        let mut came = e0;
+        loop {
+            if stops_at(tp, v, came, seam, sharp, delimit) {
+                break;
+            }
+            let next = loop_step(tp, v, came, walk, rim, delimit);
+            if next == NONE || out[next] {
+                break;
+            }
+            out[next] = true;
+            v = tp.other(next, v);
+            came = next;
+        }
+    }
+    true
+}
+
+// The edge loops through the selected edges (Blender's Select Edge Loops).
+pub fn select_loop(m: &Mesh, sel: &Selection, marks: &EdgeMarks, delimit: usize) -> Query {
+    match prepare(m) {
+        Ok(tp) => select_loop_on(&tp, m, sel, marks, delimit),
+        Err(q) => q,
+    }
+}
+
+pub fn select_loop_on(tp: &Topo, m: &Mesh, sel: &Selection, marks: &EdgeMarks, delimit: usize) -> Query {
+    let (_v, e, _f) = match picked(tp, m, sel) {
+        Ok(x) => x,
+        Err(q) => return q,
+    };
+    let (seam, sharp, _crease) = match marks_of(&tp, marks) {
+        Ok(x) => x,
+        Err(q) => return q,
+    };
+    if !any_selected(&e) {
+        return refused(INVALID_EMPTY, NONE);
+    }
+    let mut out = vec![false; tp.t.count()];
+    let mut warnings = Vec::new();
+    for x in 0..e.len() {
+        if e[x] && !out[x] {
+            if !walk_loop(&tp, x, &seam, &sharp, delimit, &mut out) && warnings.is_empty() {
+                warnings.push(WARN_NOT_A_LOOP);
+            }
+        }
+    }
+    by_edges(&tp, out, warnings, 0.0)
+}
+
+// --- Rings -----------------------------------------------------------
+
+fn walk_ring(tp: &Topo, e0: usize, seam: &Vec<bool>, sharp: &Vec<bool>, delimit: usize, out: &mut Vec<bool>) -> bool {
+    out[e0] = true;
+    if tp.t.faces[e0] == 0 || tp.t.faces[e0] > 2 {
+        return false;
+    }
+    for side in 0..2 {
+        let mut f = tp.t.first[e0][side];
+        let mut e = e0;
+        while f != NONE {
+            let n = tp.faces[f].len();
+            let step = if n == 4 {
+                2
+            } else if n >= 6 && n % 2 == 0 && delimit & DELIMIT_NGONS == 0 {
+                n / 2
+            } else {
+                break;
+            };
+            let i = tp.place(f, e);
+            if i == NONE {
+                break;
+            }
+            let x = tp.t.edge_of(f, (i + step) % n);
+            if x == NONE || out[x] {
+                break;
+            }
+            out[x] = true;
+            if (delimit & DELIMIT_SEAM != 0 && seam[x]) || (delimit & DELIMIT_SHARP != 0 && sharp[x]) {
+                break;
+            }
+            let g = tp.other_face(x, f);
+            if g == NONE {
+                break;
+            }
+            if delimit & DELIMIT_MATERIAL != 0 && tp.mats[g] != tp.mats[f] {
+                break;
+            }
+            e = x;
+            f = g;
+        }
+    }
+    true
+}
+
+// The edge rings through the selected edges (Blender's Select Edge Rings).
+pub fn select_ring(m: &Mesh, sel: &Selection, marks: &EdgeMarks, delimit: usize) -> Query {
+    match prepare(m) {
+        Ok(tp) => select_ring_on(&tp, m, sel, marks, delimit),
+        Err(q) => q,
+    }
+}
+
+pub fn select_ring_on(tp: &Topo, m: &Mesh, sel: &Selection, marks: &EdgeMarks, delimit: usize) -> Query {
+    let (_v, e, _f) = match picked(tp, m, sel) {
+        Ok(x) => x,
+        Err(q) => return q,
+    };
+    let (seam, sharp, _crease) = match marks_of(&tp, marks) {
+        Ok(x) => x,
+        Err(q) => return q,
+    };
+    if !any_selected(&e) {
+        return refused(INVALID_EMPTY, NONE);
+    }
+    let mut out = vec![false; tp.t.count()];
+    let mut warnings = Vec::new();
+    for x in 0..e.len() {
+        if e[x] && !out[x] {
+            if !walk_ring(&tp, x, &seam, &sharp, delimit, &mut out) && warnings.is_empty() {
+                warnings.push(WARN_NOT_A_LOOP);
+            }
+        }
+    }
+    by_edges(&tp, out, warnings, 0.0)
+}
+
+// The border of the selected faces: edges used by exactly one of them
+// (Blender's Select Loop Inner-Region > Boundary, region to loop).
+pub fn select_region_border(m: &Mesh, sel: &Selection) -> Query {
+    match prepare(m) {
+        Ok(tp) => select_region_border_on(&tp, m, sel),
+        Err(q) => q,
+    }
+}
+
+pub fn select_region_border_on(tp: &Topo, m: &Mesh, sel: &Selection) -> Query {
+    let (_v, _e, f) = match picked(tp, m, sel) {
+        Ok(x) => x,
+        Err(q) => return q,
+    };
+    if !any_selected(&f) {
+        return refused(INVALID_EMPTY, NONE);
+    }
+    let mut used = vec![0usize; tp.t.count()];
+    for i in 0..f.len() {
+        if !f[i] {
+            continue;
+        }
+        for k in 0..tp.faces[i].len() {
+            let x = tp.t.edge_of(i, k);
+            if x != NONE {
+                used[x] += 1;
+            }
+        }
+    }
+    let mut out = vec![false; tp.t.count()];
+    for x in 0..out.len() {
+        out[x] = used[x] == 1;
+    }
+    by_edges(&tp, out, Vec::new(), 0.0)
+}
+
+// --- Grow and shrink -------------------------------------------------
+
+// Select more (Blender's Select More): in vertex or edge mode, with
+// face_step every face touching a selected vertex, else every edge;
+// in face mode every face sharing a vertex (face_step) or an edge with a
+// selected face.
+pub fn grow(m: &Mesh, sel: &Selection, mode: usize, face_step: bool) -> Query {
+    match prepare(m) {
+        Ok(tp) => grow_on(&tp, m, sel, mode, face_step),
+        Err(q) => q,
+    }
+}
+
+pub fn grow_on(tp: &Topo, m: &Mesh, sel: &Selection, mode: usize, face_step: bool) -> Query {
+    if mode > MODE_FACE {
+        return refused(INVALID_SETTINGS, NONE);
+    }
+    let (v, e, f) = match picked(tp, m, sel) {
+        Ok(x) => x,
+        Err(q) => return q,
+    };
+    if mode == MODE_FACE {
+        if !any_selected(&f) {
+            return refused(INVALID_EMPTY, NONE);
+        }
+        let mut out = f.clone();
+        if face_step {
+            let mut touch = vec![false; tp.nv];
+            for i in 0..f.len() {
+                if f[i] {
+                    for k in 0..tp.faces[i].len() {
+                        touch[tp.faces[i][k]] = true;
+                    }
+                }
+            }
+            for i in 0..tp.faces.len() {
+                for k in 0..tp.faces[i].len() {
+                    if touch[tp.faces[i][k]] {
+                        out[i] = true;
+                        break;
+                    }
+                }
+            }
+        } else {
+            for i in 0..f.len() {
+                if !f[i] {
+                    continue;
+                }
+                for k in 0..tp.faces[i].len() {
+                    let x = tp.t.edge_of(i, k);
+                    if x == NONE || tp.t.faces[x] < 2 {
+                        continue;
+                    }
+                    // Every face on the edge (more than two on a non-manifold edge).
+                    for j in 0..tp.faces.len() {
+                        if j == i || out[j] {
+                            continue;
+                        }
+                        if tp.borders(x, j) {
+                            out[j] = true;
+                        }
+                    }
+                }
+            }
+        }
+        return by_faces(&tp, out, Vec::new());
+    }
+    if !any_selected(&v) {
+        return refused(INVALID_EMPTY, NONE);
+    }
+    if face_step {
+        let mut out = v.clone();
+        for i in 0..tp.faces.len() {
+            let mut touch = false;
+            for k in 0..tp.faces[i].len() {
+                if v[tp.faces[i][k]] {
+                    touch = true;
+                    break;
+                }
+            }
+            if touch {
+                for k in 0..tp.faces[i].len() {
+                    out[tp.faces[i][k]] = true;
+                }
+            }
+        }
+        // Loose edges at a selected vertex too.
+        for x in 0..tp.t.count() {
+            if tp.t.loose[x] && (v[tp.t.ends[x][0]] || v[tp.t.ends[x][1]]) {
+                out[tp.t.ends[x][0]] = true;
+                out[tp.t.ends[x][1]] = true;
+            }
+        }
+        return by_vertices(&tp, out, Vec::new(), 0.0);
+    }
+    if mode == MODE_VERTEX {
+        let mut out = v.clone();
+        for x in 0..tp.t.count() {
+            if v[tp.t.ends[x][0]] || v[tp.t.ends[x][1]] {
+                out[tp.t.ends[x][0]] = true;
+                out[tp.t.ends[x][1]] = true;
+            }
+        }
+        return by_vertices(&tp, out, Vec::new(), 0.0);
+    }
+    // Edge mode: every edge at a selected vertex.
+    let mut out = e.clone();
+    for x in 0..tp.t.count() {
+        if v[tp.t.ends[x][0]] || v[tp.t.ends[x][1]] {
+            out[x] = true;
+        }
+    }
+    by_edges(&tp, out, Vec::new(), 0.0)
+}
+
+// Select less (Blender's Select Less): in vertex or edge mode, drop the
+// vertices in a face (face_step) or on an edge with an unselected vertex;
+// in face mode drop the faces sharing a vertex (face_step) or an edge with
+// an unselected face.
+pub fn shrink(m: &Mesh, sel: &Selection, mode: usize, face_step: bool) -> Query {
+    match prepare(m) {
+        Ok(tp) => shrink_on(&tp, m, sel, mode, face_step),
+        Err(q) => q,
+    }
+}
+
+pub fn shrink_on(tp: &Topo, m: &Mesh, sel: &Selection, mode: usize, face_step: bool) -> Query {
+    if mode > MODE_FACE {
+        return refused(INVALID_SETTINGS, NONE);
+    }
+    let (v, _e, f) = match picked(tp, m, sel) {
+        Ok(x) => x,
+        Err(q) => return q,
+    };
+    if mode == MODE_FACE {
+        if !any_selected(&f) {
+            return refused(INVALID_EMPTY, NONE);
+        }
+        let mut out = f.clone();
+        if face_step {
+            let mut outside = vec![false; tp.nv];
+            for i in 0..f.len() {
+                if !f[i] {
+                    for k in 0..tp.faces[i].len() {
+                        outside[tp.faces[i][k]] = true;
+                    }
+                }
+            }
+            for i in 0..f.len() {
+                if f[i] {
+                    for k in 0..tp.faces[i].len() {
+                        if outside[tp.faces[i][k]] {
+                            out[i] = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        } else {
+            let mut unsel = vec![0usize; tp.t.count()];
+            for i in 0..f.len() {
+                if !f[i] {
+                    for k in 0..tp.faces[i].len() {
+                        let x = tp.t.edge_of(i, k);
+                        if x != NONE {
+                            unsel[x] += 1;
+                        }
+                    }
+                }
+            }
+            for i in 0..f.len() {
+                if f[i] {
+                    for k in 0..tp.faces[i].len() {
+                        let x = tp.t.edge_of(i, k);
+                        if x != NONE && unsel[x] > 0 {
+                            out[i] = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        return by_faces(&tp, out, Vec::new());
+    }
+    if !any_selected(&v) {
+        return refused(INVALID_EMPTY, NONE);
+    }
+    let mut out = v.clone();
+    if face_step {
+        for i in 0..tp.faces.len() {
+            let mut open = false;
+            for k in 0..tp.faces[i].len() {
+                if !v[tp.faces[i][k]] {
+                    open = true;
+                    break;
+                }
+            }
+            if open {
+                for k in 0..tp.faces[i].len() {
+                    out[tp.faces[i][k]] = false;
+                }
+            }
+        }
+    }
+    for x in 0..tp.t.count() {
+        let a = tp.t.ends[x][0];
+        let b = tp.t.ends[x][1];
+        if v[a] != v[b] {
+            out[a] = false;
+            out[b] = false;
+        }
+    }
+    by_vertices(&tp, out, Vec::new(), 0.0)
+}
+
+// --- Linked ----------------------------------------------------------
+
+// Everything connected to the selection (Blender's Select Linked). With
+// no stops, through any edge (vertex mode answer); with stops, faces
+// across edges that are not a seam or sharp (as chosen) and, with
+// DELIMIT_MATERIAL, only to faces of the same material (face answer).
+pub fn select_linked(m: &Mesh, sel: &Selection, marks: &EdgeMarks, delimit: usize) -> Query {
+    match prepare(m) {
+        Ok(tp) => select_linked_on(&tp, m, sel, marks, delimit),
+        Err(q) => q,
+    }
+}
+
+pub fn select_linked_on(tp: &Topo, m: &Mesh, sel: &Selection, marks: &EdgeMarks, delimit: usize) -> Query {
+    let (v, _e, f) = match picked(tp, m, sel) {
+        Ok(x) => x,
+        Err(q) => return q,
+    };
+    let (seam, sharp, _crease) = match marks_of(&tp, marks) {
+        Ok(x) => x,
+        Err(q) => return q,
+    };
+    if !any_selected(&v) {
+        return refused(INVALID_EMPTY, NONE);
+    }
+    if delimit & (DELIMIT_SEAM | DELIMIT_SHARP | DELIMIT_MATERIAL) == 0 {
+        let mut out = v.clone();
+        let mut stack = Vec::new();
+        for i in 0..tp.nv {
+            if v[i] {
+                stack.push(i);
+            }
+        }
+        while let Some(a) = stack.pop() {
+            for k in 0..tp.degree(a) {
+                let b = tp.other(tp.edge_at(a, k), a);
+                if !out[b] {
+                    out[b] = true;
+                    stack.push(b);
+                }
+            }
+        }
+        return by_vertices(&tp, out, Vec::new(), 0.0);
+    }
+    // Faces of each edge, for crossing (any number of faces).
+    let mut ef_first = vec![0usize; tp.t.count() + 1];
+    for i in 0..tp.faces.len() {
+        for k in 0..tp.faces[i].len() {
+            let x = tp.t.edge_of(i, k);
+            if x != NONE {
+                ef_first[x + 1] += 1;
+            }
+        }
+    }
+    for x in 0..tp.t.count() {
+        ef_first[x + 1] += ef_first[x];
+    }
+    let mut fill = ef_first.clone();
+    let mut ef = vec![0usize; ef_first[tp.t.count()]];
+    for i in 0..tp.faces.len() {
+        for k in 0..tp.faces[i].len() {
+            let x = tp.t.edge_of(i, k);
+            if x != NONE {
+                ef[fill[x]] = i;
+                fill[x] += 1;
+            }
+        }
+    }
+    // A selected face also selects its vertices and sides. Starting a
+    // flood at those vertices would seed the far side of every delimiter.
+    // Only use lower-dimensional seeds not covered by a selected face.
+    let mut seed_v = v;
+    let mut seed_e = _e;
+    for i in 0..tp.faces.len() {
+        if f[i] {
+            for k in 0..tp.faces[i].len() {
+                seed_v[tp.faces[i][k]] = false;
+                let x = tp.t.edge_of(i, k);
+                if x != NONE { seed_e[x] = false; }
+            }
+        }
+    }
+    for x in 0..tp.t.count() {
+        if seed_e[x] {
+            seed_v[tp.t.ends[x][0]] = false;
+            seed_v[tp.t.ends[x][1]] = false;
+        }
+    }
+    let mut out = f.clone();
+    let mut stack = Vec::new();
+    for i in 0..tp.faces.len() {
+        let mut touch = f[i];
+        for k in 0..tp.faces[i].len() {
+            let x = tp.t.edge_of(i, k);
+            if seed_v[tp.faces[i][k]] || (x != NONE && seed_e[x]) {
+                touch = true;
+                break;
+            }
+        }
+        if touch {
+            out[i] = true;
+            stack.push(i);
+        }
+    }
+    let mut work = crate::edit::MAX_EDIT_WORK;
+    while let Some(a) = stack.pop() {
+        for k in 0..tp.faces[a].len() {
+            let x = tp.t.edge_of(a, k);
+            if x == NONE {
+                continue;
+            }
+            if (delimit & DELIMIT_SEAM != 0 && seam[x]) || (delimit & DELIMIT_SHARP != 0 && sharp[x]) {
+                continue;
+            }
+            if !crate::edit::spend_work(&mut work, ef_first[x + 1] - ef_first[x]) {
+                return refused(INVALID_COUNT, NONE);
+            }
+            for j in ef_first[x]..ef_first[x + 1] {
+                let b = ef[j];
+                if out[b] {
+                    continue;
+                }
+                if delimit & DELIMIT_MATERIAL != 0 && tp.mats[b] != tp.mats[a] {
+                    continue;
+                }
+                out[b] = true;
+                stack.push(b);
+            }
+        }
+    }
+    by_faces(&tp, out, Vec::new())
+}
+
+// --- Sharp and non-manifold --------------------------------------------
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn len3(a: [f64; 3]) -> f64 {
+    root(dot(a, a))
+}
+
+fn unit3(a: [f64; 3]) -> [f64; 3] {
+    let l = len3(a);
+    if l > 0.0 { [a[0] / l, a[1] / l, a[2] / l] } else { [0.0, 0.0, 0.0] }
+}
+
+// The angle between two vectors, 0 .. half a turn.
+pub fn between(a: [f64; 3], b: [f64; 3]) -> f64 {
+    angle(len3(cross(a, b)), dot(a, b))
+}
+
+// The face's Newell vector (its normal times twice its area).
+pub fn newell(pos: &Vec<[f64; 3]>, c: &Vec<usize>) -> [f64; 3] {
+    let mut n = [0.0; 3];
+    for i in 0..c.len() {
+        let a = pos[c[i]];
+        let b = pos[c[(i + 1) % c.len()]];
+        n[0] += (a[1] - b[1]) * (a[2] + b[2]);
+        n[1] += (a[2] - b[2]) * (a[0] + b[0]);
+        n[2] += (a[0] - b[0]) * (a[1] + b[1]);
+    }
+    n
+}
+
+// Do vectors a and b (any length) point more than the angle whose cosine
+// is c apart? Without roots or angles: squares of the dot product.
+pub fn bends_more(a: [f64; 3], b: [f64; 3], c: f64) -> bool {
+    let d = dot(a, b);
+    let aa = dot(a, a);
+    let bb = dot(b, b);
+    if aa == 0.0 || bb == 0.0 {
+        return false;
+    }
+    if c >= 0.0 {
+        d < 0.0 || d * d < c * c * aa * bb
+    } else {
+        d < 0.0 && d * d > c * c * aa * bb
+    }
+}
+
+// Unit normal of a face (Newell), and twice its area.
+pub fn face_normal(pos: &Vec<[f64; 3]>, c: &Vec<usize>) -> ([f64; 3], f64) {
+    let mut n = [0.0; 3];
+    for i in 0..c.len() {
+        let a = pos[c[i]];
+        let b = pos[c[(i + 1) % c.len()]];
+        n[0] += (a[1] - b[1]) * (a[2] + b[2]);
+        n[1] += (a[2] - b[2]) * (a[0] + b[0]);
+        n[2] += (a[0] - b[0]) * (a[1] + b[1]);
+    }
+    let l = len3(n);
+    (unit3(n), l)
+}
+
+// Angle-weighted vertex normals (each face's normal times its corner's
+// angle), as Blender's.
+pub fn vertex_normals(pos: &Vec<[f64; 3]>, faces: &Vec<Vec<usize>>) -> Vec<[f64; 3]> {
+    let mut acc = vec![[0.0; 3]; pos.len()];
+    for f in 0..faces.len() {
+        let c = &faces[f];
+        let (n, _) = face_normal(pos, c);
+        let k = c.len();
+        for i in 0..k {
+            let p = pos[c[i]];
+            let a = sub(pos[c[(i + k - 1) % k]], p);
+            let b = sub(pos[c[(i + 1) % k]], p);
+            let w = between(a, b);
+            for j in 0..3 {
+                acc[c[i]][j] += n[j] * w;
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(pos.len());
+    for v in 0..pos.len() {
+        out.push(unit3(acc[v]));
+    }
+    out
+}
+
+fn dihedral(tp: &Topo, normals: &Vec<[f64; 3]>, x: usize) -> f64 {
+    between(normals[tp.t.first[x][0]], normals[tp.t.first[x][1]])
+}
+
+fn face_normals(m: &Mesh, tp: &Topo) -> Vec<[f64; 3]> {
+    let mut out = Vec::with_capacity(tp.faces.len());
+    for f in 0..tp.faces.len() {
+        let (n, _) = face_normal(&m.positions, &tp.faces[f]);
+        out.push(n);
+    }
+    out
+}
+
+// Edges whose two faces meet at more than `sharpness` radians (Blender's
+// Select Sharp Edges, 30 degrees by default).
+pub fn select_sharp(m: &Mesh, sharpness: f64) -> Query {
+    match prepare(m) {
+        Ok(tp) => select_sharp_on(&tp, m, sharpness),
+        Err(q) => q,
+    }
+}
+
+pub fn select_sharp_on(tp: &Topo, m: &Mesh, sharpness: f64) -> Query {
+    if !(sharpness >= 0.0) || sharpness > TAU / 2.0 {
+        return refused(INVALID_SETTINGS, NONE);
+    }
+    let (_v, _e, _f) = match picked(tp, m, &empty_selection()) {
+        Ok(x) => x,
+        Err(q) => return q,
+    };
+    let mut raw = Vec::with_capacity(tp.faces.len());
+    for f in 0..tp.faces.len() {
+        raw.push(newell(&m.positions, &tp.faces[f]));
+    }
+    let c = cosine(sharpness);
+    let mut out = vec![false; tp.t.count()];
+    for x in 0..tp.t.count() {
+        if tp.t.faces[x] == 2 && bends_more(raw[tp.t.first[x][0]], raw[tp.t.first[x][1]], c) {
+            out[x] = true;
+        }
+    }
+    by_edges(&tp, out, Vec::new(), 0.0)
+}
+
+pub const NON_MANIFOLD_WIRE: usize = 1;          // edges with no face
+pub const NON_MANIFOLD_BOUNDARY: usize = 2;      // edges with one face
+pub const NON_MANIFOLD_MULTI_FACE: usize = 4;    // edges with three or more
+pub const NON_MANIFOLD_NON_CONTIGUOUS: usize = 8; // two faces running the edge the same way
+pub const NON_MANIFOLD_VERTICES: usize = 16;     // vertices joining separate fans of faces, or faces and wire
+pub const NON_MANIFOLD_ALL: usize = 31;
+
+// Places that are not a clean surface (Blender's Select Non-Manifold).
+// The answer is the edges and vertices found, nothing more.
+pub fn select_non_manifold(m: &Mesh, kinds: usize) -> Query {
+    match prepare(m) {
+        Ok(tp) => select_non_manifold_on(&tp, m, kinds),
+        Err(q) => q,
+    }
+}
+
+pub fn select_non_manifold_on(tp: &Topo, m: &Mesh, kinds: usize) -> Query {
+    if kinds == 0 || kinds > NON_MANIFOLD_ALL {
+        return refused(INVALID_SETTINGS, NONE);
+    }
+    let (_v, _e, _f) = match picked(tp, m, &empty_selection()) {
+        Ok(x) => x,
+        Err(q) => return q,
+    };
+    let mut e = vec![false; tp.t.count()];
+    let mut v = vec![false; tp.nv];
+    for x in 0..tp.t.count() {
+        let n = tp.t.faces[x];
+        let hit = (n == 0 && kinds & NON_MANIFOLD_WIRE != 0)
+            || (n == 1 && kinds & NON_MANIFOLD_BOUNDARY != 0)
+            || (n >= 3 && kinds & NON_MANIFOLD_MULTI_FACE != 0)
+            || (n == 2 && tp.t.forward[x] != 1 && kinds & NON_MANIFOLD_NON_CONTIGUOUS != 0);
+        if hit {
+            e[x] = true;
+            v[tp.t.ends[x][0]] = true;
+            v[tp.t.ends[x][1]] = true;
+        }
+    }
+    if kinds & NON_MANIFOLD_VERTICES != 0 {
+        for vi in 0..tp.nv {
+            let mut wire = false;
+            for k in 0..tp.degree(vi) {
+                if tp.t.loose[tp.edge_at(vi, k)] {
+                    wire = true;
+                }
+            }
+            if tp.vfaces[vi] > 0 && (wire || fans(&tp, vi) > 1) {
+                v[vi] = true;
+            }
+        }
+    }
+    done(&tp, v, e, vec![false; tp.faces.len()], Vec::new(), 0.0)
+}
+
+// How many fans of faces meet at v (faces joined across v's edges that
+// have exactly two faces).
+fn fans(tp: &Topo, v: usize) -> usize {
+    let mut around: Vec<usize> = Vec::new();
+    let n = tp.degree(v);
+    // Faces at v come from its edges' first faces; a face at v always has
+    // two of v's edges, so walking the edges finds every face.
+    for k in 0..n {
+        let x = tp.edge_at(v, k);
+        for s in 0..2 {
+            let f = tp.t.first[x][s];
+            if f == NONE {
+                continue;
+            }
+            let mut seen = false;
+            for j in 0..around.len() {
+                if around[j] == f {
+                    seen = true;
+                }
+            }
+            if !seen {
+                around.push(f);
+            }
+        }
+    }
+    if around.len() < tp.vfaces[v] {
+        // A face reached only through an edge with three or more faces.
+        return 2;
+    }
+    let mut parent: Vec<usize> = Vec::with_capacity(around.len());
+    for j in 0..around.len() {
+        parent.push(j);
+    }
+    for k in 0..n {
+        let x = tp.edge_at(v, k);
+        if tp.t.faces[x] != 2 {
+            continue;
+        }
+        let mut ia = NONE;
+        let mut ib = NONE;
+        for j in 0..around.len() {
+            if around[j] == tp.t.first[x][0] {
+                ia = j;
+            }
+            if around[j] == tp.t.first[x][1] {
+                ib = j;
+            }
+        }
+        let ra = crate::edit_topo::find(&mut parent, ia);
+        let rb = crate::edit_topo::find(&mut parent, ib);
+        if ra != rb {
+            parent[ra] = rb;
+        }
+    }
+    let mut count = 0;
+    for j in 0..around.len() {
+        if crate::edit_topo::find(&mut parent, j) == j {
+            count += 1;
+        }
+    }
+    count
+}
+
+// --- Similar ---------------------------------------------------------
+
+fn kind_mode(kind: usize) -> usize {
+    if kind <= SIMILAR_VERT_NORMAL {
+        MODE_VERTEX
+    } else if kind <= SIMILAR_EDGE_CREASE {
+        MODE_EDGE
+    } else {
+        MODE_FACE
+    }
+}
+
+fn int_kind(kind: usize) -> bool {
+    kind == SIMILAR_VERT_EDGES || kind == SIMILAR_VERT_FACES || kind == SIMILAR_EDGE_FACES
+        || kind == SIMILAR_FACE_SIDES || kind == SIMILAR_FACE_MATERIAL
+        || kind == SIMILAR_EDGE_SEAM || kind == SIMILAR_EDGE_SHARP
+}
+
+fn vector_kind(kind: usize) -> bool {
+    kind == SIMILAR_VERT_NORMAL || kind == SIMILAR_EDGE_DIR || kind == SIMILAR_FACE_NORMAL || kind == SIMILAR_FACE_COPLANAR
+}
+
+// Elements like the selected ones (Blender's Select Similar). The
+// selected elements of the kind's type are the references; an element is
+// chosen when it matches any of them. Counts (edges, faces, sides,
+// material, seam, sharp) compare exactly: EQUAL the same, GREATER more,
+// LESS fewer (the references stay selected). Other values: EQUAL within
+// `threshold`, GREATER at least the reference less `threshold`, LESS at
+// most the reference plus `threshold`. Directions and normals: within
+// `threshold` half turns (EQUAL only; an edge direction either way);
+// coplanar faces: normals within `threshold` radians and planes within
+// `threshold` of each other.
+pub fn select_similar(m: &Mesh, sel: &Selection, marks: &EdgeMarks, kind: usize, compare: usize, threshold: f64) -> Query {
+    match prepare(m) {
+        Ok(tp) => select_similar_on(&tp, m, sel, marks, kind, compare, threshold),
+        Err(q) => q,
+    }
+}
+
+pub fn select_similar_on(tp: &Topo, m: &Mesh, sel: &Selection, marks: &EdgeMarks, kind: usize, compare: usize, threshold: f64) -> Query {
+    if kind > SIMILAR_FACE_COPLANAR || compare > COMPARE_LESS || !(threshold >= 0.0) || threshold > MAX_COORD {
+        return refused(INVALID_SETTINGS, NONE);
+    }
+    let (v, e, f) = match picked(tp, m, sel) {
+        Ok(x) => x,
+        Err(q) => return q,
+    };
+    let (seam, sharp, crease) = match marks_of(&tp, marks) {
+        Ok(x) => x,
+        Err(q) => return q,
+    };
+    let mode = kind_mode(kind);
+    let refs = if mode == MODE_VERTEX { v } else if mode == MODE_EDGE { e } else { f };
+    if !any_selected(&refs) {
+        return refused(INVALID_EMPTY, NONE);
+    }
+    let count = refs.len();
+    // Each element's value: a number, a count or a vector (and an offset).
+    let mut num = vec![0.0f64; count];
+    let mut int = vec![0usize; count];
+    let mut vec3 = vec![[0.0f64; 3]; count];
+    let pos = &m.positions;
+    if kind == SIMILAR_VERT_NORMAL {
+        let vn = vertex_normals(pos, &tp.faces);
+        for i in 0..count {
+            vec3[i] = vn[i];
+        }
+    }
+    let normals = if mode == MODE_FACE || kind == SIMILAR_EDGE_FACE_ANGLE { face_normals(m, &tp) } else { Vec::new() };
+    for i in 0..count {
+        if kind == SIMILAR_VERT_EDGES {
+            int[i] = tp.degree(i);
+        } else if kind == SIMILAR_VERT_FACES {
+            int[i] = tp.vfaces[i];
+        } else if kind == SIMILAR_EDGE_LENGTH {
+            let d = sub(pos[tp.t.ends[i][1]], pos[tp.t.ends[i][0]]);
+            num[i] = dot(d, d);
+        } else if kind == SIMILAR_EDGE_DIR {
+            vec3[i] = unit3(sub(pos[tp.t.ends[i][1]], pos[tp.t.ends[i][0]]));
+        } else if kind == SIMILAR_EDGE_FACES {
+            int[i] = tp.t.faces[i];
+        } else if kind == SIMILAR_EDGE_FACE_ANGLE {
+            num[i] = if tp.t.faces[i] == 2 { dihedral(&tp, &normals, i) } else { -1.0 };
+        } else if kind == SIMILAR_EDGE_SEAM {
+            int[i] = if seam[i] { 1 } else { 0 };
+        } else if kind == SIMILAR_EDGE_SHARP {
+            int[i] = if sharp[i] { 1 } else { 0 };
+        } else if kind == SIMILAR_EDGE_CREASE {
+            num[i] = crease[i];
+        } else if kind == SIMILAR_FACE_MATERIAL {
+            int[i] = tp.mats[i];
+        } else if kind == SIMILAR_FACE_AREA {
+            let (_, twice) = face_normal(pos, &tp.faces[i]);
+            num[i] = twice / 2.0;
+        } else if kind == SIMILAR_FACE_SIDES {
+            int[i] = tp.faces[i].len();
+        } else if kind == SIMILAR_FACE_PERIMETER {
+            let c = &tp.faces[i];
+            let mut s = 0.0;
+            for k in 0..c.len() {
+                s += len3(sub(pos[c[(k + 1) % c.len()]], pos[c[k]]));
+            }
+            num[i] = s;
+        } else if kind == SIMILAR_FACE_NORMAL || kind == SIMILAR_FACE_COPLANAR {
+            vec3[i] = normals[i];
+            num[i] = dot(normals[i], pos[tp.faces[i][0]]);
+        }
+    }
+    let mut out = refs.clone();
+    let half = TAU / 2.0;
+    let mut refl: Vec<usize> = Vec::new();
+    for r in 0..count {
+        if refs[r] && !(kind == SIMILAR_EDGE_FACE_ANGLE && num[r] < 0.0) {
+            refl.push(r);
+        }
+    }
+    if vector_kind(kind) {
+        // Bound the all-pairs vector search before entering its nested loops.
+        // One unit represents one candidate/reference comparison.
+        let candidates = out.iter().filter(|&&selected| !selected).count();
+        let work = match candidates.checked_mul(refl.len()) {
+            Some(n) => n,
+            None => return refused(INVALID_COUNT, NONE),
+        };
+        let mut remaining = MAX_EDIT_WORK;
+        if !spend_work(&mut remaining, work) {
+            return refused(INVALID_COUNT, NONE);
+        }
+        for i in 0..count {
+            if out[i] {
+                continue;
+            }
+            for j in 0..refl.len() {
+                let r = refl[j];
+                let mut a = between(vec3[i], vec3[r]);
+                if kind == SIMILAR_EDGE_DIR && a > half / 2.0 {
+                    a = half - a;
+                }
+                let hit = if kind == SIMILAR_FACE_COPLANAR {
+                    a <= threshold + SAME && (num[i] - num[r]).abs() <= threshold + SAME
+                } else {
+                    a <= threshold * half + SAME
+                };
+                if hit {
+                    out[i] = true;
+                    break;
+                }
+            }
+        }
+    } else if !refl.is_empty() {
+        // Numbers and counts: the references' values in order, searched.
+        let is_int = int_kind(kind);
+        let exact = kind == SIMILAR_FACE_MATERIAL || kind == SIMILAR_EDGE_SEAM || kind == SIMILAR_EDGE_SHARP;
+        let value = |i: usize| -> f64 { if is_int { real(int[i]) } else { num[i] } };
+        let mut vals: Vec<f64> = Vec::with_capacity(refl.len());
+        for j in 0..refl.len() {
+            vals.push(value(refl[j]));
+        }
+        let vals = sorted_values(vals);
+        let lo = vals[0];
+        let hi = vals[vals.len() - 1];
+        let t = if kind == SIMILAR_EDGE_FACE_ANGLE { threshold * half } else { threshold };
+        for i in 0..count {
+            if out[i] || (kind == SIMILAR_EDGE_FACE_ANGLE && num[i] < 0.0) {
+                continue;
+            }
+            let a = value(i);
+            let hit = if is_int {
+                if exact || compare == COMPARE_EQUAL {
+                    let j = lower_bound(&vals, a);
+                    j < vals.len() && vals[j] == a
+                } else if compare == COMPARE_GREATER {
+                    a > lo
+                } else {
+                    a < hi
+                }
+            } else {
+                let tt = t + SAME * (1.0 + a.abs());
+                if compare == COMPARE_EQUAL {
+                    let j = lower_bound(&vals, a - tt);
+                    j < vals.len() && vals[j] <= a + tt
+                } else if compare == COMPARE_GREATER {
+                    lo <= a + tt
+                } else {
+                    hi >= a - tt
+                }
+            };
+            if hit {
+                out[i] = true;
+            }
+        }
+    }
+    if mode == MODE_VERTEX {
+        by_vertices(&tp, out, Vec::new(), 0.0)
+    } else if mode == MODE_EDGE {
+        by_edges(&tp, out, Vec::new(), 0.0)
+    } else {
+        by_faces(&tp, out, Vec::new())
+    }
+}
+
+// The values in increasing order (merge sort).
+fn sorted_values(v: Vec<f64>) -> Vec<f64> {
+    let n = v.len();
+    let mut a = v;
+    let mut b = vec![0.0f64; n];
+    let mut width = 1;
+    while width < n {
+        let mut start = 0;
+        while start < n {
+            let mid = if start + width < n { start + width } else { n };
+            let end = if start + 2 * width < n { start + 2 * width } else { n };
+            let mut i = start;
+            let mut j = mid;
+            let mut k = start;
+            while i < mid && j < end {
+                if a[j] < a[i] {
+                    b[k] = a[j];
+                    j += 1;
+                } else {
+                    b[k] = a[i];
+                    i += 1;
+                }
+                k += 1;
+            }
+            while i < mid {
+                b[k] = a[i];
+                i += 1;
+                k += 1;
+            }
+            while j < end {
+                b[k] = a[j];
+                j += 1;
+                k += 1;
+            }
+            start = end;
+        }
+        let t = a;
+        a = b;
+        b = t;
+        width *= 2;
+    }
+    a
+}
+
+// The first place in sorted `v` whose value is at least x.
+fn lower_bound(v: &Vec<f64>, x: f64) -> usize {
+    let mut lo = 0;
+    let mut hi = v.len();
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if v[mid] < x {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+// --- Shortest path ---------------------------------------------------
+
+// Binary heap of (distance, vertex), least first; ties by vertex.
+fn heap_less(a: (f64, usize), b: (f64, usize)) -> bool {
+    a.0 < b.0 || (a.0 == b.0 && a.1 < b.1)
+}
+
+fn heap_push(h: &mut Vec<(f64, usize)>, x: (f64, usize)) {
+    h.push(x);
+    let mut i = h.len() - 1;
+    while i > 0 {
+        let p = (i - 1) / 2;
+        if heap_less(h[i], h[p]) {
+            let t = h[i];
+            h[i] = h[p];
+            h[p] = t;
+            i = p;
+        } else {
+            break;
+        }
+    }
+}
+
+fn heap_pop(h: &mut Vec<(f64, usize)>) -> (f64, usize) {
+    let top = h[0];
+    let last = h.len() - 1;
+    h[0] = h[last];
+    h.pop();
+    let n = h.len();
+    let mut i = 0;
+    loop {
+        let l = 2 * i + 1;
+        let r = l + 1;
+        let mut m = i;
+        if l < n && heap_less(h[l], h[m]) {
+            m = l;
+        }
+        if r < n && heap_less(h[r], h[m]) {
+            m = r;
+        }
+        if m == i {
+            break;
+        }
+        let t = h[i];
+        h[i] = h[m];
+        h[m] = t;
+        i = m;
+    }
+    top
+}
+
+fn edge_weight(tp: &Topo, pos: &Vec<[f64; 3]>, x: usize, topology: bool) -> f64 {
+    if topology {
+        1.0
+    } else {
+        len3(sub(pos[tp.t.ends[x][1]], pos[tp.t.ends[x][0]]))
+    }
+}
+
+// Distances from `from` along edges, and the edge each vertex was reached by.
+fn distances(tp: &Topo, pos: &Vec<[f64; 3]>, from: usize, topology: bool) -> (Vec<f64>, Vec<usize>) {
+    let inf = f64::INFINITY;
+    let mut d = vec![inf; tp.nv];
+    let mut by = vec![NONE; tp.nv];
+    let mut done = vec![false; tp.nv];
+    let mut h: Vec<(f64, usize)> = Vec::new();
+    d[from] = 0.0;
+    heap_push(&mut h, (0.0, from));
+    while !h.is_empty() {
+        let (dist, a) = heap_pop(&mut h);
+        if done[a] {
+            continue;
+        }
+        done[a] = true;
+        for k in 0..tp.degree(a) {
+            let x = tp.edge_at(a, k);
+            let b = tp.other(x, a);
+            let nd = dist + edge_weight(tp, pos, x, topology);
+            if nd < d[b] {
+                d[b] = nd;
+                by[b] = x;
+                heap_push(&mut h, (nd, b));
+            }
+        }
+    }
+    (d, by)
+}
+
+// The shortest path between two vertices along edges (Blender's Select
+// Shortest Path), by edge length or, with `topology`, by number of edges.
+// With `fill`, every vertex and edge on any shortest path. Among paths of
+// the same length the one found first from `from` is kept.
+pub fn shortest_path(m: &Mesh, from: usize, to: usize, topology: bool, fill: bool) -> Query {
+    match prepare(m) {
+        Ok(tp) => shortest_path_on(&tp, m, from, to, topology, fill),
+        Err(q) => q,
+    }
+}
+
+pub fn shortest_path_on(tp: &Topo, m: &Mesh, from: usize, to: usize, topology: bool, fill: bool) -> Query {
+    let (_v, _e, _f) = match picked(tp, m, &empty_selection()) {
+        Ok(x) => x,
+        Err(q) => return q,
+    };
+    if from >= tp.nv {
+        return refused(INVALID_SELECTION, from);
+    }
+    if to >= tp.nv {
+        return refused(INVALID_SELECTION, to);
+    }
+    let pos = &m.positions;
+    let (d, by) = distances(&tp, pos, from, topology);
+    let mut v = vec![false; tp.nv];
+    let mut e = vec![false; tp.t.count()];
+    if d[to] == f64::INFINITY {
+        v[from] = true;
+        v[to] = true;
+        return done(&tp, v, e, vec![false; tp.faces.len()], vec![WARN_NO_PATH], 0.0);
+    }
+    let total = d[to];
+    if fill {
+        let (d2, _) = distances(&tp, pos, to, topology);
+        let slack = SAME * (1.0 + total);
+        for i in 0..tp.nv {
+            if d[i] + d2[i] <= total + slack {
+                v[i] = true;
+            }
+        }
+        for x in 0..tp.t.count() {
+            let a = tp.t.ends[x][0];
+            let b = tp.t.ends[x][1];
+            let w = edge_weight(&tp, pos, x, topology);
+            if d[a] + w + d2[b] <= total + slack || d[b] + w + d2[a] <= total + slack {
+                e[x] = true;
+            }
+        }
+        return by_vertices(&tp, v, Vec::new(), total);
+    }
+    let mut c = to;
+    v[c] = true;
+    while c != from {
+        let x = by[c];
+        e[x] = true;
+        c = tp.other(x, c);
+        v[c] = true;
+    }
+    done(&tp, v, e, vec![false; tp.faces.len()], Vec::new(), total)
+}
+
+// Number of selected items, as counts for reports.
+pub fn counts(q: &Query) -> [usize; 3] {
+    [q.selection.vertices.len(), q.selection.edges.len(), q.selection.faces.len()]
+}
+
+pub fn ratio(a: usize, b: usize) -> f64 {
+    if b == 0 { 0.0 } else { real(a) / real(b) }
+}

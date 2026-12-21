@@ -185,3 +185,30 @@ if 'FINISHED' not in result:
 `FINISHED` means playback started. Verify completion against the resulting collection's script and inspection results. Use `bpy.ops.wm.meldor_stop_script()` to stop.
 
 For a headless run, pass a UTF-8 script to `meldor-command.exe` as a file or on standard input. Exit codes are 0 for success, 1 for a refused operation, 2 for a command or input error and 3 for a file or output error. A line's `passed` field describes the geometry checks. Review those fields and the `check` report even when the exit code is zero.
+
+## Check the marks on a subdivided edge
+
+Number vertices from zero and identify each edge by its endpoints. This example marks a three-unit edge as a seam and inserts two points to make three marked segments. It leaves the scene untouched.
+
+```python
+import meldor as m
+
+points = [(0, 0, 0), (3, 0, 0), (3, 2, 0), (0, 2, 0)]
+faces = [(0, 1, 2, 3)]
+path = m.select_mesh(points, faces, operation="shortest_path", start=0, end=1)
+assert path["selection"]["edges"] == [(0, 1)]
+assert abs(path["length"] - 3.0) < 1e-9
+
+marks = m.mark_mesh(points, faces, operation="mark", kind=0,
+                    edges=path["selection"]["edges"])
+assert marks["changed"] == 1
+result = m.edit_mesh(points, faces, operation="subdivide_edges",
+                     edges=marks["seams"], seams=marks["seams"], cuts=2)
+assert result["status"] == "done" and not result["warnings"]
+assert len(result["mesh"]["seams"]) == 3
+assert len(result["mesh"]["positions"]) == 6
+```
+
+The `selection` returned by `select_mesh` contains `vertices`, `edges` and `faces`. In `mark_mesh`, set `kind` to 0 for a seam, 1 for a sharp edge or 2 for a crease. Crease values range from 0 to 1. Use `operation="seams_from_islands"` with `mark_seams` and `mark_sharp` for UV island boundaries. Pass existing `seams` and `sharp` as endpoint pairs and `creases` as triples of two endpoints and a weight.
+
+In the scene, `select_object` replaces the current Edit Mode selection. `mark_object` returns the copy and a report. `edit_object` returns the copy, a separated object or `None`, and a report. Use mesh-local coordinates and distances, and give angles in radians. After Bisect, check `warnings` for code 22, which indicates a cut left open.

@@ -149,7 +149,26 @@ def _locked_vertices(value):
     return tuple(dict.fromkeys(map(int, words)))
 
 
+_EXTRA_WARNINGS = {
+    20: ("Turned the surface outward", "面を外向きにそろえました"),
+    21: ("Parts of the sweep overlap", "回転した部分が重なっています"),
+    22: ("A cut could not be filled safely", "安全に埋められない切断面を開いたまま残しました"),
+    23: ("Cut edges crossing the symmetry plane", "対称面をまたぐ辺を切断しました"),
+    30: ("Used a fan for a folded face", "折れた面を扇状に分割しました"),
+    31: ("Choose one closed loop with an even number of edges", "辺が偶数本の閉じた輪を1つ選んでください"),
+    40: ("No path between the vertices", "2頂点を結ぶ経路がありません"),
+    41: ("Some edges do not form a loop", "輪を作れない辺があります"),
+    42: ("No UV map to compare", "比較できるUVマップがありません"),
+    50: ("Skipped a group with too few points", "点が足りない部分を残しました"),
+    51: ("Could not determine a plane for part of the selection", "平面を決められない部分を残しました"),
+}
+
+
 def _code_label(code, descriptions, prefix):
+    if descriptions is _WARN and code in _EXTRA_WARNINGS:
+        return _text(*_EXTRA_WARNINGS[code])
+    if descriptions is _SKIP and code == 10:
+        return _text("Neither endpoint can be split", "両端の頂点を分離できません")
     if type(code) is int and 0 <= code < len(descriptions):
         return _text(*descriptions[code][1:])
     key = str(code).lower().removeprefix(prefix)

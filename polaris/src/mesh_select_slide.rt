@@ -1,0 +1,637 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Moving along the mesh and cutting it open: shrink/fatten,
+// edge slide, vertex slide, edge split and rip.
+//
+// On the basic edits' working copy and checks (edit.rt): the input is
+// never changed, every vertex says where it came from, and a result that
+// fails the checks is refused unless allow_damage is set.
+//
+// - Shrink/fatten (Blender's Shrink/Fatten): the selected vertices move
+//   `value` along their normals (angle-weighted face normals); with
+//   `even`, further where faces meet at an angle, so every face moves the
+//   same distance (Blender's Offset Even: each face's 1 / cos of its angle
+//   to the vertex normal, weighted by the corner's angle).
+// - Edge slide (Blender's Edge Slide): the selected edge loops slide
+//   along the edges beside them, `value` of the way (-1 .. 1) to the
+//   vertex on one side. The positive side is the side of the face with
+//   the higher number at the loop's first edge (as Blender does with no
+//   view to pick a side), carried along the loop.
+// - Vertex slide: each given vertex moves `value` of the way (0 .. 1)
+//   along the given edge.
+// - Edge split (Blender's Edge Split): the selected edges are cut open, so
+//   the faces on their two sides no longer share them. A vertex is copied
+//   for each fan of faces the cuts separate round it. An edge none of
+//   whose vertices can be separated (a single edge inside the mesh, both
+//   ends joined round the side) is left joined and reported.
+// - Rip: the same cut, with the separated vertices on one side of the cut
+//   selected to be moved away (Blender's Rip picks the side by the mouse; here the
+//   side of the higher-numbered face, or the other with `flip`).
+
+use crate::edit::*;
+use crate::edit_topo::{Edges, NONE};
+use crate::mesh_select::vertex_normals;
+use crate::numeric::{angle, root};
+
+pub const SKIP_CANNOT_SPLIT: usize = 10; // edge split: neither end could be separated (skipped holds its first vertex)
+
+fn base(allow_damage: bool) -> Settings {
+    let mut b = settings(MOVE);
+    b.allow_damage = allow_damage;
+    b
+}
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn between(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let c = cross(a, b);
+    angle(root(dot(c, c)), dot(a, b))
+}
+
+fn unit3(a: [f64; 3]) -> [f64; 3] {
+    let l = root(dot(a, a));
+    if l > 0.0 { [a[0] / l, a[1] / l, a[2] / l] } else { [0.0, 0.0, 0.0] }
+}
+
+fn newell(pos: &Vec<[f64; 3]>, c: &Vec<usize>) -> [f64; 3] {
+    let mut n = [0.0; 3];
+    for i in 0..c.len() {
+        let a = pos[c[i]];
+        let b = pos[c[(i + 1) % c.len()]];
+        n[0] += (a[1] - b[1]) * (a[2] + b[2]);
+        n[1] += (a[2] - b[2]) * (a[0] + b[0]);
+        n[2] += (a[0] - b[0]) * (a[1] + b[1]);
+    }
+    unit3(n)
+}
+
+fn locked_hit(m: &Mesh, moving: &Vec<bool>) -> usize {
+    for i in 0..m.locked.len() {
+        if moving[m.locked[i]] {
+            return m.locked[i];
+        }
+    }
+    NONE
+}
+
+fn any(b: &Vec<bool>) -> bool {
+    for i in 0..b.len() {
+        if b[i] {
+            return true;
+        }
+    }
+    false
+}
+
+// --- Shrink/fatten -----------------------------------------------------
+
+// How much further a vertex moves so that its faces move `1` each: the
+// faces' 1 / cos(angle to the vertex normal), weighted by corner angle.
+fn shell_factors(pos: &Vec<[f64; 3]>, faces: &Vec<Vec<usize>>, normals: &Vec<[f64; 3]>) -> Vec<f64> {
+    let mut sum = vec![0.0f64; pos.len()];
+    let mut weight = vec![0.0f64; pos.len()];
+    for f in 0..faces.len() {
+        let c = &faces[f];
+        let n = newell(pos, c);
+        let k = c.len();
+        for i in 0..k {
+            let v = c[i];
+            let w = between(sub(pos[c[(i + k - 1) % k]], pos[v]), sub(pos[c[(i + 1) % k]], pos[v]));
+            let cos = dot(normals[v], n);
+            let d = if cos > 0.0001 { 1.0 / cos } else { 1.0 };
+            sum[v] += d * w;
+            weight[v] += w;
+        }
+    }
+    let mut out = vec![1.0f64; pos.len()];
+    for v in 0..pos.len() {
+        if weight[v] > 0.0 {
+            out[v] = sum[v] / weight[v];
+        }
+    }
+    out
+}
+
+pub fn shrink_fatten(m: &Mesh, sel: &Selection, value: f64, even: bool, allow_damage: bool) -> Output {
+    if !value.is_finite() || value.abs() > MAX_COORD {
+        return invalid(INVALID_SETTINGS, NONE);
+    }
+    let b = base(allow_damage);
+    let mut w = match begin(m, sel, &b) {
+        Ok(w) => w,
+        Err(o) => return o,
+    };
+    let fl = flags(&w, sel);
+    if !any(&fl.v) {
+        return invalid(INVALID_EMPTY, NONE);
+    }
+    let bad = locked_hit(m, &fl.v);
+    if bad != NONE {
+        return invalid(INVALID_LOCKED, bad);
+    }
+    let normals = vertex_normals(&w.pos, &w.faces);
+    let shell = if even { shell_factors(&w.pos, &w.faces, &normals) } else { Vec::new() };
+    let mut moved = w.pos.clone();
+    for v in 0..fl.v.len() {
+        if !fl.v[v] {
+            continue;
+        }
+        let d = if even { value * shell[v] } else { value };
+        for j in 0..3 {
+            moved[v][j] = w.pos[v][j] + normals[v][j] * d;
+        }
+    }
+    w.pos = moved;
+    keep_selection(&mut w, sel);
+    finish(m, w, &fl.table, true, &b, false, Vec::new(), Vec::new(), 0)
+}
+
+fn keep_selection(w: &mut Work, sel: &Selection) {
+    w.sel_v = sel.vertices.clone();
+    w.sel_e = sel.edges.clone();
+    w.sel_f = sel.faces.clone();
+}
+
+// --- Sides of edge loops -----------------------------------------------
+
+// The edge of face f at vertex v other than edge x (f's other edge at v).
+fn side_edge(t: &Edges, faces: &Vec<Vec<usize>>, f: usize, x: usize, v: usize) -> usize {
+    if f == NONE {
+        return NONE;
+    }
+    let n = faces[f].len();
+    for i in 0..n {
+        if t.edge_of(f, i) == x {
+            if faces[f][i] == v {
+                return t.edge_of(f, (i + n - 1) % n);
+            }
+            return t.edge_of(f, (i + 1) % n);
+        }
+    }
+    NONE
+}
+
+fn borders(t: &Edges, x: usize, f: usize) -> bool {
+    x != NONE && f != NONE && (t.first[x][0] == f || t.first[x][1] == f)
+}
+
+fn other_end(t: &Edges, x: usize, v: usize) -> usize {
+    if t.ends[x][0] == v { t.ends[x][1] } else { t.ends[x][0] }
+}
+
+// For each selected edge its faces on side A and side B (NONE where there
+// is none). Err names a vertex with more than two selected edges (not a
+// loop).
+fn sides(t: &Edges, faces: &Vec<Vec<usize>>, nv: usize, e: &Vec<bool>, flip: bool) -> Result<(Vec<usize>, Vec<usize>), usize> {
+    let n = t.count();
+    let mut ve_first = vec![0usize; nv + 1];
+    for x in 0..n {
+        if e[x] {
+            ve_first[t.ends[x][0] + 1] += 1;
+            ve_first[t.ends[x][1] + 1] += 1;
+        }
+    }
+    for v in 0..nv {
+        if ve_first[v + 1] > 2 {
+            return Err(v);
+        }
+        ve_first[v + 1] += ve_first[v];
+    }
+    let mut fill = ve_first.clone();
+    let mut ve = vec![0usize; ve_first[nv]];
+    for x in 0..n {
+        if e[x] {
+            for k in 0..2 {
+                let v = t.ends[x][k];
+                ve[fill[v]] = x;
+                fill[v] += 1;
+            }
+        }
+    }
+    let mut side_a = vec![NONE; n];
+    let mut side_b = vec![NONE; n];
+    let mut seen = vec![false; n];
+    for x0 in 0..n {
+        if !e[x0] || seen[x0] {
+            continue;
+        }
+        let f0 = t.first[x0][0];
+        let f1 = t.first[x0][1];
+        let (hi, lo) = if f1 != NONE && f1 > f0 { (f1, f0) } else { (f0, f1) };
+        if flip {
+            side_a[x0] = lo;
+            side_b[x0] = hi;
+        } else {
+            side_a[x0] = hi;
+            side_b[x0] = lo;
+        }
+        seen[x0] = true;
+        let mut stack = vec![x0];
+        while let Some(x) = stack.pop() {
+            let fa = side_a[x];
+            let fb = side_b[x];
+            for k in 0..2 {
+                let v = t.ends[x][k];
+                let sa = side_edge(t, faces, fa, x, v);
+                let sb = side_edge(t, faces, fb, x, v);
+                for j in ve_first[v]..ve_first[v + 1] {
+                    let y = ve[j];
+                    if seen[y] {
+                        continue;
+                    }
+                    seen[y] = true;
+                    let g0 = t.first[y][0];
+                    let g1 = t.first[y][1];
+                    let a_is_g0 = if fa != NONE && g0 == fa {
+                        true
+                    } else if fa != NONE && g1 == fa {
+                        false
+                    } else if fb != NONE && g0 == fb {
+                        false
+                    } else if fb != NONE && g1 == fb {
+                        true
+                    } else if borders(t, sa, g0) {
+                        true
+                    } else if borders(t, sa, g1) {
+                        false
+                    } else if borders(t, sb, g0) {
+                        false
+                    } else {
+                        true
+                    };
+                    if a_is_g0 {
+                        side_a[y] = g0;
+                        side_b[y] = g1;
+                    } else {
+                        side_a[y] = g1;
+                        side_b[y] = g0;
+                    }
+                    stack.push(y);
+                }
+            }
+        }
+    }
+    Ok((side_a, side_b))
+}
+
+// Edge slide: `value` -1 .. 1, positive toward side A.
+pub fn edge_slide(m: &Mesh, sel: &Selection, value: f64, flip: bool, allow_damage: bool) -> Output {
+    if !(value >= -1.0) || value > 1.0 {
+        return invalid(INVALID_SETTINGS, NONE);
+    }
+    let b = base(allow_damage);
+    let mut w = match begin(m, sel, &b) {
+        Ok(w) => w,
+        Err(o) => return o,
+    };
+    let fl = flags(&w, sel);
+    let t = &fl.table;
+    let mut e = fl.e.clone();
+    for x in 0..e.len() {
+        if t.faces[x] == 0 || t.faces[x] > 2 {
+            e[x] = false;
+        }
+    }
+    if !any(&e) {
+        return invalid(INVALID_EMPTY, NONE);
+    }
+    let nv = w.pos.len();
+    let (side_a, side_b) = match sides(t, &w.faces, nv, &e, flip) {
+        Ok(s) => s,
+        Err(v) => return invalid(INVALID_SELECTION, v),
+    };
+    let mut ta = vec![NONE; nv];
+    let mut tb = vec![NONE; nv];
+    let mut moving = vec![false; nv];
+    for x in 0..e.len() {
+        if !e[x] {
+            continue;
+        }
+        let fa = side_a[x];
+        let fb = side_b[x];
+        for k in 0..2 {
+            let v = t.ends[x][k];
+            moving[v] = true;
+            let sa = side_edge(t, &w.faces, fa, x, v);
+            let sb = side_edge(t, &w.faces, fb, x, v);
+            if ta[v] == NONE && sa != NONE && !e[sa] {
+                ta[v] = other_end(t, sa, v);
+            }
+            if tb[v] == NONE && sb != NONE && !e[sb] {
+                tb[v] = other_end(t, sb, v);
+            }
+        }
+    }
+    let bad = locked_hit(m, &moving);
+    if bad != NONE && value != 0.0 {
+        return invalid(INVALID_LOCKED, bad);
+    }
+    let mut moved = w.pos.clone();
+    for v in 0..nv {
+        if !moving[v] {
+            continue;
+        }
+        let (to, f) = if value >= 0.0 { (ta[v], value) } else { (tb[v], -value) };
+        if to == NONE {
+            continue;
+        }
+        let d = sub(w.pos[to], w.pos[v]);
+        for j in 0..3 {
+            moved[v][j] = w.pos[v][j] + d[j] * f;
+        }
+    }
+    w.pos = moved;
+    keep_selection(&mut w, sel);
+    finish(m, w, t, true, &b, false, Vec::new(), Vec::new(), 0)
+}
+
+// Vertex slide: each pair [vertex, neighbour] moves the vertex `value`
+// (0 .. 1) of the way along their edge.
+pub fn vertex_slide(m: &Mesh, pairs: &Vec<[usize; 2]>, value: f64, allow_damage: bool) -> Output {
+    if !(value >= 0.0) || value > 1.0 || pairs.len() > MAX_VERTICES {
+        return invalid(INVALID_SETTINGS, NONE);
+    }
+    let mut sel = empty_selection();
+    for i in 0..pairs.len() {
+        sel.edges.push(pairs[i]);
+    }
+    let b = base(allow_damage);
+    let mut w = match begin(m, &sel, &b) {
+        Ok(w) => w,
+        Err(o) => return o,
+    };
+    if pairs.is_empty() {
+        return invalid(INVALID_EMPTY, NONE);
+    }
+    let fl = flags(&w, &empty_selection());
+    let nv = w.pos.len();
+    let mut moving = vec![false; nv];
+    for i in 0..pairs.len() {
+        let v = pairs[i][0];
+        if moving[v] {
+            return invalid(INVALID_SELECTION, v);
+        }
+        moving[v] = true;
+    }
+    let bad = locked_hit(m, &moving);
+    if bad != NONE && value != 0.0 {
+        return invalid(INVALID_LOCKED, bad);
+    }
+    let mut moved = w.pos.clone();
+    for i in 0..pairs.len() {
+        let v = pairs[i][0];
+        let d = sub(w.pos[pairs[i][1]], w.pos[v]);
+        for j in 0..3 {
+            moved[v][j] = w.pos[v][j] + d[j] * value;
+        }
+    }
+    w.pos = moved;
+    w.sel_v = Vec::new();
+    for i in 0..pairs.len() {
+        w.sel_v.push(pairs[i][0]);
+    }
+    finish(m, w, &fl.table, true, &b, false, Vec::new(), Vec::new(), 0)
+}
+
+// --- Edge split and rip ------------------------------------------------
+
+fn root_of(p: &mut Vec<usize>, x: usize) -> usize {
+    crate::edit_topo::find(p, x)
+}
+
+// Cut the marked edges open. Returns the vertices copied (old, new) and
+// the edges left joined (their first vertex). `prefer` marks faces whose
+// fan takes the copy when a vertex is split in two.
+fn split(w: &mut Work, t: &Edges, cut: &Vec<bool>, prefer: &Vec<bool>) -> (Vec<[usize; 2]>, Vec<usize>) {
+    let nv = w.pos.len();
+    let nf = w.faces.len();
+    // Faces at each vertex.
+    let mut vf_first = vec![0usize; nv + 1];
+    for f in 0..nf {
+        for i in 0..w.faces[f].len() {
+            vf_first[w.faces[f][i] + 1] += 1;
+        }
+    }
+    for v in 0..nv {
+        vf_first[v + 1] += vf_first[v];
+    }
+    let mut fill = vf_first.clone();
+    let mut vf = vec![0usize; vf_first[nv]];
+    for f in 0..nf {
+        for i in 0..w.faces[f].len() {
+            let v = w.faces[f][i];
+            vf[fill[v]] = f;
+            fill[v] += 1;
+        }
+    }
+    let mut touched = vec![false; nv];
+    for x in 0..cut.len() {
+        if cut[x] && t.faces[x] == 2 {
+            touched[t.ends[x][0]] = true;
+            touched[t.ends[x][1]] = true;
+        }
+    }
+    let mut split_v = vec![false; nv];
+    let mut copies: Vec<[usize; 2]> = Vec::new();
+    for v in 0..nv {
+        if !touched[v] {
+            continue;
+        }
+        let a = vf_first[v];
+        let b = vf_first[v + 1];
+        let k = b - a;
+        let mut parent: Vec<usize> = Vec::with_capacity(k);
+        for i in 0..k {
+            parent.push(i);
+        }
+        // Join faces across v's uncut edges of two faces.
+        for i in 0..k {
+            let f = vf[a + i];
+            let n = w.faces[f].len();
+            for c in 0..n {
+                let x = t.edge_of(f, c);
+                if x == NONE || cut[x] || t.faces[x] != 2 {
+                    continue;
+                }
+                if t.ends[x][0] != v && t.ends[x][1] != v {
+                    continue;
+                }
+                let g = if t.first[x][0] == f { t.first[x][1] } else { t.first[x][0] };
+                for j in 0..k {
+                    if vf[a + j] == g {
+                        let ri = root_of(&mut parent, i);
+                        let rj = root_of(&mut parent, j);
+                        if ri != rj {
+                            parent[ri] = rj;
+                        }
+                    }
+                }
+            }
+        }
+        // Groups in order of their lowest face; the first keeps v, unless
+        // a preferred group should take the copy and the first is preferred.
+        let mut group_of = vec![NONE; k];
+        let mut roots: Vec<usize> = Vec::new();
+        for i in 0..k {
+            let r = root_of(&mut parent, i);
+            let mut g = NONE;
+            for j in 0..roots.len() {
+                if roots[j] == r {
+                    g = j;
+                }
+            }
+            if g == NONE {
+                roots.push(r);
+                g = roots.len() - 1;
+            }
+            group_of[i] = g;
+        }
+        let groups = roots.len();
+        if groups < 2 {
+            continue;
+        }
+        let mut keep = 0;
+        let mut pref = vec![false; groups];
+        for i in 0..k {
+            if prefer[vf[a + i]] {
+                pref[group_of[i]] = true;
+            }
+        }
+        if pref[0] {
+            for g in 0..groups {
+                if !pref[g] {
+                    keep = g;
+                    break;
+                }
+            }
+        }
+        split_v[v] = true;
+        let p = w.pos[v];
+        let mut new_of = vec![NONE; groups];
+        for g in 0..groups {
+            if g != keep {
+                new_of[g] = w.add_vertex(p, v);
+                copies.push([v, new_of[g]]);
+            }
+        }
+        for i in 0..k {
+            let g = group_of[i];
+            if g == keep {
+                continue;
+            }
+            let f = vf[a + i];
+            for c in 0..w.faces[f].len() {
+                if w.faces[f][c] == v {
+                    w.faces[f][c] = new_of[g];
+                }
+            }
+        }
+    }
+    let mut stuck = Vec::new();
+    for x in 0..cut.len() {
+        if cut[x] && t.faces[x] == 2 && !split_v[t.ends[x][0]] && !split_v[t.ends[x][1]] {
+            stuck.push(t.ends[x][0]);
+        }
+    }
+    (copies, stuck)
+}
+
+fn cut_edges(fl: &Flags) -> Vec<bool> {
+    let mut cut = fl.e.clone();
+    for x in 0..cut.len() {
+        if fl.table.faces[x] != 2 {
+            cut[x] = false;
+        }
+    }
+    cut
+}
+
+pub fn edge_split(m: &Mesh, sel: &Selection, allow_damage: bool) -> Output {
+    let b = base(allow_damage);
+    let mut w = match begin(m, sel, &b) {
+        Ok(w) => w,
+        Err(o) => return o,
+    };
+    let fl = flags(&w, sel);
+    let cut = cut_edges(&fl);
+    if !any(&cut) {
+        return invalid(INVALID_EMPTY, NONE);
+    }
+    let prefer = vec![false; w.faces.len()];
+    let (copies, stuck) = split(&mut w, &fl.table, &cut, &prefer);
+    // Selected afterwards: the cut edges on both sides.
+    w.sel_v = Vec::new();
+    for x in 0..cut.len() {
+        if cut[x] {
+            w.sel_v.push(fl.table.ends[x][0]);
+            w.sel_v.push(fl.table.ends[x][1]);
+        }
+    }
+    for i in 0..copies.len() {
+        w.sel_v.push(copies[i][1]);
+    }
+    let why = vec![SKIP_CANNOT_SPLIT; stuck.len()];
+    finish(m, w, &fl.table, false, &b, true, stuck, why, 0)
+}
+
+pub fn rip(m: &Mesh, sel: &Selection, flip: bool, allow_damage: bool) -> Output {
+    let b = base(allow_damage);
+    let mut w = match begin(m, sel, &b) {
+        Ok(w) => w,
+        Err(o) => return o,
+    };
+    let fl = flags(&w, sel);
+    let cut = cut_edges(&fl);
+    if !any(&cut) {
+        return invalid(INVALID_EMPTY, NONE);
+    }
+    let nv = w.pos.len();
+    let (side, _side_b) = match sides(&fl.table, &w.faces, nv, &cut, flip) {
+        Ok(s) => s,
+        Err(v) => return invalid(INVALID_SELECTION, v),
+    };
+    let mut prefer = vec![false; w.faces.len()];
+    for x in 0..cut.len() {
+        if cut[x] && side[x] != NONE {
+            prefer[side[x]] = true;
+        }
+    }
+    let (copies, stuck) = split(&mut w, &fl.table, &cut, &prefer);
+    // Selected afterwards: the ripped side's vertices along the cut that
+    // were separated (ends that stay joined are left, so moving the
+    // selection opens the cut and keeps its ends in place).
+    let mut split_from = vec![false; nv];
+    for i in 0..copies.len() {
+        split_from[copies[i][0]] = true;
+    }
+    let mut mine = vec![false; w.pos.len()];
+    for x in 0..cut.len() {
+        if cut[x] && side[x] != NONE {
+            for i in 0..w.faces[side[x]].len() {
+                let v = w.faces[side[x]][i];
+                let src = w.vsrc[v];
+                if (src == fl.table.ends[x][0] || src == fl.table.ends[x][1]) && split_from[src] {
+                    mine[v] = true;
+                }
+            }
+        }
+    }
+    w.sel_v = Vec::new();
+    for v in 0..mine.len() {
+        if mine[v] {
+            w.sel_v.push(v);
+        }
+    }
+    let why = vec![SKIP_CANNOT_SPLIT; stuck.len()];
+    finish(m, w, &fl.table, false, &b, true, stuck, why, 0)
+}

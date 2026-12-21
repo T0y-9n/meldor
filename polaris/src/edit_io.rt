@@ -12,9 +12,9 @@ const MAX_FACES: usize = 250_000;
 const MAX_CORNERS: usize = 1_000_000;
 const MAX_FACE: usize = 4_096;
 const MAX_LOOSE: usize = 500_000;
-const MAX_EDGES: usize = MAX_CORNERS + MAX_LOOSE;
+pub(crate) const MAX_EDGES: usize = MAX_CORNERS + MAX_LOOSE;
 const MAX_PATH: usize = 100_000;
-const MAX_BYTES: usize = 40 * 1024 * 1024;
+pub(crate) const MAX_BYTES: usize = 40 * 1024 * 1024;
 
 pub(crate) type ReadResult<T> = Result<T, &'static str>;
 
@@ -58,12 +58,12 @@ impl<'a, 'b> Reader<'a, 'b> {
         Ok(n)
     }
 
-    fn index(&mut self, limit: usize) -> ReadResult<usize> {
+    pub(crate) fn index(&mut self, limit: usize) -> ReadResult<usize> {
         if limit == 0 { return Err("index"); }
         self.count(limit - 1)
     }
 
-    fn flag(&mut self) -> ReadResult<bool> {
+    pub(crate) fn flag(&mut self) -> ReadResult<bool> {
         match self.word()? {
             "0" => Ok(false),
             "1" => Ok(true),
@@ -71,7 +71,7 @@ impl<'a, 'b> Reader<'a, 'b> {
         }
     }
 
-    fn scalar(&mut self, low: f64, high: f64) -> ReadResult<f64> {
+    pub(crate) fn scalar(&mut self, low: f64, high: f64) -> ReadResult<f64> {
         let word = self.word()?;
         if word.is_empty() || word.len() > 21 { return Err("number"); }
         let v = if let Some(bits) = word.strip_prefix("~") {
@@ -89,15 +89,15 @@ impl<'a, 'b> Reader<'a, 'b> {
         if v >= low && v <= high { Ok(v) } else { Err("number") }
     }
 
-    fn coord(&mut self) -> ReadResult<f64> {
+    pub(crate) fn coord(&mut self) -> ReadResult<f64> {
         self.scalar(-edit::MAX_COORD, edit::MAX_COORD)
     }
 
-    fn point(&mut self) -> ReadResult<[f64; 3]> {
+    pub(crate) fn point(&mut self) -> ReadResult<[f64; 3]> {
         Ok([self.coord()?, self.coord()?, self.coord()?])
     }
 
-    fn edge(&mut self, nv: usize) -> ReadResult<[usize; 2]> {
+    pub(crate) fn edge(&mut self, nv: usize) -> ReadResult<[usize; 2]> {
         let a = self.index(nv)?;
         let b = self.index(nv)?;
         if a == b { return Err("edge"); }

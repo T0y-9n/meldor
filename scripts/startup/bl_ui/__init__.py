@@ -132,6 +132,8 @@ def register():
     meldor_curve_path.register()
     from bl_operators import meldor_script
     meldor_script.register()
+    from bl_operators import meldor_shape_edit
+    meldor_shape_edit.register_menus()
 
     from bpy.props import (
         EnumProperty,
@@ -189,6 +191,8 @@ def register():
 def unregister():
     from bpy.utils import unregister_class
 
+    from bl_operators import meldor_shape_edit
+    meldor_shape_edit.unregister_menus()
     from bl_operators import meldor_curve, meldor_curve_path
     from bl_operators import meldor_script
     meldor_script.unregister()
