@@ -58,6 +58,8 @@ _CALLS = {
     "remeshing": "remesh",
     "shader_samples": "sample_material",
     "shading": "smooth_normals tangent_frame to_tangent bake_normal_map",
+    "skin": "skin SkinError",
+    "skin_object": "skin_object",
     "skin_motion": "fit_skin_marker skin_gaps",
     "skin_repair": "fill_skin_gaps",
     "skin_refine": "refine_skin_motion",

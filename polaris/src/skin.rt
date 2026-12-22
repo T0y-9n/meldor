@@ -1,0 +1,568 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Generate a quad surface around open edge chains and isolated points.
+// Empty root flags select the first indexed endpoint of each open chain.
+//
+// Input: vertices with a skin radius (x, y) each, edges, and the vertices
+// marked as root. Each chain (a path of edges) needs exactly one root at one
+// of its two ends; a vertex with no edges needs none.
+//
+// A chain is walked from its root. Its first edge gets a frame: X along the
+// edge, Y = unit(Z up × X), Z = X × Y; when X is within float precision of
+// straight up or down (|X · Z up| ≥ 1 − 2^−23) Y = (1, 0, 0) and Z =
+// (0, 1, 0) instead, which leaves the frame left-handed for a downward edge.
+// Each later edge's frame is the previous one turned by the smallest rotation
+// that takes the previous X onto the new X. A vertex inside the chain uses
+// its incoming frame turned halfway (X = unit(X in + X out)); an end vertex
+// uses the frame of its edge. A frame puts a ring of four points around its
+// centre: c + Y rx − Z ry, c − Y rx − Z ry, c − Y rx + Z ry, c + Y rx + Z ry.
+//
+// An edge (a, b), in the direction it is stored, gets k = floor(L / (2 r̄))
+// rings between its ends, where L is its length and r̄ the mean of the four
+// radius values of a and b. Ring j sits at t = (j / (k + 1))^p of the way
+// from a to b, p = (1 + (rb.x + rb.y) / (ra.x + ra.y)) / 2, with the radius
+// interpolated the same way and the frame of its chain edge. A loose vertex
+// becomes a box of half sizes rx, ry and (rx + ry) / 2.
+//
+// Output order is Blender's: vertex by vertex, four ring points (eight for a
+// loose vertex: the top ring, then the bottom one); then the rings between
+// edge ends, edge by edge in stored order from the stored first vertex. Faces:
+// vertex by vertex, the end cap (or the six faces of a box); then edge by
+// edge the quads between consecutive rings. Caps and quads face outwards
+// (their order turns over with a left-handed frame).
+//
+// Refused before the work, with the reason and the vertex: counts and
+// indices, coordinates and radii, a vertex with three or more edges (Blender
+// joins those with a hull, not done here), a closed loop, a chain whose root
+// count is not one or whose root is not at an end, an edge of no length and a
+// chain that turns straight back. After the work, besides the status, the
+// checks: rings that pass each other along an edge (the tube folds into
+// itself at a sharp bend or a fast radius change), the largest radius scale
+// that keeps every ring in order (the geometry is not changed to fit), and
+// first edges so close to vertical that float rounding decides which frame
+// Blender takes.
+
+use crate::bevel_shape::pow;
+use crate::numeric::{real, root};
+
+pub const NONE: usize = usize::MAX;
+
+pub const STATUS_DONE: usize = 0;
+pub const STATUS_INVALID: usize = 1;
+
+pub const INVALID_NONE: usize = 0;
+pub const INVALID_SETTINGS: usize = 1;
+pub const INVALID_MESH: usize = 2;       // counts, an index, an edge from a vertex to itself or twice the same (bad = vertex)
+pub const INVALID_COORDINATE: usize = 3; // not finite or past MAX_COORD
+pub const INVALID_RADIUS: usize = 4;     // not finite, not above 0 or past MAX_COORD
+pub const INVALID_TOO_BIG: usize = 5;    // the output would pass max_vertices (bad = NONE)
+pub const INVALID_BRANCH: usize = 6;     // three or more edges at a vertex
+pub const INVALID_LOOP: usize = 7;       // a chain closed on itself (bad = its first vertex)
+pub const INVALID_ROOT: usize = 8;       // no root, two roots, or a root inside a chain
+pub const INVALID_DEGENERATE: usize = 9; // an edge of no length, or a chain turning straight back (bad = vertex)
+
+pub const MAX_VERTICES: usize = 4_000_000;
+pub const MAX_OUTPUT: usize = 9_000_000;
+pub const MAX_COORD: f64 = 1_000_000.0;
+
+// 2^−23, the float epsilon below which Blender treats the first edge as
+// vertical, and the band around it where float rounding can go either way.
+const VERTICAL: f64 = 1.1920928955078125e-7;
+const VERTICAL_BAND_LOW: f64 = 0.5 * VERTICAL;
+const VERTICAL_BAND_HIGH: f64 = 1.5 * VERTICAL;
+
+pub struct Skeleton {
+    pub positions: Vec<[f64; 3]>,
+    pub edges: Vec<[usize; 2]>,
+    pub radii: Vec<[f64; 2]>, // per vertex (x, y); Blender's default (0.25, 0.25)
+    pub roots: Vec<bool>,     // per vertex
+}
+
+#[derive(Clone)]
+pub struct Settings {
+    pub smooth_shade: bool, // only marks the faces smooth, as Blender's Smooth Shading
+    pub max_vertices: usize,
+}
+
+pub fn settings() -> Settings {
+    Settings { smooth_shade: false, max_vertices: MAX_VERTICES }
+}
+
+#[derive(Clone)]
+pub struct Checks {
+    pub chains: usize,
+    pub loose_vertices: usize,
+    pub rings_between: usize,     // rings added inside edges
+    pub folded_rings: usize,      // ring corners that do not move forward along their edge
+    pub worst_gap: f64,           // the smallest forward step of a ring corner (negative: folded), metres
+    pub worst_vertex: usize,      // the vertex nearest the worst step, or NONE
+    pub max_safe_scale: f64,      // radii times this keep every ring in order (infinity when nothing limits)
+    pub near_vertical: usize,     // first edges in the rounding band around Blender's vertical test
+    pub passed: bool,
+}
+
+fn no_checks() -> Checks {
+    Checks {
+        chains: 0, loose_vertices: 0, rings_between: 0, folded_rings: 0, worst_gap: f64::INFINITY,
+        worst_vertex: NONE, max_safe_scale: f64::INFINITY, near_vertical: 0, passed: false,
+    }
+}
+
+pub struct Output {
+    pub status: usize,
+    pub invalid: usize,
+    pub bad: usize,
+    pub positions: Vec<[f64; 3]>,
+    pub face_starts: Vec<usize>, // every face is a quad: face f uses corners[4f..4f + 4]
+    pub corners: Vec<usize>,
+    pub smooth: bool,
+    pub vertex_source: Vec<usize>, // the skeleton vertex of each output point, or NONE inside an edge
+    pub edge_source: Vec<usize>,   // the skeleton edge of each point inside an edge, or NONE
+    pub checks: Checks,
+}
+
+fn refuse(why: usize, bad: usize) -> Output {
+    Output {
+        status: STATUS_INVALID, invalid: why, bad: bad, positions: Vec::new(), face_starts: vec![0],
+        corners: Vec::new(), smooth: false, vertex_source: Vec::new(), edge_source: Vec::new(), checks: no_checks(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Vectors
+
+fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn scale(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn length(a: [f64; 3]) -> f64 {
+    root(dot(a, a))
+}
+
+fn unit(a: [f64; 3]) -> [f64; 3] {
+    let l = length(a);
+    if l > 0.0 && l.is_finite() { scale(a, 1.0 / l) } else { [0.0; 3] }
+}
+
+// The smallest rotation taking unit a onto unit b, applied to v (Rodrigues).
+fn turn(a: [f64; 3], b: [f64; 3], v: [f64; 3]) -> [f64; 3] {
+    let c = dot(a, b);
+    let k = cross(a, b);
+    let s = length(k);
+    if !(s > 1e-15) {
+        return v;
+    }
+    let k = scale(k, 1.0 / s);
+    add(add(scale(v, c), scale(cross(k, v), s)), scale(k, dot(k, v) * (1.0 - c)))
+}
+
+// floor(q) for 0 <= q < 2^52 as a count.
+fn count_below(q: f64) -> usize {
+    let big = 4503599627370496.0;
+    let r = (q + big) - big;
+    let f = if r > q { r - 1.0 } else { r };
+    ((f + big).to_bits() - 0x4330000000000000u64) as usize
+}
+
+#[derive(Clone, Copy)]
+struct Frame {
+    x: [f64; 3],
+    y: [f64; 3],
+    z: [f64; 3],
+}
+
+fn ring(c: [f64; 3], f: &Frame, r: [f64; 2]) -> [[f64; 3]; 4] {
+    let yp = scale(f.y, r[0]);
+    let zp = scale(f.z, r[1]);
+    [add(sub(c, zp), yp), sub(sub(c, zp), yp), sub(add(c, zp), yp), add(add(c, zp), yp)]
+}
+
+// The frame of a chain's first edge, whether it took the vertical fallback,
+// and whether the edge is in the rounding band.
+fn first_frame(x: [f64; 3]) -> (Frame, bool, bool) {
+    let up = x[2];
+    let off = 1.0 - up.abs();
+    let band = off >= VERTICAL_BAND_LOW && off <= VERTICAL_BAND_HIGH;
+    if off <= VERTICAL {
+        return (Frame { x: x, y: [1.0, 0.0, 0.0], z: [0.0, 1.0, 0.0] }, up > 0.0, band);
+    }
+    let y = unit([-x[1], x[0], 0.0]);
+    (Frame { x: x, y: y, z: cross(x, y) }, true, band)
+}
+
+// ---------------------------------------------------------------------------
+// Skin
+
+pub fn skin(sk: &Skeleton, s: &Settings) -> Output {
+    let n = sk.positions.len();
+    if s.max_vertices == 0 || s.max_vertices > MAX_OUTPUT {
+        return refuse(INVALID_SETTINGS, NONE);
+    }
+    let auto_roots = sk.roots.is_empty();
+    if n > MAX_VERTICES || sk.radii.len() != n || (!auto_roots && sk.roots.len() != n)
+        || sk.edges.len() > MAX_VERTICES
+    {
+        return refuse(INVALID_MESH, NONE);
+    }
+    let mut v = 0;
+    while v < n {
+        let p = sk.positions[v];
+        let mut d = 0;
+        while d < 3 {
+            if !p[d].is_finite() || p[d].abs() > MAX_COORD {
+                return refuse(INVALID_COORDINATE, v);
+            }
+            d += 1;
+        }
+        let r = sk.radii[v];
+        if !(r[0] > 0.0) || !(r[1] > 0.0) || r[0] > MAX_COORD || r[1] > MAX_COORD {
+            return refuse(INVALID_RADIUS, v);
+        }
+        v += 1;
+    }
+    // Up to two neighbours per vertex.
+    let mut degree: Vec<usize> = vec![0; n];
+    let mut next: Vec<[usize; 2]> = vec![[NONE, NONE]; n];
+    let mut via: Vec<[usize; 2]> = vec![[NONE, NONE]; n];
+    let mut e = 0;
+    while e < sk.edges.len() {
+        let [a, b] = sk.edges[e];
+        if a >= n || b >= n {
+            return refuse(INVALID_MESH, if a >= n { b } else { a });
+        }
+        if a == b {
+            return refuse(INVALID_MESH, a);
+        }
+        for (p, q) in [(a, b), (b, a)] {
+            if degree[p] >= 2 {
+                return refuse(INVALID_BRANCH, p);
+            }
+            if degree[p] == 1 && next[p][0] == q {
+                return refuse(INVALID_MESH, p);
+            }
+            next[p][degree[p]] = q;
+            via[p][degree[p]] = e;
+            degree[p] += 1;
+        }
+        e += 1;
+    }
+    e = 0;
+    while e < sk.edges.len() {
+        let [a, b] = sk.edges[e];
+        if !(length(sub(sk.positions[b], sk.positions[a])) > 0.0) {
+            return refuse(INVALID_DEGENERATE, a);
+        }
+        e += 1;
+    }
+
+    // Walk the chains from their roots.
+    let mut chain_of: Vec<usize> = vec![NONE; n]; // index into chains
+    let mut place: Vec<usize> = vec![0; n];        // position along its chain
+    let mut chain_root: Vec<usize> = Vec::new();
+    let mut chain_hand: Vec<bool> = Vec::new();
+    let mut chain_start: Vec<usize> = Vec::new(); // into order / edge frames
+    let mut order: Vec<usize> = Vec::new();        // the vertices of all chains, chain after chain
+    let mut frames: Vec<Frame> = Vec::new();       // frames[chain_start[c] + i]: the edge from place i to i + 1
+    let mut near_vertical = 0;
+    v = 0;
+    while v < n {
+        let start_here = if auto_roots {
+            degree[v] == 1 && chain_of[v] == NONE
+        } else {
+            sk.roots[v] && degree[v] > 0
+        };
+        if start_here {
+            if degree[v] != 1 {
+                return refuse(INVALID_ROOT, v);
+            }
+            if chain_of[v] != NONE {
+                return refuse(INVALID_ROOT, v); // the second root of a chain
+            }
+            let c = chain_root.len();
+            let start = order.len();
+            chain_root.push(v);
+            chain_start.push(start);
+            let mut prev = NONE;
+            let mut cur = v;
+            let mut i = 0;
+            loop {
+                chain_of[cur] = c;
+                place[cur] = i;
+                order.push(cur);
+                if !auto_roots && cur != v && sk.roots[cur] {
+                    return refuse(INVALID_ROOT, cur);
+                }
+                let mut nx = NONE;
+                let mut k = 0;
+                while k < degree[cur] {
+                    if next[cur][k] != prev {
+                        nx = next[cur][k];
+                    }
+                    k += 1;
+                }
+                if nx == NONE {
+                    break;
+                }
+                let x = unit(sub(sk.positions[nx], sk.positions[cur]));
+                if i == 0 {
+                    let (f, hand, band) = first_frame(x);
+                    if band {
+                        near_vertical += 1;
+                    }
+                    chain_hand.push(hand);
+                    frames.push(f);
+                } else {
+                    let p = frames[frames.len() - 1];
+                    if !(length(add(p.x, x)) > 1e-9) {
+                        return refuse(INVALID_DEGENERATE, cur);
+                    }
+                    frames.push(Frame { x: x, y: turn(p.x, x, p.y), z: turn(p.x, x, p.z) });
+                }
+                prev = cur;
+                cur = nx;
+                i += 1;
+            }
+        }
+        v += 1;
+    }
+    // Whatever has edges and no chain is a loop or a chain without a root.
+    v = 0;
+    while v < n {
+        if degree[v] > 0 && chain_of[v] == NONE {
+            let mut prev = NONE;
+            let mut cur = v;
+            loop {
+                if degree[cur] == 1 && cur != v {
+                    return refuse(INVALID_ROOT, v);
+                }
+                if degree[cur] == 1 && prev == NONE {
+                    return refuse(INVALID_ROOT, v);
+                }
+                let nx = if next[cur][0] != prev { next[cur][0] } else { next[cur][1] };
+                if nx == v || nx == NONE {
+                    return refuse(INVALID_LOOP, v);
+                }
+                prev = cur;
+                cur = nx;
+            }
+        }
+        v += 1;
+    }
+
+    // Rings between edge ends, and the size.
+    let mut between: Vec<usize> = vec![0; sk.edges.len()];
+    let mut total = 0usize;
+    v = 0;
+    while v < n {
+        total += if degree[v] == 0 { 8 } else { 4 };
+        v += 1;
+    }
+    // Loose vertices expand to eight output vertices. Refuse before output
+    // allocation when their base count already exceeds the caller's cap.
+    if total > s.max_vertices {
+        return refuse(INVALID_TOO_BIG, NONE);
+    }
+    e = 0;
+    while e < sk.edges.len() {
+        let [a, b] = sk.edges[e];
+        let ra = sk.radii[a];
+        let rb = sk.radii[b];
+        let mean = 0.25 * (ra[0] + ra[1] + rb[0] + rb[1]);
+        let q = length(sub(sk.positions[b], sk.positions[a])) / (2.0 * mean);
+        if !(q < real(s.max_vertices)) {
+            return refuse(INVALID_TOO_BIG, NONE);
+        }
+        between[e] = count_below(q);
+        total += 4 * between[e];
+        if total > s.max_vertices {
+            return refuse(INVALID_TOO_BIG, NONE);
+        }
+        e += 1;
+    }
+
+    let mut out = Output {
+        status: STATUS_DONE, invalid: INVALID_NONE, bad: NONE, positions: Vec::with_capacity(total),
+        face_starts: Vec::new(), corners: Vec::new(), smooth: s.smooth_shade, vertex_source: Vec::with_capacity(total),
+        edge_source: Vec::with_capacity(total), checks: no_checks(),
+    };
+    out.checks.chains = chain_root.len();
+    out.checks.near_vertical = near_vertical;
+
+    // Vertex rings, caps and boxes.
+    let mut first: Vec<usize> = vec![0; n];
+    v = 0;
+    while v < n {
+        first[v] = out.positions.len();
+        let c = sk.positions[v];
+        let r = sk.radii[v];
+        if degree[v] == 0 {
+            out.checks.loose_vertices += 1;
+            let rz = 0.5 * (r[0] + r[1]);
+            for z in [rz, -rz] {
+                out.positions.push([c[0] + r[0], c[1] - r[1], c[2] + z]);
+                out.positions.push([c[0] - r[0], c[1] - r[1], c[2] + z]);
+                out.positions.push([c[0] - r[0], c[1] + r[1], c[2] + z]);
+                out.positions.push([c[0] + r[0], c[1] + r[1], c[2] + z]);
+            }
+            let b = first[v];
+            let mut j = 0;
+            while j < 4 {
+                let j1 = (j + 1) % 4;
+                out.corners.extend_from_slice(&[b + j, b + j1, b + 4 + j1, b + 4 + j]);
+                j += 1;
+            }
+            out.corners.extend_from_slice(&[b + 3, b + 2, b + 1, b]);
+            out.corners.extend_from_slice(&[b + 4, b + 5, b + 6, b + 7]);
+            let mut k = 0;
+            while k < 8 {
+                out.vertex_source.push(v);
+                out.edge_source.push(NONE);
+                k += 1;
+            }
+        } else {
+            let ch = chain_of[v];
+            let base = chain_start[ch];
+            let i = place[v];
+            let edges_in_chain = if ch + 1 < chain_start.len() { chain_start[ch + 1] - base } else { order.len() - base } - 1;
+            // frames of chain ch are frames[base - ch ..]: one fewer than its vertices
+            let fb = base - ch;
+            let f = if i == 0 {
+                frames[fb]
+            } else if i == edges_in_chain {
+                frames[fb + i - 1]
+            } else {
+                let p = frames[fb + i - 1];
+                let x = unit(add(p.x, frames[fb + i].x));
+                Frame { x: x, y: turn(p.x, x, p.y), z: turn(p.x, x, p.z) }
+            };
+            let pts = ring(c, &f, r);
+            for p in pts {
+                out.positions.push(p);
+                out.vertex_source.push(v);
+                out.edge_source.push(NONE);
+            }
+            if degree[v] == 1 {
+                let b = first[v];
+                if (v == chain_root[ch]) != chain_hand[ch] {
+                    out.corners.extend_from_slice(&[b + 3, b + 2, b + 1, b]);
+                } else {
+                    out.corners.extend_from_slice(&[b, b + 1, b + 2, b + 3]);
+                }
+            }
+        }
+        v += 1;
+    }
+
+    // Rings inside edges and the quads along them.
+    let mut seq: Vec<usize> = Vec::new();
+    e = 0;
+    while e < sk.edges.len() {
+        let [a, b] = sk.edges[e];
+        let ch = chain_of[a];
+        let forward = place[b] > place[a];
+        let low = if forward { place[a] } else { place[b] };
+        let ef = frames[chain_start[ch] - ch + low];
+        let ra = sk.radii[a];
+        let rb = sk.radii[b];
+        let pa = sk.positions[a];
+        let span = sub(sk.positions[b], pa);
+        let power = 0.5 * (1.0 + (rb[0] + rb[1]) / (ra[0] + ra[1]));
+        let k = between[e];
+        seq.clear();
+        seq.push(first[a]);
+        let mut j = 1;
+        while j <= k {
+            let t = pow(real(j) / real(k + 1), power);
+            let c = add(pa, scale(span, t));
+            let r = [ra[0] + (rb[0] - ra[0]) * t, ra[1] + (rb[1] - ra[1]) * t];
+            seq.push(out.positions.len());
+            for p in ring(c, &ef, r) {
+                out.positions.push(p);
+                out.vertex_source.push(NONE);
+                out.edge_source.push(e);
+            }
+            j += 1;
+        }
+        seq.push(first[b]);
+        out.checks.rings_between += k;
+        let outward = forward == chain_hand[ch];
+        let mut q = 0;
+        while q + 1 < seq.len() {
+            let p0 = seq[q];
+            let q0 = seq[q + 1];
+            let mut c = 0;
+            while c < 4 {
+                let c1 = (c + 1) % 4;
+                if outward {
+                    out.corners.extend_from_slice(&[q0 + c, q0 + c1, p0 + c1, p0 + c]);
+                } else {
+                    out.corners.extend_from_slice(&[p0 + c, p0 + c1, q0 + c1, q0 + c]);
+                }
+                c += 1;
+            }
+            q += 1;
+        }
+        // Ring order along the chain direction.
+        let dir = ef.x;
+        let mut q = 0;
+        while q + 1 < seq.len() {
+            let (p0, q0) = if forward { (seq[q], seq[q + 1]) } else { (seq[seq.len() - 1 - q], seq[seq.len() - 2 - q]) };
+            let cp = centre(&out.positions, p0);
+            let cq = centre(&out.positions, q0);
+            let step = dot(sub(cq, cp), dir);
+            let mut c = 0;
+            while c < 4 {
+                let op = dot(sub(out.positions[p0 + c], cp), dir);
+                let oq = dot(sub(out.positions[q0 + c], cq), dir);
+                let gap = step + oq - op;
+                if gap <= 0.0 {
+                    out.checks.folded_rings += 1;
+                }
+                if gap < out.checks.worst_gap {
+                    out.checks.worst_gap = gap;
+                    let near = if q == 0 { if forward { a } else { b } } else if forward { b } else { a };
+                    out.checks.worst_vertex = near;
+                }
+                let w = op - oq;
+                if w > 0.0 {
+                    let safe = step / w;
+                    if safe < out.checks.max_safe_scale {
+                        out.checks.max_safe_scale = safe;
+                    }
+                }
+                c += 1;
+            }
+            q += 1;
+        }
+        e += 1;
+    }
+    let faces = out.corners.len() / 4;
+    out.face_starts = Vec::with_capacity(faces + 1);
+    let mut f = 0;
+    while f <= faces {
+        out.face_starts.push(4 * f);
+        f += 1;
+    }
+    out.checks.passed = out.checks.folded_rings == 0 && out.checks.near_vertical == 0;
+    out
+}
+
+fn centre(p: &Vec<[f64; 3]>, b: usize) -> [f64; 3] {
+    scale(add(add(p[b], p[b + 1]), add(p[b + 2], p[b + 3])), 0.25)
+}

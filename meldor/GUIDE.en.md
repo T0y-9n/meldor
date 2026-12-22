@@ -1,5 +1,19 @@
 # Meldor
 
+## Make a handle or support from edges
+
+Draw the centerline of a handle with mesh edges. You can try different thicknesses while keeping the path intact. Meldor joins rectangular sections along each open chain and caps both ends. An isolated point becomes a box.
+
+1. Select a mesh with no faces in Object Mode. Open **Object**, then **Modifiers**, and choose **Skin from Edges**.
+2. For a uniform thickness, set **Radius**. The default is 0.25, so each side of the square section measures 0.5 in local units. For a taper, add a single Skin modifier first. Adjust the radii at each vertex and mark one endpoint of each chain as the root. Meldor reads the radii, roots and shading from the modifier.
+3. Choose **Create Mesh**. The result is a separate, editable object. With a visible Skin modifier, **Place Beside Source** starts enabled. Clear it to keep the copy at the original position.
+
+If a bend folds inward, try **Fit Radius at Bend**. Meldor tries up to six changes near the worst fold, adjusting at most two adjacent points. It checks the whole surface after each change and uses the first candidate that passes. The original edges and radii stay intact.
+
+Creation stops if there are folds, intersections or collapsed triangles, if the first edge is near the vertical threshold, or if the intersection check is incomplete. Use **Allow Unverified Surface** to keep a copy for inspection. The intersection check skips triangles that share a vertex and can miss coplanar overlaps.
+
+Branches and closed loops are unsupported. Use a local mesh with a single user. Materials, UVs, rigs, animation and unsupported attributes will stop the operation.
+
 ## Build a frame along mesh edges
 
 To make a grille or a basket, start with faces that define the openings. Meldor builds an editable frame in the same place and keeps the source mesh in the scene.

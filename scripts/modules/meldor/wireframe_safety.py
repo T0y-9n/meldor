@@ -3,11 +3,8 @@
 
 from math import isfinite
 
-import bpy
-
-from .audit_mesh import _intersection
 from .generating import _MAX_CORNERS, _MAX_VERTICES
-from .generating_objects import _text
+from .generating_objects import _text, _tessellation_check
 
 
 def _check_frame(raw):
@@ -15,23 +12,8 @@ def _check_frame(raw):
     if (not faces or len(points) > _MAX_VERTICES or sum(map(len, faces)) > _MAX_CORNERS):
         raise ValueError(_text("No frame faces were created or the mesh exceeds the copy limits.",
                                "枠の面を作れないか、複製の上限を超える形状です。"))
-    # Use the same triangulation and float storage as the editable result.
-    # A fan gives incorrect answers at concave corners.
-    probe = bpy.data.meshes.new("Wireframe check")
-    try:
-        probe.from_pydata(points, (), faces, shade_flat=False)
-        probe.calc_loop_triangles()
-        coords = [tuple(v.co) for v in probe.vertices]
-        triangles = [tuple(t.vertices) for t in probe.loop_triangles]
-        collapsed = sum(t.area == 0.0 for t in probe.loop_triangles)
-        if len(triangles) != sum(len(f) - 2 for f in faces):
-            raise ValueError(_text("The frame could not be triangulated.",
-                                   "枠の面を三角形に分割できませんでした。"))
-    finally:
-        bpy.data.meshes.remove(probe)
-
+    collapsed, overlap = _tessellation_check(points, faces)
     check = raw["checks"]
-    overlap = _intersection(coords, triangles)
     # The exact limit leaves coincident corners. Keep a margin below it.
     limit = check["max_safe_thickness"]
     pinched = check["worst_overlap"] >= 1.0 - 1e-7

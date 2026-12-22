@@ -45,7 +45,7 @@ def _edge(a, b):
     return (min(a, b), max(a, b))
 
 
-def _check_attributes(obj, mesh, layers, *, wireframe=False):
+def _check_attributes(obj, mesh, layers, *, wireframe=False, skin=False):
     if wireframe and (mesh.shape_keys or mesh.has_custom_normals):
         raise ValueError(_text("Wireframe cannot preserve shape keys or custom normals.",
                                "ワイヤーフレームではシェイプキーとカスタム法線を引き継げません。"))
@@ -58,6 +58,10 @@ def _check_attributes(obj, mesh, layers, *, wireframe=False):
     }}
     for attr in mesh.attributes:
         kind = (attr.domain, attr.data_type)
+        if skin and ((attr.name == "skin_modifier_radius" and kind == ("POINT", "FLOAT2"))
+                     or (attr.name in {"skin_modifier_root", "skin_modifier_loose"}
+                         and kind == ("POINT", "BOOLEAN"))):
+            continue
         if wireframe and (
                 (attr.name == "crease_edge" and kind == ("EDGE", "FLOAT"))
                 or (attr.name == "uv_seam" and kind == ("EDGE", "BOOLEAN"))
@@ -228,6 +232,33 @@ def _generate(obj, context, operation, label, options):
     created = _build_object(obj, context, label, matrix, layers, (vertices, faces, uvs, sharp),
                             [settings[i] for i in sources], materials, slots)
     return created, result
+
+
+def _tessellation_check(points, faces):
+    from .audit_mesh import _intersection
+
+    # Use the same triangulation and float storage as the editable result.
+    # A fan gives incorrect answers at concave corners.
+    probe = bpy.data.meshes.new("Surface check")
+    try:
+        probe.from_pydata(points, (), faces, shade_flat=False)
+        probe.calc_loop_triangles()
+        coords = [tuple(v.co) for v in probe.vertices]
+        triangles = [tuple(t.vertices) for t in probe.loop_triangles]
+        collapsed = sum(t.area == 0.0 for t in probe.loop_triangles)
+        if len(triangles) != sum(len(f) - 2 for f in faces):
+            raise ValueError(_text("The surface could not be triangulated.",
+                                   "表面を三角形に分割できませんでした。"))
+    finally:
+        bpy.data.meshes.remove(probe)
+
+    return collapsed, _intersection(coords, triangles)
+
+
+def _discard_created(created):
+    mesh = created.data
+    bpy.data.objects.remove(created, do_unlink=True)
+    bpy.data.meshes.remove(mesh)
 
 
 def _build_object(obj, context, label, matrix, layers, geometry, face_settings, materials, slots):

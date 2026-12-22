@@ -204,12 +204,6 @@ def _frame_uv(obj, context):
     return {"name": name, "added_seams": len(seams), **report}
 
 
-def _discard_created(created):
-    mesh = created.data
-    bpy.data.objects.remove(created, do_unlink=True)
-    bpy.data.meshes.remove(mesh)
-
-
 def _validate_provenance(raw, source):
     vertices = raw.get("vertices")
     faces = raw.get("faces")
@@ -361,7 +355,7 @@ def wireframe_object(obj, *, context=None, vertex_group="", fit_thickness=False,
         collapsed = _collapsed_uv(created.data, inherited) if inherited is not None else None
         layout = _frame_uv(created, context) if frame_uv else None
     except Exception:
-        _discard_created(created)
+        _base._discard_created(created)
         raise
 
     raw["status"] = "done"

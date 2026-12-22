@@ -68,6 +68,8 @@ mod generate_array;
 mod generate_io;
 mod wireframe;
 mod wireframe_io;
+mod skin;
+mod skin_io;
 mod generate_mirror;
 mod generate_order;
 mod generate_solidify;
@@ -273,6 +275,12 @@ fn evaluate(src: &str) -> std::process::ExitCode {
     let mut material = "";
     for line in src.lines() {
         let command = line.split_whitespace().next();
+        if command == Some("skin")
+            && (line.len() > skin_io::MAX_BYTES
+                || line.split_whitespace().take(skin_io::MAX_INPUT_UNITS + 6).count() > skin_io::MAX_INPUT_UNITS + 5) {
+            println!("rejected request_size");
+            continue;
+        }
         if command == Some("weighted_normals")
             && (line.len() > weighted_io::MAX_BYTES
                 || line.split_whitespace().take(weighted_io::MAX_WORDS + 2).count() > weighted_io::MAX_WORDS + 1) {
@@ -295,6 +303,7 @@ fn evaluate(src: &str) -> std::process::ExitCode {
             continue;
         }
         match a[0] {
+            "skin" => skin_io::run(&a[1..]),
             "reshape" => emit(a[1], a[2], &reshape::reshape(&a[3..])),
             "operand" => operands.push(boolean_io::read(&a[1..])),
             "boolean" => {

@@ -2,6 +2,49 @@
 
 [English](AI.en.md) ・ [操作ガイド](GUIDE.ja.md)
 
+## 辺から立体を作る前に調べる
+
+オブジェクトモードで面のないメッシュを選びます。次の例は、検査結果と半径の候補を返します。シーンには何も足しません。
+
+```python
+import bpy
+from meldor import skin_object
+
+source = bpy.context.active_object
+_, preview = skin_object(source, dry_run=True)
+report = preview["report"]
+print(report["skin_check"])
+print(report["recommended_radii"])
+```
+
+`skin_check.status` が `checked` なら検査を通っています。`issues` なら折れ込み、垂直の判定、面のつぶれ、交差を調べてください。`incomplete` は検査を終えられなかった状態です。三角形の検査では頂点を共有する組は数えません。同一平面の重なりも見落とすことがあります。
+
+補正を許可するときは次のように続けます。折れ込みがあれば、元の半径と変更後の半径、倍率を頂点番号とともに確認できます。検査に通らない場合は作成を止めます。
+
+```python
+copy, result = skin_object(source, fit_radius=True, beside=True)
+print(result["report"]["applied_radii"])
+```
+
+`beside` の初期値は `False` です。`True` にすると複製をワールドX方向にずらします。移動量は `offset_x` に残ります。複製の `meldor_report` はJSON文字列です。頂点属性の `skin_vertex_source` と `skin_edge_source` は元の頂点番号か辺番号を記録し、該当しない側には −1 が入ります。
+
+形状の配列だけが必要なら、座標、辺、各点の半径の組を渡します。次の例は16頂点、14面になります。
+
+```python
+from meldor import skin
+
+result = skin(
+    [(0, 0, 0), (1, 0, 0)],
+    [(0, 1)],
+    [(0.25, 0.25)] * 2,
+)
+print(len(result["positions"]), len(result["corners"]) // 4)
+```
+
+`roots` を省くと、各列の端のうち頂点番号が小さい方から始めます。指定する場合は頂点ごとに真偽値を渡し、各列の片方の端だけを真にします。分岐、閉路、根の位置などで計算が止まるときは `SkinError.reason` と `vertex` で原因と頂点を確認できます。
+
+入力は10万点、10万辺まで、出力は20万頂点までです。`max_vertices` で出力をさらに制限できます。配列版の `checks.passed` が示すのは断面の順序と向きです。面の交差は `skin_object` で調べます。
+
 ## 枠を作り、太さとUVを確認する
 
 オブジェクトモードで、面のあるメッシュをアクティブにします。次の例は開いた縁も囲い、交差したときの太さの調整と、複製へのUV展開を許可します。元のメッシュと選択は変わりません。

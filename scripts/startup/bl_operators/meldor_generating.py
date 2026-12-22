@@ -81,6 +81,19 @@ _FIELDS = {
     "frame_uv": ("Create Frame UV", "枠用のUVを作る",
                  "Unwrap the copy onto a new render UV map and keep the original maps",
                  "複製に新しいUVを展開し、レンダーに使います。元のUVも残します。"),
+    "radius": ("Radius", "半径", "Use the same radius for both axes at each point",
+               "全ての頂点で2方向に同じ半径を使います。"),
+    "smooth_shade": ("Smooth Shading", "滑らかに表示", "Smooth the faces of the new surface",
+                     "新しく作る面を滑らかに表示します。"),
+    "beside": ("Place Beside Source", "元の形の横に置く",
+               "Move the copy along world X to compare it with the source",
+               "元の形と並べて比べられるように、複製をワールドX方向にずらします。"),
+    "fit_radius": ("Fit Radius at Bend", "半径を局所調整",
+                   "Try smaller radii at the sharpest fold and its nearer neighbor. Recheck the whole surface",
+                   "折れ込みの大きい点と近い方の隣の点で半径を小さくし、表面全体を再検査します。"),
+    "allow_issues": ("Allow Unverified Surface", "問題が残っても作成",
+                     "Create a copy even if folds, intersections or incomplete checks remain",
+                     "折れ込みや交差、未検査の項目が残っていても確認用に複製を作ります。"),
 }
 _FAILED = ("Mesh generation failed. Check the source and settings.", "メッシュを生成できませんでした。元の形状と設定を確認してください。")
 _REPORT_FIELDS = (
@@ -133,6 +146,16 @@ def _report_result(action, obj, report):
                      else text("Open by edge count", "辺の使用回数による閉鎖判定なし"))
     notes.extend(text(en, ja).format(n=report[key]) for key, en, ja in _REPORT_FIELDS if report.get(key))
     warning = any(report.get(key) for key in ("nonmanifold_edges", "near_misses", "inverted_faces"))
+    if "skin_check" in report:
+        from meldor.skin_object import _warning
+        check = report["skin_check"]
+        notes.append(text("{n:,} quads", "四角面 {n:,}枚").format(n=report["faces"]))
+        if report["applied_radii"]:
+            changed = ", ".join(str(row["vertex"]) for row in report["applied_radii"])
+            notes.append(text("Adjusted radii at vertices ", "半径を調整した頂点 ") + changed)
+        warning = check["status"] != "checked"
+        if warning:
+            notes.append(_warning(check))
     if "frame_check" in report:
         check = report["frame_check"]
         warning = check["status"] != "checked"
@@ -381,6 +404,51 @@ class OBJECT_OT_meldor_wireframe(_GenerateAction, bpy.types.Operator):
         return dict(values, thickness=self.width, offset=self.frame_offset, even=self.uniform)
 
 
+class OBJECT_OT_meldor_skin(_GenerateAction, bpy.types.Operator):
+    bl_idname = "object.meldor_skin"
+    caption = ("Meldor Skin from Edges", "Meldor 辺から肉付け")
+    bl_label = caption[0]
+    hint = ("Build a quad surface around open chains and isolated points. Keep the source.",
+            "開いた辺の列と孤立した点から、元を残して四角面の立体を作ります。")
+    function = "skin_object"
+
+    radius: _field("radius", FloatProperty, default=0.25, min=0.0000001, max=_LIMIT,
+                   precision=6, subtype='DISTANCE')
+    smooth_shade: _field("smooth_shade", BoolProperty, default=False)
+    beside: _field("beside", BoolProperty, default=False, options={'SKIP_SAVE'})
+    fit_radius: _field("fit_radius", BoolProperty, default=False, options={'SKIP_SAVE'})
+    allow_issues: _field("allow_issues", BoolProperty, default=False, options={'SKIP_SAVE'})
+
+    @classmethod
+    def poll(cls, context):
+        return (context.mode == 'OBJECT' and super().poll(context)
+                and bool(context.active_object.data.vertices) and not context.active_object.data.polygons)
+
+    def invoke(self, context, event):
+        self._input_mesh = context.active_object.data
+        if not self.properties.is_property_set("beside"):
+            self.beside = any(mod.type == 'SKIN' and mod.show_viewport
+                              for mod in context.active_object.modifiers)
+        return super().invoke(context, event)
+
+    def _draw_settings(self, context):
+        obj = context.active_object
+        if obj and obj.modifiers and obj.modifiers[0].type == 'SKIN':
+            self.layout.label(text=text("Using Skin radii, roots and shading",
+                                        "スキンの半径、ルート、表示設定を使います"), translate=False)
+        else:
+            self._draw("radius", "smooth_shade")
+        self._draw("beside", "fit_radius", "allow_issues")
+
+    def _shape_options(self, _context, source):
+        if getattr(self, "_input_mesh", source.data) != source.data:
+            raise ValueError(text("The mesh changed. Reopen the tool.", "元のメッシュが変わりました。開き直してください。"))
+        options = self._options("beside", "fit_radius", "allow_issues")
+        if not source.modifiers:
+            options.update(self._options("radius", "smooth_shade"))
+        return options
+
+
 class OBJECT_OT_meldor_split_edges(_GenerateAction, bpy.types.Operator):
     bl_idname = "object.meldor_split_edges"
     caption = ("Meldor Split Edges", "Meldor 辺の分離")
@@ -405,7 +473,7 @@ class OBJECT_OT_meldor_split_edges(_GenerateAction, bpy.types.Operator):
 
 classes = (
     OBJECT_OT_meldor_mirror, OBJECT_OT_meldor_array, OBJECT_OT_meldor_solidify,
-    OBJECT_OT_meldor_wireframe, OBJECT_OT_meldor_split_edges,
+    OBJECT_OT_meldor_wireframe, OBJECT_OT_meldor_skin, OBJECT_OT_meldor_split_edges,
 )
 # Append these entries to meldor_mesh_ui._OPERATORS from the composition module.
 _OPERATORS = tuple((cls.__name__, cls.function) for cls in classes)

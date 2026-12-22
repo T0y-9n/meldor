@@ -1,20 +1,20 @@
-# Meldor 0.25.0
+# Meldor 0.25.1
 
-[日本語の使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.25.0/meldor/GUIDE.ja.md) · [English guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.25.0/meldor/GUIDE.en.md)
+[日本語の使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.25.1/meldor/GUIDE.ja.md) · [AI向けの実行例](https://github.com/T0y-9n/meldor/blob/meldor-v0.25.1/meldor/AI.ja.md)
 
-[AI向けの実行例](https://github.com/T0y-9n/meldor/blob/meldor-v0.25.0/meldor/AI.ja.md) · [Examples for AI agents](https://github.com/T0y-9n/meldor/blob/meldor-v0.25.0/meldor/AI.en.md)
+[English guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.25.1/meldor/GUIDE.en.md) · [Examples for AI agents](https://github.com/T0y-9n/meldor/blob/meldor-v0.25.1/meldor/AI.en.md)
 
-Meldorはゲーム用の3Dモデルを作り、形や動きを確かめるためのソフトです。形状の計算にはRattleを使います。
+Meldorはゲーム用の3D素材を作り、形を検査できる造形ソフトです。形状の計算にはRattleを使います。
 
-面を並べて格子やかごの形を決め、辺に沿って枠を作れます。オブジェクトモードで「モディファイアー」から「複製をワイヤーフレーム化」を選びます。元のメッシュは残るので、枠の太さや角の形を変えて試せます。
+取っ手や支柱の中心を通る線をメッシュの辺で描き、「オブジェクト」の「モディファイアー」から「辺から肉付け」を選びます。元の辺を残して、両端をふさいだ立体を作れます。スキンで各点の太さを決めてある場合は、その設定を使います。
 
-枠が交差したときは、検査を通った細い候補があれば太さを提案します。幅を変えるかどうかは選べます。模様を貼るときは「枠用のUVを作る」を選ぶと、元のUVを残して複製に新しいUVを展開します。
+内側に折れ込む角があれば「半径を局所調整」を試してください。曲がり角の近くで半径を小さくし、表面全体を再検査します。この版では、枝分かれのない開いた線と孤立した点を扱えます。
 
 Meldor is a 3D modeling application for making and inspecting game assets. It uses Rattle for geometry calculations.
 
-Lay out the openings of a grille or basket with a mesh, then turn its edges into bars. In Object Mode, choose **Wireframe a Copy** from the **Modifiers** menu. The original mesh stays in the scene so you can try different widths and corner shapes.
+Draw the centerline of a handle or support with mesh edges. In Object Mode, open **Object**, then **Modifiers**, and choose **Skin from Edges**. Meldor creates a capped surface and keeps the original edges. If you have a Skin modifier, Meldor uses its radii and roots.
 
-When bars cross, Meldor suggests a narrower width if one passes inspection. You decide whether to apply it. For a textured frame, choose **Create Frame UV** to unwrap the copy and keep the original UV maps.
+If a bend folds inward, try **Fit Radius at Bend**. Meldor tests smaller radii near the fold and checks the whole surface again. This release supports open chains without branches and isolated points.
 
 Blender 5.3.1から派生したWindows x64向けのソース版です。  
 This is a Windows x64 source release based on Blender 5.3.1.

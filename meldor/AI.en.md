@@ -2,6 +2,49 @@
 
 [日本語](AI.ja.md) · [User guide](GUIDE.en.md)
 
+## Inspect a chain before creating a surface
+
+Select a mesh with no faces in Object Mode. A dry run returns the checks and any suggested radius changes without adding an object to the scene.
+
+```python
+import bpy
+from meldor import skin_object
+
+source = bpy.context.active_object
+_, preview = skin_object(source, dry_run=True)
+report = preview["report"]
+print(report["skin_check"])
+print(report["recommended_radii"])
+```
+
+A `skin_check.status` of `checked` means the checks passed. For `issues`, inspect the ring order, vertical threshold, collapsed triangles and intersections. An `incomplete` result means the intersection check could not finish. It skips triangles with shared vertices and can miss coplanar overlaps.
+
+To allow a local adjustment, continue with the following call. Each change records the vertex index, both radii before and after, and the scale factor. Creation stops if the checks still fail.
+
+```python
+copy, result = skin_object(source, fit_radius=True, beside=True)
+print(result["report"]["applied_radii"])
+```
+
+The default for `beside` is `False`. Set it to `True` to move the copy along world X. The report records the distance in `offset_x`. The copy stores `meldor_report` as a JSON string. Point attributes `skin_vertex_source` and `skin_edge_source` identify the source vertex or edge. The unused index is −1.
+
+For arrays alone, pass positions, edge indices and a pair of radii per vertex. This example produces 16 vertices and 14 faces.
+
+```python
+from meldor import skin
+
+result = skin(
+    [(0, 0, 0), (1, 0, 0)],
+    [(0, 1)],
+    [(0.25, 0.25)] * 2,
+)
+print(len(result["positions"]), len(result["corners"]) // 4)
+```
+
+Omit `roots` to start each chain at the endpoint with the lower index. To specify roots, supply a Boolean per vertex and mark exactly one endpoint of each chain. When a branch, loop or misplaced root stops the calculation, inspect `SkinError.reason` and `vertex`.
+
+Input is limited to 100,000 vertices and 100,000 edges. Output is limited to 200,000 vertices. Set `max_vertices` to impose a lower limit. For arrays, `checks.passed` covers ring order and orientation. Use `skin_object` to check the surface for intersections.
+
 ## Check a frame’s thickness and UVs
 
 Start in Object Mode with an active mesh that has faces. This example encloses the rim, allows a narrower frame if bars intersect, and unwraps the copy. The source mesh and selection stay unchanged.
