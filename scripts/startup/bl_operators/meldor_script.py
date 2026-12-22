@@ -5,7 +5,7 @@ import bpy
 from bpy.app.handlers import persistent
 from bpy.props import BoolProperty, FloatProperty, StringProperty
 
-from meldor import parts, recipe
+import meldor
 from .meldor_mesh_ui import text
 
 _ERRORS = (RuntimeError, ValueError, TypeError, ReferenceError, KeyError, IndexError, AttributeError,
@@ -32,23 +32,23 @@ def _ready(context):
 
 def _target(context):
     obj = context.active_object
-    if not obj or not obj.select_get() or not obj.get(parts.ID):
+    if not obj or not obj.select_get() or not obj.get(meldor.parts.ID):
         return None
-    groups = [g for g in obj.users_collection if recipe._KEY in g]
+    groups = [g for g in obj.users_collection if meldor.recipe._KEY in g]
     if len(groups) != 1:
         return None
     group = groups[0]
     if group.library or group.override_library:
         return None
-    return group if recipe._read(group)["id"] == obj[parts.ID] else None
+    return group if meldor.recipe._read(group)["id"] == obj[meldor.parts.ID] else None
 
 
 def _stamp(group):
-    return parts.digest(group[recipe._KEY])
+    return meldor.parts.digest(group[meldor.recipe._KEY])
 
 
 def _select(context, group):
-    obj = next((o for o in group.objects if o.get(parts.ID) and o.visible_get()
+    obj = next((o for o in group.objects if o.get(meldor.parts.ID) and o.visible_get()
                 and not o.hide_select and context.view_layer.objects.get(o.name) == o), None)
     if obj:
         if not obj.select_get():
@@ -67,7 +67,7 @@ def _from_editor(context):
 def _linked(draft):
     name = draft.get("meldor_group")
     group = bpy.data.collections.get(name) if isinstance(name, str) else None
-    if (not group or group.library or recipe._KEY not in group or
+    if (not group or group.library or meldor.recipe._KEY not in group or
             draft.get("meldor_revision") != _stamp(group)):
         raise ValueError(text(*_DIFFERENT))
     return group
@@ -143,8 +143,8 @@ def _session_target(context, job):
     if (not group or group.session_uid != job["group_id"] or
             _stamp(group) != job["stamp"]):
         raise ValueError(text(*_DIFFERENT))
-    state = recipe._read(group)
-    if parts.differences(group, state):
+    state = meldor.recipe._read(group)
+    if meldor.parts.differences(group, state):
         raise ValueError(text("Playback stopped to preserve a manual edit.",
                               "手作業の変更を残すため、再生を停止しました。"))
     return group
@@ -166,9 +166,9 @@ class OBJECT_OT_meldor_recipe_step(bpy.types.Operator):
             group = _session_target(context, job)
             prefix = job["script"][:job["ends"][job["index"]]]
             if group is None:
-                group = recipe.create_recipe(prefix, label=job["draft"])
+                group = meldor.recipe.create_recipe(prefix, label=job["draft"])
             else:
-                recipe.replace_recipe(group, prefix)
+                meldor.recipe.replace_recipe(group, prefix)
             job.update(group=group.name, group_id=group.session_uid, stamp=_stamp(group),
                        index=job["index"] + 1)
             _select(context, group)
@@ -234,7 +234,7 @@ class OBJECT_OT_meldor_command(bpy.types.Operator):
                 if not group:
                     raise ValueError(text(*_DIFFERENT))
                 self.target = _stamp(group)
-                self.command = "move " + context.active_object[parts.PART] + " 0 0 1"
+                self.command = "move " + context.active_object[meldor.parts.PART] + " 0 0 1"
             except _ERRORS as err:
                 return _show_error(self, err)
         return context.window_manager.invoke_props_dialog(self, width=550)
@@ -248,7 +248,7 @@ class OBJECT_OT_meldor_command(bpy.types.Operator):
                 group = _target(context)
                 if not group or (self.target and self.target != _stamp(group)):
                     raise ValueError(text(*_DIFFERENT))
-                result = recipe.append_command(group, self.command)
+                result = meldor.recipe.append_command(group, self.command)
                 if isinstance(result, dict):
                     line = next(l for l in reversed(result["report"].splitlines()) if l.startswith("check "))
                     self.report({'INFO'}, line)
@@ -256,7 +256,7 @@ class OBJECT_OT_meldor_command(bpy.types.Operator):
             else:
                 if "\n" in self.command or "\r" in self.command:
                     raise ValueError(text("Enter one line.", "一行で入力してください。"))
-                group = recipe.create_recipe(self.command)
+                group = meldor.recipe.create_recipe(self.command)
             _select(context, group)
         except _ERRORS as err:
             return _show_error(self, err)
@@ -278,7 +278,7 @@ class OBJECT_OT_meldor_edit_recipe(bpy.types.Operator):
             group = _target(context)
             if not context.area or not group:
                 raise ValueError(text(*_DIFFERENT))
-            source = recipe.recipe_text(group)
+            source = meldor.recipe.recipe_text(group)
             # Always open a fresh draft. Never overwrite text being edited.
             draft = bpy.data.texts.new(group.name + ".pol")
             draft.from_string(source)
@@ -308,9 +308,9 @@ class TEXT_OT_meldor_build(bpy.types.Operator):
             draft = _from_editor(context)
             if self.update_recipe:
                 group = _linked(draft)
-                recipe.replace_recipe(group, draft.as_string())
+                meldor.recipe.replace_recipe(group, draft.as_string())
             else:
-                group = recipe.create_recipe(draft.as_string(), label=draft.name)
+                group = meldor.recipe.create_recipe(draft.as_string(), label=draft.name)
             if not draft.library and not draft.override_library:
                 draft["meldor_group"] = group.name
                 draft["meldor_revision"] = _stamp(group)
@@ -351,10 +351,10 @@ class TEXT_OT_meldor_play(bpy.types.Operator):
             if not draft or draft.library or draft.override_library:
                 raise ValueError(text("Choose a local text block.", "ローカルのテキストを指定してください。"))
             raw = draft.as_string()
-            script = recipe._source(raw)
+            script = meldor.recipe._source(raw)
             ends = _boundaries(script)
             # Do not start a partial playback on a known error.
-            recipe.command_preview(script)
+            meldor.recipe.command_preview(script)
             if (not self.text_name and context.area and context.area.type == 'TEXT_EDITOR' and
                     not any(a.type == 'VIEW_3D' for a in context.window.screen.areas)):
                 context.area.type = 'VIEW_3D'

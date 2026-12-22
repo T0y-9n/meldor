@@ -790,11 +790,11 @@ pub(crate) fn bake_materials_impl(m: &Mesh, graphs: &[Vec<Node>], face_material:
         let ns = norm(mix3(cnormal[t[0]], cnormal[t[1]], cnormal[t[2]], bw));
         let ns = if flat || ns == [0.0; 3] { tri_ng[i] } else { ns };
         let uvp = [bw[0] * uv[t[0]][0] + bw[1] * uv[t[1]][0] + bw[2] * uv[t[2]][0], bw[0] * uv[t[0]][1] + bw[1] * uv[t[1]][1] + bw[2] * uv[t[2]][1], 0.0];
-        let mut gen = [0.0; 3];
+        let mut generated_position = [0.0; 3];
         for c in 0..3 {
-            gen[c] = (pos[c] - mid[c]) / half[c] * 0.5 + 0.5;
+            generated_position[c] = (pos[c] - mid[c]) / half[c] * 0.5 + 0.5;
         }
-        Point { position: pos, normal: ns, geo_normal: tri_ng[i], generated: gen, uv: uvp, footprint: tri_fp[i], d_generated: dgen, d_uv: tri_duv[i] }
+        Point { position: pos, normal: ns, geo_normal: tri_ng[i], generated: generated_position, uv: uvp, footprint: tri_fp[i], d_generated: dgen, d_uv: tri_duv[i] }
     };
     // What the fineness check compares: base colour luminance + roughness +
     // the normal's turn from the surface.
@@ -1010,8 +1010,10 @@ pub(crate) fn bake_materials_impl(m: &Mesh, graphs: &[Vec<Node>], face_material:
                         (None, _) => return refuse(INVALID_MESH, fa, 0),
                         (_, None) => return refuse(INVALID_MESH, fb, 0),
                     };
-                    let sa = match sample(ia, wa, &point_of(ia, wa), None) { Ok(sf) => sf, Err(r) => return r };
-                    let sb = match sample(ib, wb, &point_of(ib, wb), None) { Ok(sf) => sf, Err(r) => return r };
+                    let pa = point_of(ia, wa);
+                    let pb = point_of(ib, wb);
+                    let sa = match sample(ia, wa, &pa, None) { Ok(sf) => sf, Err(r) => return r };
+                    let sb = match sample(ib, wb, &pb, None) { Ok(sf) => sf, Err(r) => return r };
                     for c in 0..3 {
                         jump = jump.max((sa.base_color[c] - sb.base_color[c]).abs());
                         let ea = sa.emission_color[c] * sa.emission_strength;
@@ -1019,7 +1021,7 @@ pub(crate) fn bake_materials_impl(m: &Mesh, graphs: &[Vec<Node>], face_material:
                         jump = jump.max((ea - eb).abs() / ea.abs().max(eb.abs()).max(1.0));
                     }
                     jump = jump.max((sa.metallic - sb.metallic).abs()).max((sa.roughness - sb.roughness).abs());
-                    jump = jump.max(1.0 - dot(sa.normal, sb.normal));
+                    jump = jump.max(seam_normal_jump(pa.normal, pb.normal, sa.normal, sb.normal));
                 }
                 if jump > SEAM_JUMP {
                     maps.checks.seam_jumps += 1;

@@ -90,6 +90,13 @@ def _apply(mesh, result, loops, starts):
     for corner in apply:
         offset = 3 * loops[corner]
         vectors[offset:offset + 3] = array('f', result["normals"][corner])
+    store_corner_normals(mesh, vectors)
+
+
+def store_corner_normals(mesh, vectors):
+    """Write one floating point XYZ triple per loop without changing sharp edges."""
+    if len(vectors) != 3 * len(mesh.loops):
+        raise ValueError(_text("Incomplete corner normals", "角法線の数が合いません"))
     if not all(map(math.isfinite, vectors)):
         raise ValueError(_text("A corner normal is not finite", "有限でない角法線があります"))
 
@@ -101,7 +108,7 @@ def _apply(mesh, result, loops, starts):
         normals = None
     if normals is None:
         normals = mesh.attributes.new(name=_CUSTOM_NORMAL, type='FLOAT_VECTOR', domain='CORNER')
-    if normals.name != _CUSTOM_NORMAL or len(normals.data) != len(loops):
+    if normals.name != _CUSTOM_NORMAL or len(normals.data) != len(mesh.loops):
         raise RuntimeError(_text("Could not create the custom normal layer",
                                  "カスタム法線の属性を作成できません"))
     normals.data.foreach_set("vector", vectors)

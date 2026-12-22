@@ -155,10 +155,11 @@ impl Spline {
             return self.y[0];
         }
         let mut x = x0;
-        // Constant-time normalization avoids a loop that cannot progress for huge x.
+        // Reduce by powers of two so even a very large offset makes progress.
         if self.closed && self.period > 0.0 && self.period.is_finite() {
             if !x.is_finite() { return self.y[0]; }
-            x = self.t[0] + (x - self.t[0]).rem_euclid(self.period);
+            let offset = crate::numeric::fmod(x - self.t[0], self.period);
+            x = self.t[0] + if offset < 0.0 { offset + self.period } else { offset };
         }
         // The piece: [t[i], t[i+1]], or for a closed spline the last piece
         // from t[n-1] back round to t[0] + period.

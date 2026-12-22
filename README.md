@@ -1,27 +1,27 @@
-# Meldor 0.22.0
+# Meldor 0.24.6
 
-[日本語の使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.22.0/meldor/GUIDE.ja.md) · [English guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.22.0/meldor/GUIDE.en.md)
+[日本語の使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.24.6/meldor/GUIDE.ja.md) · [English guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.24.6/meldor/GUIDE.en.md)
 
-[AI向けの使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.22.0/meldor/AI.ja.md) · [Guide for AI agents](https://github.com/T0y-9n/meldor/blob/meldor-v0.22.0/meldor/AI.en.md)
+[AI向けの実行例](https://github.com/T0y-9n/meldor/blob/meldor-v0.24.6/meldor/AI.ja.md) · [Examples for AI agents](https://github.com/T0y-9n/meldor/blob/meldor-v0.24.6/meldor/AI.en.md)
 
-Meldor はゲーム向けの 3D モデルを設計し、寸法を変えながら部品の収まりを確かめるためのソフトです。Blender 5.3.1 から派生し、形状の計算に Rattle を使います。
+Meldor はゲーム向けの3Dモデルを作り、形や動きを確かめるためのソフトです。形状の計算にはRattleを使います。
 
-コートをかけた金属や半透明のガラスを、ゲーム用の画像に焼き付けられます。基本の4枚に、材質に応じて最大5枚を加えます。模様にはノイズ、ボロノイ、ガボールなどが使えます。複製を作る前に、画像に残せない設定を調べます。
+人型のモデルから体の22本のボーンを取り出し、両手の指までそろっていれば計52本に整理できます。動作を選んで同じ骨格にまとめたり、別の体格のモデルへ移したりできます。元の骨格と動作はそのまま残ります。
 
-Blender 5.3.1では、RGBとアルファを別々に使う線形の浮動小数点画像をGLBに出すと、基本色が暗くなる例を確認しました。MeldorではPNGに変換する際にRGBだけをsRGBに変換し、アルファはそのまま保ちます。
+歩くときは自然でも、梯子を下りるとひざが伸びすぎることがあります。そんなときは複数の動作を選び、同じ重みで試せます。確認用の複製と元の素体を同じ姿勢で切り替えてください。
 
-自動減面は、画面上で許せるずれを指定すると複数の候補を六方向から比べます。手動で減面率を探す手間を減らせます。貨物容器の例で画面上の基準を満たしたのは、元の380三角形に対して近景350、中景332、遠景178でした。さらに「寸法と中心を保つ」で許容差を1 mmにすると、近景350、中景332、遠景186となりました。個々の取付穴の位置は別に確かめてください。[条件と不採用の例](https://github.com/T0y-9n/meldor/blob/meldor-v0.22.0/meldor/GUIDE.ja.md#減面率を手で探す手間を減らす)もご覧ください。
+0.23系で加わった3Dビューの比較では、減面前と減面後の境界をドラッグできます。視点や表示方法を変えながら輪郭と表面を見比べて、必要なときだけ複製を作ります。
 
-Meldor is a 3D modeling application for game assets. Change dimensions, inspect how the parts fit, and keep the result editable. Meldor is based on Blender 5.3.1 and uses Rattle for geometry calculations.
+Meldor is a 3D modeling application for making and inspecting game assets. It uses Rattle for geometry calculations.
 
-Bake coated metal or translucent glass into game textures. Meldor adds up to five maps to the four standard ones as needed. Build patterns with Noise, Voronoi or Gabor textures and check which shader settings a baked copy can preserve.
+Extract 22 body bones from a humanoid model, or 52 bones when both hands have complete finger chains. Pick the actions to keep together on one rig or transfer a motion to a model with different proportions. The original rig and actions stay in place.
 
-In Blender 5.3.1 we reproduced a dark base color when exporting a channel-packed linear float image to GLB. When encoding a PNG, Meldor converts the RGB channels to sRGB and preserves alpha independently.
+A knee that looks fine in a walk can stretch too far on a ladder. Fit one set of weights across the actions you choose. Pause at any pose and switch between the original body and the preview.
 
-Automatic reduction saves you from adjusting the ratio by hand. Set a screen-space tolerance and Meldor compares candidates from six directions. For a 380-triangle cargo container, the screen-space checks accepted 350 triangles up close, 332 at medium range and 178 in the distance. With Preserve Size and Center set to 1 mm, those counts were 350, 332 and 186. Check the positions of individual mounting holes separately. See [the settings and a rejected candidate](https://github.com/T0y-9n/meldor/blob/meldor-v0.22.0/meldor/GUIDE.en.md#spend-less-time-tuning-the-reduction-ratio).
+The 3D Viewport comparison introduced in the 0.23 series lets you drag a divider between the original mesh and a reduced version. Orbit the view or change the shading to check the outline and surface before creating a copy.
 
-Windows x64 向けのソース版です。組み立てた本体でそのまま使えます。  
-This is a source release for Windows x64. The tools are built into the application.
+Blender 5.3.1から派生したWindows x64向けのソース版です。  
+This is a Windows x64 source release based on Blender 5.3.1.
 
 ---
 

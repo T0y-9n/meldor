@@ -1,5 +1,27 @@
 # Meldor
 
+## Compare surfaces in the 3D View
+
+In Object Mode, select one or more meshes and click the comparison icon to the left of the shading buttons. You can also choose **Inspect Surface** from the shading popover. The view stays in place and the surrounding editors remain available. Orbit with the middle mouse button, pan with Shift and the middle mouse button, and zoom with the wheel. Drag the divider across the detail you want to check.
+
+The left side shows the edge layout. The right side shows the current viewport. Use the usual Wireframe, Solid, Material Preview and Rendered buttons in the header. Click **UV Grid** at the bottom to check for stretching on the render UV map. Faces without UVs appear orange. The button is hidden when none of the selected meshes have UVs.
+
+## Check a decimation before creating a copy
+
+Select one static mesh and click **Decimate**. You can also choose **Compare Decimation** from the Modifiers menu under Object. The original is on the left and the proposed mesh is on the right. Each label shows the triangle count. Dragging the divider only changes the part of the model you see. Use **Keep** at the bottom to change the target triangle count.
+
+For a rendered comparison, choose EEVEE or Workbench. In Cycles and other render engines, Rendered mode pauses the comparison and shows the original scene. Switch to Material Preview to resume at the same ratio.
+
+The reduction can stop short of the target to preserve UV seams and the shape of the mesh. Collapse also protects vertices where custom corner normals split. Other normals are interpolated at the same position as the UVs. Check reflections in Material Preview and texture alignment with the UV grid.
+
+**Create Copy** places the result beside the original. Press Esc or click **End** to leave the scene unchanged. Multiple selections support surface inspection only.
+
+## Review assemblies and bevels
+
+Use **Compare** in the top bar to adjust an assembly or preview a bevel. In the detailed view, you can switch base color, normal, roughness, metallic and emission images on and off separately. The detailed view and UV grid use a simplified shader. Check complex materials and transparency in the regular viewport too.
+
+Applying a change to an assembly updates only the affected parts. Protected parts block the change. Bevel creates a copy beside the original.
+
 ## Editable assemblies
 
 In Object Mode, choose **Add > Assembly** in the 3D Viewport. Select any part to reach **Object > Assembly**. Press N to see the selected assembly in the Item tab. Set the unit scale of the scene to 1.
@@ -430,6 +452,10 @@ For a coated surface, Meldor adds a map for coat weight and roughness and a sepa
 
 Choose from five Noise types and five Voronoi features in one to four dimensions, or use Gabor in two or three dimensions. You can also mix emission and transparent shaders. Compare the copy with the original under different lighting and viewing angles.
 
+Use Pointiness on the Geometry node for worn edges and Ambient Occlusion for dirt in recesses. Bevel rounds the shading normals while leaving the silhouette and geometry intact.
+
+If you see grain, try increasing **AO and Bevel Passes** from 1 to 4 on a small test map. More passes cost more time. Rays hit only the mesh being baked, so nearby objects cast no shadows on the result. Random Per Island is constant on each connected island. Its numbers can differ from Blender's.
+
 **Connect Maps on a Copy** creates an independent mesh at the same location. The copy starts hidden in the viewport and in renders so the two surfaces do not overlap on screen. Show the copy in the Outliner and hide the original to compare them. To export the baked mesh as GLB, show and select the copy and limit the export to selected objects.
 
 ```python
@@ -577,3 +603,91 @@ The same menu includes Relax, Space Evenly and Flatten. It also contains Spin, S
 Open Meldor Selection in the Select menu to pick a loop or trace the shortest path. To stay on one side of a seam, select a face on that side in Face Select mode, choose Select Linked and enable Seam as a delimiter. Open Meldor Edge Tools in the Edge menu to set seams, sharp edges or crease weights, slide edges, split or rip. For vertex slides and Shrink/Fatten, open Meldor Vertex Tools in the Vertex menu.
 
 Selection changes apply to the mesh you are editing. Shape and marking operations create a copy at the same position. Switch to Object Mode and hide the original to compare the two. The operation stops if it cannot preserve data such as hidden elements, several UV maps or shape keys. A warning after Bisect can mean a cut was left open. Check the rim before saving.
+
+## When a seam stays behind
+
+If a seam stretches out as you move an arm, select the affected mesh in Object Mode. Open Object, then Clean Up and choose Fill Missing Bone Weights on a Copy. The copy replaces the original in the viewport. Renders still use the original. Undo restores the previous view.
+
+Only vertices connected by an edge can supply weights. Existing weights stay intact. The operation skips vertices with no usable neighbours or conflicting evidence. A nearby layer of cloth cannot contribute weights across a gap.
+
+To check a mesh driven by an armature before making a copy, select it and run this in the Python Console.
+
+```python
+import bpy, meldor
+_, plan = meldor.fill_skin_gaps(bpy.context.active_object, inspect_only=True)
+print(len(plan["changes"]), plan["isolated"], plan["conflict"])
+```
+
+Use `meldor.fit_skin_marker(training, validation, reference)` to estimate weights from motion measurements. Each recording pairs a subject key with samples. Each sample pairs a measured position with the positions predicted by attaching the same point to each of two to four bones. Keep units, coordinate frames and bone order consistent. Use different subjects for validation. The returned `weights` keep the reference values unless the error decreases overall and more than half of the validation recordings improve.
+
+## Extract a humanoid rig or transfer its motion
+
+In Object Mode, select one armature and choose **Object → Animation → Extract Humanoid Rig**. A separate rig with standard bone names appears beside the original. If there is an active action, clear **Include Current Motion** to extract the skeleton alone. Meshes and clothing stay with the original.
+
+If you imported several takes, select **Include related actions** to put them on one rig. This option appears when at least two actions match. Scroll through the list and clear any takes you do not need. The current take stays at the top. Check the number of actions and frames before confirming. If a take has keys between frames, the dialog shows the total number of samples instead. The new rig plays the current take first. You can switch to the other actions in the Action Editor, even after saving and reopening the file.
+
+To transfer a performance, select the source rig first, then Shift-select the target. Choose **Object → Animation → Transfer Humanoid Motion** and check the two names, bone count and frame range. The result is a new action. Clear **Play on Target** to keep the current performance and select the new action later in the Action Editor.
+
+The transfer uses 22 body joints. If both hands on both rigs have complete finger chains, it uses 52 joints. A rig must match one set of names and parent relationships. Left and right refer to the character's own sides. For different proportions, the transfer scales hip travel by leg length and matches the direction from the hip midpoint to the shoulder midpoint. Check contact with the ground and props separately.
+
+When the source has just 22 body bones and the target has both sets of fingers, **Reset Fingers to Rest** appears. Leave it on to key the local rest pose of all 30 finger bones at the start of the new action. This releases a ladder grip when you switch to a walk. Turn it off to animate the hands separately. If both rigs have fingers, the transfer uses the original finger motion.
+
+### Check a transfer from a script
+
+This example uses armatures named `Source` and `Target`. The first call checks the transfer without creating an action. The second creates an action and leaves it unassigned.
+
+```python
+import bpy, meldor
+
+source = bpy.data.objects["Source"]
+target = bpy.data.objects["Target"]
+_, report = meldor.retarget_action(
+    source, target, frame_range=(1, 60), inspect_only=True
+)
+print(report["joints"], report["fingers"], report["finger_rest_count"], report["object_motion_omitted"])
+
+action, report = meldor.retarget_action(source, target, frame_range=(1, 60))
+print(action.name, report["leg_ratio"])
+```
+
+Use `rig, _, report = meldor.extract_humanoid(source, bake=False)` for the skeleton alone or set `bake=True` to include the current motion. The script preserves your selection. It uses the source placement at the first frame of the requested motion, or at the current frame for a skeleton alone.
+
+To extract a group of imported takes, start with the current action. Meldor checks the actions stashed on the rig, the rig prefix in action names or the slot name, depending on how they were imported. It skips actions used by other objects and those with channels for missing bones.
+
+```python
+takes = meldor.related_humanoid_actions(source)
+if len(takes) > 1:
+    rig, clips, report = meldor.extract_humanoid_actions(source, takes)
+    for item in report["actions"]:
+        print(item["source"], item["action"], item["frames"])
+```
+
+For a subset, pass the actions in the order you want. Each action needs one object slot and at least one bone transform curve. If it also has shape key slots, only the rig is extracted. The shape keys remain on their original meshes and the report sets `shape_keys_omitted`.
+
+Each take plays on its own. The batch skips other tracks, strip speed and repeats, rig drivers and constraints. To capture a combined pose, extract just the current motion. If a take fails, the operation removes the rig and actions created by that call.
+
+`meldor.humanoid_map(parents)` takes a dictionary of bone names and their direct parents. Use `None` for a root. It returns a dictionary from standard joint names to actual names. Supply a custom dictionary in that direction as `mapping` for extraction or as `source_map` and `target_map` for transfer.
+
+Use Z-up rigs with positive, uniform scale. Target bones need quaternion rotation and standard inheritance. If constraints control them, work on an unconstrained copy. Changes to the armature object's position, rotation and scale are excluded. The report sets `object_motion_omitted` when these transforms change during sampling.
+
+### Motion between frames
+
+Use `meldor.humanoid_action_timing(action)` to preview the range and sample count. The `frames` field counts whole frames in the range. The `samples` field includes subframes. A 30 fps clip imported into a 24 fps scene can have keys every 0.8 frames. In that case the transfer samples every fifth of a frame and keeps the scene frame rate.
+
+Each action can contain up to 4,096 samples. If the keys do not fit a small regular subdivision, the transfer uses whole frames and the original key times. Passing an explicit `frame_range` samples only whole frames, including both endpoints.
+
+## Adjust body weights to a motion
+
+If the outside of an elbow stretches too far, start by selecting the action that bends the arm. Mute any NLA strips on the rig so the action plays on its own. In Object Mode, select the body mesh and choose **Object → Clean Up → Refine Humanoid Skin Motion**.
+
+Meldor fits 24 evenly spaced poses by default. It also checks the whole frames and key times between them. An improvement produces a preview copy. The original body and clothing keep their weights. Renders still use the original body.
+
+If the body needs to work across several actions, turn on **Fit multiple actions**. The first row is the active action. Select others on the same rig. For example, climbing up and down a ladder, turning and falling use four sets of 24 poses by default. The limits are eight actions and 96 fit poses in total. Meldor checks every selected action and produces a single preview with shared weights.
+
+The option appears when Meldor finds other actions for the same rig. Use an independent rig without constraints or drivers. Each action starts from the rest pose so joints without keys do not inherit the previous motion. Check any unselected actions separately.
+
+Pause at the pose you want to inspect and choose **Compare Motion Weights** in the same menu. If you have several previews, select the original body and pick a preview by action name and sample count. Switch actions to see how a fit for walking holds up in a different motion.
+
+Use the basis shape and a linear Armature modifier driven by vertex groups. The fit moves weight between common bones that already influence each vertex. It preserves secondary bone weights and skips hidden vertices, coincident seam vertices and vertices in locked groups.
+
+The check measures how much each edge changes length under the armature. At each tested pose, the largest stretch, largest contraction and root mean square error across all edges must stay the same or improve. Check clothing intersections and the silhouette after later modifiers separately.

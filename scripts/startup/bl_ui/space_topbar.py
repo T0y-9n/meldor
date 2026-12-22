@@ -126,6 +126,9 @@ class TOPBAR_MT_editor_menus(Menu):
 
         layout.menu("TOPBAR_MT_window")
         layout.menu("TOPBAR_MT_help")
+        if hasattr(bpy.types, "VIEW3D_OT_meldor_review"):
+            from bl_operators import meldor_studio
+            meldor_studio.draw_button(layout, context)
 
 
 class TOPBAR_MT_blender(Menu):

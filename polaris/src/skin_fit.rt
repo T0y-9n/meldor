@@ -1,0 +1,172 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Fit a tracked surface point against two to four rigid predictions.
+// Every take has equal weight, regardless of its length or sampling rate.
+use crate::numeric::{real, root};
+
+pub type Row = [f64; 4];
+pub type Gram = [Row; 4];
+
+pub struct Estimate {
+    pub weights: Row,
+    pub status: &'static str,
+    pub train_error: f64,
+    pub reference_error: f64,
+    pub test_error: f64,
+    pub improved: usize,
+    pub trials: Vec<(f64, f64)>,
+}
+
+// Each column is the predicted point minus its measured location. The
+// residual of a convex mixture is the same mixture of these columns.
+pub fn accumulate(g: &mut Gram, residuals: &[[f64; 3]; 4], n: usize) {
+    for i in 0..n {
+        for j in 0..=i {
+            let mut x = 0.0;
+            for a in 0..3 {
+                x += residuals[i][a] * residuals[j][a];
+            }
+            g[i][j] += x;
+            g[j][i] = g[i][j];
+        }
+    }
+}
+
+pub fn average(sum: &mut Gram, part: &Gram, count: usize) {
+    let f = 1.0 / real(count);
+    for i in 0..4 {
+        for j in 0..4 {
+            sum[i][j] += part[i][j] * f;
+        }
+    }
+}
+
+fn loss(g: &Gram, w: &Row) -> f64 {
+    let mut v = 0.0;
+    for i in 0..4 {
+        for j in 0..4 {
+            v += w[i] * w[j] * g[i][j];
+        }
+    }
+    if v > 0.0 { v } else { 0.0 }
+}
+
+// Solve on one face of the simplex. Eliminate its last weight with
+// sum(w) = 1. Partial pivoting and a scale-relative cutoff prevent
+// reporting a unique distribution when two controls move together.
+fn face(g: &Gram, n: usize, mask: usize) -> Option<Row> {
+    let mut ids = [0usize; 4];
+    let mut len = 0;
+    for k in 0..n {
+        if mask & (1usize << k) != 0 {
+            ids[len] = k;
+            len += 1;
+        }
+    }
+    let m = len - 1;
+    let last = ids[m];
+    let mut a = [[0.0f64; 4]; 3];
+    let mut scale = 0.0;
+    let mut energy = 0.0;
+    for k in 0..len {
+        let d = g[ids[k]][ids[k]];
+        if d > energy { energy = d; }
+    }
+    for i in 0..m {
+        let u = ids[i];
+        for j in 0..m {
+            let v = ids[j];
+            a[i][j] = (g[u][v] - g[u][last]) - (g[last][v] - g[last][last]);
+            if a[i][j].abs() > scale {
+                scale = a[i][j].abs();
+            }
+        }
+        a[i][m] = g[last][last] - g[u][last];
+    }
+    for i in 0..m {
+        let mut p = i;
+        for j in i + 1..m {
+            if a[j][i].abs() > a[p][i].abs() {
+                p = j;
+            }
+        }
+        if a[p][i].abs() <= scale * 1e-10 + energy * 1e-13 {
+            return None;
+        }
+        let tmp = a[p];
+        a[p] = a[i];
+        a[i] = tmp;
+        let div = a[i][i];
+        for j in i..=m {
+            a[i][j] /= div;
+        }
+        for r in 0..m {
+            if r != i {
+                let mul = a[r][i];
+                for j in i..=m {
+                    a[r][j] -= mul * a[i][j];
+                }
+            }
+        }
+    }
+    let mut w = [0.0; 4];
+    w[last] = 1.0;
+    for k in 0..m {
+        w[ids[k]] = a[k][m];
+        w[last] -= w[ids[k]];
+    }
+    Some(w)
+}
+
+pub fn estimate(train: &Gram, valid: &Vec<Gram>, reference: Row, n: usize) -> Estimate {
+    let mut best = reference;
+    let mut err = loss(train, &best);
+    let mask = (1usize << n) - 1;
+    let determined = face(train, n, mask).is_some();
+    if determined {
+        for bits in 1..=mask {
+            if let Some(w) = face(train, n, bits) {
+                let mut feasible = true;
+                for i in 0..n {
+                    if !(w[i] >= 0.0 && w[i] <= 1.0) {
+                        feasible = false;
+                    }
+                }
+                if feasible {
+                    let cost = loss(train, &w);
+                    if cost < err {
+                        err = cost;
+                        best = w;
+                    }
+                }
+            }
+        }
+    }
+    let mut total = 0.0;
+    let mut baseline = 0.0;
+    let mut improved = 0;
+    let mut trials = Vec::with_capacity(valid.len());
+    for g in valid {
+        let a = loss(g, &reference);
+        let b = loss(g, &best);
+        baseline += a;
+        total += b;
+        if b < a * (1.0 - 1e-9) {
+            improved += 1;
+        }
+        trials.push((root(a), root(b)));
+    }
+    let d = real(valid.len());
+    let status = if !determined {
+        "unobservable"
+    } else if total < baseline * (1.0 - 1e-9) && 2 * improved > valid.len() {
+        "improved"
+    } else {
+        "retained"
+    };
+    Estimate {
+        weights: best, status,
+        train_error: root(err), reference_error: root(baseline / d),
+        test_error: root(total / d), improved, trials,
+    }
+}

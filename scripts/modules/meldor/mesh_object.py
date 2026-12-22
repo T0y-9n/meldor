@@ -34,7 +34,7 @@ def _mesh(obj):
         bpy.data.meshes.remove(disposable)
 
 
-def _snapshot(obj, context, *, group=False):
+def _snapshot(obj, context, *, group=False, corner_normals=False):
     if obj is None or obj.type != 'MESH' or obj.mode not in {'OBJECT', 'EDIT'}:
         raise ValueError("Choose a mesh in Object or Edit Mode")
     if context.scene.library or context.view_layer.objects.get(obj.name) != obj:
@@ -54,8 +54,14 @@ def _snapshot(obj, context, *, group=False):
             raise ValueError("Remove empty material slots")
         if mesh.shape_keys or obj.data.shape_keys or mesh.color_attributes or (obj.vertex_groups and (not group or len(obj.vertex_groups) > 1)):
             raise ValueError("Use an unrigged mesh without shape keys, groups or color attributes")
+        normals = None
         if mesh.has_custom_normals:
-            raise ValueError("Remove custom normals on a copy before changing topology")
+            if not corner_normals or obj.mode != 'OBJECT':
+                raise ValueError("Custom normals require Collapse in Object Mode")
+            vectors = [tuple(n.vector) for n in mesh.corner_normals]
+            if len(vectors) != len(mesh.loops):
+                raise ValueError("Missing custom normals")
+            normals = [vectors[p.loop_start:p.loop_start + p.loop_total] for p in mesh.polygons]
         ce = mesh.attributes.get("crease_edge")
         cv = mesh.attributes.get("crease_vert")
         weights = None
@@ -63,7 +69,7 @@ def _snapshot(obj, context, *, group=False):
             weights = [next((w.weight for w in v.groups if w.group == 0), 0.0) for v in mesh.vertices]
         return SimpleNamespace(
             weights=weights, ctx=context, obj=obj, matrix=obj.matrix_world.copy(), slots=slots,
-            vertices=[tuple(v.co) for v in mesh.vertices], faces=faces,
+            vertices=[tuple(v.co) for v in mesh.vertices], faces=faces, normals=normals,
             edges=[_pair(e) for e in mesh.edges],
             selected_edges=[_pair(e) for e in mesh.edges if e.select and not e.hide],
             selected_points=[v.index for v in mesh.vertices if v.select and not v.hide],
@@ -82,43 +88,54 @@ def _snapshot(obj, context, *, group=False):
         )
 
 
+def _fill_mesh(mesh, source, data, smooth, materials):
+    """Populate the final mesh and the temporary review mesh identically."""
+    mesh.from_pydata(data["vertices"], [], data["faces"])
+    if mesh.validate(clean_customdata=False):
+        raise ValueError("The mesh would need corrections after conversion")
+    for mat in materials:
+        mesh.materials.append(mat)
+    layer = mesh.uv_layers.new(name=source.uv_name, do_init=False) if source.uv_name else None
+    for face, vertices, sm in zip(mesh.polygons, data["faces"], smooth, strict=True):
+        if list(face.vertices) != list(vertices):
+            raise ValueError("Corner order changed during conversion")
+        face.use_smooth = sm
+        if source.slots:
+            index = data["materials"][face.index]
+            if not 0 <= index < len(source.slots):
+                raise ValueError("A material slot is missing")
+            face.material_index = index
+        if layer:
+            for i, uv in zip(face.loop_indices, data["uvs"][face.index], strict=True):
+                layer.uv[i].vector = uv
+    edges = {_pair(e): e.index for e in mesh.edges}
+    for key, field in (("seams", "use_seam"), ("sharp", "use_edge_sharp")):
+        for pair in data.get(key, ()):
+            setattr(mesh.edges[edges[tuple(sorted(pair))]], field, True)
+    if data.get("creases"):
+        ce = mesh.attributes.new(name="crease_edge", type='FLOAT', domain='EDGE')
+        for a, b, value in data["creases"]:
+            ce.data[edges[tuple(sorted((a, b)))]].value = value
+    if data.get("corners"):
+        cv = mesh.attributes.new(name="crease_vert", type='FLOAT', domain='POINT')
+        for index, value in data["corners"]:
+            cv.data[index].value = value
+    if data.get("normals") is not None:
+        from array import array
+        from .weighted_object import store_corner_normals
+        vectors = array('f', (c for face in data["normals"] for n in face for c in n))
+        store_corner_normals(mesh, vectors)
+    else:
+        mesh.update()
+    mesh.calc_loop_triangles()
+
+
 def _finish(source, data, smooth, operation, beside):
     title = source.obj.name + " · " + operation
     mesh = bpy.data.meshes.new(title)
     result = None
     try:
-        mesh.from_pydata(data["vertices"], [], data["faces"])
-        if mesh.validate(clean_customdata=False):
-            raise ValueError("The mesh would need corrections after conversion")
-        for mat in source.slots:
-            mesh.materials.append(mat)
-        layer = mesh.uv_layers.new(name=source.uv_name, do_init=False) if source.uv_name else None
-        for face, vertices, sm in zip(mesh.polygons, data["faces"], smooth, strict=True):
-            if list(face.vertices) != list(vertices):
-                raise ValueError("Corner order changed during conversion")
-            face.use_smooth = sm
-            if source.slots:
-                index = data["materials"][face.index]
-                if not 0 <= index < len(source.slots):
-                    raise ValueError("A material slot is missing")
-                face.material_index = index
-            if layer:
-                for i, uv in zip(face.loop_indices, data["uvs"][face.index], strict=True):
-                    layer.uv[i].vector = uv
-        edges = {_pair(e): e.index for e in mesh.edges}
-        for key, field in (("seams", "use_seam"), ("sharp", "use_edge_sharp")):
-            for pair in data.get(key, ()):
-                setattr(mesh.edges[edges[tuple(sorted(pair))]], field, True)
-        if data.get("creases"):
-            ce = mesh.attributes.new(name="crease_edge", type='FLOAT', domain='EDGE')
-            for a, b, value in data["creases"]:
-                ce.data[edges[tuple(sorted((a, b)))]].value = value
-        if data.get("corners"):
-            cv = mesh.attributes.new(name="crease_vert", type='FLOAT', domain='POINT')
-            for index, value in data["corners"]:
-                cv.data[index].value = value
-        mesh.update()
-        mesh.calc_loop_triangles()
+        _fill_mesh(mesh, source, data, smooth, source.slots)
         result = bpy.data.objects.new(title, mesh)
         if source.weights is not None:
             group = result.vertex_groups.new(name=source.obj.vertex_groups[0].name)
@@ -160,7 +177,13 @@ def _no_creases(src):
 
 def bevel_object(obj, *, context=None, beside=False, **options):
     """Bevel explicit elements, the active edit selection or all edges in Object Mode."""
-    src = _snapshot(obj, context or bpy.context)
+    src, data, smooth = _bevel_data(obj, context or bpy.context, **options)
+    return _finish(src, data, smooth, "Bevel", beside)
+
+
+def _bevel_data(obj, context, **options):
+    """Compute once without linking any preview objects into a scene."""
+    src = _snapshot(obj, context)
     _no_creases(src)
     if not {"points", "edges", "face_selection"}.intersection(options):
         if obj.mode == 'EDIT':
@@ -179,7 +202,7 @@ def bevel_object(obj, *, context=None, beside=False, **options):
     data = bevel(src.vertices, src.faces, uvs=src.uvs, materials=src.materials,
                  seams=src.seams, sharp=src.sharp, **options)
     smooth = [src.smooth[i] if i is not None else True for i in data["face_origins"]]
-    return _finish(src, data, smooth, "Bevel", beside)
+    return src, data, smooth
 
 
 def reduce_object(obj, *, context=None, beside=False, protect_selection=False, **options):
@@ -196,7 +219,8 @@ def reduce_object(obj, *, context=None, beside=False, protect_selection=False, *
             raise ValueError("Distance levels use the original transform and two ratios")
         del options["mode"]
         return lod_object(obj, context=context, **options)
-    src = _snapshot(obj, context or bpy.context, group=True)
+    src = _snapshot(obj, context or bpy.context, group=True,
+                    corner_normals=options.get("mode", "collapse") == "collapse")
     _no_creases(src)
     if protect_selection:
         if obj.mode != 'EDIT' or not src.selected_points:
@@ -207,14 +231,20 @@ def reduce_object(obj, *, context=None, beside=False, protect_selection=False, *
     return _reduced(src, beside, "Reduce", options)
 
 
-def _reduced(src, beside, operation, options):
+def _reduction_data(src, options):
+    """Run the existing reduction kernel without creating an object."""
     if src.weights is not None:
         if "weights" in options:
             raise ValueError("Specify either vertex weights or one source vertex group")
         options["weights"] = src.weights
-    data = reduce(src.vertices, src.faces, uvs=src.uvs, materials=src.materials,
+    data = reduce(src.vertices, src.faces, uvs=src.uvs, normals=src.normals, materials=src.materials,
                   seams=src.seams, sharp=src.sharp, **options)
     smooth = [all(src.smooth[i] for i in sources) for sources in data["face_sources"]]
+    return data, smooth
+
+
+def _reduced(src, beside, operation, options):
+    data, smooth = _reduction_data(src, options)
     return _finish(src, data, smooth, operation, beside)
 
 

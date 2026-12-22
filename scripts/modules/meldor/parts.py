@@ -188,8 +188,8 @@ def _discard(pool, items):
             pool.remove(block)
 
 
-def _make_mesh(name, raw, mat, created):
-    mesh = bpy.data.meshes.new(name)
+def _make_mesh(name, raw, mat, created, *, database=None):
+    mesh = (bpy.data if database is None else database).meshes.new(name)
     created.append(mesh)
     mesh.from_pydata(raw["v"], [], raw["f"])
     if mesh.validate(verbose=False):
@@ -202,6 +202,11 @@ def _make_mesh(name, raw, mat, created):
         for loop in mesh.uv_layers.active.data:
             loop.uv = (loop.uv.x + du, loop.uv.y + dv)
     return mesh
+
+
+def referenced_part(obj):
+    """Replacing this part would also affect users outside the assembly."""
+    return bool(obj.library or obj.data.library or len(obj.users_collection) != 1 or obj.children)
 
 
 def commit(context, group, geo, revisions, cursor, expected=None, *,
@@ -228,7 +233,7 @@ def commit(context, group, geo, revisions, cursor, expected=None, *,
         raise ValueError("Hand-edited part protected: " + min(blocked))
     for name in touched:
         obj = existing[name]
-        if obj.library or obj.data.library or len(obj.users_collection) != 1 or obj.children:
+        if referenced_part(obj):
             raise ValueError("Externally referenced part protected: " + name)
     if mesh_builder is not None and group:
         if group.users != 1 or any(c.instance_collection == group for c in bpy.data.objects):

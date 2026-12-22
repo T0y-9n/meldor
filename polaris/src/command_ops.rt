@@ -355,6 +355,7 @@ pub fn decimate(o: &Object, ratio: f64) -> OpResult {
         corners: o.corners.clone(),
         materials: o.materials.clone(),
         uvs: o.uvs.clone(),
+        normals: Vec::new(),
         seams: o.seams.clone(),
         sharp: o.sharp.clone(),
         weights: Vec::new(),

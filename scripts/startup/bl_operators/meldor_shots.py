@@ -7,8 +7,7 @@ from pathlib import Path, PureWindowsPath
 import bpy
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, FloatVectorProperty, IntProperty, StringProperty
 
-from meldor import parts
-from meldor import shots
+import meldor as m
 
 from .meldor_mesh_ui import _localized_error
 
@@ -112,8 +111,8 @@ def _selected_group(context):
     obj = _selected_mesh(context)
     if obj is None:
         raise ValueError(_text(*_SELECT))
-    if obj.get(parts.ID):
-        return parts.assembly(obj)
+    if obj.get(m.parts.ID):
+        return m.parts.assembly(obj)
     active = context.collection
     if active is not None and active in obj.users_collection:
         return active
@@ -129,9 +128,9 @@ def _part_key(group, name):
     if not name.strip():
         raise ValueError(_text("Choose a part to frame.", "画面に収める部位を選択してください。"))
     obj = group.all_objects.get(name)
-    if obj is not None and parts.KEY in group:
-        key = obj.get(parts.PART)
-        if key and parts.members(group).get(key) == obj:
+    if obj is not None and m.parts.KEY in group:
+        key = obj.get(m.parts.PART)
+        if key and m.parts.members(group).get(key) == obj:
             return key
     return name
 
@@ -139,7 +138,7 @@ def _part_key(group, name):
 def _request(operator, group):
     size = (operator.resolution_x, operator.resolution_y)
     if operator.batch == 'SIX':
-        data = shots.standard_plan(size)
+        data = m.shots.standard_plan(size)
     else:
         side = operator.direction
         view = tuple(operator.direction_xyz) if side == 'XYZ' else side
@@ -274,7 +273,7 @@ class OBJECT_OT_meldor_shots(bpy.types.Operator):
             _selected_group(context)
         except _ERRORS as exc:
             return self._failed(exc)
-        if not context.active_object.get(parts.ID) and not self.properties.is_property_set("target"):
+        if not context.active_object.get(m.parts.ID) and not self.properties.is_property_set("target"):
             self.target = 'PART'
             if not self.properties.is_property_set("isolate"):
                 self.isolate = True
@@ -320,7 +319,7 @@ class OBJECT_OT_meldor_shots(bpy.types.Operator):
             group = _selected_group(context)
             output = _destination(self.directory, self.folder_name)
             data = _request(self, group)
-            results = shots.render(group, output, data, context=context, light_passes=self.light_passes)
+            results = m.shots.render(group, output, data, context=context, light_passes=self.light_passes)
         except _ERRORS as exc:
             return self._failed(exc)
 

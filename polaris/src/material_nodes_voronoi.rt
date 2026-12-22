@@ -90,10 +90,10 @@ fn pow_nonneg(x: f64, e: f64) -> f64 {
     // Exponents that need no logarithm: the default 0.5 (and its inverse
     // 2), quarters and small whole numbers.
     if e == 0.5 {
-        return root(x);
+        return fast_root(x);
     }
     if e == 0.25 {
-        return root(root(x));
+        return fast_root(fast_root(x));
     }
     if e == 1.0 {
         return x;
@@ -183,7 +183,7 @@ fn cell_color(c: [i64; 4], n: usize) -> [f64; 3] {
 
 // Visit the (2r + 1)^n neighbourhood's offsets, the first axis fastest
 // (the order of Cycles' nested loops); the unused axes stay 0.
-fn visit(n: usize, r: i64, mut f: impl FnMut([i64; 4])) {
+fn visit<F: FnMut([i64; 4])>(n: usize, r: i64, mut f: F) {
     let r1 = if n > 1 { r } else { 0 };
     let r2 = if n > 2 { r } else { 0 };
     let r3 = if n > 3 { r } else { 0 };
@@ -218,44 +218,64 @@ fn count(n: usize, r: usize) -> usize {
 // The distance between points a and b; `bound` gives the cheaper
 // stand-in Cycles compares with (squared for Euclid, no root for
 // Minkowski).
+// A square root without division, for the texture loops: three steps of
+// Newton's method on 1 / sqrt(a) from the usual bit-level first guess
+// (relative error 0.035, then 2e-3, 5e-6, 3e-11), x = a / sqrt(a), and
+// one correcting step x + (a - x^2) / (2 sqrt(a)), which leaves it within
+// an ulp or two of numeric::root (checked by the tests). numeric::root
+// divides six times; this multiplies, about three times faster. Zero,
+// subnormal, huge and non-finite inputs go to numeric::root.
+pub fn fast_root(a: f64) -> f64 {
+    if !(a > 1.0e-300 && a < 1.0e300) {
+        return if a == 0.0 { 0.0 } else { root(a) };
+    }
+    let mut y = f64::from_bits(0x5fe6_eb50_c7b5_37a9u64 - (a.to_bits() >> 1));
+    let h = 0.5 * a;
+    y = y * (1.5 - h * y * y);
+    y = y * (1.5 - h * y * y);
+    y = y * (1.5 - h * y * y);
+    let x = a * y;
+    x + 0.5 * y * (a - x * x)
+}
+
+// The distance between points a and b; `bound` gives the cheaper
+// stand-in Cycles compares with (squared for Euclid, no root for
+// Minkowski). Axes past n are 0 in both points, so the fixed four-axis
+// sums are the n-axis sums.
 fn distance(a: [f64; 4], b: [f64; 4], n: usize, metric: usize, exponent: f64, bound: bool) -> f64 {
     if n == 1 {
         return (b[0] - a[0]).abs();
     }
-    let mut r = 0.0;
-    for k in 0..n {
-        let d = (a[k] - b[k]).abs();
-        if metric == METRIC_MANHATTAN {
-            r += d;
-        } else if metric == METRIC_CHEBYCHEV {
-            if d > r {
-                r = d;
-            }
-        } else if metric == METRIC_MINKOWSKI {
-            r += pow_nonneg(d, exponent);
-        } else {
-            r += d * d;
+    let d = [(a[0] - b[0]).abs(), (a[1] - b[1]).abs(), (a[2] - b[2]).abs(), (a[3] - b[3]).abs()];
+    if metric == METRIC_MANHATTAN {
+        return d[0] + d[1] + d[2] + d[3];
+    }
+    if metric == METRIC_CHEBYCHEV {
+        let m = if d[0] > d[1] { d[0] } else { d[1] };
+        let m = if m > d[2] { m } else { d[2] };
+        return if m > d[3] { m } else { d[3] };
+    }
+    if metric == METRIC_MINKOWSKI {
+        let mut r = 0.0;
+        for k in 0..n {
+            r += pow_nonneg(d[k], exponent);
         }
+        return if bound { r } else { pow_nonneg(r, 1.0 / exponent) };
     }
-    if bound {
-        return r;
-    }
-    if metric == METRIC_EUCLIDEAN {
-        root(r)
-    } else if metric == METRIC_MINKOWSKI {
-        pow_nonneg(r, 1.0 / exponent)
-    } else {
-        r
-    }
+    let r = d[0] * d[0] + d[1] * d[1] + d[2] * d[2] + d[3] * d[3];
+    if bound { r } else { fast_root(r) }
 }
 
-fn length_sq(a: [f64; 4], b: [f64; 4], n: usize) -> f64 {
-    let mut r = 0.0;
-    for k in 0..n {
-        let d = a[k] - b[k];
-        r += d * d;
-    }
-    r
+fn length_sq(a: [f64; 4], b: [f64; 4], _n: usize) -> f64 {
+    let d = [a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]];
+    d[0] * d[0] + d[1] * d[1] + d[2] * d[2] + d[3] * d[3]
+}
+
+// Offsets -2..2 as floats, by index offset + 2 (no conversion in the loops).
+const OFFSET: [f64; 5] = [-2.0, -1.0, 0.0, 1.0, 2.0];
+
+fn offset_real(o: i64) -> f64 {
+    OFFSET[(o + 2) as usize]
 }
 
 struct Cell {
@@ -281,11 +301,8 @@ fn add_cell(a: [i64; 4], b: [i64; 4]) -> [i64; 4] {
 // The point of neighbour `off` relative to the cell's corner.
 fn point_at(c: &Cell, off: [i64; 4], n: usize, randomness: f64) -> [f64; 4] {
     let h = cell_point(add_cell(c.base, off), n);
-    let mut p = [0.0; 4];
-    for k in 0..n {
-        p[k] = signed_real(off[k]) + h[k] * randomness;
-    }
-    p
+    // Axes past n have offset 0 and hash 0, so their point is 0.
+    [offset_real(off[0]) + h[0] * randomness, offset_real(off[1]) + h[1] * randomness, offset_real(off[2]) + h[2] * randomness, offset_real(off[3]) + h[3] * randomness]
 }
 
 // A point in octave space as Cycles' voronoi_position: 1D in W, 2D..4D in
@@ -360,28 +377,36 @@ fn smoothstep01(x: f64) -> f64 {
     t * t * (3.0 - 2.0 * t)
 }
 
-// Whether the point of cell `off`, which lies in the box off + [0,
-// randomness]^n, can be nearer than `reach`: the box's own distance is a
-// lower bound of the point's, so a cell whose box is farther needs no hash.
-fn reachable(c: &Cell, off: [i64; 4], n: usize, s: &VoronoiFull, reach: f64) -> bool {
-    let mut low = 0.0;
-    let mut sum = 0.0;
-    let mut sq = 0.0;
+// The distance along each axis from the point to the box off + [0,
+// randomness] of offset off = -2..2 (index off + 2), 0 on axes past n.
+// The box holds the cell's point, so its distance is a lower bound of the
+// point's: a cell whose box is out of reach needs no hash.
+fn box_table(c: &Cell, n: usize, randomness: f64) -> [[f64; 5]; 4] {
+    let mut t = [[0.0; 5]; 4];
     for k in 0..n {
-        let lo = signed_real(off[k]);
-        let hi = lo + s.randomness;
-        let x = c.local[k];
-        let a = if x < lo { lo - x } else if x > hi { x - hi } else { 0.0 };
-        sum += a;
-        sq += a * a;
-        if a > low {
-            low = a;
+        for i in 0..5 {
+            let lo = OFFSET[i];
+            let hi = lo + randomness;
+            let x = c.local[k];
+            t[k][i] = if x < lo { lo - x } else if x > hi { x - hi } else { 0.0 };
         }
     }
-    if n > 1 && s.metric == METRIC_MINKOWSKI && s.exponent < 1.0 {
-        low = sum;
+    t
+}
+
+// Whether something at per-axis distances a can be nearer than `reach`
+// under the metric: the largest axis distance is below every metric, the
+// axis sum below Minkowski with an exponent under 1, and for Euclid the
+// squared sum is compared.
+fn within(a: [f64; 4], n: usize, s: &VoronoiFull, reach: f64) -> bool {
+    let m = if a[0] > a[1] { a[0] } else { a[1] };
+    let m = if m > a[2] { m } else { a[2] };
+    let m = if m > a[3] { m } else { a[3] };
+    let low = if n > 1 && s.metric == METRIC_MINKOWSKI && s.exponent < 1.0 { a[0] + a[1] + a[2] + a[3] } else { m };
+    if low >= reach {
+        return false;
     }
-    !(low >= reach || (n > 1 && s.metric == METRIC_EUCLIDEAN && reach > 0.0 && sq >= reach * reach))
+    !(n > 1 && s.metric == METRIC_EUCLIDEAN && reach > 0.0 && a[0] * a[0] + a[1] * a[1] + a[2] * a[2] + a[3] * a[3] >= reach * reach)
 }
 
 // Smooth F1. A cell whose point is at least the running smooth distance
@@ -392,37 +417,26 @@ fn reachable(c: &Cell, off: [i64; 4], n: usize, s: &VoronoiFull, reach: f64) -> 
 // for Euclid the squared distance, before its root.
 fn smooth_f1(q: [f64; 4], n: usize, s: &VoronoiFull, smoothness: f64) -> Octave {
     let c = cell_of(q, n);
+    let boxes = box_table(&c, n, s.randomness);
     let mut sd = 0.0;
     let mut sc = [0.0; 3];
     let mut sp = [0.0; 4];
     let mut h = -1.0;
     visit(n, 2, |off| {
-        if h != -1.0 && !reachable(&c, off, n, s, sd + smoothness) {
+        let ix = [(off[0] + 2) as usize, (off[1] + 2) as usize, (off[2] + 2) as usize, (off[3] + 2) as usize];
+        if h != -1.0 && !within([boxes[0][ix[0]], boxes[1][ix[1]], boxes[2][ix[2]], boxes[3][ix[3]]], n, s, sd + smoothness) {
             return;
         }
         let cell = add_cell(c.base, off);
         let hp = cell_point(cell, n);
         let mut p = [0.0; 4];
-        let mut low = 0.0;
-        let mut sum = 0.0;
-        let mut sq = 0.0;
-        for k in 0..n {
-            p[k] = signed_real(off[k]) + hp[k] * s.randomness;
-            let a = (p[k] - c.local[k]).abs();
-            sum += a;
-            sq += a * a;
-            if a > low {
-                low = a;
-            }
+        let mut a = [0.0; 4];
+        for k in 0..4 {
+            p[k] = OFFSET[ix[k]] + hp[k] * s.randomness;
+            a[k] = (p[k] - c.local[k]).abs();
         }
-        if h != -1.0 {
-            let reach = sd + smoothness;
-            if n > 1 && s.metric == METRIC_MINKOWSKI && s.exponent < 1.0 {
-                low = sum;
-            }
-            if low >= reach || (n > 1 && s.metric == METRIC_EUCLIDEAN && reach > 0.0 && sq >= reach * reach) {
-                return;
-            }
+        if h != -1.0 && !within(a, n, s, sd + smoothness) {
+            return;
         }
         let d = distance(p, c.local, n, s.metric, s.exponent, false);
         h = if h == -1.0 { 1.0 } else { smoothstep01(0.5 + 0.5 * (sd - d) / smoothness) };
@@ -476,7 +490,7 @@ fn edge(q: [f64; 4], n: usize, s: &VoronoiFull) -> f64 {
         let v = vs[t];
         let pl = length_sq(v, closest, n);
         if pl > 0.0001 {
-            let l = root(pl);
+            let l = fast_root(pl);
             let mut e = 0.0;
             for k in 0..n {
                 e += 0.5 * (closest[k] + v[k]) * (v[k] - closest[k]) / l;
@@ -516,7 +530,7 @@ fn n_sphere(q: [f64; 4], n: usize, s: &VoronoiFull) -> f64 {
             other = p;
         }
     });
-    root(length_sq(other, closest, n)) / 2.0
+    fast_root(length_sq(other, closest, n)) / 2.0
 }
 
 fn scaled(p: [f64; 4], s: f64) -> [f64; 4] {
@@ -636,7 +650,11 @@ pub fn voronoi_full(co: [f64; 3], s0: &VoronoiFull) -> VoronoiFullOut {
     let max_distance = if n == 1 {
         a * f2_factor
     } else {
-        distance([0.0; 4], [a, a, a, a], n, s.metric, s.exponent, false) * f2_factor
+        let mut corner = [0.0; 4];
+        for k in 0..n {
+            corner[k] = a;
+        }
+        distance([0.0; 4], corner, n, s.metric, s.exponent, false) * f2_factor
     };
     let mut amp = 1.0;
     let mut max_amp = 0.0;

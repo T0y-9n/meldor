@@ -93,7 +93,7 @@ def _report(status, stop, done, before, tb, nf, ta, target, nv, normalized, skip
 
 
 def _decode(text, *, input_vertices, input_faces, triangles, has_uv, has_material,
-            pins, weights, mode, ratio, goal):
+            pins, weights, mode, ratio, goal, has_normals=False):
     lines = iter(text.splitlines())
     header = next(lines, "").split()
     if header[:1] == ["rejected"]:
@@ -132,23 +132,28 @@ def _decode(text, *, input_vertices, input_faces, triangles, has_uv, has_materia
         materials.append(_int(material, "material", 0, _MAX_MATERIAL))
     _require(sum(len(face) - 2 for face in faces) == ta, "inconsistent kernel triangle count")
     uvs = [[_point(_row(lines, "uv", 2)) for _ in face] for face in faces] if has_uv else None
-    edges = {name: [] for name in _EDGE_ROWS.values()}
+    attributes = {name: [] for name in _EDGE_ROWS.values()}
+    if has_normals:
+        normals = [[_point(_row(lines, "n", 3)) for _ in face] for face in faces]
+        _require(all(abs(sum(x*x for x in n) - 1.0) <= 0.0001 for face in normals for n in face),
+                 "invalid corner normal in kernel response")
+        attributes["normals"] = normals
     for line in lines:
         row = line.split()
         _require(len(row) == 3 and row[0] in _EDGE_ROWS, "invalid kernel edge row")
         i, j = (_int(int(token), "edge index", 0, nv - 1) for token in row[1:])
         _require(i != j, "invalid kernel edge endpoints")
-        edges[_EDGE_ROWS[row[0]]].append((i, j))
+        attributes[_EDGE_ROWS[row[0]]].append((i, j))
     pinned = set(pins)
     return dict(
         vertices=vertices, faces=faces, uvs=uvs, materials=materials if has_material else None,
         vertex_source=vertex_source, face_sources=face_sources, report=report,
         pins=[i for i, original in enumerate(vertex_source) if original in pinned],
-        weights=[weights[i] for i in vertex_source] if weights is not None else None, **edges,
+        weights=[weights[i] for i in vertex_source] if weights is not None else None, **attributes,
     )
 
 
-def reduce(vertices, faces, *, uvs=None, materials=None, seams=(), sharp=(), pins=(),
+def reduce(vertices, faces, *, uvs=None, normals=None, materials=None, seams=(), sharp=(), pins=(),
            protected_edges=(), weights=None, mode="collapse", ratio=0.5, triangulate=False,
            symmetry=None, invert_group=False, group_strength=1.0, iterations=0,
            angle_deg=5.0, dissolve_boundaries=False, delimit_normal=True, delimit_material=False,
@@ -161,6 +166,10 @@ def reduce(vertices, faces, *, uvs=None, materials=None, seams=(), sharp=(), pin
     and weights are 0..1 values per vertex. Missing UVs, materials or weights
     are returned as None. Edge, pin and face indices in the returned mesh
     refer to output vertices. The source arrays refer to the original mesh.
+
+    For Collapse, normals can hold a unit vector for every corner, nested
+    by face. Split normals protect their vertices. Other normals follow the
+    same interpolation as UVs. Only requests with normals return that key.
 
     Collapse uses a triangle ratio, with optional triangulation, symmetry
     across X/Y/Z through zero, and vertex-group inversion and strength.
@@ -209,7 +218,11 @@ def reduce(vertices, faces, *, uvs=None, materials=None, seams=(), sharp=(), pin
                 strength, iterations, angle, *map(int, flags))
     goal = "-" if max_faces is None else str(max_faces)
     header = (nv, nf, nc, int(has_uv), int(has_material), *sizes, n_pins, int(has_weights))
-    parts = ["reduce", "mesh", *map(encode_value, settings), goal, *map(str, header)]
+    if normals is not None:
+        _require(mode == "collapse", "corner normals require collapse mode")
+        _size(normals, "normal faces", nf, nf)
+    kind = "mesh_normals" if normals is not None else "mesh"
+    parts = ["reduce", kind, *map(encode_value, settings), goal, *map(str, header)]
     for point in vertices:
         parts.extend(_coords(point, "vertex", 3))
     for face in faces:
@@ -229,8 +242,13 @@ def reduce(vertices, faces, *, uvs=None, materials=None, seams=(), sharp=(), pin
     parts.extend(str(_int(i, "pin index", 0, nv - 1)) for i in pins)
     if has_weights:
         parts.extend(encode_value(_real(w, "weight", 0, 1)) for w in weights)
+    if normals is not None:
+        for face, vectors in zip(faces, normals):
+            _size(vectors, "normal face", len(face), len(face))
+            for normal in vectors:
+                parts.extend(_coords(normal, "normal", 3))
     command = " ".join(parts)
     del parts
     return _decode(query(command), input_vertices=nv, input_faces=nf, triangles=triangles,
                    has_uv=has_uv, has_material=has_material, pins=pins, weights=weights,
-                   mode=mode, ratio=ratio, goal=max_faces)
+                   mode=mode, ratio=ratio, goal=max_faces, has_normals=normals is not None)

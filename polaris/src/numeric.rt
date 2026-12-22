@@ -9,6 +9,49 @@ pub fn real(n: usize) -> f64 {
     assert!(n <= 10000000);
     f64::from_bits(0x4330000000000000u64 + n as u64) - 4503599627370496.0
 }
+
+// Non-negative counts are capped at the largest input accepted by real.
+pub fn floor_count(x: f64) -> usize {
+    // Whole part of a non-negative number.
+    if !(x >= 0.0) {
+        return 0;
+    }
+    let x = x.min(1.0e7);
+    let shifted = x + 4503599627370496.0; // 2^52: rounds to a whole number
+    let mut n = (shifted.to_bits() - 4503599627370496.0f64.to_bits()) as usize;
+    if real(n) > x {
+        n -= 1;
+    }
+    n
+}
+
+// Truncating remainder, with the sign of x. Scale by powers of two to
+// avoid rounding the quotient to a whole number or overflowing it.
+pub fn fmod(x: f64, m: f64) -> f64 {
+    if !x.is_finite() || m == 0.0 || m.is_nan() {
+        return f64::NAN;
+    }
+    let mut r = x.abs();
+    let m = m.abs();
+    if r < m {
+        return x;
+    }
+    let mut d = m;
+    while d <= r * 0.5 {
+        d *= 2.0;
+    }
+    loop {
+        if r >= d {
+            r -= d;
+        }
+        if d == m || r == 0.0 {
+            break;
+        }
+        d *= 0.5;
+    }
+    if x < 0.0 { -r } else { r }
+}
+
 pub fn root(a: f64) -> f64 {
     if a == 0.0 {
         return 0.0;

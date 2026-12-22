@@ -4,7 +4,7 @@
 import bpy
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, StringProperty
 
-from meldor import curve_object
+import meldor as m
 from .meldor_mesh_ui import _localized_error, text
 
 
@@ -150,13 +150,13 @@ class OBJECT_OT_inspect_spline_evaluation(_CurveAction, bpy.types.Operator):
 
     @staticmethod
     def ready():
-        return callable(getattr(curve_object, "evaluate_curve_object", None))
+        return callable(getattr(m.curve_object, "evaluate_curve_object", None))
 
     def draw(self, _context):
         self.layout.prop(self, "space", text=text("Coordinates", "座標系"), translate=False)
 
     def apply(self, context, source):
-        splines = curve_object.evaluate_curve_object(source, space=self.space, context=context)["splines"]
+        splines = m.curve_object.evaluate_curve_object(source, space=self.space, context=context)["splines"]
         points = sum(len(spline["positions"]) for spline in splines)
         length = sum(spline["total_length"] for spline in splines)
         space = text("World", "ワールド") if self.space == "WORLD" else text("Local", "ローカル")
@@ -228,7 +228,7 @@ class OBJECT_OT_sweep_curve_profile(_CurveAction, bpy.types.Operator):
 
     @staticmethod
     def ready():
-        return callable(getattr(curve_object, "sweep_curve_object", None))
+        return callable(getattr(m.curve_object, "sweep_curve_object", None))
 
     def draw(self, context):
         layout = self.layout
@@ -258,7 +258,7 @@ class OBJECT_OT_sweep_curve_profile(_CurveAction, bpy.types.Operator):
         if len(profile.data.splines) != 1:
             raise ValueError(text("Use exactly one spline for the profile.", "断面にはスプライン1本を使ってください。"))
         try:
-            result = curve_object.sweep_curve_object(
+            result = m.curve_object.sweep_curve_object(
                 source, profile, caps=self.caps, scale_mode=self.scale_mode, miter=self.miter,
                 miter_limit_angle=self.miter_limit_angle, require_passed=True, context=context,
             )
@@ -285,7 +285,7 @@ class OBJECT_OT_create_curve_bevel_mesh(_CurveAction, bpy.types.Operator):
 
     @staticmethod
     def ready():
-        return callable(getattr(curve_object, "bevel_curve_object", None))
+        return callable(getattr(m.curve_object, "bevel_curve_object", None))
 
     def draw(self, _context):
         for en, ja in (
@@ -297,7 +297,7 @@ class OBJECT_OT_create_curve_bevel_mesh(_CurveAction, bpy.types.Operator):
             self.layout.label(text=text(en, ja), translate=False)
 
     def apply(self, context, source):
-        obj = curve_object.bevel_curve_object(source, context=context)["object"]
+        obj = m.curve_object.bevel_curve_object(source, context=context)["object"]
         _describe_copy(self, obj)
 
 

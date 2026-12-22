@@ -21,7 +21,7 @@
 // Orientation (3D) gives a kernel with no turn, and an orientation along
 // the Z axis keeps its random turn about Z with azimuth 0.
 
-use crate::material_hash::{floor_f, hash3, hash4, unit_of_single, whole_real};
+use crate::material_hash::{floor_f, hash3, hash4, whole_real, TWO_32};
 use crate::material_nodes_ops::{acos_safe, atan2};
 use crate::material_nodes_tex::single_bits;
 use crate::numeric::{root, TAU};
@@ -46,55 +46,67 @@ pub fn gabor_settings() -> Gabor {
     Gabor { kind: GABOR_2D, scale: 5.0, frequency: 2.0, anisotropy: 1.0, orientation_2d: PI / 4.0, orientation_3d: [h, h, 0.0] }
 }
 
-// Sine and cosine together, with one reduction: to [-pi, pi], then to a
-// quarter turn [-pi/4, pi/4] and its quadrant, then Taylor series of
-// degree 17 and 16 by Horner's rule (below 1e-16 there). A turn count past
-// 10^15 has no fraction left: (0, 1), as material_nodes_ops does.
+// 1.5 x 2^52: adding it rounds a double below 2^51 to a whole number,
+// which then sits in the low bits of the sum's encoding.
+const ROUNDER: f64 = 6755399441055744.0;
+
+// Sine and cosine together, with one reduction: x = k pi/2 + y with k the
+// nearest whole number (pi/2 in two parts, as Cody and Waite, exact to
+// about 1e-21 for |x| below 10^6), |y| up to
+// pi/4, then Taylor series of degree 17 and 16 by Horner's rule (below
+// 1e-16 there), turned by the quarter k mod 4. Past 10^15 turns no
+// fraction is left: (0, 1), as material_nodes_ops does.
 pub fn sin_cos(x: f64) -> (f64, f64) {
     if !x.is_finite() {
         return (f64::NAN, f64::NAN);
     }
-    let r = if x.abs() <= PI { x } else {
-        let turns = x / TAU;
-        if turns.abs() > 1.0e15 {
-            return (0.0, 1.0);
-        }
-        x - TAU * floor_f(turns + 0.5)
-    };
-    let quarter = TAU / 4.0;
-    let q = floor_f(r / quarter + 0.5);
-    let y = r - q * quarter;
+    if x.abs() > 6.0e15 {
+        return (0.0, 1.0);
+    }
+    let t = x * 0.6366197723675814 + ROUNDER;
+    let k = t - ROUNDER;
+    let quadrant = (t.to_bits() & 3) as usize;
+    // pi/2 = 1.57079632673412561417 (33 bits, so k times it is exact for
+    // |k| below 2^20) + 6.07710050650619224932e-11.
+    let y = (x - k * 1.57079632673412561417) - k * 6.07710050650619224932e-11;
     let y2 = y * y;
     let sy = y * (1.0 + y2 * (-0.16666666666666666 + y2 * (0.008333333333333333 + y2 * (-0.0001984126984126984 + y2 * (2.7557319223985893e-06 + y2 * (-2.505210838544172e-08 + y2 * (1.6059043836821613e-10 + y2 * (-7.647163731819816e-13 + y2 * 2.8114572543455206e-15))))))));
     let cy = 1.0 + y2 * (-0.5 + y2 * (0.041666666666666664 + y2 * (-0.001388888888888889 + y2 * (2.48015873015873e-05 + y2 * (-2.755731922398589e-07 + y2 * (2.08767569878681e-09 + y2 * (-1.1470745597729725e-11 + y2 * 4.779477332387385e-14)))))));
-    if q == 0.0 {
-        (sy, cy)
-    } else if q == 1.0 {
-        (cy, -sy)
-    } else if q == -1.0 {
-        (-cy, sy)
-    } else {
-        (-sy, -cy)
+    match quadrant {
+        0 => (sy, cy),
+        1 => (cy, -sy),
+        2 => (-sy, -cy),
+        _ => (-cy, sy),
     }
 }
 
 // e^x for -4 <= x <= 0 (the Gaussian here): x = k ln 2 + f with |f| up to
-// ln 2 / 2, a Taylor series of degree 14 for e^f, halved k times.
+// ln 2 / 2, a Taylor series of degree 14 for e^f, times 2^k built from
+// its exponent bits.
 fn exp_small(x: f64) -> f64 {
     let ln2 = 0.6931471805599453;
-    let k = floor_f(x / ln2 + 0.5);
+    let t = x * 1.4426950408889634 + ROUNDER;
+    let k = t - ROUNDER;
     let f = x - k * ln2;
-    let mut e = 1.0 + f * (1.0 + f * (0.5 + f * (0.16666666666666666 + f * (0.041666666666666664 + f * (0.008333333333333333 + f * (0.001388888888888889 + f * (0.0001984126984126984 + f * (2.48015873015873e-05 + f * (2.7557319223985893e-06 + f * (2.755731922398589e-07 + f * (2.505210838544172e-08 + f * (2.08767569878681e-09 + f * 1.6059043836821613e-10))))))))))));
-    let mut j = k;
-    while j < 0.0 {
-        e *= 0.5;
-        j += 1.0;
+    let e = 1.0 + f * (1.0 + f * (0.5 + f * (0.16666666666666666 + f * (0.041666666666666664 + f * (0.008333333333333333 + f * (0.001388888888888889 + f * (0.0001984126984126984 + f * (2.48015873015873e-05 + f * (2.7557319223985893e-06 + f * (2.755731922398589e-07 + f * (2.505210838544172e-08 + f * (2.08767569878681e-09 + f * 1.6059043836821613e-10))))))))))));
+    let ki = (t.to_bits() as i64) - (ROUNDER.to_bits() as i64);
+    e * f64::from_bits(((1023 + ki) as u64) << 52)
+}
+
+// Cycles' uint_to_float_incl in single precision, h rounded to 24 bits
+// (ties to even) in integers: the same as material_hash::unit_of_single,
+// faster (checked by the tests).
+pub fn unit_single(h: u32) -> f64 {
+    let lz = h.leading_zeros();
+    if lz >= 8 {
+        return whole_real(h as u64) / TWO_32;
     }
-    while j > 0.0 {
-        e *= 2.0;
-        j -= 1.0;
-    }
-    e
+    let shift = 8 - lz;
+    let m = h >> shift;
+    let rest = h & ((1u32 << shift) - 1);
+    let half = 1u32 << (shift - 1);
+    let up = rest > half || (rest == half && (m & 1) == 1);
+    whole_real(((m as u64) + if up { 1 } else { 0 }) << shift) / TWO_32
 }
 
 // The windowed Gaussian at squared distance d2 (0 <= d2 < 1).
@@ -113,11 +125,11 @@ fn add_kernel(sum: &mut [f64; 2], weight: f64, env: f64, angle: f64) {
 // turned into their single-precision bits (a cell's corner and the
 // impulse seeds are turned once, not per hash).
 fn h3(a: u32, b: u32, c: u32) -> f64 {
-    unit_of_single(hash3(a, b, c))
+    unit_single(hash3(a, b, c))
 }
 
 fn h4(a: u32, b: u32, c: u32, d: u32) -> f64 {
-    unit_of_single(hash4(a, b, c, d))
+    unit_single(hash4(a, b, c, d))
 }
 
 // The bits of the seeds 3k, 3k + 1, 3k + 2 of the impulses.

@@ -1157,6 +1157,10 @@ class VIEW3D_HT_header(Header):
 
         _toggle_xray_operator(row, context, text="")
 
+        if hasattr(bpy.types, "VIEW3D_OT_meldor_review"):
+            from bl_operators import meldor_studio
+            meldor_studio.draw_surface_button(layout, context, compact=True)
+
         row = layout.row(align=True)
         row.prop(shading, "type", text="", expand=True)
         sub = row.row(align=True)
@@ -3055,6 +3059,14 @@ class VIEW3D_MT_object_animation(Menu):
         layout.separator()
 
         layout.operator("nla.bake", text="Bake Action...")
+        if bpy.ops.object.meldor_transfer_motion.poll():
+            motion = layout.row()
+            motion.operator_context = 'INVOKE_DEFAULT'
+            motion.operator("object.meldor_transfer_motion")
+        elif bpy.ops.object.meldor_extract_humanoid.poll():
+            motion = layout.row()
+            motion.operator_context = 'INVOKE_DEFAULT'
+            motion.operator("object.meldor_extract_humanoid")
         layout.operator("grease_pencil.bake_grease_pencil_animation", text="Bake Object Transform to Grease Pencil...")
         layout.operator("anim.replace_action", text="Replace Action...")
         layout.operator("anim.replace_action_new")
@@ -3540,6 +3552,11 @@ class VIEW3D_MT_object_modifiers(Menu):
         if meldor_mesh_ui.mesh_object(_context):
             meldor_mesh_ui.draw_actions(layout, "mirror", "array", "solidify", "split_edges",
                                         "fillet", "subdivide", "reduce", separate=True)
+            if hasattr(bpy.types, "VIEW3D_OT_meldor_review"):
+                row = layout.row()
+                row.operator_context = 'INVOKE_REGION_WIN'
+                row.operator("view3d.meldor_review", text=meldor_mesh_ui.text(
+                    "Compare Decimation", "減面を比較"), translate=False).entry = 'reduce'
 
 
 class VIEW3D_MT_object_quick_effects(Menu):
@@ -3587,6 +3604,16 @@ class VIEW3D_MT_object_cleanup(Menu):
         if bpy.ops.object.meldor_audit.poll():
             layout.separator()
         layout.operator("object.vertex_group_clean", text="Clean Vertex Group Weights").group_select_mode = 'ALL'
+        if bpy.ops.object.meldor_fill_skin_gaps.poll():
+            layout.operator("object.meldor_fill_skin_gaps")
+        if bpy.ops.object.meldor_refine_skin_motion.poll():
+            motion = layout.row()
+            motion.operator_context = 'INVOKE_DEFAULT'
+            motion.operator("object.meldor_refine_skin_motion")
+        if bpy.ops.object.meldor_compare_skin_motion.poll():
+            comparison = layout.row()
+            comparison.operator_context = 'INVOKE_DEFAULT'
+            comparison.operator("object.meldor_compare_skin_motion")
         layout.operator("object.vertex_group_limit_total", text="Limit Total Vertex Groups").group_select_mode = 'ALL'
 
         layout.separator()
@@ -6799,6 +6826,9 @@ class VIEW3D_PT_shading(Panel):
     def draw(self, _context):
         layout = self.layout
         layout.label(text="Viewport Shading")
+        if hasattr(bpy.types, "VIEW3D_OT_meldor_review"):
+            from bl_operators import meldor_studio
+            meldor_studio.draw_surface_button(layout, _context)
 
 
 class VIEW3D_PT_shading_lighting(Panel):

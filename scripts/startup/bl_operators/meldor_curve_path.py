@@ -4,7 +4,7 @@
 import bpy
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, StringProperty
 
-from meldor import object_curve_path as curve_path
+import meldor as m
 
 
 _CONTEXT = "Curve Path Tools"
@@ -169,7 +169,7 @@ class _PathAction:
 
     @classmethod
     def poll(cls, context):
-        if not callable(getattr(curve_path, cls.action, None)):
+        if not callable(getattr(m.object_curve_path, cls.action, None)):
             cls.poll_message_set(_text(*_UNAVAILABLE))
             return False
         if not _local(context):
@@ -231,7 +231,7 @@ class _PathAction:
         self.draw_settings(layout, source)
 
     def execute(self, context):
-        handler = getattr(curve_path, self.action, None)
+        handler = getattr(m.object_curve_path, self.action, None)
         if not callable(handler):
             self.report({'ERROR'}, _text(*_UNAVAILABLE))
             return {'CANCELLED'}
@@ -379,7 +379,7 @@ class OBJECT_OT_create_mesh_with_curve_taper(_PathAction, bpy.types.Operator):
 
 
 def _draw(menu, context, cls):
-    if _source(context, cls.source_kind) is not None and callable(getattr(curve_path, cls.action, None)):
+    if _source(context, cls.source_kind) is not None and callable(getattr(m.object_curve_path, cls.action, None)):
         menu.layout.operator_context = 'INVOKE_DEFAULT'
         menu.layout.operator(cls.bl_idname, text=_text(*cls.caption), translate=False)
 

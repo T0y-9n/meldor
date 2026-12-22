@@ -2,89 +2,144 @@
 """Generate, inspect and revise editable Meldor assemblies in an open Blender scene."""
 
 from copy import deepcopy
+from importlib import import_module as _import_module
 import json
 import math
 from pathlib import Path
-from types import SimpleNamespace
+import sys as _sys
+from types import ModuleType as _ModuleType, SimpleNamespace
 
 import bpy
 
-from . import asset_library, choose, diagnose, features, fit, inspection, links, modeler, parts
 from .dispatch import KERNEL, available
-from .modeler import generate, VERSION
-from .project import extract, open_project, save
 
-from .fillet import bevel, FilletError
-from .mesh_object import bevel_object, mesh_report
-from .reduction import reduce
-from .mesh_object import reduce_object
-from .subdivision import refine
-from .mesh_object import subdivide_object
-from .shading import smooth_normals, tangent_frame, to_tangent, bake_normal_map
-from .normal_image import bake_object, save_normal
-from . import measures
-from .audit_mesh import audit_mesh
-from . import lod
-from . import shots
-from .mesh_lod import lod_object
-from .uv_packing import pack_uv
-from .uv_object import uv_object
-from .uv_review import uv_review
-from .editing import edit_mesh
-from .edit_object import edit_object
-from .curve_budget import arc_segments
-from .surface_quality import map_quality
-from .bake_check import baked_normal_quality
-from .adaptive import auto_reduce
-from .remeshing import remesh
-from .remesh_object import remesh_object
-from .weighting import weighted_normals
-from .weighted_object import weighted_object
-from .batch_editing import edit_mesh_batch
-from .edit_object import edit_object_batch
-from .baking import bake_texture, fit_bake_band
-from .bake_texture_object import bake_texture_object
-from .glb_validation import check_glb
-from .generating import mirror_mesh, array_mesh, solidify_mesh, split_edges
-from .generating_objects import mirror_object, array_object, solidify_object, split_edges_object
-from .mesh_cleanup import cleanup_mesh
-from .cleanup_object import cleanup_object
-from .mesh_material import bake_materials
-from .material_nodes import graph_for_material
-from .material_object import bake_material_object
-from .material_apply import bake_material_copy
-from .mesh_light import lighting_report, light_irradiance, three_point_lights, rescale_lights
-from .mesh_bloom import bloom_image
-from .light_object import plan_object_lights, apply_object_lights
-from .mesh_curve import evaluate_spline, resample_spline, sample_spline, spline_frames, sweep_spline
-from .mesh_curve_shape import bevel_curve, curve_profile, sample_curve_taper, curve_bevel_list
-from .mesh_curve_shape import curve_path, sample_curve_path, fit_curve, deform_curve
-from .curve_object import evaluate_curve_object, sweep_curve_object, bevel_curve_object
-from .object_curve_path import deform_curve_object, fit_curve_object, taper_curve_object
-from .recipe import command_preview, create_recipe, replace_recipe, recipe_text, append_command
-from .editing import select_mesh, mark_mesh
-from .edit_object import select_object, mark_object
-from .shader_samples import sample_material
+VERSION = Path(__file__).with_name("VERSION").read_text(encoding="ascii").strip()
 __version__ = VERSION
+
+# Resolve the real functions on demand, preserving signatures, exceptions and documentation.
+_CALLS = {
+    "adaptive": "auto_reduce",
+    "audit_mesh": "audit_mesh",
+    "bake_check": "baked_normal_quality",
+    "bake_texture_object": "bake_texture_object",
+    "baking": "bake_texture fit_bake_band",
+    "batch_editing": "edit_mesh_batch",
+    "cleanup_object": "cleanup_object",
+    "curve_budget": "arc_segments",
+    "curve_object": "evaluate_curve_object sweep_curve_object bevel_curve_object",
+    "edit_object": "edit_object edit_object_batch select_object mark_object",
+    "editing": "edit_mesh select_mesh mark_mesh",
+    "fillet": "bevel FilletError",
+    "generating": "mirror_mesh array_mesh solidify_mesh split_edges",
+    "generating_objects": "mirror_object array_object solidify_object split_edges_object",
+    "glb_validation": "check_glb",
+    "light_object": "plan_object_lights apply_object_lights",
+    "material_apply": "bake_material_copy",
+    "material_nodes": "graph_for_material",
+    "material_object": "bake_material_object",
+    "mesh_bloom": "bloom_image",
+    "mesh_cleanup": "cleanup_mesh",
+    "mesh_curve": "evaluate_spline resample_spline sample_spline spline_frames sweep_spline",
+    "mesh_curve_shape": "bevel_curve curve_profile sample_curve_taper curve_bevel_list curve_path sample_curve_path fit_curve deform_curve",
+    "mesh_light": "lighting_report light_irradiance three_point_lights rescale_lights",
+    "mesh_lod": "lod_object",
+    "mesh_material": "bake_materials",
+    "mesh_object": "bevel_object mesh_report reduce_object subdivide_object",
+    "modeler": "generate",
+    "motion_action": ("extract_humanoid extract_humanoid_actions humanoid_action_timing "
+                      "related_humanoid_actions retarget_action"),
+    "motion_names": "humanoid_map",
+    "normal_image": "bake_object save_normal",
+    "object_curve_path": "deform_curve_object fit_curve_object taper_curve_object",
+    "project": "extract open_project save",
+    "recipe": "command_preview create_recipe replace_recipe recipe_text append_command",
+    "reduction": "reduce",
+    "remesh_object": "remesh_object",
+    "remeshing": "remesh",
+    "shader_samples": "sample_material",
+    "shading": "smooth_normals tangent_frame to_tangent bake_normal_map",
+    "skin_motion": "fit_skin_marker skin_gaps",
+    "skin_repair": "fill_skin_gaps",
+    "skin_refine": "refine_skin_motion",
+    "subdivision": "refine",
+    "surface_quality": "map_quality",
+    "uv_object": "uv_object",
+    "uv_packing": "pack_uv",
+    "uv_review": "uv_review",
+    "weighted_object": "weighted_object",
+    "weighting": "weighted_normals",
+}
+_SOURCE = {name: module for module, group in _CALLS.items() for name in group.split()}
+_MODULES = frozenset(_CALLS) | frozenset("""
+    asset_library choose curve_object diagnose dispatch features fit
+    inspection links lod lod_views measures modeler object_curve_path
+    parts recipe shots
+""".split())
+
+
+class _Package(_ModuleType):
+    def __setattr__(self, key, value):
+        # Python binds a submodule on the package even on a direct submodule import.
+        # Preserve the public callable when the module has the same name.
+        if (_SOURCE.get(key) == key and isinstance(value, _ModuleType)
+                and value.__name__ == __name__ + "." + key):
+            value = getattr(value, key)
+        super().__setattr__(key, value)
+
+
+_sys.modules[__name__].__class__ = _Package
+
+
+def __getattr__(name):
+    module = _SOURCE.get(name)
+    if module is not None:
+        value = getattr(_import_module("." + module, __name__), name)
+    elif name in _MODULES:
+        value = _import_module("." + name, __name__)
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    globals()[name] = value
+    return value
+
+
+def __dir__():
+    return sorted(set(globals()) | set(_SOURCE) | _MODULES)
+
+
+def _has_operation(name):
+    """Check the callable registry without loading tools while menus register."""
+    if name in globals():
+        return callable(globals()[name])
+    return name in _SOURCE
+
+
 _MAX_INPUT = 4 * 1024 * 1024
 
 
 def examples():
     """Bundled design IDs, including the examples with intentional assembly faults."""
+    from . import asset_library
+
     base = asset_library.DESIGNS
     return [p.relative_to(base).with_suffix("").as_posix() for p in sorted(base.rglob("*.pma"))]
 
 
 def catalog(library=None):
+    from . import asset_library
+
     return asset_library.inventory(Path(library) if library else None)
 
 
 def register(path, key, library):
+    from . import asset_library
+
     asset_library.register(Path(path), key, Path(library), lambda data: evaluate(data))
     return Path(library) / (key + ".pma")
 
 
 def _checked(data):
+    from . import parts
+
     if not isinstance(data, dict) or data.get("format") != "Polaris.Model/1":
         raise ValueError("Expected a Polaris.Model/1 design")
     if len(parts.pack(data).encode("utf-8")) > _MAX_INPUT:
@@ -116,6 +171,8 @@ def _checked(data):
 
 def load(source, *, library=None, length=None, scale=None, dimensions=None):
     """Read a path, a bundled design, a registered @name, or an independent dictionary."""
+    from . import asset_library, modeler
+
     if isinstance(source, dict):
         data = asset_library.resize(deepcopy(source), length=length, scale=scale)
     else:
@@ -146,6 +203,8 @@ def load(source, *, library=None, length=None, scale=None, dimensions=None):
 
 def evaluate(source, *, repair=True, **options):
     """Run the geometry and measurement passes without creating any Blender data."""
+    from .modeler import generate
+
     design = load(source, **options)
     try:
         return generate(design, KERNEL, repair=repair)
@@ -167,6 +226,8 @@ def _revision(label, source, resolved, report, action):
 
 def create(source, *, context=None, label=None, repair=True, **options):
     """Add one local collection. Leave pre-existing objects and the view alone."""
+    from . import parts
+
     original = load(source, **options)
     geo, resolved, report = evaluate(original, repair=repair)
     _valid(report)
@@ -178,11 +239,15 @@ def create(source, *, context=None, label=None, repair=True, **options):
 
 
 def design(group):
+    from . import parts
+
     state = parts.read(group)
     return state["revisions"][state["cursor"]]["design"]
 
 
 def history(group):
+    from . import parts
+
     state = parts.read(group)
     return {"current": state["cursor"], "steps": [
         {"step": i, "label": step["label"], "action": step["action"], **step["summary"]}
@@ -190,10 +255,14 @@ def history(group):
 
 
 def objects(group):
+    from . import parts
+
     return parts.members(group)
 
 
 def _candidate(state, request):
+    from . import fit, links
+
     entry = state["revisions"][state["cursor"]]
     base = entry["design"]
     action = request["type"]
@@ -222,6 +291,8 @@ def _candidate(state, request):
 
 
 def _prepare(state, request):
+    from . import parts
+
     geo, resolved, report, record = _candidate(state, request)
     _valid(report)
     plan = {"request": request, "source": parts.digest(state), "result": parts.digest(resolved),
@@ -231,6 +302,8 @@ def _prepare(state, request):
 
 def preview(group, *, edit=None, source=None, step=None, rule=None, **sizes):
     """Compute a complete proposed edit, including any dependent parts. No scene mutations."""
+    from . import parts
+
     state = parts.read(group)
     if sum((edit is not None, source is not None, step is not None, rule is not None, bool(sizes))) != 1:
         raise ValueError("Choose one edit, replacement, history step, joint rule or set of dimensions")
@@ -244,24 +317,45 @@ def preview(group, *, edit=None, source=None, step=None, rule=None, **sizes):
         request = {"type": "fit", "rule": deepcopy(rule)}
     else:
         request = {"type": "resize", "options": sizes}
-    plan, _, _, _ = _prepare(state, request)
+    return _proposal(group, state, request)[0]
+
+
+def _proposal(group, state, request):
+    """Keep the same evaluated geometry for the interactive preview and its report."""
+    from . import parts
+
+    plan, geo, resolved, report = _prepare(state, request)
     plan["modified"] = parts.differences(group, state)
-    plan["blocked"] = sorted(set(plan["modified"]) &
-                             set(plan["changes"]["remove"] + plan["changes"]["update"]))
-    return plan
+    touched = set(plan["changes"]["remove"]) | set(plan["changes"]["update"])
+    plan["blocked"] = sorted(touched.intersection(plan["modified"]))
+    return plan, geo, resolved, report
+
+
+def _recheck(group, proposal):
+    from . import parts
+
+    state = parts.read(group)
+    if proposal.get("source") != parts.digest(state):
+        raise ValueError("Stale revision. Preview the change again")
+    current, geo, resolved, report = _proposal(group, state, proposal["request"])
+    if parts.digest(current) != parts.digest(proposal):
+        raise ValueError("The preview or scene has changed")
+    return state, current, geo, resolved, report
+
+
+def review(group, proposal, *, context=None):
+    """Show a pending proposal in the 3D view. Only the user can confirm it there."""
+    if bpy.app.background:
+        raise RuntimeError("An interactive Meldor window is required")
+    from bl_operators.meldor_studio import show_proposal
+    return show_proposal(context or bpy.context, group, proposal)
 
 
 def apply(group, proposal, *, context=None):
     """Only a fresh, complete proposal can change a collection."""
-    state = parts.read(group)
-    if proposal.get("source") != parts.digest(state):
-        raise ValueError("Stale revision. Preview the change again")
-    current, geo, resolved, report = _prepare(state, proposal["request"])
-    current["modified"] = parts.differences(group, state)
-    current["blocked"] = sorted(set(current["modified"]) &
-                                set(current["changes"]["remove"] + current["changes"]["update"]))
-    if parts.digest(current) != parts.digest(proposal):
-        raise ValueError("The preview or scene has changed")
+    from . import parts
+
+    state, current, geo, resolved, report = _recheck(group, proposal)
     if current["blocked"]:
         raise ValueError("Hand-edited part protected: " + current["blocked"][0])
     request = current["request"]
@@ -287,6 +381,8 @@ def restore(group, step, *, context=None):
 
 def inspect(group, *, context=None):
     """Inspect the actual evaluated objects, including downstream Blender modifiers."""
+    from . import inspection, parts
+
     ctx = context or bpy.context
     state = parts.read(group)
     data = state["revisions"][state["cursor"]]["design"]
@@ -314,3 +410,6 @@ def save_design(group, path):
     with path.open("x", encoding="utf-8", newline="\n") as f:
         f.write(text)
     return path
+
+# Star imports remain explicit requests to load the public operations.
+__all__ = sorted({key for key in globals() if not key.startswith("_")} | set(_SOURCE) | _MODULES)

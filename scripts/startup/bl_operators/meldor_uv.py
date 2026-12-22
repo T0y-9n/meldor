@@ -11,7 +11,7 @@ from pathlib import Path, PureWindowsPath
 import bpy
 from bpy.props import EnumProperty, FloatProperty, IntProperty, StringProperty
 
-from meldor import uv_review
+import meldor as m
 
 from .meldor_mesh_ui import _localized_error
 
@@ -217,7 +217,7 @@ class OBJECT_OT_meldor_uv_review(bpy.types.Operator):
                 raise ValueError(_text("The selected mesh changed. Reopen UV Review.",
                                        "選択中のメッシュが変わりました。UV検品を開き直してください。"))
             output = _destination(self.directory, self.folder_name)
-            result = uv_review(
+            result = m.uv_review(
                 source, output, context=context, uv_map=self.uv_map or None,
                 normal_image=_image(self.normal_image), normal_strength=self.normal_strength,
                 view=(1, -2, 1) if self.view == "angled" else self.view,

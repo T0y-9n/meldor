@@ -29,6 +29,7 @@
 #include "GPU_viewport.hh"
 
 #include "ED_view3d_offscreen.hh"
+#include "../../draw/DRW_meldor_preview.hh"
 
 #include "../mathutils/mathutils.hh"
 
@@ -381,7 +382,7 @@ PyDoc_STRVAR(
     /* Wrap. */
     pygpu_offscreen_draw_view3d_doc,
     ".. method:: draw_view3d(scene, view_layer, view3d, region, view_matrix, projection_matrix, "
-    "*, do_color_management=False, draw_background=True)\n"
+    "*, do_color_management=False, draw_background=True, meldor_preview=None)\n"
     "\n"
     "   Draw the 3d viewport in the offscreen object.\n"
     "\n"
@@ -400,11 +401,14 @@ PyDoc_STRVAR(
     "   :param do_color_management: Color manage the output.\n"
     "   :type do_color_management: bool\n"
     "   :param draw_background: Draw background.\n"
-    "   :type draw_background: bool\n");
+    "   :type draw_background: bool\n"
+    "   :param meldor_preview: Source object and a temporary mesh for comparison.\n"
+    "   :type meldor_preview: tuple or None\n");
 static PyObject *pygpu_offscreen_draw_view3d(BPyGPUOffScreen *self, PyObject *args, PyObject *kwds)
 {
   MatrixObject *py_mat_view, *py_mat_projection;
   PyObject *py_scene, *py_view_layer, *py_region, *py_view3d;
+  PyObject *py_preview = Py_None;
 
   Depsgraph *depsgraph;
   Scene *scene;
@@ -426,6 +430,7 @@ static PyObject *pygpu_offscreen_draw_view3d(BPyGPUOffScreen *self, PyObject *ar
       "projection_matrix",
       "do_color_management",
       "draw_background",
+      "meldor_preview",
       nullptr,
   };
   static _PyArg_Parser _parser = {
@@ -438,6 +443,7 @@ static PyObject *pygpu_offscreen_draw_view3d(BPyGPUOffScreen *self, PyObject *ar
       "|$" /* Optional, keyword only arguments. */
       "O&" /* `do_color_management` */
       "O&" /* `draw_background` */
+      "O"  /* `meldor_preview` */
       ":draw_view3d",
       _keywords,
       nullptr,
@@ -456,7 +462,8 @@ static PyObject *pygpu_offscreen_draw_view3d(BPyGPUOffScreen *self, PyObject *ar
                                         PyC_ParseBool,
                                         &do_color_management,
                                         PyC_ParseBool,
-                                        &draw_background) ||
+                                        &draw_background,
+                                        &py_preview) ||
       (!(scene = static_cast<Scene *>(PyC_RNA_AsPointer(py_scene, "Scene"))) ||
        !(view_layer = static_cast<ViewLayer *>(PyC_RNA_AsPointer(py_view_layer, "ViewLayer"))) ||
        !(v3d = static_cast<View3D *>(PyC_RNA_AsPointer(py_view3d, "SpaceView3D"))) ||
@@ -470,6 +477,23 @@ static PyObject *pygpu_offscreen_draw_view3d(BPyGPUOffScreen *self, PyObject *ar
      * Adding support for this looks to be possible but non-trivial. */
     PyErr_SetString(PyExc_RuntimeError, "Nested off-screen drawing not supported");
     return nullptr;
+  }
+
+  Object *preview_object = nullptr;
+  Mesh *preview_mesh = nullptr;
+  if (py_preview != Py_None) {
+    if (!PyTuple_Check(py_preview) || PyTuple_GET_SIZE(py_preview) != 2) {
+      PyErr_SetString(PyExc_TypeError, "Expected an (object, temporary mesh) pair");
+      return nullptr;
+    }
+    preview_object = static_cast<Object *>(PyC_RNA_AsPointer(PyTuple_GET_ITEM(py_preview, 0), "Object"));
+    if (!preview_object) {
+      return nullptr;
+    }
+    preview_mesh = static_cast<Mesh *>(PyC_RNA_AsPointer(PyTuple_GET_ITEM(py_preview, 1), "Mesh"));
+    if (!preview_mesh) {
+      return nullptr;
+    }
   }
 
   BLI_assert(BKE_id_is_in_global_main(&scene->id));
@@ -487,6 +511,7 @@ static PyObject *pygpu_offscreen_draw_view3d(BPyGPUOffScreen *self, PyObject *ar
     GPU_viewport_tag_update(self->viewport);
   }
 
+  auto render_view = [&]() {
   ED_view3d_draw_offscreen(depsgraph,
                            scene,
                            eDrawType(v3d->shading.type),
@@ -504,8 +529,20 @@ static PyObject *pygpu_offscreen_draw_view3d(BPyGPUOffScreen *self, PyObject *ar
                            true,
                            self->ofs,
                            self->viewport);
+  };
+  bool submitted = true;
+  if (preview_object) {
+    submitted = draw::meldor_draw_preview(*preview_object, *preview_mesh, render_view);
+  }
+  else {
+    render_view();
+  }
 
   GPU_offscreen_unbind(self->ofs, true);
+  if (!submitted) {
+    PyErr_SetString(PyExc_ValueError, "Expected a visible mesh and isolated preview geometry");
+    return nullptr;
+  }
 
   Py_RETURN_NONE;
 }

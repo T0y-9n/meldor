@@ -159,7 +159,7 @@ def _publish(obj, context, images, report):
 
 
 def bake_material_copy(obj, *, uv_map=None, width=512, height=512, margin=8,
-                       edges="nearest", context=None, extended=None):
+                       edges="nearest", context=None, extended=None, ray_passes=1):
     """Return (hidden copy, images, report) for a static mesh. Leave the source intact.
 
     Materials with identical scalar properties share a shader. The normal
@@ -173,7 +173,8 @@ def bake_material_copy(obj, *, uv_map=None, width=512, height=512, margin=8,
         raise ValueError(_text("Choose a static mesh without modifiers or shape keys.",
                                "モディファイアーとシェイプキーがない静止メッシュを選んでください。"))
     images, report = bake_material_object(obj, uv_map=uv_map, width=width, height=height,
-                                          margin=margin, edges=edges, context=context, extended=extended)
+                                          margin=margin, edges=edges, context=context, extended=extended,
+                                          ray_passes=ray_passes)
     try:
         if report.get("unmapped"):
             names = ", ".join(report["unmapped"])

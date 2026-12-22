@@ -1,0 +1,304 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+use crate::{motion_map, skin_fit, skin_gap};
+use crate::skin_fit::{Gram, Row};
+use crate::skin_refine::{self, Vertex};
+
+const MAX_REQUEST: usize = 28 * 1024 * 1024;
+const MAX_SAMPLES: usize = 100_000;
+const MAX_RECORDS: usize = 4096;
+const MAX_POINTS: usize = 250_000;
+const MAX_EDGES: usize = 600_000;
+const MAX_BONES: usize = 4096;
+
+type InputResult<T> = Result<T, &'static str>;
+struct Input<'a>(std::str::SplitAsciiWhitespace<'a>);
+
+impl<'a> Input<'a> {
+    fn word(&mut self) -> InputResult<&'a str> {
+        self.0.next().ok_or("layout")
+    }
+    fn index(&mut self, limit: usize) -> InputResult<usize> {
+        let s = self.word()?;
+        if s.len() > 7 || !s.bytes().all(|c| c.is_ascii_digit()) {
+            return Err("integer");
+        }
+        let n = s.parse::<usize>().map_err(|_| "integer")?;
+        if n > limit { Err("range") } else { Ok(n) }
+    }
+    fn count(&mut self, limit: usize) -> InputResult<usize> {
+        let n = self.index(limit)?;
+        if n == 0 { Err("range") } else { Ok(n) }
+    }
+    fn scalar(&mut self, a: f64, b: f64) -> InputResult<f64> {
+        let s = self.word()?;
+        if s.len() != 16 || !s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) {
+            return Err("number");
+        }
+        let y = f64::from_bits(u64::from_str_radix(s, 16).map_err(|_| "number")?);
+        if y >= a && y <= b { Ok(y) } else { Err("number") }
+    }
+    fn point(&mut self) -> InputResult<[f64; 3]> {
+        let mut p = [0.0; 3];
+        for k in 0..3 {
+            p[k] = self.scalar(-1_000_000.0, 1_000_000.0)?;
+        }
+        Ok(p)
+    }
+    fn end(&mut self) -> InputResult<()> {
+        if self.0.next().is_some() { Err("layout") } else { Ok(()) }
+    }
+}
+
+fn read_trial(r: &mut Input, n: usize, left: &mut usize) -> InputResult<Gram> {
+    let count = r.count(*left)?;
+    *left -= count;
+    let mut trial = [[0.0; 4]; 4];
+    let mut delta = [[0.0; 3]; 4];
+    for _ in 0..count {
+        let observation = r.point()?;
+        for i in 0..n {
+            let p = r.point()?;
+            for k in 0..3 {
+                delta[i][k] = p[k] - observation[k];
+            }
+        }
+        skin_fit::accumulate(&mut trial, &delta, n);
+    }
+    let mut gram = [[0.0; 4]; 4];
+    skin_fit::average(&mut gram, &trial, count);
+    Ok(gram)
+}
+
+fn fit(r: &mut Input) -> InputResult<()> {
+    let n = r.count(4)?;
+    if n < 2 { return Err("range"); }
+    let nt = r.count(MAX_RECORDS)?;
+    let nv = r.count(MAX_RECORDS - nt)?;
+    let mut w: Row = [0.0; 4];
+    let mut sum = 0.0;
+    for i in 0..n {
+        w[i] = r.scalar(0.0, 1.0)?;
+        sum += w[i];
+    }
+    if (sum - 1.0).abs() > 1e-7 { return Err("reference"); }
+    for i in 0..n { w[i] /= sum; }
+    let mut left = MAX_SAMPLES;
+    let mut group = vec![0usize; MAX_RECORDS];
+    let mut train = [[0.0; 4]; 4];
+    let mut validation = Vec::with_capacity(nv);
+    for i in 0..nt + nv {
+        let label = r.index(MAX_RECORDS - 1)?;
+        let split = if i < nt { 1 } else { 2 };
+        if group[label] != 0 && group[label] != split { return Err("overlap"); }
+        group[label] = split;
+        let gram = read_trial(r, n, &mut left)?;
+        if i < nt {
+            skin_fit::average(&mut train, &gram, nt);
+        } else {
+            validation.push(gram);
+        }
+    }
+    r.end()?;
+    let out = skin_fit::estimate(&train, &validation, w, n);
+    println!("fit {} {} {} {} {} {}", out.status, MAX_SAMPLES - left, out.improved,
+             out.train_error.to_bits(), out.reference_error.to_bits(), out.test_error.to_bits());
+    for i in 0..n {
+        println!("weight {}", out.weights[i].to_bits());
+    }
+    for (before, after) in out.trials {
+        println!("trial {} {}", before.to_bits(), after.to_bits());
+    }
+    Ok(())
+}
+
+fn gaps(r: &mut Input) -> InputResult<()> {
+    let nv = r.count(MAX_POINTS)?;
+    let ne = r.index(MAX_EDGES)?;
+    let nb = r.count(MAX_BONES)?;
+    let mut rows = Vec::with_capacity(nv);
+    let mut blocked = Vec::with_capacity(nv);
+    let mut marks = vec![usize::MAX; nb];
+    let mut adj = Vec::with_capacity(nv);
+    for v in 0..nv {
+        let skip = r.index(1)? == 1;
+        blocked.push(skip);
+        let c = r.index(32)?;
+        if skip && c != 0 { return Err("layout"); }
+        let mut row = Vec::with_capacity(c);
+        for _ in 0..c {
+            let bone = r.index(nb - 1)?;
+            if marks[bone] == v { return Err("duplicate_bone"); }
+            marks[bone] = v;
+            let x = r.scalar(0.0, 1.0)?;
+            if x > 0.0 { row.push((bone, x)); }
+        }
+        rows.push(row);
+        adj.push(Vec::new());
+    }
+    for _ in 0..ne {
+        let a = r.index(nv - 1)?;
+        let b = r.index(nv - 1)?;
+        if a == b { return Err("edge"); }
+        adj[a].push(b);
+        adj[b].push(a);
+    }
+    r.end()?;
+    let out = skin_gap::propose(&rows, &blocked, &adj, nb)?;
+    println!("gaps {} {} {}", out.changes.len(), out.without_source.len(), out.conflict.len());
+    for (v, entries) in out.changes {
+        for (b, w) in entries {
+            println!("set {} {} {}", v, b, w.to_bits());
+        }
+    }
+    for v in out.without_source { println!("isolated {}", v); }
+    for v in out.conflict { println!("conflict {}", v); }
+    Ok(())
+}
+
+fn read_joints(r: &mut Input, n: usize) -> InputResult<Vec<motion_map::Joint>> {
+    let mut joints = Vec::with_capacity(n);
+    for _ in 0..n {
+        let pos = r.point()?;
+        let mut rows = [[0.;3];3];
+        for i in 0..3 {
+            for j in 0..3 { rows[i][j] = r.scalar(-1.001,1.001)?; }
+        }
+        let axes = motion_map::rigid(rows)?;
+        joints.push(motion_map::Joint{pos,axes});
+    }
+    Ok(joints)
+}
+
+fn motion(r: &mut Input) -> InputResult<()> {
+    let n = r.count(52)?;
+    if n != 22 && n != 52 { return Err("count"); }
+    let frames = r.count(256)?;
+    let a = read_joints(r,n)?;
+    let b = read_joints(r,n)?;
+    let plan = motion_map::plan(a,b)?;
+    let mut poses = Vec::with_capacity(frames);
+    for _ in 0..frames {
+        let joints = read_joints(r,n)?;
+        poses.push(motion_map::solve(&plan,&joints)?);
+    }
+    r.end()?;
+    let mode = if plan.preserve { "same" } else { "fit" };
+    println!("motion {} {} {} {}", n,frames,plan.scale.to_bits(),mode);
+    for pose in poses {
+        for joint in pose {
+            let p = joint.pos;
+            let m = joint.axes;
+            println!("pose {} {} {} {} {} {} {} {} {} {} {} {}",
+                p[0].to_bits(),p[1].to_bits(),p[2].to_bits(),
+                m[0][0].to_bits(),m[0][1].to_bits(),m[0][2].to_bits(),
+                m[1][0].to_bits(),m[1][1].to_bits(),m[1][2].to_bits(),
+                m[2][0].to_bits(),m[2][1].to_bits(),m[2][2].to_bits());
+        }
+    }
+    Ok(())
+}
+
+fn refine(r: &mut Input, multiple: bool) -> InputResult<()> {
+    let actions = if multiple { r.count(8)? } else { 1 };
+    let nv = r.count(MAX_POINTS)?;
+    let ne = r.count(MAX_EDGES)?;
+    let nb = r.count(MAX_BONES)?;
+    let primary = r.count(nb)?;
+    let samples = r.count(96)?;
+    let frames = r.count(4096)?;
+    let tolerance = r.scalar(1e-12, 1e6)?;
+    if (multiple && actions < 2) || samples < 2*actions || samples % actions != 0 ||
+        samples > frames || primary > 52 || nv*samples > 2_000_000 || ne*samples > 5_000_000 {
+        return Err("budget");
+    }
+    // More validation poses share the same worst-case work. Two windows
+    // get the initial measurement and at most seven trials each, versus
+    // one initial measurement and sixteen trials for a single window.
+    let wide = nb*frames > 60_000 || nv*frames > 15_000_000 || ne*frames > 35_000_000;
+    if (wide && !multiple) || nb*frames > 120_000 || nv*frames > 30_000_000 ||
+        ne*frames > 70_000_000 {
+        return Err("budget");
+    }
+    let passes = if wide { 7 } else { 16 };
+    let mut vertices = Vec::with_capacity(nv);
+    let mut marks = vec![usize::MAX; nb];
+    let mut work = 0;
+    for v in 0..nv {
+        let point = r.point()?;
+        let blocked = r.index(1)? == 1;
+        let n = r.index(32)?;
+        work += n*frames;
+        if work > 75_000_000 { return Err("budget"); }
+        let mut weights = Vec::with_capacity(n);
+        for _ in 0..n {
+            let b = r.index(nb-1)?;
+            if marks[b] == v { return Err("duplicate_bone"); }
+            marks[b] = v;
+            let w = r.scalar(0.0, 1.0)?;
+            if w == 0.0 { return Err("weight"); }
+            weights.push((b,w));
+        }
+        vertices.push(Vertex {point, weights, blocked});
+    }
+    let mut edges = Vec::with_capacity(ne);
+    for _ in 0..ne {
+        let a = r.index(nv-1)?;
+        let b = r.index(nv-1)?;
+        if a == b { return Err("edge"); }
+        edges.push((a,b));
+    }
+    let mut poses = Vec::with_capacity(frames);
+    for _ in 0..frames {
+        let mut frame = Vec::with_capacity(nb);
+        for _ in 0..nb {
+            let mut t = [[0.0;4];3];
+            for i in 0..3 {
+                for j in 0..4 { t[i][j] = r.scalar(-1e6,1e6)?; }
+            }
+            frame.push(t);
+        }
+        poses.push(frame);
+    }
+    r.end()?;
+    let trial = skin_refine::refine(&vertices, &edges, primary, &poses, samples, tolerance, passes);
+    println!("refined {} {} {} {}", frames, trial.eligible, trial.limited, trial.changes.len());
+    for f in 0..frames {
+        let a = trial.before[f];
+        let b = trial.after[f];
+        println!("error {} {} {} {} {} {}", a[0].to_bits(), a[1].to_bits(), a[2].to_bits(),
+                 b[0].to_bits(), b[1].to_bits(), b[2].to_bits());
+    }
+    for (v, row) in trial.changes {
+        for (b,w) in row {
+            println!("set {} {} {}", v, b, w.to_bits());
+        }
+    }
+    Ok(())
+}
+
+pub fn dispatch(src: &str) -> bool {
+    let mut r = Input(src.split_ascii_whitespace());
+    let cmd = match r.0.next() {
+        Some(s) if s == "skin_refine" || s == "skin_refine_set" || s == "skin_fit" ||
+                   s == "skin_gap" || s == "motion_map" => s,
+        _ => return false,
+    };
+    let result = if src.len() > MAX_REQUEST {
+        Err("budget")
+    } else if !src.is_ascii() || src.trim_end().as_bytes().contains(&b'\n') {
+        Err("layout")
+    } else if cmd == "motion_map" {
+        motion(&mut r)
+    } else if cmd == "skin_refine" || cmd == "skin_refine_set" {
+        refine(&mut r, cmd == "skin_refine_set")
+    } else if cmd == "skin_fit" {
+        fit(&mut r)
+    } else {
+        gaps(&mut r)
+    };
+    if let Err(code) = result {
+        println!("skin_rejected {}", code);
+    }
+    true
+}

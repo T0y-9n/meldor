@@ -1,0 +1,210 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// A fixed anatomical order keeps rig names and character data out of the kernel.
+// Work in a right-handed, Z-up frame. Matrices hold rows. Offsets are in world units.
+use crate::mesh::{add, cross, dot, length, scale, sub, V};
+use crate::numeric::root;
+
+pub type Mat = [V; 3];
+pub type Check<T> = Result<T, &'static str>;
+const I: Mat = [[1.,0.,0.], [0.,1.,0.], [0.,0.,1.]];
+const ZERO: V = [0.,0.,0.];
+
+#[derive(Clone, Copy)]
+pub struct Joint {
+    pub pos: V,
+    pub axes: Mat,
+}
+
+pub struct Plan {
+    source: Vec<Joint>,
+    target: Vec<Joint>,
+    change: Mat,
+    bind: Vec<Mat>,
+    pub scale: f64,
+    size: f64,
+    pub preserve: bool,
+}
+
+fn axis(a: V) -> Check<V> {
+    let l = length(a);
+    if l < 1e-8 { return Err("axis"); }
+    Ok(scale(a, 1. / l))
+}
+
+fn transpose(a: Mat) -> Mat {
+    [[a[0][0],a[1][0],a[2][0]], [a[0][1],a[1][1],a[2][1]], [a[0][2],a[1][2],a[2][2]]]
+}
+
+fn product(a: Mat, v: V) -> V {
+    [dot(a[0],v),dot(a[1],v),dot(a[2],v)]
+}
+
+fn mul(a: Mat, b: Mat) -> Mat {
+    let t = transpose(b);
+    [product(t,a[0]),product(t,a[1]),product(t,a[2])]
+}
+
+// Reject shear, reflection and collapse before orthonormalizing roundoff.
+pub fn rigid(m: Mat) -> Check<Mat> {
+    if (dot(m[0],m[0])-1.).abs() > 0.001 ||
+       (dot(m[1],m[1])-1.).abs() > 0.001 ||
+       dot(m[0],m[1]).abs() > 0.001 ||
+       length(sub(cross(m[0],m[1]),m[2])) > 0.001 {
+        return Err("rotation");
+    }
+    let x = axis(m[0])?;
+    let z = axis(cross(x,m[1]))?;
+    Ok([x,cross(z,x),z])
+}
+
+fn basis(a: V, b: V) -> Check<Mat> {
+    let x = axis(a)?;
+    let z = axis(cross(x,b))?;
+    Ok(transpose([x,cross(z,x),z]))
+}
+
+fn swing(from: V, to: V) -> Check<Mat> {
+    let a = axis(from)?;
+    let b = axis(to)?;
+    let d = 1. + dot(a,b);
+    if d < 0.0001 { return Err("opposite"); }
+    let n = cross(a,b);
+    let k = [[0.,-n[2],n[1]], [n[2],0.,-n[0]], [-n[1],n[0],0.]];
+    let s = mul(k,k);
+    let mut out = I;
+    for i in 0..3 { out[i] = add(add(out[i],k[i]),scale(s[i],1./d)); }
+    Ok(out)
+}
+
+// 0..5 pelvis to head, 6..13 left arm and leg, 14..21 right.
+// The optional fingers are five three-joint chains per hand.
+pub fn parent(i: usize) -> usize {
+    if i == 0 { return 0; }
+    if i == 6 || i == 14 { return 3; }
+    if i == 10 || i == 18 { return 0; }
+    if i >= 22 && (i-22)%3 == 0 { return if i < 37 { 9 } else { 17 }; }
+    i-1
+}
+
+fn midpoint(r: &[Joint], i: usize) -> V {
+    scale(add(r[i].pos,r[i+8].pos),0.5)
+}
+
+fn link(r: &[Joint], i: usize) -> V {
+    sub(r[i].pos,r[parent(i)].pos)
+}
+
+fn frame(r: &[Joint]) -> Check<Mat> {
+    let mut left = sub(r[10].pos,r[18].pos);
+    left[2] = 0.;
+    if r[4].pos[2] <= midpoint(r,10)[2] || dot(sub(r[7].pos,r[15].pos),left) <= 0. {
+        return Err("anatomy");
+    }
+    basis(left,[0.,0.,1.])
+}
+
+fn legs(r: &[Joint]) -> f64 {
+    0.5*(length(link(r,11))+length(link(r,12))+length(link(r,19))+length(link(r,20)))
+}
+
+fn palm(r: &[Joint], hand: usize, first: usize) -> Check<Mat> {
+    basis(sub(r[first+3].pos,r[hand].pos),sub(r[first+9].pos,r[first].pos))
+}
+
+pub fn plan(a: Vec<Joint>, b: Vec<Joint>) -> Check<Plan> {
+    let n = a.len();
+    if (n != 22 && n != 52) || b.len() != n { return Err("count"); }
+    let sa = frame(&a)?;
+    let sb = frame(&b)?;
+    let change = mul(sb,transpose(sa));
+    let la = legs(&a);
+    let lb = legs(&b);
+    if la < 1e-6 || lb < 1e-6 || lb > la*10000. || la > lb*10000. {
+        return Err("proportion");
+    }
+    // Compare at the rig's own scale so changing units cannot switch modes.
+    let tolerance = 1e-6 * if la < lb { la } else { lb };
+    let mut same = true;
+    for i in 0..n {
+        if length(sub(a[i].pos,b[i].pos)) > tolerance { same = false; }
+    }
+    let mut bind = vec![I;n];
+    for side in 0..2 {
+        let k = 6+side*8;
+        for j in 0..7 {
+            if j != 3 {
+                let i = k+j;
+                bind[i] = swing(link(&b,i+1),product(change,link(&a,i+1)))?;
+            }
+        }
+        bind[k+7] = bind[k+6];
+        if n == 52 {
+            let f = 22+side*15;
+            bind[k+3] = mul(mul(change,palm(&a,k+3,f)?),transpose(palm(&b,k+3,f)?));
+            for j in f..f+15 { bind[j] = bind[k+3]; }
+        } else {
+            bind[k+3] = bind[k+2];
+        }
+    }
+    Ok(Plan{source:a,target:b,change,bind,scale:lb/la,size:lb,preserve:same})
+}
+
+// Place the shoulder midpoint on the observed hip-to-shoulder ray without
+// stretching vertebrae. The intersection is taken on the forward half-ray.
+fn torso(p: &Plan, pose: &[Joint], rot: &mut [Mat]) -> Check<()> {
+    let r = &p.target;
+    let base = product(rot[0],sub(r[1].pos,midpoint(r,10)));
+    let mut trunk = add(product(rot[1],link(r,2)),product(rot[2],link(r,3)));
+    for side in 0..2 {
+        let i = 6+side*8;
+        let part = add(product(rot[3],link(r,i)),product(rot[i],link(r,i+1)));
+        trunk = add(trunk,scale(part,0.5));
+    }
+    let ray = axis(product(p.change,sub(midpoint(pose,7),midpoint(pose,10))))?;
+    let projection = dot(base,ray);
+    let disc = dot(trunk,trunk)-dot(base,base)+projection*projection;
+    if disc <= 0. { return Err("torso"); }
+    let t = projection + root(disc);
+    if t <= 0. { return Err("torso"); }
+    let turn = swing(trunk,sub(scale(ray,t),base))?;
+    for i in [1usize,2,3,6,14] { rot[i] = mul(turn,rot[i]); }
+    Ok(())
+}
+
+pub fn solve(p: &Plan, pose: &[Joint]) -> Check<Vec<Joint>> {
+    let n = p.source.len();
+    if pose.len()!=n { return Err("count"); }
+    let a = p.change;
+    let mut rot = Vec::with_capacity(n);
+    for i in 0..n {
+        let motion = mul(pose[i].axes,transpose(p.source[i].axes));
+        rot.push(mul(mul(a,motion),mul(transpose(a),p.bind[i])));
+    }
+    if !p.preserve { torso(p,pose,&mut rot)?; }
+    let dst = &p.target;
+    let hip_shift = sub(midpoint(pose,10),midpoint(&p.source,10));
+    let hip = add(midpoint(dst,10),scale(product(a,hip_shift),p.scale));
+    let mut result = Vec::with_capacity(n);
+    for i in 0..n {
+        let basis = dst[i].axes;
+        let inv = transpose(basis);
+        let mut turn = rot[i];
+        let mut shift = ZERO;
+        if i == 0 {
+            let pivot = if p.preserve { pose[0].pos } else {
+                sub(hip,product(turn,sub(midpoint(dst,10),dst[0].pos)))
+            };
+            shift = sub(pivot,dst[0].pos);
+        } else {
+            let up = transpose(rot[parent(i)]);
+            if p.preserve {
+                shift = sub(product(up,link(pose,i)),link(dst,i));
+                if length(shift)<1e-8*p.size { shift = ZERO; }
+            }
+            turn = mul(up,turn);
+        }
+        result.push(Joint{pos:product(inv,shift),axes:mul(mul(inv,turn),basis)});
+    }
+    Ok(result)
+}

@@ -60,6 +60,8 @@ struct State {
     alive_vertex: Vec<bool>,
     version: Vec<usize>,
     quadric: Vec<[f64; 10]>,
+    // [source vertex count, source triangle contributions] in a constrained component.
+    patch: Vec<[usize; 2]>,
     weight: Vec<f64>,
     block: Vec<usize>,
     mirror: Vec<usize>,
@@ -70,6 +72,7 @@ struct State {
     modified: Vec<bool>,
     adj: Vec<Vec<usize>>,
     has_uv: bool,
+    normals: Vec<[f64; 3]>,
     // Scratch for local patches.
     tri_stamp: Vec<usize>,
     vertex_stamp: Vec<usize>,
@@ -102,6 +105,7 @@ pub fn run(mesh: &Mesh, settings: &Settings, target: usize) -> Work {
         alive_vertex: vec![true; count],
         version: vec![0; count],
         quadric: Vec::new(),
+        patch: vec![[0; 2]; count],
         weight: vec![1.0; count],
         block: vec![FREE; count],
         mirror: vec![NONE; count],
@@ -112,6 +116,7 @@ pub fn run(mesh: &Mesh, settings: &Settings, target: usize) -> Work {
         modified: Vec::new(),
         adj: Vec::new(),
         has_uv: has_uv,
+        normals: Vec::new(),
         tri_stamp: Vec::new(),
         vertex_stamp: vec![0; count],
         local: vec![0; count],
@@ -141,6 +146,20 @@ pub fn run(mesh: &Mesh, settings: &Settings, target: usize) -> Work {
         }
     }
     s.tri_stamp = vec![0; s.tris.len()];
+    if !mesh.normals.is_empty() {
+        // A split normal belongs to a corner. Keep its vertex fixed so the
+        // original face identifies exactly which side to use after collapse.
+        s.normals = vec![[0.0; 3]; count];
+        let mut seen = vec![false; count];
+        for k in 0..mesh.corners.len() {
+            let v = mesh.corners[k];
+            if seen[v] && s.normals[v] != mesh.normals[k] {
+                mark(&mut s, v, BLOCK_ATTRIBUTE);
+            }
+            s.normals[v] = mesh.normals[k];
+            seen[v] = true;
+        }
+    }
     let mut alive_tris = s.tris.len();
 
     if alive_tris > target {
@@ -155,6 +174,7 @@ pub fn run(mesh: &Mesh, settings: &Settings, target: usize) -> Work {
         let ok = q.is_some();
         if ok {
             s.quadric = q.unwrap();
+            mark_patches(&mut s);
             if settings.symmetry {
                 mirror_map(&mut s, settings.symmetry_axis);
             }
@@ -213,6 +233,7 @@ pub fn run(mesh: &Mesh, settings: &Settings, target: usize) -> Work {
         let quad = s1 - s0 == 4;
         let t1 = first[f];
         let t2 = second[f];
+        let first_corner = work.corners.len();
         let intact = quad && s.alive[t1] && s.alive[t2] && !s.modified[t1] && !s.modified[t2];
         if intact && !settings.triangulate {
             ids.clear();
@@ -240,6 +261,21 @@ pub fn run(mesh: &Mesh, settings: &Settings, target: usize) -> Work {
                         }
                     }
                     crate::decimate_mesh::push_polygon(&mut work, &ids, &uvs, material, &src);
+                }
+            }
+        }
+        if !mesh.normals.is_empty() {
+            for k in first_corner..work.corners.len() {
+                let v = work.corners[k];
+                if s.block[v] == FREE {
+                    work.normals.push(s.normals[v]);
+                } else {
+                    for j in s0..s1 {
+                        if mesh.corners[j] == v {
+                            work.normals.push(mesh.normals[j]);
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -431,6 +467,33 @@ fn has_directed(s: &State, u: usize, v: usize) -> bool {
 fn mark(s: &mut State, v: usize, why: usize) {
     if s.block[v] == FREE {
         s.block[v] = why;
+    }
+}
+
+// A fixed seam can concentrate the remaining collapses far from the seam
+// itself. Track the original support on that connected surface only.
+fn mark_patches(s: &mut State) {
+    let mut queue: Vec<usize> = Vec::new();
+    for v in 0..s.block.len() {
+        if s.block[v] != FREE {
+            s.patch[v] = [1, s.adj[v].len()];
+            queue.push(v);
+        }
+    }
+    let mut next = 0;
+    while next < queue.len() {
+        let v = queue[next];
+        next += 1;
+        for i in 0..s.adj[v].len() {
+            let tri = s.tris[s.adj[v][i]];
+            for k in 0..3 {
+                let u = tri[k];
+                if s.patch[u][0] == 0 {
+                    s.patch[u] = [1, s.adj[u].len()];
+                    queue.push(u);
+                }
+            }
+        }
     }
 }
 
@@ -689,6 +752,12 @@ fn edge_uv(s: &State, a: usize, b: usize, p: [f64; 3]) -> [f64; 2] {
     }
     let ua = corner_uv(s, a);
     let ub = corner_uv(s, b);
+    let t = edge_fraction(s, a, b, p);
+    [ua[0] + t * (ub[0] - ua[0]), ua[1] + t * (ub[1] - ua[1])]
+}
+
+// Use the same position on the old edge for every interpolated attribute.
+fn edge_fraction(s: &State, a: usize, b: usize, p: [f64; 3]) -> f64 {
     let d = sub(s.positions[b], s.positions[a]);
     let dd = dot(d, d);
     let mut t = if dd > 0.0 { dot(sub(p, s.positions[a]), d) / dd } else { 0.5 };
@@ -698,7 +767,7 @@ fn edge_uv(s: &State, a: usize, b: usize, p: [f64; 3]) -> [f64; 2] {
     if t > 1.0 {
         t = 1.0;
     }
-    [ua[0] + t * (ub[0] - ua[0]), ua[1] + t * (ub[1] - ua[1])]
+    t
 }
 
 fn corner_uv(s: &State, v: usize) -> [f64; 2] {
@@ -718,6 +787,26 @@ fn corner_uv(s: &State, v: usize) -> [f64; 2] {
 
 // Local patch, collapse guard and UV fold test.
 fn check(s: &mut State, sc: &mut Scratch, a: usize, b: usize, p: [f64; 3], uv: [f64; 2], work: &mut Work) -> bool {
+    // The mirror candidate can touch a seam absent on the primary side.
+    if s.block[a] != FREE || s.block[b] != FREE {
+        work.skipped[SKIP_SYMMETRY] += 1;
+        return false;
+    }
+    if !s.normals.is_empty() && dot(s.normals[a], s.normals[b]) < -0.9999 {
+        work.skipped[SKIP_ATTRIBUTE] += 1;
+        return false;
+    }
+    // Leave small collapses alone. For a cluster larger than a typical
+    // six-neighbour ring, bound the RMS plane error to one third of the
+    // original local length scale. Check the actual point, including its
+    // projection or reflection for symmetric operations.
+    if s.patch[a][0] + s.patch[b][0] > 6 {
+        let planes = s.patch[a][1] + s.patch[b][1];
+        if !collapse_cost::within_patch(s.quadric[a], s.quadric[b], p, planes) {
+            work.skipped[SKIP_COST] += 1;
+            return false;
+        }
+    }
     s.stamp += 1;
     let stamp = s.stamp;
     sc.tris.clear();
@@ -819,6 +908,14 @@ fn uv_area(t: [[f64; 2]; 3]) -> f64 {
 fn apply(s: &mut State, a: usize, b: usize, p: [f64; 3], uv: [f64; 2]) -> usize {
     let keep = if a < b { a } else { b };
     let gone = if a < b { b } else { a };
+    if !s.normals.is_empty() {
+        let t = edge_fraction(s, a, b, p);
+        let mut n = [0.0; 3];
+        for i in 0..3 {
+            n[i] = s.normals[a][i] * (1.0 - t) + s.normals[b][i] * t;
+        }
+        crate::decimate_mesh::unit(n, &mut s.normals[keep]);
+    }
     let mut removed = 0;
     let n = s.adj[gone].len();
     for i in 0..n {
@@ -860,6 +957,9 @@ fn apply(s: &mut State, a: usize, b: usize, p: [f64; 3], uv: [f64; 2]) -> usize 
     for c in 0..10 {
         s.quadric[keep][c] += s.quadric[gone][c];
     }
+    let other = s.patch[gone];
+    s.patch[keep][0] += other[0];
+    s.patch[keep][1] += other[1];
     if s.weight[gone] < s.weight[keep] {
         s.weight[keep] = s.weight[gone];
     }

@@ -14,6 +14,7 @@
 // do not fit are left out and named.
 
 use crate::uv_pack_islands::WorkBudget;
+use crate::numeric::real;
 
 pub const NONE: usize = usize::MAX;
 
@@ -88,7 +89,7 @@ fn clipped_range(a: f64, b: f64, limit: usize) -> Option<(usize, usize)> {
     if limit == 0 || !a.is_finite() || !b.is_finite() {
         return None;
     }
-    let last = (limit - 1) as f64;
+    let last = real(limit - 1);
     let lo = floor(a).max(0.0);
     let hi = floor(b).min(last);
     if lo > hi {
@@ -151,7 +152,7 @@ fn draw(tris: &Vec<[[f64; 2]; 3]>, turn: usize, scale: f64, grid: &Grid,
     }
     let origin = [floor(lo[0]), floor(lo[1])];
     let extent = [hi[0] - origin[0], hi[1] - origin[1]];
-    if extent[0] >= grid.w as f64 || extent[1] >= grid.h as f64 {
+    if extent[0] >= real(grid.w) || extent[1] >= real(grid.h) {
         return None;
     }
     let w = to_index(floor(extent[0])) + 1;
@@ -173,7 +174,7 @@ fn draw(tris: &Vec<[[f64; 2]; 3]>, turn: usize, scale: f64, grid: &Grid,
         if let Some((y0, y1)) = clipped_range(ymin - EPS, ymax + EPS, h) {
             charge(work, y1 - y0 + 1)?;
             for y in y0..=y1 {
-                if let Some((lo, hi)) = band_span(&q, y as f64 - EPS, y as f64 + 1.0 + EPS) {
+                if let Some((lo, hi)) = band_span(&q, real(y) - EPS, real(y) + 1.0 + EPS) {
                     if let Some((x0, x1)) = clipped_range(lo - EPS, hi + EPS, w) {
                         charge(work, row_words(x0, x1))?;
                         set_row(&mut bm.bits, y * words, x0, x1);
@@ -282,7 +283,7 @@ pub fn stamp_triangles_budgeted(g: &mut Grid, tris: &Vec<[[f64; 2]; 3]>, m: usiz
     charge(work, tris.len().saturating_add(g.bits.len()))?;
     let mut bits = g.bits.clone();
     const EPS: f64 = 1e-7;
-    let grow = m as f64 + EPS;
+    let grow = real(m) + EPS;
     for q in tris {
         if q.iter().flatten().any(|x| !x.is_finite()) {
             continue;
@@ -292,7 +293,7 @@ pub fn stamp_triangles_budgeted(g: &mut Grid, tris: &Vec<[[f64; 2]; 3]>, m: usiz
         if let Some((y0, y1)) = clipped_range(ymin - grow, ymax + grow, g.h) {
             charge(work, y1 - y0 + 1)?;
             for y in y0..=y1 {
-                let row = y as f64;
+                let row = real(y);
                 if let Some((lo, hi)) = band_span(q, row - grow, row + 1.0 + grow) {
                     if let Some((x0, x1)) = clipped_range(lo - grow, hi + grow, g.w) {
                         charge(work, row_words(x0, x1))?;

@@ -100,6 +100,8 @@ fn read_mesh(items: &[&str], mode: usize) -> Result<Mesh, &'static str> {
     let nprotect = index(items[23]);
     let npins = index(items[24]);
     let has_weights = index(items[25]);
+    // The optional corner vectors follow the existing payload.
+    let normal_words = if items[0] == "mesh_normals" { 3 } else { 0 };
     if nv == 0 || nv > MAX_VERTICES || nf == 0 || nf > MAX_TRIANGLES
         || nc < 3 * nf || nc > 3 * MAX_TRIANGLES || has_uv > 1 || has_material > 1
         || nseam > nc || nsharp > nc || npins > nv || nprotect > nc || has_weights > 1
@@ -111,7 +113,7 @@ fn read_mesh(items: &[&str], mode: usize) -> Result<Mesh, &'static str> {
         return Err("work_limit");
     }
     if items.len() != HEADER + 3 * nv + nf + nc + 2 * has_uv * nc + has_material * nf
-        + 2 * (nseam + nsharp + nprotect) + npins + has_weights * nv
+        + 2 * (nseam + nsharp + nprotect) + npins + has_weights * nv + normal_words * nc
     {
         return Err("layout");
     }
@@ -212,6 +214,12 @@ fn read_mesh(items: &[&str], mode: usize) -> Result<Mesh, &'static str> {
             k += 1;
         }
     }
+    if normal_words != 0 {
+        for _ in 0..nc {
+            mesh.normals.push([value(items[k]), value(items[k + 1]), value(items[k + 2])]);
+            k += 3;
+        }
+    }
     Ok(mesh)
 }
 
@@ -253,10 +261,15 @@ fn triangulate_ngons(input: &Mesh) -> Option<(Mesh, Vec<usize>)> {
 fn append_face(mesh: &mut Mesh, input: &Mesh, face: usize, ids: &[usize]) {
     for i in 0..ids.len() {
         mesh.corners.push(ids[i]);
-        if !input.uvs.is_empty() {
+        if !input.uvs.is_empty() || !input.normals.is_empty() {
             for k in input.face_starts[face]..input.face_starts[face + 1] {
                 if input.corners[k] == ids[i] {
-                    mesh.uvs.push(input.uvs[k]);
+                    if !input.uvs.is_empty() {
+                        mesh.uvs.push(input.uvs[k]);
+                    }
+                    if !input.normals.is_empty() {
+                        mesh.normals.push(input.normals[k]);
+                    }
                     break;
                 }
             }
@@ -285,7 +298,7 @@ fn collapse_fan_ok(mesh: &Mesh) -> bool {
 }
 
 pub fn run(items: &[&str]) {
-    if items.len() < HEADER || items[0] != "mesh" {
+    if items.len() < HEADER || (items[0] != "mesh" && items[0] != "mesh_normals") {
         println!("rejected layout");
         return;
     }
@@ -419,6 +432,9 @@ fn emit(input: &Mesh, normalized: &Mesh, source: &[usize], out: &Output, preserv
     }
     for uv in &mesh.uvs {
         println!("uv {} {}", uv[0], uv[1]);
+    }
+    for n in &mesh.normals {
+        println!("n {} {} {}", n[0], n[1], n[2]);
     }
     print_edges("seam", &mesh.seams);
     print_edges("sharp", &mesh.sharp);

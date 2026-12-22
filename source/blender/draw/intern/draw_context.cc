@@ -87,6 +87,7 @@
 #include "draw_color_management.hh"
 #include "draw_common_c.hh"
 #include "draw_context_private.hh"
+#include "meldor_preview.hh"
 #include "draw_handle.hh"
 #include "draw_manager_text.hh"
 #include "draw_shader.hh"
@@ -1028,7 +1029,11 @@ static void foreach_obref_in_scene(
     if (parent_filter == DrawFilter::Draw && ob_visible) {
       /* NOTE: object_duplilist_preview is still handled by DEG_OBJECT_ITER,
        * dupli_parent and dupli_object_current won't be null for these. */
-      ObjectRef ob_ref(ob, data_.dupli_parent, data_.dupli_object_current);
+      Object *draw_object = ob;
+      if (active_preview && !data_.dupli_parent && !data_.dupli_object_current) {
+        draw_object = active_preview->substitute(ob);
+      }
+      ObjectRef ob_ref(draw_object, data_.dupli_parent, data_.dupli_object_current);
       draw_object_cb(ob_ref);
     }
 

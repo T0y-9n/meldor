@@ -38,7 +38,7 @@
 use crate::bake::Mesh;
 use crate::bake_bvh::spend;
 use crate::material::{cross, Node, Point};
-use crate::material_nodes::{bake_view, check_full, evaluate_prepared, prepare, work_of, Prepared, SurfaceFull, INVALID_NONE, INVALID_OUTPUT, INVALID_VALUE, P2_COAT_WEIGHT, P2_SHEEN_WEIGHT, P2_SPECULAR_IOR_LEVEL, P2_SPECULAR_TINT, P2_TRANSMISSION, PRINCIPLED_FULL};
+use crate::material_nodes::{bake_view, check_full, evaluate_at, prepare, uses_mesh, work_of, Prepared, SurfaceFull, INVALID_NONE, INVALID_OUTPUT, INVALID_VALUE, P2_COAT_WEIGHT, P2_SHEEN_WEIGHT, P2_SPECULAR_IOR_LEVEL, P2_SPECULAR_TINT, P2_TRANSMISSION, PRINCIPLED_FULL};
 use crate::material_hash::{floor_f, floor_i, whole_real, NONE_USIZE};
 use crate::numeric::root;
 use crate::uv_pack_islands::{WorkBudget, MAX_CORNERS};
@@ -65,6 +65,11 @@ const MAX_EDGE_PAIRS: usize = 1_000_000;
 // 20 s on one thread, a 1024 x 1024 bake of up to about 20 us a sample.
 const MAX_SAMPLE_WORK: usize = 2_000_000_000;
 const MAX_WORK_PER_SAMPLE: usize = 1_000_000;
+// Node visits and triangle tests of the AO and Bevel rays over the whole
+// bake (some 16 ns each: about 50 s on one thread). The estimate before
+// baking counts each ray as RAY_WORK; this stops a bake whose mesh makes
+// its rays dearer than that.
+const MAX_RAY_WORK: usize = 3_000_000_000;
 const MAX_MAP_VALUE: f64 = 3.4028234663852886e38;
 pub const FINE_STEP: usize = 8;    // the fineness check samples one pixel in 8 x 8
 pub const FINE_ERROR: f64 = 0.05;  // a pixel off its own 2 x 2 mean by this much flickers
@@ -92,7 +97,13 @@ pub struct Settings {
     pub uv_set: usize,
     pub margin: usize,
     pub edges: usize, // EDGES_NEAREST or EDGES_AS_BLENDER
+    // How many times the AO and Bevel nodes cast their samples at each
+    // pixel, as Cycles' bake samples do (1..=MAX_RAY_PASSES).
+    pub ray_passes: usize,
 }
+
+pub const RAY_PASSES: usize = 1;
+pub const MAX_RAY_PASSES: usize = crate::material_nodes_geometry::MAX_PASSES;
 
 // Where a pixel on a triangle's edge is sampled. NEAREST: the point of the
 // edge nearest the pixel's sample point (as rasterized). AS_BLENDER: as
@@ -107,7 +118,7 @@ pub const EDGES_NEAREST: usize = 0;
 pub const EDGES_AS_BLENDER: usize = 1;
 
 pub fn settings(width: usize, height: usize) -> Settings {
-    Settings { width: width, height: height, uv_set: 0, margin: 16, edges: EDGES_NEAREST }
+    Settings { width: width, height: height, uv_set: 0, margin: 16, edges: EDGES_NEAREST, ray_passes: RAY_PASSES }
 }
 
 // Cycles' retry offsets for an edge pixel: (0.5, 0.5), then each the hash of
@@ -513,7 +524,7 @@ pub fn bake_nodes_multi(m: &Mesh, graphs: &Vec<Vec<Node>>, face_material: &Vec<u
 
 fn bake_nodes_impl(m: &Mesh, graphs: &[Vec<Node>], face_material: &[usize], s: &Settings) -> Maps {
     if s.width == 0 || s.height == 0 || s.width > MAX_SIDE || s.height > MAX_SIDE
-        || s.margin > 1024 || s.edges > EDGES_AS_BLENDER {
+        || s.margin > 1024 || s.edges > EDGES_AS_BLENDER || s.ray_passes == 0 || s.ray_passes > MAX_RAY_PASSES {
         return refuse(INVALID_SETTINGS, NONE_USIZE, 0);
     }
     let (w, h) = (s.width, s.height);
@@ -539,6 +550,8 @@ fn bake_nodes_impl(m: &Mesh, graphs: &[Vec<Node>], face_material: &[usize], s: &
         }
         let (work, bumps) = work_of(graph);
         let work = work.saturating_mul(1 + 2 * bumps);
+        // The ray nodes' work is counted once per pass.
+        let work = if uses_mesh(graph) { work.saturating_mul(s.ray_passes) } else { work };
         if work > MAX_WORK_PER_SAMPLE {
             let mut r = refuse(INVALID_TOO_BIG, NONE_USIZE, 0);
             r.bad_material = k;
@@ -849,12 +862,33 @@ fn bake_nodes_impl(m: &Mesh, graphs: &[Vec<Node>], face_material: &[usize], s: &
     for k in 0..graphs.len() {
         prepared.push(prepare(&graphs[k]));
     }
-    let mut sample = |f: usize, p: &Point| -> Result<SurfaceFull, Maps> {
+    // The mesh's scene, for graphs with nodes that look at the mesh.
+    let mut wants_scene = false;
+    for k in 0..graphs.len() {
+        if uses_mesh(&graphs[k]) {
+            wants_scene = true;
+        }
+    }
+    let scene = if wants_scene {
+        match crate::material_nodes_geometry::scene(m, &tris, &cnormal) {
+            Some(sc) => Some(sc),
+            None => return refuse(INVALID_TOO_BIG, NONE_USIZE, 0),
+        }
+    } else {
+        None
+    };
+    let mut ray_work = MAX_RAY_WORK;
+    let mut sample = |f: usize, p: &Point, i: usize, bw: [f64; 3]| -> Result<SurfaceFull, Maps> {
         let k = material_of(f);
         if spend(&mut sample_work, work_per_sample[k]).is_none() {
             return Err(refuse(INVALID_TOO_BIG, f, 0));
         }
-        if let Some(sf) = evaluate_prepared(&graphs[k], &prepared[k], p, &bake_view(p)) {
+        let at = crate::material_nodes_geometry::At { tri: i, w: bw, passes: s.ray_passes };
+        let got = evaluate_at(&graphs[k], &prepared[k], p, &bake_view(p), scene.as_ref(), at, &mut ray_work);
+        if got.is_none() && ray_work == 0 {
+            return Err(refuse(INVALID_TOO_BIG, f, 0));
+        }
+        if let Some(sf) = got {
             let big = |v: f64| v.abs() <= MAX_MAP_VALUE;
             let big3 = |v: [f64; 3], s: f64| big(v[0] * s) && big(v[1] * s) && big(v[2] * s);
             if big3(sf.base_color, 1.0) && big3(sf.emission, 1.0)
@@ -910,11 +944,11 @@ fn bake_nodes_impl(m: &Mesh, graphs: &[Vec<Node>], face_material: &[usize], s: &
         let ns = norm(mix3(cnormal[t[0]], cnormal[t[1]], cnormal[t[2]], bw));
         let ns = if flat || ns == [0.0; 3] { tri_ng[i] } else { ns };
         let uvp = [bw[0] * uv[t[0]][0] + bw[1] * uv[t[1]][0] + bw[2] * uv[t[2]][0], bw[0] * uv[t[0]][1] + bw[1] * uv[t[1]][1] + bw[2] * uv[t[2]][1], 0.0];
-        let mut gen = [0.0; 3];
+        let mut generated_coords = [0.0; 3];
         for c in 0..3 {
-            gen[c] = (pos[c] - mid[c]) / half[c] * 0.5 + 0.5;
+            generated_coords[c] = (pos[c] - mid[c]) / half[c] * 0.5 + 0.5;
         }
-        Point { position: pos, normal: ns, geo_normal: tri_ng[i], generated: gen, uv: uvp, footprint: tri_fp[i], d_generated: dgen, d_uv: tri_duv[i] }
+        Point { position: pos, normal: ns, geo_normal: tri_ng[i], generated: generated_coords, uv: uvp, footprint: tri_fp[i], d_generated: dgen, d_uv: tri_duv[i] }
     };
     // What the fineness check compares: base colour luminance + roughness +
     // the normal's turn from the surface.
@@ -928,7 +962,7 @@ fn bake_nodes_impl(m: &Mesh, graphs: &[Vec<Node>], face_material: &[usize], s: &
         let bw = sample_weights(i, j);
         let point = point_of(i, bw);
         let ns = point.normal;
-        let sf = match sample(tri_face[i], &point) { Ok(sf) => sf, Err(r) => return r };
+        let sf = match sample(tri_face[i], &point, i, bw) { Ok(sf) => sf, Err(r) => return r };
         maps.checks.material_pixels[material_of(tri_face[i])] += 1;
         maps.checks.covered += 1;
         maps.mask[j] = crate::bake_margin::BAKED;
@@ -1025,7 +1059,7 @@ fn bake_nodes_impl(m: &Mesh, graphs: &[Vec<Node>], face_material: &[usize], s: &
                     }
                 };
                 let q = point_of(i, shifted);
-                let other = match sample(tri_face[i], &q) { Ok(sf) => sf, Err(r) => return r };
+                let other = match sample(tri_face[i], &q, i, shifted) { Ok(sf) => sf, Err(r) => return r };
                 got[k] = sense(&other, q.normal);
                 sum += got[k];
                 k += 1;
@@ -1109,7 +1143,7 @@ fn bake_nodes_impl(m: &Mesh, graphs: &[Vec<Node>], face_material: &[usize], s: &
             tri_of_face[tri_face[i]] = i;
         }
     }
-    let side = |f: usize, ka: usize, kb: usize, t: f64| -> Option<Point> {
+    let side = |f: usize, ka: usize, kb: usize, t: f64| -> Option<(Point, usize, [f64; 3])> {
         // The triangle of face f holding both corners, and the weights.
         let mut i = tri_of_face[f];
         while i < nt && tri_face[i] == f {
@@ -1128,7 +1162,7 @@ fn bake_nodes_impl(m: &Mesh, graphs: &[Vec<Node>], face_material: &[usize], s: &
                 let mut bw = [0.0; 3];
                 bw[wa] = 1.0 - t;
                 bw[wb] = t;
-                return Some(point_of(i, bw));
+                return Some((point_of(i, bw), i, bw));
             }
             i += 1;
         }
@@ -1144,8 +1178,8 @@ fn bake_nodes_impl(m: &Mesh, graphs: &[Vec<Node>], face_material: &[usize], s: &
                 (None, _) => return refuse(INVALID_MESH, fa, 0),
                 (_, None) => return refuse(INVALID_MESH, fb, 0),
             };
-            let sa = match sample(fa, &pa) { Ok(sf) => sf, Err(r) => return r };
-            let sb = match sample(fb, &pb) { Ok(sf) => sf, Err(r) => return r };
+            let sa = match sample(fa, &pa.0, pa.1, pa.2) { Ok(sf) => sf, Err(r) => return r };
+            let sb = match sample(fb, &pb.0, pb.1, pb.2) { Ok(sf) => sf, Err(r) => return r };
             for c in 0..3 {
                 jump = jump.max((sa.base_color[c] - sb.base_color[c]).abs());
                 let (ea, eb) = (sa.emission[c], sb.emission[c]);
@@ -1157,7 +1191,8 @@ fn bake_nodes_impl(m: &Mesh, graphs: &[Vec<Node>], face_material: &[usize], s: &
             jump = jump.max((sa.alpha - sb.alpha).abs()).max((sa.transmission - sb.transmission).abs());
             jump = jump.max((sa.coat_weight - sb.coat_weight).abs()).max((sa.coat_roughness - sb.coat_roughness).abs());
             jump = jump.max((sa.sheen_roughness - sb.sheen_roughness).abs()).max((sa.specular_ior_level - sb.specular_ior_level).abs());
-            jump = jump.max(1.0 - dot(sa.normal, sb.normal)).max(1.0 - dot(sa.coat_normal, sb.coat_normal));
+            jump = jump.max(crate::material::seam_normal_jump(pa.0.normal, pb.0.normal, sa.normal, sb.normal));
+            jump = jump.max(crate::material::seam_normal_jump(pa.0.normal, pb.0.normal, sa.coat_normal, sb.coat_normal));
         }
         if jump > SEAM_JUMP {
             maps.checks.seam_jumps += 1;

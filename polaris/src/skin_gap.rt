@@ -1,0 +1,100 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Repair only vertices with a trusted, directly connected source.
+// Never traverse empty rows in the same pass or search across a gap.
+use crate::numeric::real;
+
+pub type Weights = Vec<(usize, f64)>;
+
+pub struct Repair {
+    pub changes: Vec<(usize, Weights)>,
+    pub without_source: Vec<usize>,
+    pub conflict: Vec<usize>,
+}
+
+pub fn propose(rows: &Vec<Weights>, blocked: &Vec<bool>, adjacency: &Vec<Vec<usize>>,
+               bones: usize) -> Result<Repair, &'static str> {
+    let mut result = Repair {
+        changes: Vec::new(), without_source: Vec::new(), conflict: Vec::new(),
+    };
+    let mut total = vec![0.0; bones];
+    let mut support = vec![0usize; bones];
+    let mut seen = vec![usize::MAX; rows.len()];
+    let mut used = Vec::new();
+    for v in 0..rows.len() {
+        let empty = !blocked[v] && rows[v].is_empty();
+        let mut count = 0;
+        used.clear();
+        for &u in &adjacency[v] {
+            if seen[u] == v {
+                return Err("duplicate_edge");
+            }
+            seen[u] = v;
+            if !empty || blocked[u] || rows[u].is_empty() {
+                continue;
+            }
+            count += 1;
+            let mut sum = 0.0;
+            for &(_, x) in &rows[u] {
+                sum += x;
+            }
+            for &(bone, x) in &rows[u] {
+                if total[bone] == 0.0 {
+                    used.push(bone);
+                }
+                let part = x / sum;
+                total[bone] += part;
+                if part >= 0.01 {
+                    support[bone] += 1;
+                }
+            }
+        }
+        if !empty {
+            continue;
+        }
+        if count == 0 {
+            result.without_source.push(v);
+            continue;
+        }
+        // Two unrelated groups can meet at a welded seam. Require at
+        // least one common influence rather than blending across it.
+        let mut common = false;
+        for &b in &used {
+            if support[b] == count {
+                common = true;
+            }
+        }
+        if !common {
+            result.conflict.push(v);
+        } else {
+            let mut keep: Weights = Vec::new();
+            let mut sum = 0.0;
+            for _ in 0..4 {
+                let mut best = usize::MAX;
+                let mut high = 0.0;
+                for &b in &used {
+                    if total[b] > high || (total[b] == high && b < best) {
+                        high = total[b];
+                        best = b;
+                    }
+                }
+                if high <= 0.0 {
+                    break;
+                }
+                let part = high / real(count);
+                sum += part;
+                keep.push((best, part));
+                total[best] = 0.0;
+            }
+            for i in 0..keep.len() {
+                keep[i].1 /= sum;
+            }
+            result.changes.push((v, keep));
+        }
+        for &b in &used {
+            total[b] = 0.0;
+            support[b] = 0;
+        }
+    }
+    Ok(result)
+}

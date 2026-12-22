@@ -1123,6 +1123,6 @@ pub fn uv_pack(mesh: &Mesh, s: &Settings) -> Output {
 
 fn ceil_cells(x: f64) -> usize {
     // x is nonnegative and bounded by the validated margin.
-    let n = x as usize;
+    let n = crate::numeric::floor_count(x);
     if real(n) < x - 1e-12 { n + 1 } else { n }
 }

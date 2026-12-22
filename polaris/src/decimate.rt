@@ -103,6 +103,7 @@ pub struct Mesh {
     pub corners: Vec<usize>,
     pub materials: Vec<usize>,    // one per face, or empty (all 0)
     pub uvs: Vec<[f64; 2]>,       // one per corner, or empty
+    pub normals: Vec<[f64; 3]>,   // optional unit corner normals for Collapse
     pub seams: Vec<[usize; 2]>,   // UV seam edges
     pub sharp: Vec<[usize; 2]>,   // sharp edges
     pub weights: Vec<f64>,        // vertex group, one per vertex in [0, 1], or empty
@@ -155,6 +156,7 @@ pub fn empty_mesh() -> Mesh {
         corners: Vec::new(),
         materials: Vec::new(),
         uvs: Vec::new(),
+        normals: Vec::new(),
         seams: Vec::new(),
         sharp: Vec::new(),
         weights: Vec::new(),
@@ -321,6 +323,17 @@ fn validate(mesh: &Mesh, s: &Settings) -> usize {
             }
         }
     }
+    if !mesh.normals.is_empty() {
+        if s.mode != MODE_COLLAPSE || mesh.normals.len() != mesh.corners.len() {
+            return INVALID_ATTRIBUTE;
+        }
+        for &normal in &mesh.normals {
+            let length2 = crate::decimate_mesh::dot(normal, normal);
+            if !length2.is_finite() || (length2 - 1.0).abs() > 0.0001 {
+                return INVALID_ATTRIBUTE;
+            }
+        }
+    }
     if !mesh.weights.is_empty() {
         if mesh.weights.len() != count {
             return INVALID_ATTRIBUTE;
@@ -388,7 +401,7 @@ fn finish(mesh: &Mesh, settings: &Settings, work: Work, out: &mut Output) {
             }
         }
     }
-    if !safe || lost_pin {
+    if !safe || lost_pin || (!mesh.normals.is_empty() && work.normals.len() != work.corners.len()) {
         copy_input(mesh, out);
         out.status = STATUS_PARTIAL;
         out.stop = STOP_SAFETY;
@@ -411,6 +424,7 @@ fn finish(mesh: &Mesh, settings: &Settings, work: Work, out: &mut Output) {
             }
         }
     }
+    m.normals = work.normals;
     m.face_starts = work.starts.clone();
     for k in 0..work.corners.len() {
         m.corners.push(index[work.corners[k]]);
@@ -486,6 +500,7 @@ fn copy_input(mesh: &Mesh, out: &mut Output) {
     m.corners = mesh.corners.clone();
     m.materials = mesh.materials.clone();
     m.uvs = mesh.uvs.clone();
+    m.normals = mesh.normals.clone();
     m.seams = mesh.seams.clone();
     m.sharp = mesh.sharp.clone();
     m.weights = mesh.weights.clone();

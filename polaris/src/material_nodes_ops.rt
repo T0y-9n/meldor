@@ -398,11 +398,11 @@ pub fn normalize_safe(a: [f64; 3]) -> [f64; 3] {
     if l != 0.0 && l.is_finite() { [a[0] / l, a[1] / l, a[2] / l] } else if l == 0.0 { [0.0; 3] } else { [f64::NAN; 3] }
 }
 
-fn each(a: [f64; 3], f: impl Fn(f64) -> f64) -> [f64; 3] {
+fn each<F: Fn(f64) -> f64>(a: [f64; 3], f: F) -> [f64; 3] {
     [f(a[0]), f(a[1]), f(a[2])]
 }
 
-fn each2(a: [f64; 3], b: [f64; 3], f: impl Fn(f64, f64) -> f64) -> [f64; 3] {
+fn each2<F: Fn(f64, f64) -> f64>(a: [f64; 3], b: [f64; 3], f: F) -> [f64; 3] {
     [f(a[0], b[0]), f(a[1], b[1]), f(a[2], b[2])]
 }
 

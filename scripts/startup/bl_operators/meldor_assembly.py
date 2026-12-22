@@ -12,7 +12,6 @@ from bpy_extras.io_utils import ImportHelper
 import meldor as pd
 
 from .meldor_mesh_ui import _localized_error
-from meldor import parts
 
 _ERRORS = (ValueError, RuntimeError, OSError, KeyError, IndexError, TypeError,
            AttributeError, ReferenceError, ArithmeticError, BadZipFile)
@@ -42,9 +41,9 @@ def _require_kernel():
 
 def _selected_group(context):
     obj = context.active_object
-    if obj is None or not obj.select_get(view_layer=context.view_layer) or not obj.get(parts.ID):
+    if obj is None or not obj.select_get(view_layer=context.view_layer) or not obj.get(pd.parts.ID):
         raise ValueError(_text("Select a part from an assembly.", "組み立ての部品を選択してください。"))
-    return parts.assembly(obj)
+    return pd.parts.assembly(obj)
 
 
 def _select_first(context, group):
@@ -650,6 +649,9 @@ def _draw_add(layout):
 
 
 def _draw_actions(layout):
+    if hasattr(bpy.types, "VIEW3D_OT_meldor_review"):
+        layout.operator("view3d.meldor_review", text=_text("Compare Assembly", "組み立てを比較"),
+                        translate=False, icon='MOD_MIRROR')
     _button(layout, OBJECT_OT_meldor_assembly_resize)
     _button(layout, OBJECT_OT_meldor_assembly_inspect)
     _button(layout, OBJECT_OT_meldor_assembly_history)
@@ -692,7 +694,7 @@ def _has_selected_assembly(context):
         return False
     obj = context.active_object
     return bool(obj is not None and obj.type == 'MESH' and obj.select_get(view_layer=context.view_layer)
-                and obj.get(parts.ID) and any(parts.KEY in group for group in obj.users_collection))
+                and obj.get(pd.parts.ID) and any(pd.parts.KEY in group for group in obj.users_collection))
 
 
 def draw_add_menu(self, context):

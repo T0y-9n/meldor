@@ -1,0 +1,86 @@
+<bpy>
+  <Theme>
+    <user_interface>
+      <ThemeUserInterface
+        panel_header="#303942ff"
+        panel_active="#285960ff"
+        >
+        <wcol_regular>
+          <ThemeWidgetColors
+            inner_sel="#24555eff"
+            item="#8fcab6ff"
+            text_sel="#f5f8f7ff"
+            >
+          </ThemeWidgetColors>
+        </wcol_regular>
+        <wcol_tool>
+          <ThemeWidgetColors
+            inner_sel="#285b63ff"
+            text_sel="#f5f8f7ff"
+            >
+          </ThemeWidgetColors>
+        </wcol_tool>
+        <wcol_toolbar_item>
+          <ThemeWidgetColors
+            inner_sel="#285b63ff"
+            item="#9bd4c0ff"
+            text_sel="#f5f8f7ff"
+            >
+          </ThemeWidgetColors>
+        </wcol_toolbar_item>
+        <wcol_toggle>
+          <ThemeWidgetColors
+            inner_sel="#24555eff"
+            text_sel="#f5f8f7ff"
+            >
+          </ThemeWidgetColors>
+        </wcol_toggle>
+        <wcol_tab>
+          <ThemeWidgetColors
+            inner_sel="#2c4d53ff"
+            text_sel="#f5f8f7ff"
+            >
+          </ThemeWidgetColors>
+        </wcol_tab>
+      </ThemeUserInterface>
+    </user_interface>
+    <view_3d>
+      <ThemeView3D>
+        <space>
+          <ThemeSpaceGradient header="#29323aff">
+            <gradients>
+              <ThemeGradientColors
+                background_type="RADIAL"
+                high_gradient="#171e26"
+                gradient="#242d37"
+                >
+              </ThemeGradientColors>
+            </gradients>
+          </ThemeSpaceGradient>
+        </space>
+      </ThemeView3D>
+    </view_3d>
+    <properties>
+      <ThemeProperties>
+        <space>
+          <ThemeSpaceGeneric header="#303942ff" />
+        </space>
+      </ThemeProperties>
+    </properties>
+    <topbar>
+      <ThemeTopBar>
+        <space>
+          <ThemeSpaceGeneric header="#252d35ff" />
+        </space>
+      </ThemeTopBar>
+    </topbar>
+    <statusbar>
+      <ThemeStatusBar>
+        <space>
+          <ThemeSpaceGeneric header="#252d35ff" />
+        </space>
+      </ThemeStatusBar>
+    </statusbar>
+  </Theme>
+  <ThemeStyle />
+</bpy>

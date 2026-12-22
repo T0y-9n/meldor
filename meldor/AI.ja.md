@@ -2,6 +2,76 @@
 
 [English](AI.en.md) ・ [操作ガイド](GUIDE.ja.md)
 
+## 動作を切り替えたときの指を確認する
+
+`meldor.retarget_action(source, target, inspect_only=True)` が返す報告で、`fingers` が真なら指の動きも移します。`finger_rest_count` が30なら、指のない動作を移すときに移動先の指を基準姿勢に戻すキーを付けます。別の動作で手を握ってから新しい動作に切り替えて確認してください。指を別に制御する場合は、確認時と作成時の両方で `rest_fingers=False` を渡します。
+
+## 動作から重みの調整案を調べる
+
+人型の骨格にアクションを1本割り当て、NLAのストリップをミュートします。オブジェクトモードで素体を選び、まず複製を作らずに調べます。
+
+```python
+import bpy
+import meldor
+
+body = bpy.context.active_object
+options = dict(samples=24, protected=(), exclude=())
+_, plan = meldor.refine_skin_motion(body, inspect_only=True, **options)
+print(plan["action"], plan["samples"], plan["verified"], len(plan["changes"]))
+print(plan["before_rms"], plan["after_rms"], plan["unweighted"])
+```
+
+`protected` に固定する頂点番号、`exclude` に除外する骨の実名を渡せます。調整に使う姿勢数は2〜96です。`verified` は途中のコマも含めて検査した時点の数です。`details` には時刻、調整前、調整後の順で記録されます。各測定値はメッシュの座標系での最大の伸び、最大の縮み、全辺の伸縮の二乗平均平方根です。検査時刻は調整に使った姿勢が先に並びます。
+
+`changes` が空なら元の重みを使います。重みのない頂点は `unweighted` に数え、ここでは補いません。案を残すときは同じ状態で `preview, report = meldor.refine_skin_motion(body, **options)` を実行します。戻り値の先頭が `None` なら複製はありません。台本からは元の表示と選択を変えません。画面で案を選んで表示するには、元の素体だけを選んだ状態で `bpy.ops.object.meldor_compare_skin_motion(preview=preview.name)` を実行します。
+
+### 複数の動作で同じ重みを使う
+
+例えば、歩行と階段の上り下りで同じ重みを使うときは、歩行を現在の動作にしてから次の例を実行します。表示された候補から追加する動作の名前を選び、`check_actions(["Up", "Down"])` のように渡します。現在の動作は自動で含まれます。
+
+```python
+def check_actions(names):
+    actions = meldor.related_humanoid_actions(body.find_armature())
+    choices = {a.name: a for a in actions[1:]}
+    extra = tuple(choices[name] for name in names)
+    count = 1 + len(extra)
+    if count > 8:
+        raise ValueError("1–8 actions / 動作は合計8本までです")
+    per_action = min(options["samples"], 96 // count)
+    settings = dict(options, samples=per_action, additional_actions=extra)
+    _, report = meldor.refine_skin_motion(body, inspect_only=True, **settings)
+    for take in report["takes"]:
+        print(take["action"], take["verified"], take["before_rms"], take["after_rms"])
+    return settings, report
+
+print([a.name for a in meldor.related_humanoid_actions(body.find_armature())[1:]])
+```
+
+合計8本まで指定できます。`samples` は動作ごとの姿勢数です。上の例は各動作に同じ数を割り当て、合計が96を超えないようにします。4本なら各24姿勢、8本なら各12姿勢です。結果の `samples` は合計です。同じ時刻が複数の動作に現れるので、時刻ごとの値は各動作の `details` で確認します。案を残すときは、返された設定を `meldor.refine_skin_motion(body, **settings)` に渡してください。
+
+選ばなかった動作も元の素体と複製で再生してください。全体の誤差が減っても、待機中の一部の辺が余計に縮むことがあります。整数コマの間にキーがあれば、その時刻も確認します。問題の辺の両端を `options["protected"]` に追加し、元の素体で同じ動作を指定して再調整します。隣の辺に影響が移ることがあるので、最後にすべての動作をもう一度比べてください。
+
+## 確定前の案を3Dビューで見せる
+
+Meldorの画面で船体の部品を一つ選び、Pythonコンソールから次の例を実行します。オブジェクトモードの3Dビューを開いておきます。
+
+```python
+import bpy
+import meldor as m
+
+group = m.parts.assembly(bpy.context.active_object)
+proposal = m.preview(group, length=45)
+result = m.review(group, proposal)
+```
+
+`RUNNING_MODAL` は比較画面が開いたことを表します。反映は利用者が決めます。ここで続けて `m.apply` を呼ぶと、確認を待たずにシーンが変わります。画面が閉じてから `m.history(group)` と `m.design(group)` を読み、結果を確認してください。古い案は作り直します。画面のない実行では `m.preview` で止めます。
+
+## 減面案を3Dビューで開く
+
+オブジェクトモードで静的なメッシュを一つ選び、`bpy.ops.view3d.meldor_review('INVOKE_DEFAULT', entry='reduce')` を呼びます。仕上がりの確認だけなら `entry='surface'` にします。選択した物体の複製は、利用者が「複製を作成」を押して初めてシーンに加わります。
+
+配列で処理する場合は `m.reduce(vertices, faces, mode="collapse", ratio=0.5, normals=normals)` のように、各面の角の順で単位法線を渡せます。法線が分かれる頂点は固定されます。法線を渡した場合だけ結果に `normals` が含まれます。目標の割合と実際の三角形数は別々に報告してください。
+
 ## 船体を45 mにして検査する
 
 次の例は同梱の船体を新しいシーンに作り、全長を45 mに変えます。変更案を計算してから反映し、設計とシーンの実物を検査します。両方が合格したときだけ、設計と履歴、編集用のBlend、GLBを一つのプロジェクトに保存します。
@@ -246,5 +316,11 @@ print(sample["roughness"], checks["covered"], checks["ior_range"])
 `noise_full` のパラメーターは次元、種類、正規化の順です。この例では3次元のリッジノイズを正規化して使います。`link` の二つの番号は、先に置いたノードとその出力を表します。番号は0から始まります。`principled_full` では2が粗さ、3が屈折率、4がアルファ、17が透過、20がコートの強さです。
 
 `sample_material` は一度に1〜4,096点を扱います。点ごとに位置、UV、生成座標、法線などを指定できます。必要な座標は明示してください。たとえば生成座標を省略すると原点になります。選択中の材質を使う場合は `m.graph_for_material(material, uv_map="UVMap", render_uv="UVMap", extended=True)` に実際のUV名を渡します。
+
+メッシュを参照するノードには `geometry`、`ambient_occlusion`、`bevel` があります。`geometry` の出力番号は、位置、法線、接線、面法線、入射方向、面内座標、裏面、尖り具合、島ごとの乱数の順で0から8です。AOの `params` はサンプル数、内側、ローカルのみの順です。ベベルではサンプル数だけを指定します。
+
+`bake_materials(..., extended=True, ray_passes=4)` は各画素でAOとベベルの光線数を4倍にします。1から64までの整数を指定し、既定値は1です。周りの物体は検査対象に含みません。上限を超えたときは解像度か回数を下げてください。
+
+`sample_material` は周囲のメッシュを参照できません。尖り具合は0.5、島の値は0、AOは1、未接続のベベル法線は入力面の法線になります。形状による違いは必ず焼き付けて比較してください。
 
 `bake_materials` が返す色は線形で、画素は下の行から並びます。`extensions` のビットは1がコートとその法線、2が光沢、4が鏡面反射、8が透過です。`checks["ior_range"]` が示すのは材質ごとの屈折率の最小値と最大値です。`accepted` が偽なら画像を使わず、`not_in_maps` が0以外なら元のシェーダーを残します。計算量の上限に達すると、例外の `diagnostic["reason"]` に `work_limit` が入ります。

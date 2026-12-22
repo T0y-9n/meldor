@@ -1,0 +1,368 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Refine existing linear skinning weights. All positions are in mesh space.
+// The independent variables are transfers between *existing* influences.
+// Their sum at a vertex stays zero, even with locked secondary weights.
+use crate::mesh::{dot, length, sub};
+use crate::numeric::{real, root};
+use crate::skin_fit::{self, Gram, Row};
+
+pub type Point = [f64; 3];
+pub type Transform = [[f64; 4]; 3];
+pub type Links = Vec<(usize, f64)>;
+type Basis = [Point; 4];
+
+pub struct Vertex {
+    pub point: Point,
+    pub weights: Links,
+    pub blocked: bool,
+}
+
+pub struct Trial {
+    pub changes: Vec<(usize, Links)>,
+    pub before: Vec<Point>,
+    pub after: Vec<Point>,
+    pub limited: usize,
+    pub eligible: usize,
+}
+
+struct Edge {
+    a: usize,
+    b: usize,
+    len: f64,
+}
+
+struct Site {
+    v: usize,
+    count: usize,
+    bone: [usize; 4],
+    weight: Row,
+    total: f64,
+    delta: Row,
+    inverse: Gram,
+    gram: Gram,
+    damping: f64,
+}
+
+fn add(p: &mut Point, q: Point, w: f64) {
+    for k in 0..3 { p[k] += w*q[k]; }
+}
+
+fn apply(t: &Transform, x: Point) -> Point {
+    let mut p = [0.0; 3];
+    for i in 0..3 {
+        p[i] = t[i][0]*x[0] + t[i][1]*x[1] + t[i][2]*x[2] + t[i][3];
+    }
+    p
+}
+
+fn baseline(vertices: &Vec<Vertex>, pose: &Vec<Transform>) -> Vec<Point> {
+    let mut out = Vec::with_capacity(vertices.len());
+    for v in vertices {
+        let mut p = [0.0; 3];
+        let mut total = 0.0;
+        for &(b, w) in &v.weights {
+            add(&mut p, apply(&pose[b], v.point), w);
+            total += w;
+        }
+        if total > 0.0 {
+            for k in 0..3 { p[k] /= total; }
+        } else {
+            p = v.point;
+        }
+        out.push(p);
+    }
+    out
+}
+
+// Removing the mean makes global translation and the common part of the
+// deformation invisible to the solve. A rigidly moving region cannot drift.
+fn basis(s: &Site, x: Point, pose: &Vec<Transform>) -> Basis {
+    let mut out = [[0.0; 3]; 4];
+    let mut center = [0.0; 3];
+    for k in 0..s.count {
+        out[k] = apply(&pose[s.bone[k]], x);
+        add(&mut center, out[k], 1.0/real(s.count));
+    }
+    for k in 0..s.count { out[k] = sub(out[k], center); }
+    out
+}
+
+// Damping by the local edge length keeps a nearly singular joint stable.
+// Solve once per vertex, then reuse this small inverse for every iteration.
+fn prepare(s: &mut Site, width: f64, steps: usize) -> bool {
+    let n = s.count;
+    let mut trace = 0.0;
+    for i in 0..n {
+        for j in 0..n { s.gram[i][j] /= real(steps); }
+        trace += s.gram[i][i];
+    }
+    s.damping = width*width + 0.005*trace/real(n-1);
+    if width <= 0.0 || trace <= 1e-15*s.damping { return false; }
+    let mut matrix = s.gram;
+    for i in 0..n {
+        for j in 0..n { matrix[i][j] *= 1.035; }
+        matrix[i][i] += s.damping;
+        s.inverse[i][i] = 1.0;
+    }
+    for i in 0..n {
+        let pivot = matrix[i][i];
+        if pivot <= 0.0 { return false; }
+        for j in 0..n {
+            matrix[i][j] /= pivot;
+            s.inverse[i][j] /= pivot;
+        }
+        for k in 0..n {
+            if k == i { continue; }
+            let z = matrix[k][i];
+            for j in 0..n {
+                matrix[k][j] -= z*matrix[i][j];
+                s.inverse[k][j] -= z*s.inverse[i][j];
+            }
+        }
+    }
+    true
+}
+
+fn update(s: &mut Site, mut g: Row, divisor: f64) {
+    let mut next = [0.0; 4];
+    let mut sum = 0.0;
+    for i in 0..s.count {
+        g[i] = g[i]/divisor - s.damping*s.delta[i];
+        for j in 0..s.count { g[i] -= 0.035*s.gram[i][j]*s.delta[j]; }
+    }
+    for i in 0..s.count {
+        next[i] = s.delta[i];
+        for j in 0..s.count { next[i] += 0.88*s.inverse[i][j]*g[j]; }
+        sum += next[i];
+    }
+    let mut t = 1.0;
+    for i in 0..s.count {
+        next[i] -= sum/real(s.count);
+        let change = next[i]*s.total;
+        if change.abs()*t > 0.08 { t = 0.08/change.abs(); }
+        if change*t < -s.weight[i] { t = -s.weight[i]/change; }
+        if change*t > 1.0-s.weight[i] { t = (1.0-s.weight[i])/change; }
+    }
+    for i in 0..s.count { s.delta[i] = next[i]*t; }
+}
+
+fn offset(s: &Site, mat: &Basis) -> Point {
+    let mut d = [0.0; 3];
+    for i in 0..s.count { add(&mut d, mat[i], s.delta[i]); }
+    d
+}
+
+fn relax(sites: &mut Vec<Site>, basis: &Vec<Vec<Basis>>, base: &Vec<Vec<Point>>,
+         edges: &Vec<Edge>, degree: &Vec<usize>, tolerance: f64) {
+    let mut correction = vec![[0.0; 3]; degree.len()];
+    let mut points = vec![[0.0; 3]; degree.len()];
+    for _ in 0..10 {
+        let mut gradient = vec![[0.0; 4]; sites.len()];
+        for f in 0..base.len() {
+            for v in 0..degree.len() {
+                points[v] = base[f][v];
+                correction[v] = [0.0; 3];
+            }
+            for k in 0..sites.len() {
+                let s = &sites[k];
+                add(&mut points[s.v], offset(s, &basis[f][k]), 1.0);
+            }
+            for edge in edges {
+                let d = sub(points[edge.a], points[edge.b]);
+                let len = length(d);
+                let gap = edge.len-len;
+                let band = (0.2*edge.len).min(tolerance);
+                if gap.abs() <= band || len <= 1e-14 { continue; }
+                let force = (gap/len)*(1.0-band/gap.abs());
+                add(&mut correction[edge.a], d, force);
+                add(&mut correction[edge.b], d, -force);
+            }
+            for k in 0..sites.len() {
+                let s = &sites[k];
+                for j in 0..s.count {
+                    gradient[k][j] += dot(basis[f][k][j], correction[s.v]);
+                }
+            }
+        }
+        for k in 0..sites.len() {
+            let count = degree[sites[k].v];
+            update(&mut sites[k], gradient[k], real(count)*real(base.len()));
+        }
+    }
+}
+
+// [largest extension, largest contraction, RMS] per sample. Never average
+// away a bad frame. Trial values use the same endpoints as the original.
+fn measure(edges: &Vec<Edge>, points: &Vec<Point>) -> Point {
+    let mut result = [0.0f64; 3];
+    for e in edges {
+        let d = length(sub(points[e.a], points[e.b])) - e.len;
+        result[0] = result[0].max(d);
+        result[1] = result[1].max(-d);
+        result[2] += d*d;
+    }
+    result[2] = root(result[2]/real(edges.len()));
+    result
+}
+
+fn candidate(s: &Site, scale: f64) -> Links {
+    let mut out = Vec::new();
+    for j in 0..s.count {
+        let d = scale*s.total*s.delta[j];
+        let w = (s.weight[j]+d).max(0.0).min(1.0);
+        if (w-s.weight[j]).abs() > 0.0 { out.push((s.bone[j], w)); }
+    }
+    out
+}
+
+fn taper(scale: &mut Vec<f64>, edges: &Vec<Edge>) {
+    for _ in 0..3 {
+        let prev = scale.clone();
+        for e in edges {
+            scale[e.a] = scale[e.a].min(prev[e.b]+0.25);
+            scale[e.b] = scale[e.b].min(prev[e.a]+0.25);
+        }
+    }
+}
+
+fn displacement(vertices: &Vec<Vertex>, sites: &Vec<Site>, pose: &Vec<Transform>) -> Vec<Point> {
+    let mut displacement = vec![[0.0; 3]; vertices.len()];
+    for s in sites {
+        let mat = basis(s, vertices[s.v].point, pose);
+        displacement[s.v] = offset(s, &mat);
+    }
+    displacement
+}
+
+// Stream the check frames. They do not train the solve or require an
+// action-length array of vertex coordinates. The same limits apply to both
+// the fit samples and the integer frames that lie between them.
+fn keep_safe(vertices: &Vec<Vertex>, sites: &Vec<Site>, edges: &Vec<Edge>,
+             width: &Vec<f64>, poses: &Vec<Vec<Transform>>, passes: usize) -> Trial {
+    let mut before = Vec::with_capacity(poses.len());
+    let mut scale = vec![1.0f64; width.len()];
+    for pose in poses {
+        before.push(measure(edges, &baseline(vertices, pose)));
+        for s in sites {
+            let mat = basis(s, vertices[s.v].point, pose);
+            let drift = length(offset(s, &mat));
+            if drift > 0.6*width[s.v] {
+                scale[s.v] = scale[s.v].min(0.6*width[s.v]/drift);
+            }
+        }
+    }
+    let mut trial = Trial {changes: Vec::new(), after: before.clone(), before,
+                           limited: 0, eligible: sites.len()};
+    if sites.is_empty() { return trial; }
+    // Conflicts can migrate to a neighbouring edge after tapering. If we
+    // cannot settle the conflict within the work budget, return no changes.
+    for _ in 0..passes {
+        taper(&mut scale, edges);
+        let mut after = Vec::with_capacity(poses.len());
+        let mut failed = false;
+        let mut worse = false;
+        let mut better = false;
+        let mut block = vec![false; scale.len()];
+        for f in 0..poses.len() {
+            let mut points = baseline(vertices, &poses[f]);
+            let movement = displacement(vertices, sites, &poses[f]);
+            for s in sites { add(&mut points[s.v], movement[s.v], scale[s.v]); }
+            let initial = trial.before[f];
+            let result = measure(edges, &points);
+            let eps = 1e-10*initial[0].max(initial[1]).max(1e-9);
+            if result[0] > initial[0]+eps || result[1] > initial[1]+eps {
+                for e in edges {
+                    let d = length(sub(points[e.a], points[e.b]))-e.len;
+                    if d > initial[0]+eps || -d > initial[1]+eps {
+                        block[e.a] = true;
+                        block[e.b] = true;
+                        failed = true;
+                    }
+                }
+            }
+            if result[2] > initial[2]+eps { worse = true; }
+            if result[2]+eps < initial[2] { better = true; }
+            after.push(result);
+        }
+        if failed {
+            for v in 0..scale.len() {
+                if block[v] { scale[v] = 0.0; }
+            }
+        } else if worse {
+            for v in 0..scale.len() { scale[v] *= 0.5; }
+        } else {
+            for s in sites {
+                if scale[s.v] < 1.0 { trial.limited += 1; }
+                if better && scale[s.v] > 0.0 {
+                    let row = candidate(s, scale[s.v]);
+                    if !row.is_empty() { trial.changes.push((s.v, row)); }
+                }
+            }
+            if !trial.changes.is_empty() { trial.after = after; }
+            return trial;
+        }
+    }
+    trial.limited = sites.len();
+    trial
+}
+
+pub fn refine(vertices: &Vec<Vertex>, links: &Vec<(usize,usize)>, primary: usize,
+              poses: &Vec<Vec<Transform>>, samples: usize, tolerance: f64, passes: usize) -> Trial {
+    let mut edges = Vec::with_capacity(links.len());
+    let mut degree = vec![0usize; vertices.len()];
+    let mut width = vec![0.0f64; vertices.len()];
+    let mut fixed = vec![false; vertices.len()];
+    for &(a,b) in links {
+        let len = length(sub(vertices[a].point, vertices[b].point));
+        edges.push(Edge {a, b, len});
+        if len <= 1e-12 {
+            fixed[a] = true;
+            fixed[b] = true;
+        }
+        degree[a] += 1;
+        degree[b] += 1;
+        width[a] += len;
+        width[b] += len;
+    }
+    let mut sites = Vec::new();
+    for v in 0..vertices.len() {
+        if degree[v] == 0 || vertices[v].blocked || fixed[v] { continue; }
+        width[v] /= real(degree[v]);
+        let mut s = Site {
+            v, count: 0, bone: [0;4], weight: [0.0;4], total: 0.0,
+            delta: [0.0;4], inverse: [[0.0;4];4], gram: [[0.0;4];4], damping: 0.0,
+        };
+        for &(b,w) in &vertices[v].weights {
+            if b < primary {
+                if s.count < 4 {
+                    s.weight[s.count] = w;
+                    s.bone[s.count] = b;
+                }
+                s.count += 1;
+            }
+            s.total += w;
+        }
+        if s.count < 2 || s.count > 4 || s.total < 1e-5 { continue; }
+        for f in 0..samples {
+            let g = basis(&s, vertices[v].point, &poses[f]);
+            skin_fit::accumulate(&mut s.gram, &g, s.count);
+        }
+        if prepare(&mut s, width[v], samples) { sites.push(s); }
+    }
+    let mut base = Vec::with_capacity(samples);
+    let mut mats = Vec::with_capacity(samples);
+    for f in 0..samples {
+        let pose = &poses[f];
+        let mut columns = Vec::with_capacity(sites.len());
+        for s in &sites { columns.push(basis(s, vertices[s.v].point, pose)); }
+        mats.push(columns);
+        base.push(baseline(vertices, pose));
+    }
+    if !sites.is_empty() {
+        relax(&mut sites, &mats, &base, &edges, &degree, tolerance);
+    }
+    drop(mats);
+    drop(base);
+    keep_safe(vertices, &sites, &edges, &width, poses, passes)
+}

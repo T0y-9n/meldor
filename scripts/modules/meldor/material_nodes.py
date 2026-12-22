@@ -33,6 +33,10 @@ _PORTS = {
 
 _SHADER_PORTS = {
     **_PORTS,
+    "ShaderNodeNewGeometry": ("geometry", (), ("Position", "Normal", "Tangent", "True Normal", "Incoming",
+                                              "Parametric", "Backfacing", "Pointiness", "Random Per Island")),
+    "ShaderNodeAmbientOcclusion": ("ambient_occlusion", ("Color", "Distance", "Normal"), ("Color", "AO")),
+    "ShaderNodeBevel": ("bevel", ("Radius", "Normal"), ("Normal",)),
     "ShaderNodeTexNoise": ("noise_full", ("Vector", "W", "Scale", "Detail", "Roughness", "Lacunarity",
                                          "Offset", "Gain", "Distortion"), ("Fac", "Color")),
     "ShaderNodeTexVoronoi": ("voronoi_full", ("Vector", "W", "Scale", "Detail", "Roughness", "Lacunarity",
@@ -240,6 +244,10 @@ def _settings(node, kind, spec):
         feature = _choice(node, "feature", ("F1", "F2", "SMOOTH_F1", "DISTANCE_TO_EDGE", "N_SPHERE_RADIUS"))
         metric = _choice(node, "distance", ("EUCLIDEAN", "MANHATTAN", "CHEBYCHEV", "MINKOWSKI"))
         params = (dimensions, feature, metric, int(node.normalize))
+    elif kind == "ambient_occlusion":
+        params = (node.samples, int(node.inside), int(node.only_local))
+    elif kind == "bevel":
+        params = (node.samples,)
     elif kind == "gabor":
         params = (_choice(node, "gabor_type", ("2D", "3D")),)
     elif kind == "brick":

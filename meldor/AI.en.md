@@ -2,6 +2,76 @@
 
 [日本語](AI.ja.md) · [User guide](GUIDE.en.md)
 
+## Check the fingers when switching actions
+
+Read the report from `meldor.retarget_action(source, target, inspect_only=True)`. When `fingers` is true, the transfer includes finger motion. A `finger_rest_count` of 30 means the source maps only the 22 body joints and the new action will key the target fingers at rest. Play a grip before switching to the new action to check the result. For separate hand controls, pass `rest_fingers=False` during both inspection and creation.
+
+## Check a motion fit before creating a copy
+
+Assign one action to a humanoid rig and mute its NLA strips. Select the body in Object Mode. Start with a read-only check.
+
+```python
+import bpy
+import meldor
+
+body = bpy.context.active_object
+options = dict(samples=24, protected=(), exclude=())
+_, plan = meldor.refine_skin_motion(body, inspect_only=True, **options)
+print(plan["action"], plan["samples"], plan["verified"], len(plan["changes"]))
+print(plan["before_rms"], plan["after_rms"], plan["unweighted"])
+```
+
+Pass vertex indices in `protected` and actual bone names in `exclude`. Choose 2 to 96 poses for the fit. The `verified` count includes the intervening frames checked. Each entry in `details` holds the time, the original measurements and the proposed measurements. Each set gives the maximum stretch, maximum contraction and root mean square change in edge length, all in mesh coordinates. The fit poses come first.
+
+Keep the original weights if `changes` is empty. The fit counts vertices without weights in `unweighted` and leaves them alone. To keep a preview, run `preview, report = meldor.refine_skin_motion(body, **options)` with the scene unchanged. A return value of `None` for the preview means no copy was created. The script leaves the original visible and preserves the selection. To switch to an existing preview in the viewport, select only the original body and run `bpy.ops.object.meldor_compare_skin_motion(preview=preview.name)`.
+
+### Use one set of weights for several actions
+
+To fit walking and climbing stairs together, make the walk active and run this example. Pick the other actions by name from the printed list and call, for example, `check_actions(["Up", "Down"])`. The active action is always included.
+
+```python
+def check_actions(names):
+    actions = meldor.related_humanoid_actions(body.find_armature())
+    choices = {a.name: a for a in actions[1:]}
+    extra = tuple(choices[name] for name in names)
+    count = 1 + len(extra)
+    if count > 8:
+        raise ValueError("1–8 actions / 動作は合計8本までです")
+    per_action = min(options["samples"], 96 // count)
+    settings = dict(options, samples=per_action, additional_actions=extra)
+    _, report = meldor.refine_skin_motion(body, inspect_only=True, **settings)
+    for take in report["takes"]:
+        print(take["action"], take["verified"], take["before_rms"], take["after_rms"])
+    return settings, report
+
+print([a.name for a in meldor.related_humanoid_actions(body.find_armature())[1:]])
+```
+
+Choose up to eight actions in total. The `samples` argument sets the number of poses per action. This example divides the budget of 96 poses evenly, using 24 poses each for four actions or 12 each for eight. The report gives the total in `samples`. Frame numbers can repeat across actions, so read each action's `details` for individual measurements. To create a preview, pass the returned settings to `meldor.refine_skin_motion(body, **settings)`.
+
+Play the remaining actions on both the original and the preview. A lower overall error can hide an edge that contracts more during an idle pose. Include keys between whole frames. Add the two vertex indices of the affected edge to `options["protected"]`, then repeat the fit on the original body with the same actions. Check all actions again, since a neighbouring edge can take up the strain.
+
+## Show a proposal in the 3D Viewport
+
+Select a part of a hull in Object Mode. Keep a 3D Viewport open and run this example from the Python Console.
+
+```python
+import bpy
+import meldor as m
+
+group = m.parts.assembly(bpy.context.active_object)
+proposal = m.preview(group, length=45)
+result = m.review(group, proposal)
+```
+
+`RUNNING_MODAL` means the comparison is open. Leave the decision to the user. Calling `m.apply` at this point would change the scene before the user could review it. Once the view closes, check `m.history(group)` and `m.design(group)` to see what happened. Rebuild a stale proposal. In background mode, stop at `m.preview`.
+
+## Open a decimation preview
+
+Select one static mesh in Object Mode and call `bpy.ops.view3d.meldor_review('INVOKE_DEFAULT', entry='reduce')`. Use `entry='surface'` for inspection only. A new mesh enters the scene only when the user chooses **Create Copy**.
+
+For array input, pass unit normals in face and corner order with `m.reduce(vertices, faces, mode="collapse", ratio=0.5, normals=normals)`. Vertices with split normals stay fixed. The result includes `normals` only when you supplied them. Report the requested ratio and the actual triangle count separately.
+
 ## Build and inspect a 45 m hull
 
 This example creates a hull from a bundled design in a fresh scene. It previews a change to the length, applies it, then checks both the design and the evaluated objects. If both checks pass, the project stores the design, revision history, editable Blend file and GLB together.
@@ -246,5 +316,11 @@ print(sample["roughness"], checks["covered"], checks["ior_range"])
 The parameters of `noise_full` select the dimension, noise type and normalization. Here they request normalized 3D ridged noise. A `link` gives the index of an earlier node and its output. Both start at zero. On `principled_full`, sockets 2, 3, 4, 17 and 20 control roughness, index of refraction, alpha, transmission and coat weight.
 
 `sample_material` accepts 1 to 4,096 points. Supply the position, UV, generated coordinates and normals your shader uses. Omitted generated coordinates default to the origin. To read an existing procedural material, call `m.graph_for_material(material, uv_map="UVMap", render_uv="UVMap", extended=True)` with the actual UV layer names.
+
+The mesh-aware nodes are `geometry`, `ambient_occlusion` and `bevel`. Geometry outputs 0 through 8 are Position, Normal, Tangent, True Normal, Incoming, Parametric, Backfacing, Pointiness and Random Per Island. The AO parameters are sample count, Inside and Only Local. Bevel takes a sample count.
+
+`bake_materials(..., extended=True, ray_passes=4)` multiplies AO and Bevel ray samples by four per pixel. The default is 1 and the range is 1 through 64. Rays see only the current mesh. Reduce resolution or passes if the work limit is reached.
+
+`sample_material` has no surrounding geometry. Pointiness is 0.5, the island value is 0, AO is 1 and an unlinked Bevel normal is the input surface normal. Bake the maps to check how the shape affects shading.
 
 `bake_materials` returns linear colors, bottom row first. The bits in `extensions` are 1 for coat and coat normal, 2 for sheen, 4 for specular and 8 for transmission. The pairs in `checks["ior_range"]` give the minimum and maximum index of refraction for each material. Discard the maps if `accepted` is false. Keep the original shader if `not_in_maps` is nonzero. If the work limit is exceeded, the exception reports `work_limit` in `diagnostic["reason"]`.

@@ -49,6 +49,15 @@
 // - GABOR: Vector, Scale, Frequency, Anisotropy, Orientation (2D angle),
 //   Orientation (3D direction) (param: 2D / 3D) -> 0 Value, 1 Phase,
 //   2 Intensity (material_nodes_gabor.rt).
+// - GEOMETRY: no inputs -> 0 Position, 1 Normal, 2 Tangent, 3 True Normal,
+//   4 Incoming, 5 Parametric, 6 Backfacing, 7 Pointiness, 8 Random Per
+//   Island. AMBIENT_OCCLUSION: Color, Distance, Normal (params: samples,
+//   inside, only local) -> 0 Color, 1 AO. BEVEL: Radius, Normal (param:
+//   samples) -> 0 Normal. Pointiness, Random Per Island, AO and Bevel look
+//   at the mesh (material_nodes_geometry.rt): evaluate_at gives them the
+//   mesh's scene and where the point lies; without one (evaluate), AO is
+//   1, Bevel the shading normal, Pointiness 0.5 and Random Per Island 0,
+//   as Cycles where it cannot trace.
 //
 // Shaders combine as Cycles combines closures: Mix Shader weighs its two
 // inputs by 1 - Fac and Fac (Fac clamped to 0..1), Add Shader sums them,
@@ -66,7 +75,7 @@
 // whose node kinds or parameters are unknown, or whose last node is not a
 // shader.
 
-use crate::material::{Input, Node, Point, NONE};
+use crate::material::{Input, Node, Point, NONE, P_BASE_COLOR, P_EMISSION_COLOR, P_EMISSION_STRENGTH, P_IOR, P_METALLIC, P_NORMAL, P_ROUGHNESS, P_TRANSMISSION};
 use crate::material_hash::{floor_i, whole_real};
 use crate::material_nodes_ops as ops;
 use crate::material_nodes_tex as tex;
@@ -76,6 +85,8 @@ use crate::numeric::root;
 use crate::material_nodes_gabor as gab;
 use crate::material_nodes_noise as nfull;
 use crate::material_nodes_voronoi as vfull;
+use crate::material_nodes_geometry as geo;
+use crate::material_nodes_geometry::{At, Scene};
 
 // material.rt's kinds, the same numbers.
 pub const TEXCOORD: usize = crate::material::TEXCOORD;
@@ -121,7 +132,10 @@ pub const ADD_SHADER: usize = 39;
 pub const NOISE_FULL: usize = 40;
 pub const VORONOI_FULL: usize = 41;
 pub const GABOR: usize = 42;
-pub const LAST_KIND: usize = 42;
+pub const GEOMETRY: usize = 43;
+pub const AMBIENT_OCCLUSION: usize = 44;
+pub const BEVEL: usize = 45;
+pub const LAST_KIND: usize = 45;
 
 // PRINCIPLED_FULL inputs.
 pub const P2_BASE_COLOR: usize = 0;
@@ -177,7 +191,7 @@ pub const T_COLOR: usize = 1;
 pub const T_VECTOR: usize = 2;
 pub const T_SHADER: usize = 3;
 
-const SLOTS: usize = 5;
+const SLOTS: usize = 9;
 
 pub fn constant(v: f64) -> Input {
     crate::material::constant(v)
@@ -236,6 +250,9 @@ pub fn shape(kind: usize) -> (usize, usize, usize) {
         NOISE_FULL => (9, 2, 3),
         VORONOI_FULL => (9, 5, 4),
         GABOR => (6, 3, 1),
+        GEOMETRY => (0, 9, 0),
+        AMBIENT_OCCLUSION => (3, 2, 3),
+        BEVEL => (2, 1, 1),
         _ => (NONE, NONE, NONE),
     }
 }
@@ -243,7 +260,9 @@ pub fn shape(kind: usize) -> (usize, usize, usize) {
 // The type of output `out` of node n.
 pub fn output_type(n: &Node, out: usize) -> usize {
     match n.kind {
-        TEXCOORD | MAPPING | BUMP | VECTOR_ROTATE | COMBINE_XYZ => T_VECTOR,
+        TEXCOORD | MAPPING | BUMP | VECTOR_ROTATE | COMBINE_XYZ | BEVEL => T_VECTOR,
+        GEOMETRY => if out <= 5 { T_VECTOR } else { T_VALUE },
+        AMBIENT_OCCLUSION => if out == 0 { T_COLOR } else { T_VALUE },
         NOISE | NOISE_FULL => if out == 1 { T_COLOR } else { T_VALUE },
         VORONOI | VORONOI_FULL => if out == 1 { T_COLOR } else if out == 2 { T_VECTOR } else { T_VALUE },
         BRICK | RAMP | WAVE | GRADIENT | CHECKER | MAGIC => if out == 0 { T_COLOR } else { T_VALUE },
@@ -330,6 +349,9 @@ pub fn node(kind: usize) -> Node {
             let o = g.orientation_3d;
             (vec![v0.clone(), constant(5.0), constant(2.0), constant(1.0), constant(g.orientation_2d), vector(o[0], o[1], o[2])], vec![0.0])
         }
+        GEOMETRY => (vec![], vec![]),
+        AMBIENT_OCCLUSION => (vec![color(1.0, 1.0, 1.0), constant(1.0), unlinked_normal()], vec![16.0, 0.0, 0.0]),
+        BEVEL => (vec![constant(0.05), unlinked_normal()], vec![4.0]),
         _ => (vec![], vec![]),
     };
     Node { kind: kind, inputs: inputs, params: params, stops: vec![] }
@@ -376,6 +398,8 @@ fn params_valid(n: &Node) -> bool {
         NOISE_FULL => whole_in(p[0], 1, 4) && ops::choice(p[1], nfull::NOISE_LAST) && flag(p[2]),
         VORONOI_FULL => whole_in(p[0], 1, 4) && ops::choice(p[1], vfull::FEATURE_LAST) && ops::choice(p[2], vfull::METRIC_LAST) && flag(p[3]),
         GABOR => flag(p[0]),
+        AMBIENT_OCCLUSION => whole_in(p[0], 1, geo::MAX_SAMPLES) && flag(p[1]) && flag(p[2]),
+        BEVEL => whole_in(p[0], 2, geo::MAX_SAMPLES),
         _ => true,
     }
 }
@@ -457,6 +481,10 @@ pub fn work_of(g: &Vec<Node>) -> (usize, usize) {
             NOISE_FULL => noise_work(ops::index_of(n.params[0]), detail_bound(&n.inputs[3])),
             VORONOI_FULL => vfull::voronoi_work(ops::index_of(n.params[0]), ops::index_of(n.params[1]), ops::index_of(n.params[2]), detail_bound(&n.inputs[3])),
             GABOR => if n.params[0] == 1.0 { 1100 } else { 500 },
+            // Rays, a BVH walk each (its node visits are budgeted apart).
+            AMBIENT_OCCLUSION => geo::RAY_WORK * ops::index_of(n.params[0]),
+            BEVEL => geo::RAY_WORK * ops::index_of(n.params[0]),
+            GEOMETRY => 4,
             _ => 1,
         };
         if n.kind == BUMP {
@@ -471,6 +499,18 @@ pub fn work_of(g: &Vec<Node>) -> (usize, usize) {
 fn noise_work(dims: usize, detail: usize) -> usize {
     let per = if dims == 4 { 24 } else if dims == 3 { 8 } else { 6 };
     per * (3 * (detail + 2) + dims)
+}
+
+// Whether a graph has a node that looks at the mesh (Pointiness, Random
+// Per Island, AO, Bevel), so a bake builds the mesh's scene for it.
+pub fn uses_mesh(g: &Vec<Node>) -> bool {
+    for i in 0..g.len() {
+        let k = g[i].kind;
+        if k == GEOMETRY || k == AMBIENT_OCCLUSION || k == BEVEL {
+            return true;
+        }
+    }
+    false
 }
 
 // The whole octaves a Detail input can ask for (0..15).
@@ -773,12 +813,12 @@ fn out3(c: [f64; 3], w: f64) -> [f64; 4] {
 // Which outputs of each node a result needs (bit k: output k), from the
 // roots back. In an offset evaluation (bump), only the Height is a root
 // and a bump passes through its Normal input.
-fn wanted(g: &Vec<Node>, height: Option<&Input>) -> Vec<u8> {
+fn wanted(g: &Vec<Node>, height: Option<&Input>) -> Vec<u16> {
     let n = g.len();
-    let mut want = vec![0u8; n];
-    let mark = |want: &mut Vec<u8>, inp: &Input| {
+    let mut want = vec![0u16; n];
+    let mark = |want: &mut Vec<u16>, inp: &Input| {
         if inp.node != NONE {
-            want[inp.node] |= 1u8 << inp.out;
+            want[inp.node] |= 1u16 << inp.out;
         }
     };
     match height {
@@ -820,7 +860,6 @@ fn principled_closure(g: &Vec<Node>, vals: &Vals, n: &Node, p: &Point) -> Closur
     let col = |k: usize| as_color(g, vals, &i[k]);
     let mut c = no_closure();
     if n.kind == PRINCIPLED {
-        use crate::material::{P_BASE_COLOR, P_EMISSION_COLOR, P_EMISSION_STRENGTH, P_IOR, P_METALLIC, P_NORMAL, P_ROUGHNESS, P_TRANSMISSION};
         c.base_color = col(P_BASE_COLOR);
         c.metallic = val(P_METALLIC);
         c.roughness = val(P_ROUGHNESS);
@@ -886,7 +925,7 @@ fn principled_closure(g: &Vec<Node>, vals: &Vals, n: &Node, p: &Point) -> Closur
 // Evaluate the wanted nodes at p (the rest give zeros); `bumps` false
 // inside a bump's offset evaluation (bump nodes then pass their normal
 // through). Shader nodes fill `shaders`.
-fn eval_all(g: &Vec<Node>, p: &Point, view: &View, bumps: bool, want: &Vec<u8>, shaders: &mut Vec<Option<Closure>>) -> Option<Vals> {
+fn eval_all(g: &Vec<Node>, p: &Point, view: &View, bumps: bool, want: &Vec<u16>, shaders: &mut Vec<Option<Closure>>, scene: Option<&Scene>, at: At, budget: &mut usize) -> Option<Vals> {
     let mut vals: Vals = Vec::with_capacity(g.len());
     let mut offset_cache: Vec<((u64, usize, usize), [f64; 2])> = Vec::new();
     for i in 0..g.len() {
@@ -1025,11 +1064,14 @@ fn eval_all(g: &Vec<Node>, p: &Point, view: &View, bumps: bool, want: &Vec<u8>, 
                         let py = moved(p, s3(dy, width));
                         let mut sx = Vec::new();
                         let mut sy = Vec::new();
-                        let vx = match eval_all(g, &px, view, false, &offset_want, &mut sx) {
+                        // The moved points keep their triangle, with their own weights.
+                        let atx = match scene { Some(sc) => { let mut a = sc.weights(at.tri, px.position); a.passes = at.passes; a } None => at };
+                        let aty = match scene { Some(sc) => { let mut a = sc.weights(at.tri, py.position); a.passes = at.passes; a } None => at };
+                        let vx = match eval_all(g, &px, view, false, &offset_want, &mut sx, scene, atx, budget) {
                             Some(v) => v,
                             None => return None,
                         };
-                        let vy = match eval_all(g, &py, view, false, &offset_want, &mut sy) {
+                        let vy = match eval_all(g, &py, view, false, &offset_want, &mut sy, scene, aty, budget) {
                             Some(v) => v,
                             None => return None,
                         };
@@ -1134,6 +1176,50 @@ fn eval_all(g: &Vec<Node>, p: &Point, view: &View, bumps: bool, want: &Vec<u8>, 
                 out[0] = out1(v);
                 out[1] = out1(ph);
                 out[2] = out1(it);
+            }
+            GEOMETRY => {
+                out[0] = out3(p.position, 0.0);
+                out[1] = out3(p.normal, 0.0);
+                // Cycles' tangent from generated coordinates: around Z.
+                let radial = [-(p.generated[1] - 0.5), p.generated[0] - 0.5, 0.0];
+                let across = unit(ops::cross3(radial, p.normal), [0.0; 3]);
+                out[2] = out3(ops::cross3(p.normal, across), 0.0);
+                out[3] = out3(p.geo_normal, 0.0);
+                out[4] = out3(view.incoming, 0.0);
+                out[5] = out3([at.w[0], at.w[1], 0.0], 0.0);
+                out[6] = out1(if view.backfacing { 1.0 } else { 0.0 });
+                out[7] = out1(match scene { Some(sc) => sc.pointiness_at(&at), None => 0.5 });
+                out[8] = out1(match scene { Some(sc) => sc.island_at(&at), None => 0.0 });
+            }
+            AMBIENT_OCCLUSION => {
+                let n = normal_input(g, &vals, &inp[2], p.normal);
+                let distance = val(&vals, 1);
+                let ao = match scene {
+                    Some(sc) if at.tri != NONE => match geo::ambient_occlusion(sc, &at, p.position, n, distance, ops::index_of(prm[0]), prm[1] != 0.0, budget) {
+                        Some(a) => a,
+                        None => return None,
+                    },
+                    _ => 1.0,
+                };
+                let c = col(&vals, 0);
+                out[0] = out3([c[0] * ao, c[1] * ao, c[2] * ao], 1.0);
+                out[1] = out1(ao);
+            }
+            BEVEL => {
+                let radius = val(&vals, 0);
+                let b = match scene {
+                    Some(sc) if at.tri != NONE => match geo::bevel(sc, &at, p.position, p.geo_normal, p.normal, radius, ops::index_of(prm[0]), view.backfacing, budget) {
+                        Some(n) => n,
+                        None => return None,
+                    },
+                    _ => p.normal,
+                };
+                // A linked Normal keeps its own turn (Cycles: normalize(ref + bevel - N)).
+                let r = if inp[1].node == NONE { b } else {
+                    let rn = as_color(g, &vals, &inp[1]);
+                    unit([rn[0] + b[0] - p.normal[0], rn[1] + b[1] - p.normal[1], rn[2] + b[2] - p.normal[2]], p.normal)
+                };
+                out[0] = out3(r, 0.0);
             }
             MATH_FULL => {
                 let mut r = ops::math(ops::index_of(prm[0]), val(&vals, 0), val(&vals, 1), val(&vals, 2));
@@ -1258,7 +1344,7 @@ fn eval_all(g: &Vec<Node>, p: &Point, view: &View, bumps: bool, want: &Vec<u8>, 
         }
         if output_type(n, 0) != T_SHADER {
             for k in 0..SLOTS {
-                if want[i] & (1u8 << k) != 0 && !(out[k][0].is_finite() && out[k][1].is_finite() && out[k][2].is_finite() && out[k][3].is_finite()) {
+                if want[i] & (1u16 << k) != 0 && !(out[k][0].is_finite() && out[k][1].is_finite() && out[k][2].is_finite() && out[k][3].is_finite()) {
                     return None;
                 }
             }
@@ -1296,7 +1382,7 @@ fn finite_surface(s: &SurfaceFull) -> bool {
 // point: the outputs the material uses. Make it once per graph for many
 // evaluations (evaluate_prepared).
 pub struct Prepared {
-    want: Vec<u8>,
+    want: Vec<u16>,
 }
 
 pub fn prepare(g: &Vec<Node>) -> Prepared {
@@ -1310,11 +1396,20 @@ pub fn evaluate_full(g: &Vec<Node>, p: &Point, view: &View) -> Option<SurfaceFul
 }
 
 pub fn evaluate_prepared(g: &Vec<Node>, prep: &Prepared, p: &Point, view: &View) -> Option<SurfaceFull> {
+    let mut budget = usize::MAX;
+    evaluate_at(g, prep, p, view, None, geo::nowhere(), &mut budget)
+}
+
+// The same with the mesh's scene and where p lies on it (triangle and
+// weights), for the nodes that look at the mesh. Their rays spend
+// `budget` (BVH node visits); None when it runs out or a value is not
+// finite.
+pub fn evaluate_at(g: &Vec<Node>, prep: &Prepared, p: &Point, view: &View, scene: Option<&Scene>, at: At, budget: &mut usize) -> Option<SurfaceFull> {
     if prep.want.len() != g.len() {
         return None;
     }
     let mut shaders = Vec::with_capacity(g.len());
-    if eval_all(g, p, view, true, &prep.want, &mut shaders).is_none() {
+    if eval_all(g, p, view, true, &prep.want, &mut shaders, scene, at, budget).is_none() {
         return None;
     }
     let c = linked_shader(&shaders, &link(g.len() - 1, 0));
@@ -1333,11 +1428,12 @@ pub fn probe(g: &Vec<Node>, p: &Point, node: usize, out: usize) -> [f64; 4] {
         return [f64::NAN; 4];
     }
     let mut shaders = Vec::with_capacity(g.len());
-    let mut want = vec![0u8; g.len()];
+    let mut want = vec![0u16; g.len()];
     for k in 0..g.len() {
-        want[k] = 31;
+        want[k] = 0x1ff;
     }
-    match eval_all(g, p, &bake_view(p), true, &want, &mut shaders) {
+    let mut budget = usize::MAX;
+    match eval_all(g, p, &bake_view(p), true, &want, &mut shaders, None, geo::nowhere(), &mut budget) {
         Some(vals) => vals[node][out],
         None => [f64::NAN; 4],
     }

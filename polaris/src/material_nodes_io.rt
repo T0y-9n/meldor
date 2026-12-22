@@ -442,7 +442,7 @@ fn emit_maps(maps: &Maps, s: &Settings, faces: usize, graphs: usize) -> Result<(
     }
     Ok(())
 }
-fn run_bake(input: &mut Input) -> Result<(), &'static str> {
+fn run_bake(input: &mut Input, ray_passes: usize) -> Result<(), &'static str> {
     let width = input.count(MAX_SIDE)?;
     let height = input.count(MAX_SIDE)?;
     if width == 0 || height == 0 || width * height > MAX_PIXELS {
@@ -454,6 +454,7 @@ fn run_bake(input: &mut Input) -> Result<(), &'static str> {
         uv_set: input.count(3)?,
         margin: input.count(MAX_MARGIN)?,
         edges: input.count(1)?,
+        ray_passes,
     };
     let geometry: Geometry = bake_io::read_mesh(input)?;
     let faces = geometry.mesh.face_starts.len().saturating_sub(1);
@@ -521,7 +522,11 @@ pub fn dispatch(source: &str) -> bool {
             }
             Err(reason) => Err(reason),
         },
-        Ok("bake") => run_bake(&mut input),
+        Ok("bake") => run_bake(&mut input, material_nodes_bake::RAY_PASSES),
+        Ok("bake_passes") => match input.count(material_nodes_bake::MAX_RAY_PASSES) {
+            Ok(0) | Err(_) => Err("ray_passes"),
+            Ok(count) => run_bake(&mut input, count),
+        },
         _ => Err("mode"),
     };
     if let Err(reason) = result {

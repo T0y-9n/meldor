@@ -160,7 +160,7 @@ fn read_spline(r: &mut Reader<'_, '_>, main: bool, smooth: f64) -> Result<(Splin
         _ => n,
     };
     if rows > MAX_ROWS { return Err("budget"); }
-    let passes = if main && rows >= 3 { 1 + (real(resolution) * smooth) as usize } else { 1 };
+    let passes = if main && rows >= 3 { 1 + crate::numeric::floor_count(real(resolution) * smooth) } else { 1 };
     let cost = if kind == KIND_NURBS { order * order } else { passes };
     if cost > r.work / rows { return Err("budget"); }
     let work = rows * cost + normals;

@@ -16,7 +16,6 @@ from bpy.props import EnumProperty, IntProperty, StringProperty
 from bpy_extras.io_utils import ExportHelper
 
 import meldor
-from meldor import lod, parts, lod_views
 
 from .meldor_assembly import _has_selected_assembly
 from .meldor_mesh_ui import _localized_error
@@ -123,10 +122,10 @@ def _failure(exc):
 
 def _selected(context):
     obj = context.active_object
-    if obj is None or not obj.select_get(view_layer=context.view_layer) or not obj.get(parts.ID):
+    if obj is None or not obj.select_get(view_layer=context.view_layer) or not obj.get(meldor.parts.ID):
         raise ValueError(_text("Select a part from the original assembly.",
                                "元の組み立ての部品を選択してください。"))
-    group = parts.assembly(obj)
+    group = meldor.parts.assembly(obj)
     if group not in context.scene.collection.children_recursive:
         raise ValueError(_text("Select an assembly in the current scene.",
                                "現在のシーンにある組み立てを選択してください。"))
@@ -157,7 +156,7 @@ def _clear_previews(_unused):
 def _budget(near, placed, detail, custom_percent, max_triangles):
     if not (type(near) is type(placed) is int and 0 < near and 0 < placed):
         raise ValueError(_text("No triangles were measured.", "三角形を計測できませんでした。"))
-    profile = lod.LEVELS[detail][2]
+    profile = meldor.lod.LEVELS[detail][2]
     percent = min(profile, custom_percent or profile)
     cap = near * percent // 100
     if max_triangles:
@@ -169,7 +168,7 @@ def _budget(near, placed, detail, custom_percent, max_triangles):
 def _measure(group, detail, custom_percent, max_triangles):
     result = {"group": group, "detail": detail, "errors": [], "ready": False}
     try:
-        prepared = lod.prepare(group, levels=(detail,))
+        prepared = meldor.lod.prepare(group, levels=(detail,))
         reference = prepared["levels"][0]
         candidate = prepared["levels"][detail]
         stats = candidate["report"]
@@ -181,7 +180,7 @@ def _measure(group, detail, custom_percent, max_triangles):
                                           "配置後の三角形数が予算を超えています。"))
         if detail:
             result["openings"] = candidate["geometry"]["openings"]
-            views = lod_views.compare_views(reference, candidate)
+            views = meldor.lod_views.compare_views(reference, candidate)
             result["views"] = views
             if any(row["outer_max_distance_px"] > views["limit_px"] for row in views["views"].values()):
                 result["errors"].append(_text("The outer contour exceeds the tolerance.",
@@ -411,7 +410,7 @@ class OBJECT_OT_meldor_lod_export(_ObjectMode, bpy.types.Operator, ExportHelper)
                                                  "選択中の組み立てまたは計測結果が変わりました。もう一度計測してください。")))
         prepared = entry["prepared"]
         try:
-            lod.check_current(entry["group"], prepared)
+            meldor.lod.check_current(entry["group"], prepared)
         except _ERRORS as exc:
             entry["errors"].append(_failure(exc))
             entry["ready"] = False
@@ -421,9 +420,9 @@ class OBJECT_OT_meldor_lod_export(_ObjectMode, bpy.types.Operator, ExportHelper)
             path = _destination(self.filepath, self.file_format)
             variant = prepared["levels"][entry["detail"]]
             if self.file_format == 'DESIGN':
-                lod._save_design(path, variant)
+                meldor.lod._save_design(path, variant)
             else:
-                lod._save_project(context, path, variant)
+                meldor.lod._save_project(context, path, variant)
         except _ERRORS as exc:
             entry["export_error"] = _failure(exc)
             return self._cancel(exc)

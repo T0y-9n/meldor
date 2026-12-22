@@ -4,10 +4,14 @@
 import bpy
 from bpy.app.handlers import persistent
 
-from meldor import audit_mesh
-from meldor.audit_mesh import _selected_mesh
+import meldor as m
 
 from .meldor_mesh_ui import _localized_error
+
+
+def _selected_mesh(context):
+    from meldor.audit_mesh import _selected_mesh as selected_mesh
+    return selected_mesh(context)
 
 
 _ACTION = ("Audit Mesh Shape", "形状検査")
@@ -227,7 +231,7 @@ class OBJECT_OT_meldor_audit(bpy.types.Operator):
         global _last_result
         try:
             source = _selected_mesh(context)
-            result = audit_mesh(source, context=context)
+            result = m.audit_mesh(source, context=context)
         except (ValueError, RuntimeError, ReferenceError) as exc:
             detail = _localized_error(exc, ("", "選択中のメッシュとビューレイヤーを確認してください。"),
                                       _CORE_ERRORS)

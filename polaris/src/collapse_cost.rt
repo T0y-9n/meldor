@@ -73,6 +73,18 @@ pub fn evaluate(a: [f64; 3], b: [f64; 3], qa: [f64; 10], qb: [f64; 10]) -> Optio
     Some((best, cost))
 }
 
+// The spatial trace equals the sum of the input plane areas, with the
+// same multiplicities as the quadric. Compare error/area against the
+// mean original triangle area divided by nine, without a square root.
+pub fn within_patch(qa: [f64; 10], qb: [f64; 10], p: [f64; 3], planes: usize) -> bool {
+    let mut q = [0.0; 10];
+    for i in 0..10 {
+        q[i] = qa[i] + qb[i];
+    }
+    let area = q[0] + q[4] + q[7];
+    error(&q, p) * 9.0 * crate::numeric::real(planes) <= area * area
+}
+
 // Error at x, clamped near zero. NaN when it is not finite or clearly
 // negative, which the caller turns into a rejection.
 fn error(q: &[f64; 10], x: [f64; 3]) -> f64 {

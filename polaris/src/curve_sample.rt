@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Lengths, sampling and resampling along evaluated splines.
 use crate::curve::{evaluate, lerp, lerp_value, spline, unit, Evaluated, Spline, KIND_POLY, NORMAL_FREE, STATUS_DONE};
-use crate::numeric::real;
+use crate::numeric::{floor_count, real};
 
 // Distance along the points from the first: one entry per point, plus
 // the total round the closing segment when cyclic.
@@ -117,20 +117,6 @@ pub fn parameter(e: &Evaluated) -> Vec<f64> {
         out.push(if total > 0.0 { e.lengths[i] / total } else { 0.0 });
     }
     out
-}
-
-fn floor_count(x: f64) -> usize {
-    // Whole part of a non-negative number.
-    if !(x >= 0.0) {
-        return 0;
-    }
-    let x = x.min(1.0e7);
-    let shifted = x + 4503599627370496.0; // 2^52: rounds to a whole number
-    let mut n = (shifted.to_bits() - 4503599627370496.0f64.to_bits()) as usize;
-    if real(n) > x {
-        n -= 1;
-    }
-    n
 }
 
 // Resample Curve, Count mode: `count` points at equal lengths.

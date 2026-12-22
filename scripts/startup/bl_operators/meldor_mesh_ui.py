@@ -65,7 +65,7 @@ def _localized_error(exc, fallback, messages=None):
 
 
 def available(name):
-    return bool(getattr(md, "available", True)) and callable(getattr(md, name, None))
+    return md.available and md._has_operation(name)
 
 
 def mesh_object(context):

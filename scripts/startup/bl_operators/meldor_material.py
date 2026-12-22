@@ -30,6 +30,9 @@ _FIELDS = {
     "height": ("Height (px)", "高さ（画素）", "Height of each map", "各画像の高さです。"),
     "margin": ("Margin (px)", "余白（画素）", "Extend baked values into the UV padding",
                "UV島の外側へ画像の値を広げる幅です。"),
+    "ray_passes": ("AO and Bevel Passes", "AOとベベルの計算回数",
+                   "Multiply ray samples for ambient occlusion and bevel on this mesh",
+                   "このメッシュの陰影と角の丸みを計算する光線の数を増やします。"),
     "uv_map": ("UV Map", "UVマップ", "Leave blank to use the active UV map",
                "空欄ではアクティブなUVマップを使います。"),
     "edges": ("Edge Sampling", "縁のサンプリング",
@@ -172,6 +175,7 @@ class OBJECT_OT_meldor_bake_material(bpy.types.Operator):
     width: _field("width", IntProperty, default=512, min=1, max=1024)
     height: _field("height", IntProperty, default=512, min=1, max=1024)
     margin: _field("margin", IntProperty, default=8, min=0, max=64)
+    ray_passes: _field("ray_passes", IntProperty, default=1, min=1, max=64, options={'SKIP_SAVE'})
     uv_map: _field("uv_map", StringProperty, options={'SKIP_SAVE'})
     edges: _field("edges", EnumProperty, items=enum_items(_EDGES), default='nearest')
 
@@ -212,6 +216,11 @@ class OBJECT_OT_meldor_bake_material(bpy.types.Operator):
             if not self.uv_map and active is not None:
                 layout.label(text=text("Active UV map · {name}", "アクティブなUVマップ · {name}").format(name=active.name),
                              translate=False)
+        if source is not None and any(
+                node.bl_idname in {"ShaderNodeAmbientOcclusion", "ShaderNodeBevel"}
+                for slot in source.material_slots if slot.material and slot.material.node_tree
+                for node in slot.material.node_tree.nodes):
+            draw_fields(layout, self, (("ray_passes", *_FIELDS["ray_passes"][:2]),))
         draw_fields(layout, self, (("edges", *_FIELDS["edges"][:2]), ("create_copy", *_FIELDS["create_copy"][:2])))
 
     def execute(self, context):
@@ -233,7 +242,7 @@ class OBJECT_OT_meldor_bake_material(bpy.types.Operator):
                 raise _InputError(text("The source mesh needs an active UV map.",
                                        "元のメッシュにアクティブなUVマップが必要です。"))
             options = dict(uv_map=self.uv_map or None, width=self.width, height=self.height,
-                           margin=self.margin, edges=self.edges, context=context)
+                           margin=self.margin, edges=self.edges, context=context, ray_passes=self.ray_passes)
             if self.create_copy:
                 copy, images, result = m.bake_material_copy(source, **options)
                 result["copy_name"] = copy.name

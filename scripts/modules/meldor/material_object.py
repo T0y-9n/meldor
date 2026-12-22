@@ -326,7 +326,7 @@ def _pack_images(name, width, height, result, diagnostics):
 
 
 def bake_material_object(obj, *, uv_map=None, width=512, height=512, margin=8,
-                         edges='nearest', context=None, extended=None):
+                         edges='nearest', context=None, extended=None, ray_passes=1):
     """Return (images, result) for the evaluated local mesh, without assigning images.
 
     Use the active UV map when uv_map is None. The bake uses the evaluated
@@ -335,7 +335,8 @@ def bake_material_object(obj, *, uv_map=None, width=512, height=512, margin=8,
     maps. Set extended=True for the full procedural shader or False for the
     four-map path with source image bindings. All images are packed after
     the UV and material checks pass. ValueError.report describes the failed stage.
-    The result retains emission_scale for later use.
+    The result retains emission_scale for later use. Increase ray_passes
+    for a smoother Ambient Occlusion or Bevel bake on the evaluated mesh.
     """
     if extended is not None and type(extended) is not bool:
         raise _error("Use True, False or None for extended.", "extended は True、False、None から指定してください。", "input")
@@ -355,6 +356,7 @@ def bake_material_object(obj, *, uv_map=None, width=512, height=512, margin=8,
     inputs = {"images": textures.images, "bindings": textures.bindings} if textures.images else {}
     if extended:
         inputs["extended"] = True
+    inputs["ray_passes"] = ray_passes
     try:
         result = mesh_material.bake_materials(mesh, graphs, face_material, width=width, height=height,
                                               uv_set=0, margin=margin, edges=edges, **inputs)
@@ -374,6 +376,7 @@ def bake_material_object(obj, *, uv_map=None, width=512, height=512, margin=8,
               "texture_layers": textures.layers,
               "source_images": len(textures.images)}
     if extended:
+        result["ray_passes"] = ray_passes
         checks = result["checks"]
         result["unmapped"] = [_text(en, ja) for bit, en, ja in _UNMAPPED if checks["not_in_maps"] & bit]
         result["coats"] = []

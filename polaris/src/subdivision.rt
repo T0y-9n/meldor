@@ -362,6 +362,24 @@ fn uv_sharpness(
     (es, vs)
 }
 
+// Each base quad is a single OpenSubdiv grid. An n-gon instead starts a
+// separate grid at each base corner. At later levels the child index is a
+// base-four digit of the output face index. Preserve the first grid corner
+// through the hierarchy so the render diagonal follows the curved surface.
+fn grid_corner(base: &Mesh, parent: usize, face: usize, levels: usize) -> usize {
+    let mut path = face;
+    let mut turn = 0;
+    for _ in 1..levels {
+        turn += path & 3;
+        path >>= 2;
+    }
+    let start = base.face_starts[parent];
+    if base.face_starts[parent + 1] - start == 4 {
+        turn += path - start;
+    }
+    (4 - (turn & 3)) & 3
+}
+
 pub fn subdivide(mesh: &Mesh, s: &Settings) -> Output {
     subdivide_with_edge_flags(mesh, s, false, &[], &[])
 }
@@ -573,6 +591,26 @@ pub fn subdivide_with_edge_flags(
     let mut out_mesh = empty_mesh();
     out_mesh.positions = positions;
     out_mesh.face_starts = starts;
+    // Rotate the final corners and their UV indices together, after limit
+    // evaluation. Intermediate topology and the zero-level input stay intact.
+    if done > 0 {
+        for f in 0..nf_out {
+            let offset = grid_corner(mesh, face_source[f], f, done);
+            if offset != 0 {
+                let i = 4 * f;
+                let old = [corners[i], corners[i + 1], corners[i + 2], corners[i + 3]];
+                for k in 0..4 {
+                    corners[i + k] = old[(k + offset) & 3];
+                }
+                if has_uv {
+                    let uv = [uv_corners[i], uv_corners[i + 1], uv_corners[i + 2], uv_corners[i + 3]];
+                    for k in 0..4 {
+                        uv_corners[i + k] = uv[(k + offset) & 3];
+                    }
+                }
+            }
+        }
+    }
     out_mesh.corners = corners;
     if has_uv {
         for k in 0..out_mesh.corners.len() {

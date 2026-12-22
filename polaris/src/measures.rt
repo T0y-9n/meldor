@@ -103,12 +103,12 @@ fn integer(text: &str, bounds: (i32, i32)) -> Option<i32> {
     Some(value)
 }
 
-fn rows<T>(
+fn rows<T, F: Fn(&[i32]) -> T>(
     text: &str,
     width: usize,
     count: (usize, usize),
     bounds: (i32, i32),
-    convert: impl Fn(&[i32]) -> T,
+    convert: F,
 ) -> Option<Vec<T>> {
     // An i32 has at most 11 characters. Bound the token before examining
     // it, then validate the number of values before reserving memory.

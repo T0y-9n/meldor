@@ -96,6 +96,8 @@ mod material_nodes_bake;
 mod material_nodes_ops;
 mod material_nodes_tex;
 mod material_nodes_gabor;
+mod material_nodes_geometry;
+mod material_nodes_rays;
 mod material_nodes_noise;
 mod material_nodes_voronoi;
 mod material_nodes_io;
@@ -112,6 +114,7 @@ mod mesh_tidy;
 mod mesh_tidy_join;
 mod mirror_pairs;
 mod modifiers;
+mod motion_map;
 mod normal_bake;
 mod numeric;
 mod panel_edges;
@@ -140,6 +143,10 @@ mod shape_edit_bisect;
 mod sight;
 mod silhouette;
 mod simplify;
+mod skin_fit;
+mod skin_gap;
+mod skin_refine;
+mod skin_motion_io;
 mod smooth;
 mod smooth_normals;
 mod station;
@@ -244,7 +251,8 @@ fn main() -> std::process::ExitCode {
 }
 
 fn evaluate(src: &str) -> std::process::ExitCode {
-    if curve_io::dispatch(src) || curve_shape_io::dispatch(src)
+    if skin_motion_io::dispatch(src)
+        || curve_io::dispatch(src) || curve_shape_io::dispatch(src)
         || material_light::light_io::dispatch(src)
         || batch_io::dispatch(src) || bake_io::dispatch(src)
         || generate_io::dispatch(src) || cleanup_io::dispatch(src)
@@ -405,7 +413,7 @@ fn evaluate(src: &str) -> std::process::ExitCode {
                 ));
             }
             "fillet" if a.get(1) == Some(&"mesh") => fillet_io::run(&a[1..]),
-            "reduce" if a.get(1) == Some(&"mesh") => reduce_io::run(&a[1..]),
+            "reduce" if a.get(1) == Some(&"mesh") || a.get(1) == Some(&"mesh_normals") => reduce_io::run(&a[1..]),
             "subdivide" => subdivide_io::run(&a[1..]),
             "shading" => shading_io::run(&a[1..]),
             "measure" => measures::run(&a[1..]),

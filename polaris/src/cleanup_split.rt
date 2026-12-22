@@ -83,7 +83,7 @@ fn simple_polygon(poly: &[[f64; 2]]) -> bool {
     true
 }
 
-fn inside_diagonal(poly: &[usize], point: &impl Fn(usize) -> [f64; 2], i: usize, j: usize) -> bool {
+fn inside_diagonal<F: Fn(usize) -> [f64; 2]>(poly: &[usize], point: &F, i: usize, j: usize) -> bool {
     let (a, b) = (point(poly[i]), point(poly[j]));
     let centre = [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])];
     let mut inside = false;
@@ -105,8 +105,8 @@ fn inside_diagonal(poly: &[usize], point: &impl Fn(usize) -> [f64; 2], i: usize,
 }
 
 // Split a polygon (corner indices into the mesh) by its sharpest fold.
-fn split_poly(pos: &Vec<[f64; 3]>, corners: &Vec<usize>, poly: Vec<usize>,
-    point: &impl Fn(usize) -> [f64; 2], chord_limit: f64, out: &mut Vec<Vec<usize>>, work: &mut usize) -> bool {
+fn split_poly<F: Fn(usize) -> [f64; 2]>(pos: &Vec<[f64; 3]>, corners: &Vec<usize>, poly: Vec<usize>,
+    point: &F, chord_limit: f64, out: &mut Vec<Vec<usize>>, work: &mut usize) -> bool {
     let n = poly.len();
     if n <= 3 {
         out.push(poly);

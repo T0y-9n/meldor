@@ -1,0 +1,620 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: the ray queries of the Ambient Occlusion and Bevel nodes: a
+// bounding volume hierarchy of the mesh's triangles built for many short
+// rays per pixel.
+//
+// The tree splits each node where the surface-area heuristic says a ray is
+// least likely to meet both halves (binned over 16 slots of the centroids'
+// extent, on each axis), as Cycles' BVH builder does; past depth 32 it
+// halves at the centroid median, so no tree is deeper than 32 + 21 levels
+// and a fixed stack of 128 entries suffices. A ray keeps 1 / direction, so
+// a box test has no division, and visits the nearer child first.
+//
+// Three queries, each spending one unit of a work budget per node visited
+// and per triangle tested and giving None when the budget runs out:
+// - closest: the nearest hit in (t_min, t_max];
+// - blocked: whether any hit lies in (t_min, t_max];
+// - each_hit: every hit in (t_min, t_max], for the Bevel node.
+// A triangle can be left out (the one the ray starts on).
+
+use crate::material_hash::whole_real;
+
+pub const NONE: usize = usize::MAX;
+pub const MAX_TRIANGLES: usize = 1_048_576;
+const LEAF: usize = 8;
+const BINS: usize = 16;
+const SAH_DEPTH: usize = 32;
+const STACK: usize = 128;
+
+// One node in one cache line of 64 bytes.
+#[derive(Clone, Copy)]
+struct Node {
+    lo: [f64; 3],
+    hi: [f64; 3],
+    first: usize, // leaf: first triangle; inner: left child (right is left + 1)
+    count: usize, // leaf: triangles (> 0); inner: 0
+}
+
+// A triangle in tree order: a corner, two edges, the caller's index.
+#[derive(Clone, Copy)]
+struct Tri {
+    v0: [f64; 3],
+    e1: [f64; 3],
+    e2: [f64; 3],
+    source: usize,
+}
+
+pub struct Rays {
+    nodes: Vec<Node>,
+    tris: Vec<Tri>,
+}
+
+pub struct Hit {
+    pub index: usize, // caller's triangle, NONE for a miss
+    pub t: f64,
+    pub b1: f64, // weights of corners 1 and 2
+    pub b2: f64,
+}
+
+pub fn miss() -> Hit {
+    Hit { index: NONE, t: 0.0, b1: 0.0, b2: 0.0 }
+}
+
+fn spend(work: &mut usize, units: usize) -> Option<()> {
+    if *work < units {
+        *work = 0;
+        return None;
+    }
+    *work -= units;
+    Some(())
+}
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn grow(lo: &mut [f64; 3], hi: &mut [f64; 3], p: [f64; 3]) {
+    for k in 0..3 {
+        if p[k] < lo[k] {
+            lo[k] = p[k];
+        }
+        if p[k] > hi[k] {
+            hi[k] = p[k];
+        }
+    }
+}
+
+fn area(lo: [f64; 3], hi: [f64; 3]) -> f64 {
+    let d = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+    if d[0] < 0.0 {
+        return 0.0;
+    }
+    d[0] * d[1] + d[1] * d[2] + d[2] * d[0]
+}
+
+// The slot of value c among BINS equal slots of [lo, lo + extent).
+fn slot(c: f64, lo: f64, extent: f64) -> usize {
+    let mut a = 0;
+    let mut b = BINS;
+    // Four halvings: the first k with c < lo + extent (k + 1) / BINS.
+    while b - a > 1 {
+        let m = (a + b) / 2;
+        let edge = lo + extent * whole_real(m as u64) / whole_real(BINS as u64);
+        if c < edge {
+            b = m;
+        } else {
+            a = m;
+        }
+    }
+    a
+}
+
+// Indices of keys[lo..hi] in increasing key order (a stable merge sort).
+fn sorted_by(order: &mut Vec<usize>, keys: &Vec<f64>, lo: usize, hi: usize) {
+    let n = hi - lo;
+    let mut a: Vec<usize> = Vec::with_capacity(n);
+    for i in lo..hi {
+        a.push(order[i]);
+    }
+    let mut b = vec![0usize; n];
+    let mut width = 1;
+    while width < n {
+        let mut s = 0;
+        while s < n {
+            let mid = (s + width).min(n);
+            let e = (s + 2 * width).min(n);
+            let (mut i, mut j, mut k) = (s, mid, s);
+            while k < e {
+                if i < mid && (j >= e || keys[a[i]] <= keys[a[j]]) {
+                    b[k] = a[i];
+                    i += 1;
+                } else {
+                    b[k] = a[j];
+                    j += 1;
+                }
+                k += 1;
+            }
+            s = e;
+        }
+        let t = a;
+        a = b;
+        b = t;
+        width *= 2;
+    }
+    for i in 0..n {
+        order[lo + i] = a[i];
+    }
+}
+
+// The tree of the triangles (each three finite corners); None for more
+// than MAX_TRIANGLES or a corner that is not finite.
+pub fn build(tris: &Vec<[[f64; 3]; 3]>) -> Option<Rays> {
+    let n = tris.len();
+    if n > MAX_TRIANGLES {
+        return None;
+    }
+    let mut centre: Vec<[f64; 3]> = Vec::new();
+    let mut tlo: Vec<[f64; 3]> = Vec::new();
+    let mut thi: Vec<[f64; 3]> = Vec::new();
+    if centre.try_reserve_exact(n).is_err() {
+        return None;
+    }
+    if tlo.try_reserve_exact(n).is_err() {
+        return None;
+    }
+    if thi.try_reserve_exact(n).is_err() {
+        return None;
+    }
+    for i in 0..n {
+        let t = tris[i];
+        let mut lo = [f64::MAX; 3];
+        let mut hi = [-f64::MAX; 3];
+        for k in 0..3 {
+            for c in 0..3 {
+                if !t[k][c].is_finite() {
+                    return None;
+                }
+            }
+            grow(&mut lo, &mut hi, t[k]);
+        }
+        tlo.push(lo);
+        thi.push(hi);
+        // The box's middle: finite even where the corners' sum is not.
+        centre.push([lo[0] * 0.5 + hi[0] * 0.5, lo[1] * 0.5 + hi[1] * 0.5, lo[2] * 0.5 + hi[2] * 0.5]);
+    }
+    let mut order: Vec<usize> = Vec::new();
+    if order.try_reserve_exact(n).is_err() {
+        return None;
+    }
+    for i in 0..n {
+        order.push(i);
+    }
+    let mut r = Rays { nodes: Vec::new(), tris: Vec::new() };
+    if n == 0 {
+        return Some(r);
+    }
+    // At most 2n - 1 nodes.
+    if r.nodes.try_reserve_exact(2 * n).is_err() {
+        return None;
+    }
+    r.nodes.push(Node { lo: [0.0; 3], hi: [0.0; 3], first: 0, count: 0 });
+    let mut keys = vec![0.0; n];
+    // (node, start, end, depth) still to split.
+    let mut todo: Vec<(usize, usize, usize, usize)> = vec![(0, 0, n, 0)];
+    while let Some((node, start, end, depth)) = todo.pop() {
+        let mut lo = [f64::MAX; 3];
+        let mut hi = [-f64::MAX; 3];
+        let mut clo = [f64::MAX; 3];
+        let mut chi = [-f64::MAX; 3];
+        for i in start..end {
+            grow(&mut lo, &mut hi, tlo[order[i]]);
+            grow(&mut lo, &mut hi, thi[order[i]]);
+            grow(&mut clo, &mut chi, centre[order[i]]);
+        }
+        r.nodes[node].lo = lo;
+        r.nodes[node].hi = hi;
+        let count = end - start;
+        if count <= LEAF {
+            r.nodes[node].first = start;
+            r.nodes[node].count = count;
+            continue;
+        }
+        // The best split: (cost, axis, first slot on the right).
+        let mut best = (f64::MAX, 3usize, 0usize);
+        if depth < SAH_DEPTH {
+            for axis in 0..3 {
+                let extent = chi[axis] - clo[axis];
+                if !(extent > 0.0) || !extent.is_finite() {
+                    continue;
+                }
+                let mut bin_n = [0usize; BINS];
+                let mut bin_lo = [[f64::MAX; 3]; BINS];
+                let mut bin_hi = [[-f64::MAX; 3]; BINS];
+                for i in start..end {
+                    let t = order[i];
+                    let b = slot(centre[t][axis], clo[axis], extent);
+                    bin_n[b] += 1;
+                    grow(&mut bin_lo[b], &mut bin_hi[b], tlo[t]);
+                    grow(&mut bin_lo[b], &mut bin_hi[b], thi[t]);
+                }
+                // Areas and counts of slots k.. from the right.
+                let mut right_area = [0.0; BINS];
+                let mut right_n = [0usize; BINS];
+                let mut rlo = [f64::MAX; 3];
+                let mut rhi = [-f64::MAX; 3];
+                let mut rn = 0;
+                let mut k = BINS;
+                while k > 1 {
+                    k -= 1;
+                    if bin_n[k] > 0 {
+                        grow(&mut rlo, &mut rhi, bin_lo[k]);
+                        grow(&mut rlo, &mut rhi, bin_hi[k]);
+                    }
+                    rn += bin_n[k];
+                    right_area[k] = area(rlo, rhi);
+                    right_n[k] = rn;
+                }
+                let mut llo = [f64::MAX; 3];
+                let mut lhi = [-f64::MAX; 3];
+                let mut ln = 0;
+                for k in 1..BINS {
+                    if bin_n[k - 1] > 0 {
+                        grow(&mut llo, &mut lhi, bin_lo[k - 1]);
+                        grow(&mut llo, &mut lhi, bin_hi[k - 1]);
+                    }
+                    ln += bin_n[k - 1];
+                    if ln == 0 || right_n[k] == 0 {
+                        continue;
+                    }
+                    let cost = area(llo, lhi) * whole_real(ln as u64) + right_area[k] * whole_real(right_n[k] as u64);
+                    if cost < best.0 {
+                        best = (cost, axis, k);
+                    }
+                }
+            }
+        }
+        let mid;
+        if best.1 < 3 {
+            // Partition: slots below best.2 first.
+            let axis = best.1;
+            let extent = chi[axis] - clo[axis];
+            let (mut i, mut j) = (start, end);
+            while i < j {
+                if slot(centre[order[i]][axis], clo[axis], extent) < best.2 {
+                    i += 1;
+                } else {
+                    j -= 1;
+                    let t = order[i];
+                    order[i] = order[j];
+                    order[j] = t;
+                }
+            }
+            mid = i;
+        } else {
+            // Halve at the median along the widest extent of the centroids.
+            let mut axis = 0;
+            for k in 1..3 {
+                if chi[k] - clo[k] > chi[axis] - clo[axis] {
+                    axis = k;
+                }
+            }
+            for i in start..end {
+                keys[order[i]] = centre[order[i]][axis];
+            }
+            sorted_by(&mut order, &keys, start, end);
+            mid = start + count / 2;
+        }
+        let left = r.nodes.len();
+        for _k in 0..2 {
+            r.nodes.push(Node { lo: [0.0; 3], hi: [0.0; 3], first: 0, count: 0 });
+        }
+        r.nodes[node].first = left;
+        r.nodes[node].count = 0;
+        todo.push((left + 1, mid, end, depth + 1));
+        todo.push((left, start, mid, depth + 1));
+    }
+    if r.tris.try_reserve_exact(n).is_err() {
+        return None;
+    }
+    for i in 0..n {
+        let t = tris[order[i]];
+        r.tris.push(Tri { v0: t[0], e1: sub(t[1], t[0]), e2: sub(t[2], t[0]), source: order[i] });
+    }
+    Some(r)
+}
+
+// A ray with its reciprocal direction.
+struct Ray {
+    o: [f64; 3],
+    d: [f64; 3],
+    inv: [f64; 3],
+    flat: [bool; 3], // no motion along this axis
+}
+
+fn ray(o: [f64; 3], d: [f64; 3], t_min: f64, t_max: f64) -> Option<Ray> {
+    if !(t_min.is_finite() && !t_max.is_nan() && t_min <= t_max) || d == [0.0; 3] {
+        return None;
+    }
+    let mut inv = [0.0; 3];
+    let mut flat = [false; 3];
+    for k in 0..3 {
+        if !o[k].is_finite() || !d[k].is_finite() {
+            return None;
+        }
+        if d[k] == 0.0 {
+            flat[k] = true;
+        } else {
+            inv[k] = 1.0 / d[k];
+        }
+    }
+    Some(Ray { o: o, d: d, inv: inv, flat: flat })
+}
+
+// Where the ray enters the box within [t_min, t_max]; f64::MAX for none.
+fn enter(r: &Ray, b: &Node, t_min: f64, t_max: f64) -> f64 {
+    let (lo, hi) = (&b.lo, &b.hi);
+    let mut near = t_min;
+    let mut far = t_max;
+    for k in 0..3 {
+        if r.flat[k] {
+            if r.o[k] < lo[k] || r.o[k] > hi[k] {
+                return f64::MAX;
+            }
+            continue;
+        }
+        let a = (lo[k] - r.o[k]) * r.inv[k];
+        let b = (hi[k] - r.o[k]) * r.inv[k];
+        let (a, b) = if a < b { (a, b) } else { (b, a) };
+        if a > near {
+            near = a;
+        }
+        if b < far {
+            far = b;
+        }
+        if near > far {
+            return f64::MAX;
+        }
+    }
+    near
+}
+
+impl Rays {
+    pub fn is_empty(&self) -> bool {
+        self.tris.is_empty()
+    }
+
+    // Moller-Trumbore, either side: (t, b1, b2) of tree triangle i.
+    fn meet(r: &Ray, tri: &Tri) -> Option<(f64, f64, f64)> {
+        let e1 = tri.e1;
+        let e2 = tri.e2;
+        let p = cross(r.d, e2);
+        let det = dot(e1, p);
+        if det == 0.0 || !det.is_finite() {
+            return None;
+        }
+        let s = sub(r.o, tri.v0);
+        let u = dot(s, p);
+        if (det > 0.0 && (u < 0.0 || u > det)) || (det < 0.0 && (u > 0.0 || u < det)) {
+            return None;
+        }
+        let q = cross(s, e1);
+        let v = dot(r.d, q);
+        if (det > 0.0 && (v < 0.0 || u + v > det)) || (det < 0.0 && (v > 0.0 || u + v < det)) {
+            return None;
+        }
+        let inv = 1.0 / det;
+        let t = dot(e2, q) * inv;
+        if t.is_finite() { Some((t, u * inv, v * inv)) } else { None }
+    }
+
+    // The nearest hit in (t_min, t_max], leaving out triangle `skip`; on a
+    // tie the lower triangle index.
+    pub fn closest(&self, o: [f64; 3], d: [f64; 3], t_min: f64, t_max: f64, skip: usize, work: &mut usize) -> Option<Hit> {
+        let mut best = miss();
+        let r = match ray(o, d, t_min, t_max) {
+            Some(r) => r,
+            None => return Some(best),
+        };
+        if self.is_empty() {
+            return Some(best);
+        }
+        let mut limit = t_max;
+        let mut stack = [0usize; STACK];
+        let mut entry = [0.0f64; STACK];
+        let mut top = 0;
+        if spend(work, 1).is_none() {
+            return None;
+        }
+        let t0 = enter(&r, &self.nodes[0], t_min, limit);
+        if t0 == f64::MAX {
+            return Some(best);
+        }
+        stack[0] = 0;
+        entry[0] = t0;
+        top = top + 1;
+        while top > 0 {
+            top -= 1;
+            let node = stack[top];
+            if entry[top] > limit {
+                continue;
+            }
+            let nd = &self.nodes[node];
+            let c = nd.count;
+            if c > 0 {
+                if spend(work, c).is_none() {
+            return None;
+        }
+                let f = nd.first;
+                for i in f..f + c {
+                    let tri = &self.tris[i];
+                    if tri.source == skip {
+                        continue;
+                    }
+                    if let Some((t, b1, b2)) = Rays::meet(&r, tri) {
+                        if t > t_min && (t < limit || (t == limit && tri.source < best.index)) {
+                            limit = t;
+                            best = Hit { index: tri.source, t: t, b1: b1, b2: b2 };
+                        }
+                    }
+                }
+            } else {
+                if spend(work, 2).is_none() {
+            return None;
+        }
+                let a = nd.first;
+                let ta = enter(&r, &self.nodes[a], t_min, limit);
+                let tb = enter(&r, &self.nodes[a + 1], t_min, limit);
+                if top + 2 > STACK {
+                    return None;
+                }
+                let (near, tn, far, tf) = if ta <= tb { (a, ta, a + 1, tb) } else { (a + 1, tb, a, ta) };
+                if tf != f64::MAX {
+                    stack[top] = far;
+                    entry[top] = tf;
+                    top += 1;
+                }
+                if tn != f64::MAX {
+                    stack[top] = near;
+                    entry[top] = tn;
+                    top += 1;
+                }
+            }
+        }
+        Some(best)
+    }
+
+    // Whether anything but `skip` lies on the ray in (t_min, t_max].
+    pub fn blocked(&self, o: [f64; 3], d: [f64; 3], t_min: f64, t_max: f64, skip: usize, work: &mut usize) -> Option<bool> {
+        let r = match ray(o, d, t_min, t_max) {
+            Some(r) => r,
+            None => return Some(false),
+        };
+        if self.is_empty() {
+            return Some(false);
+        }
+        let mut stack = [0usize; STACK];
+        let mut top = 0;
+        if spend(work, 1).is_none() {
+            return None;
+        }
+        if enter(&r, &self.nodes[0], t_min, t_max) == f64::MAX {
+            return Some(false);
+        }
+        stack[0] = 0;
+        top = top + 1;
+        while top > 0 {
+            top -= 1;
+            let node = stack[top];
+            let nd = &self.nodes[node];
+            let c = nd.count;
+            if c > 0 {
+                if spend(work, c).is_none() {
+            return None;
+        }
+                let f = nd.first;
+                for i in f..f + c {
+                    let tri = &self.tris[i];
+                    if tri.source == skip {
+                        continue;
+                    }
+                    if let Some((t, _, _)) = Rays::meet(&r, tri) {
+                        if t > t_min && t <= t_max {
+                            return Some(true);
+                        }
+                    }
+                }
+            } else {
+                if spend(work, 2).is_none() {
+            return None;
+        }
+                let a = nd.first;
+                let ta = enter(&r, &self.nodes[a], t_min, t_max);
+                let tb = enter(&r, &self.nodes[a + 1], t_min, t_max);
+                if top + 2 > STACK {
+                    return None;
+                }
+                let (near, tn, far, tf) = if ta <= tb { (a, ta, a + 1, tb) } else { (a + 1, tb, a, ta) };
+                if tf != f64::MAX {
+                    stack[top] = far;
+                    top += 1;
+                }
+                if tn != f64::MAX {
+                    stack[top] = near;
+                    top += 1;
+                }
+            }
+        }
+        Some(false)
+    }
+
+    // Calls f(triangle, t, b1, b2) for every hit in (t_min, t_max] but
+    // `skip`, in no set order; gives the number of hits.
+    pub fn each_hit<F: FnMut(usize, f64, f64, f64)>(&self, o: [f64; 3], d: [f64; 3], t_min: f64, t_max: f64, skip: usize, work: &mut usize, f: &mut F) -> Option<usize> {
+        let r = match ray(o, d, t_min, t_max) {
+            Some(r) => r,
+            None => return Some(0),
+        };
+        if self.is_empty() {
+            return Some(0);
+        }
+        let mut hits = 0;
+        let mut stack = [0usize; STACK];
+        let mut top = 0;
+        if spend(work, 1).is_none() {
+            return None;
+        }
+        if enter(&r, &self.nodes[0], t_min, t_max) == f64::MAX {
+            return Some(0);
+        }
+        stack[0] = 0;
+        top = top + 1;
+        while top > 0 {
+            top -= 1;
+            let node = stack[top];
+            let nd = &self.nodes[node];
+            let c = nd.count;
+            if c > 0 {
+                if spend(work, c).is_none() {
+            return None;
+        }
+                let first = nd.first;
+                for i in first..first + c {
+                    let tri = &self.tris[i];
+                    if tri.source == skip {
+                        continue;
+                    }
+                    if let Some((t, b1, b2)) = Rays::meet(&r, tri) {
+                        if t > t_min && t <= t_max {
+                            hits += 1;
+                            f(tri.source, t, b1, b2);
+                        }
+                    }
+                }
+            } else {
+                if spend(work, 2).is_none() {
+            return None;
+        }
+                let a = nd.first;
+                if top + 2 > STACK {
+                    return None;
+                }
+                for child in [a, a + 1] {
+                    if enter(&r, &self.nodes[child], t_min, t_max) != f64::MAX {
+                        stack[top] = child;
+                        top += 1;
+                    }
+                }
+            }
+        }
+        Some(hits)
+    }
+}

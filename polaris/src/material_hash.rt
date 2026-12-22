@@ -112,32 +112,7 @@ pub fn floor_f(x: f64) -> f64 {
     signed_real(floor_i(x))
 }
 
-// Truncating remainder, with the sign of x. Scale by powers of two to
-// avoid rounding the quotient to a whole number or overflowing it.
-pub fn fmod(x: f64, m: f64) -> f64 {
-    if !x.is_finite() || m == 0.0 || m.is_nan() {
-        return f64::NAN;
-    }
-    let mut r = x.abs();
-    let m = m.abs();
-    if r < m {
-        return x;
-    }
-    let mut d = m;
-    while d <= r * 0.5 {
-        d *= 2.0;
-    }
-    loop {
-        if r >= d {
-            r -= d;
-        }
-        if d == m || r == 0.0 {
-            break;
-        }
-        d *= 0.5;
-    }
-    if x < 0.0 { -r } else { r }
-}
+pub use crate::numeric::fmod;
 
 // The single-precision bit pattern of a whole number (|n| < 2^24).
 pub fn f32_bits_of_int(n: i64) -> u32 {

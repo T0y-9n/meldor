@@ -276,6 +276,32 @@ pub fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
+// Compare both normals in the same shading frame. Tilting an entire
+// panel is not a break in its material. A continuous world-space normal
+// (e.g. a rounded bevel) is also continuous across the UV edge.
+pub fn seam_normal_jump(na: [f64; 3], nb: [f64; 3], a: [f64; 3], b: [f64; 3]) -> f64 {
+    let direct = (1.0 - dot(a, b)).max(0.0);
+    let c = dot(na, nb);
+    if direct == 0.0 || c > 1.0 - 1.0e-14 {
+        return direct;
+    }
+    if c < -1.0 + 1.0e-10 {
+        // Antiparallel normals have no unique shortest rotation.
+        if dot(a, na) > 1.0 - 1.0e-12 && dot(b, nb) > 1.0 - 1.0e-12 {
+            return 0.0;
+        }
+        return direct;
+    }
+    let axis = cross(na, nb);
+    let d = cross(axis, a);
+    let dd = cross(axis, d);
+    let mut rotated = [0.0; 3];
+    for k in 0..3 {
+        rotated[k] = a[k] + d[k] + dd[k] / (1.0 + c);
+    }
+    direct.min((1.0 - dot(rotated, b)).max(0.0))
+}
+
 fn normalize(v: [f64; 3]) -> [f64; 3] {
     if v.iter().any(|x| !x.is_finite()) {
         return [f64::NAN; 3];

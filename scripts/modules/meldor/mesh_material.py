@@ -68,6 +68,9 @@ _SHADER_KINDS = {
     "noise_full": (40, 9, 2, 3),
     "voronoi_full": (41, 9, 5, 4),
     "gabor": (42, 6, 3, 1),
+    "geometry": (43, 0, 9, 0),
+    "ambient_occlusion": (44, 3, 2, 3),
+    "bevel": (45, 2, 1, 1),
 }
 _SHADER_OUTPUTS = {"principled", "principled_full", "emission", "transparent", "mix_shader", "add_shader"}
 _EXTENSION_MAPS = ((1, "clearcoat"), (1, "clearcoat_normal"), (2, "sheen"),
@@ -162,11 +165,14 @@ def _write_graph(write, graph, graph_index, *, extended=False):
                          stage="graph", graph=graph_index, node=at, reason=str(exc)) from exc
 
 
-def _request(mesh, graphs, face_material, width, height, uv_set, margin, edges, *, extended=False):
+def _request(mesh, graphs, face_material, width, height, uv_set, margin, edges, *, extended=False, ray_passes=1):
     width = baking._int(width, "width", 1, _MAX_SIDE)
     height = baking._int(height, "height", 1, _MAX_SIDE)
     margin = baking._int(margin, "margin", 0, 64)
     mode = baking._choice(edges, "edges", _EDGE_MODES)
+    ray_passes = baking._int(ray_passes, "ray_passes", 1, 64)
+    if not extended and ray_passes != 1:
+        raise ValueError("ray_passes requires an extended shader bake")
     if type(mesh) is not dict or len(mesh) > 5 or "colors" in mesh:
         raise ValueError("mesh must contain positions, faces and corner attributes")
     geo = baking._Mesh(mesh, "mesh")
@@ -183,7 +189,11 @@ def _request(mesh, graphs, face_material, width, height, uv_set, margin, edges, 
     if geo.wire_size + 6 * faces + 3700 * total + 1024 > baking._MAX_REQUEST:
         raise ValueError("material bake request exceeds the byte limit")
     with StringIO() as out:
-        out.write("materialnodes 1 bake" if extended else "bakematerial 1")
+        if extended and ray_passes != 1:
+            out.write("materialnodes 1 bake_passes")
+            baking._write_fields(out.write, (ray_passes,))
+        else:
+            out.write("materialnodes 1 bake" if extended else "bakematerial 1")
         baking._write_fields(out.write, (width, height, uv_set, margin, mode))
         geo.write(out.write)
         baking._write_fields(out.write, (len(graphs),))
@@ -417,13 +427,15 @@ def _response(response, width, height, margin, graphs, assignment, *, extended=F
 
 
 def bake_materials(mesh, graphs, face_material, *, width=512, height=512, uv_set=0,
-                   margin=8, edges="nearest", images=None, bindings=None, extended=False):
+                   margin=8, edges="nearest", images=None, bindings=None, extended=False, ray_passes=1):
     """Bake graphs indexed per face into linear RGBA float arrays.
 
     Set extended=True to evaluate a shader graph, including optical maps and
     alpha. The extensions mask identifies additional packed images. Check
     checks["not_in_maps"] before replacing a source shader. Source image
-    bindings use the four-map path.
+    bindings use the four-map path. With extended=True, ray_passes (1 to 64)
+    multiplies the ray samples for Ambient Occlusion and Bevel. They only
+    see the mesh being baked. Increasing passes does not move pixel centers.
 
     Mesh coordinates are local. UVs and optional normals are per corner in
     face order. End each graph with a shader (principled for the four-map
@@ -448,7 +460,7 @@ def bake_materials(mesh, graphs, face_material, *, width=512, height=512, uv_set
         if extended and (images is not None or bindings is not None):
             raise ValueError("The shader path does not accept source image bindings")
         command = _request(mesh, graphs, face_material, width, height, uv_set, margin, edges,
-                           extended=extended)
+                           extended=extended, ray_passes=ray_passes)
         payload = None
         if images is not None or bindings is not None:
             payload = packet(command, images, bindings, graphs, len(mesh["uvs"]))
