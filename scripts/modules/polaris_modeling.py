@@ -15,7 +15,7 @@ try:
 except ImportError:
     _plan = None
 
-version_string = "0.24.6"
+version_string = "0.25.0"
 available = _plan is not None
 
 

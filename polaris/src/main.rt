@@ -66,6 +66,8 @@ mod fit;
 mod generate;
 mod generate_array;
 mod generate_io;
+mod wireframe;
+mod wireframe_io;
 mod generate_mirror;
 mod generate_order;
 mod generate_solidify;
@@ -255,7 +257,8 @@ fn evaluate(src: &str) -> std::process::ExitCode {
         || curve_io::dispatch(src) || curve_shape_io::dispatch(src)
         || material_light::light_io::dispatch(src)
         || batch_io::dispatch(src) || bake_io::dispatch(src)
-        || generate_io::dispatch(src) || cleanup_io::dispatch(src)
+        || generate_io::dispatch(src) || wireframe_io::dispatch(src)
+        || cleanup_io::dispatch(src)
         || material_nodes_io::dispatch(src) || material_io::dispatch(src) {
         println!("end");
         return std::process::ExitCode::SUCCESS;

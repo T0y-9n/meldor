@@ -2,6 +2,41 @@
 
 [日本語](AI.ja.md) · [User guide](GUIDE.en.md)
 
+## Check a frame’s thickness and UVs
+
+Start in Object Mode with an active mesh that has faces. This example encloses the rim, allows a narrower frame if bars intersect, and unwraps the copy. The source mesh and selection stay unchanged.
+
+```python
+import bpy
+from meldor import wireframe_object
+
+frame, result = wireframe_object(
+    bpy.context.active_object, thickness=0.02, boundary=True,
+    fit_thickness=True, frame_uv=True,
+)
+report = result["report"]
+check = report["frame_check"]
+print(frame.name, report["requested_thickness"], report["applied_thickness"])
+print(check["status"], check["intersection"])
+print(report["frame_uv"]["name"], report["frame_uv"]["overlaps"])
+```
+
+`result["status"]` tells you whether generation finished. Read `frame_check` before accepting the mesh. A status of `checked` means the checks in scope passed. `issues` flags problems such as intersections or sharp tips. `incomplete` means the intersection test could not finish. The test skips triangles that share a vertex and may miss coplanar overlaps.
+
+`requested_check` records checks at the requested width and `attempts` lists the trials. With the default `fit_thickness=False`, you can still read a candidate in `recommended_thickness` if one passes. Set the option to `True` to use it.
+
+`inherited_uv_collapsed` counts zero-area triangles on the inherited render UV map. It is `None` if there was no map. Set `frame_uv=True` to create a new UV map and mark the required seams on the copy. If the unwrap fails, the operation leaves no copy behind. Use the returned `name` since a name conflict adds a numeric suffix.
+
+To check arrays before adding an object to the scene, pass zero-based vertex indices to `wireframe`. Its `checks` cover bar overlap and sharp tips. Use the object API for triangle intersection tests and UV unwrapping.
+
+```python
+from meldor import wireframe
+
+vertices = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)]
+result = wireframe(vertices, [(0, 1, 2, 3)], thickness=0.02, boundary=True)
+print(len(result["faces"]), result["checks"]["overlapping_edges"])
+```
+
 ## Check the fingers when switching actions
 
 Read the report from `meldor.retarget_action(source, target, inspect_only=True)`. When `fingers` is true, the transfer includes finger motion. A `finger_rest_count` of 30 means the source maps only the 22 body joints and the new action will key the target fingers at rest. Play a grip before switching to the new action to check the result. For separate hand controls, pass `rest_fingers=False` during both inspection and creation.

@@ -1,5 +1,24 @@
 # Meldor
 
+## Build a frame along mesh edges
+
+To make a grille or a basket, start with faces that define the openings. Meldor builds an editable frame in the same place and keeps the source mesh in the scene.
+
+1. Select a mesh with faces in Object Mode. Open **Object**, choose **Modifiers**, then **Wireframe a Copy**.
+2. Set **Bar Thickness**. The default is 0.02 in the mesh’s local units. Turn on **Boundary** to enclose the outer rim of an open panel. Clear **Replace Faces** to keep the panel in the copy as well.
+3. To apply a texture, turn on **Create Frame UV**. UVs inherited from an edge can collapse to a line. The copy keeps those maps and uses a new map for editing and rendering. If a material node names a UV map explicitly, select the new map on that node where needed.
+4. Click **Create Mesh**. If the original faces obscure the bars, temporarily hide the source in the Outliner.
+
+An **Offset** of 0 centers the bars. Use −1 for the inside or 1 for the outside. **Even Thickness** compensates for the angle at each corner. **Relative** multiplies the average length of the edges at each vertex by **Bar Thickness**. Choose a **Vertex Group** to vary the thickness across the mesh.
+
+Turn on **Crease Edges** to keep corners sharp after subdivision. If the mesh has several material slots, use **Material Offset** to shift the slot used by the bars.
+
+### When bars cross
+
+Check the notification for the applied thickness and any intersections. **Reduce Thickness if Needed** tries up to four narrower widths and changes the thickness only when a candidate passes inspection. If none passes, the frame keeps the requested width. For sharp tips, try clearing **Even Thickness** and inspect the corner geometry.
+
+If the source has modifiers, apply or remove them on a working copy first. Shape keys, custom normals and unsupported attributes stop the operation. The source can have up to four UV maps.
+
 ## Compare surfaces in the 3D View
 
 In Object Mode, select one or more meshes and click the comparison icon to the left of the shading buttons. You can also choose **Inspect Surface** from the shading popover. The view stays in place and the surrounding editors remain available. Orbit with the middle mouse button, pan with Shift and the middle mouse button, and zoom with the wheel. Drag the divider across the detail you want to check.

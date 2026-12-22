@@ -1,0 +1,300 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Array protocol for frame geometry and source indices.
+
+use crate::num;
+use crate::wireframe::{self, Mesh, Settings};
+use std::fmt::Write;
+
+const MAX_FACES: usize = 16_000_000;
+const MAX_FACE_SIZE: usize = wireframe::MAX_CORNERS;
+// Dispatch should apply these caps before building a token vector.
+pub const MAX_INPUT_WORDS: usize = 8_000_000;
+pub const MAX_INPUT_BYTES: usize = 32 * 1024 * 1024;
+
+fn index(word: &str) -> usize {
+    if word.len() <= 8 {
+        if let Ok(value) = word.parse::<usize>() {
+            return value;
+        }
+    }
+    usize::MAX
+}
+
+fn value(word: &str, limit: f64) -> f64 {
+    if word.len() <= 21 {
+        if let Some(bits) = word.strip_prefix("~") {
+            if let Ok(bits) = bits.parse::<u64>() {
+                let real = f64::from_bits(bits);
+                if real.is_finite() && real.abs() <= limit {
+                    return real;
+                }
+            }
+        } else if let Ok(real) = word.parse::<i64>() {
+            if real >= -10_000_000 && real <= 10_000_000 {
+                let number = num(word);
+                if number.abs() <= limit {
+                    return number;
+                }
+            }
+        }
+    }
+    limit + 1.0
+}
+
+fn read_mesh(
+    items: &[&str], nv: usize, nf: usize, nc: usize, has_material: usize, has_weights: usize,
+) -> Result<(Mesh, Vec<f64>), &'static str> {
+    let mut mesh = Mesh {
+        positions: Vec::with_capacity(nv),
+        face_starts: vec![0],
+        corners: Vec::with_capacity(nc),
+        face_material: Vec::new(),
+    };
+    let mut k = 19;
+    let mut face_marks = vec![0usize; nv];
+    for _ in 0..nv {
+        mesh.positions.push([
+            value(items[k], wireframe::MAX_COORD),
+            value(items[k + 1], wireframe::MAX_COORD),
+            value(items[k + 2], wireframe::MAX_COORD),
+        ]);
+        k += 3;
+    }
+
+    let face_end = k + nf + nc;
+    for face in 0..nf {
+        if k >= face_end {
+            return Err("face_layout");
+        }
+        let size = index(items[k]);
+        k += 1;
+        if size < 3 || size > MAX_FACE_SIZE || size > face_end - k {
+            return Err("face_layout");
+        }
+        for _ in 0..size {
+            let vertex = index(items[k]);
+            if vertex >= nv {
+                return Err("face_index");
+            }
+            if face_marks[vertex] == face + 1 {
+                return Err("face_repeated_vertex");
+            }
+            face_marks[vertex] = face + 1;
+            mesh.corners.push(vertex);
+            k += 1;
+        }
+        mesh.face_starts.push(mesh.corners.len());
+        if mesh.face_starts[face + 1] > nc {
+            return Err("face_layout");
+        }
+    }
+    if k != face_end || mesh.corners.len() != nc {
+        return Err("face_layout");
+    }
+
+    if has_material == 1 {
+        mesh.face_material.reserve(nf);
+        for _ in 0..nf {
+            let material = index(items[k]);
+            if material > MAX_FACES {
+                return Err("material_index");
+            }
+            mesh.face_material.push(material);
+            k += 1;
+        }
+    }
+    let mut weights = Vec::new();
+    if has_weights == 1 {
+        weights.reserve(nv);
+        for _ in 0..nv {
+            weights.push(value(items[k], 1.0));
+            k += 1;
+        }
+    }
+    if k != items.len() {
+        return Err("layout");
+    }
+    Ok((mesh, weights))
+}
+
+fn real_token(value: f64) -> String {
+    format!("~{}", value.to_bits())
+}
+
+fn emit(out: &wireframe::Output) {
+    let bad = if out.bad == wireframe::NONE { "none".to_string() } else { out.bad.to_string() };
+    println!(
+        "result {} {} {} {} {} {} {}",
+        out.status,
+        out.invalid,
+        bad,
+        out.positions.len(),
+        out.face_starts.len() - 1,
+        out.crease_edges.len(),
+        real_token(out.crease_weight),
+    );
+    let checks = &out.checks;
+    let overlap_face = if checks.overlap_face == wireframe::NONE {
+        "none".to_string()
+    } else {
+        checks.overlap_face.to_string()
+    };
+    println!(
+        "checks {} {} {} {} {} {} {} {} {} {}",
+        if checks.passed { 1 } else { 0 },
+        checks.used_vertices,
+        checks.loose_vertices,
+        checks.border_edges,
+        checks.overlapping_edges,
+        real_token(checks.worst_overlap),
+        overlap_face,
+        real_token(checks.max_safe_thickness),
+        checks.spikes,
+        real_token(checks.worst_stretch),
+    );
+    for i in 0..out.positions.len() {
+        let p = out.positions[i];
+        println!(
+            "v {} {} {} {}",
+            real_token(p[0]), real_token(p[1]), real_token(p[2]), out.vertex_source[i],
+        );
+    }
+    for face in 0..(out.face_starts.len() - 1) {
+        let start = out.face_starts[face];
+        let end = out.face_starts[face + 1];
+        let mut line = format!("f {} {} {}", out.face_source[face], out.face_material[face], end - start);
+        for corner in start..end {
+            let _ = write!(line, " {}", out.corners[corner]);
+        }
+        println!("{}", line);
+    }
+    for edge in &out.crease_edges {
+        println!("e {} {}", edge[0], edge[1]);
+    }
+}
+
+// Header: thickness offset even relative boundary replace crease crease_weight
+// Scan before token collection so oversized requests are rejected without
+// allocating a large word vector. Mixed command streams remain for main.
+pub fn dispatch(src: &str) -> bool {
+    let mut found = false;
+    for line in src.lines() {
+        if let Some(command) = line.split_whitespace().next() {
+            if command != "wireframe" {
+                return false;
+            }
+            found = true;
+        }
+    }
+    if !found {
+        return false;
+    }
+    for line in src.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if line.len() > MAX_INPUT_BYTES {
+            println!("rejected request_size");
+            continue;
+        }
+        let too_many_words = line
+            .split_whitespace()
+            .take(MAX_INPUT_WORDS + 2)
+            .count() > MAX_INPUT_WORDS + 1;
+        if too_many_words {
+            println!("rejected request_size");
+            continue;
+        }
+        let mut words = line.split_whitespace();
+        let _ = words.next();
+        let items: Vec<&str> = words.collect();
+        run(&items);
+    }
+    true
+}
+
+// material_offset material_count weight_floor invert max_faces spike_limit
+// nv nf nc has_material has_weights.
+// Payload: xyz; for each face, (corner_count, vertex indices); optional
+// per-face material indices; optional per-vertex weights.
+pub fn run(items: &[&str]) {
+    if items.len() > MAX_INPUT_WORDS {
+        println!("rejected request_size");
+        return;
+    }
+    if items.len() < 19 {
+        println!("rejected layout");
+        return;
+    }
+    let thickness = value(items[0], wireframe::MAX_COORD);
+    let offset = value(items[1], 1.0);
+    let even = index(items[2]);
+    let relative = index(items[3]);
+    let boundary = index(items[4]);
+    let replace = index(items[5]);
+    let crease = index(items[6]);
+    let crease_weight = value(items[7], 1.0);
+    let material_offset = index(items[8]);
+    let material_count = index(items[9]);
+    let weight_floor = value(items[10], 1.0);
+    let invert = index(items[11]);
+    let max_faces = index(items[12]);
+    let spike_limit = value(items[13], 1e12);
+    let nv = index(items[14]);
+    let nf = index(items[15]);
+    let nc = index(items[16]);
+    let has_material = index(items[17]);
+    let has_weights = index(items[18]);
+
+    if even > 1 || relative > 1 || boundary > 1 || replace > 1 || crease > 1 || invert > 1
+        || has_material > 1 || has_weights > 1 || max_faces == 0 || max_faces > MAX_FACES
+        || material_offset > MAX_FACES || material_count > MAX_FACES
+    {
+        println!("rejected settings");
+        return;
+    }
+    if nv > wireframe::MAX_VERTICES || nf > MAX_FACES || nc > wireframe::MAX_CORNERS
+        || nc < 3 * nf
+    {
+        println!("rejected counts");
+        return;
+    }
+    let payload = 3 * nv + nf + nc + has_material * nf + has_weights * nv;
+    let required = 19 + payload;
+    if required > MAX_INPUT_WORDS || items.len() != required {
+        println!("rejected layout");
+        return;
+    }
+
+    let (mesh, weights) = match read_mesh(items, nv, nf, nc, has_material, has_weights) {
+        Ok(value) => value,
+        Err(reason) => {
+            println!("rejected {}", reason);
+            return;
+        }
+    };
+    let mut settings: Settings = wireframe::settings();
+    settings.thickness = thickness;
+    settings.offset = offset;
+    settings.even = even == 1;
+    settings.relative = relative == 1;
+    settings.boundary = boundary == 1;
+    settings.replace = replace == 1;
+    settings.crease = crease == 1;
+    settings.crease_weight = crease_weight;
+    settings.material_offset = material_offset;
+    settings.material_count = material_count;
+    settings.weight_floor = weight_floor;
+    settings.invert = invert == 1;
+    settings.max_faces = max_faces;
+    settings.spike_limit = spike_limit;
+    settings.weights = weights;
+
+    let out = wireframe::wireframe(&mesh, &settings);
+    if out.status != wireframe::STATUS_DONE {
+        println!("rejected engine {} {}", out.invalid, out.bad);
+        return;
+    }
+    emit(&out);
+}

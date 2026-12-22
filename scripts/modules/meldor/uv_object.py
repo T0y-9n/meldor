@@ -206,6 +206,19 @@ def _publish(obj, mesh, collection, active_name, flat, seam_indices, layer, new_
     return new_obj
 
 
+def _layout(obj, mesh, layer, scene, options):
+    """Measure and validate a layout before creating or changing a copy."""
+    vertices = _world_vertices(obj, mesh, scene)
+    faces, loop_rows, edges = _mesh_faces(mesh)
+    uvs, pins = _read_uvs(mesh, layer, loop_rows)
+    # Loose edges do not participate in UVs and keep their copied seam flags.
+    seams = [edge for edge, index in edges.items() if mesh.edges[index].use_seam]
+    result = uv_packing.pack_uv(vertices, faces, uvs=uvs, seams=seams, pins=pins, **options)
+    keep_pin_positions = options.get("mode") == "unwrap" or options.get("lock_pinned", True)
+    flat, seam_indices = _checked_result(result, loop_rows, edges, uvs, pins, keep_pin_positions)
+    return result, flat, seam_indices
+
+
 def uv_object(obj, *, context=None, new_uv=None, **options):
     """Return (new object, UV result) for a base mesh in Object Mode.
 
@@ -226,14 +239,7 @@ def uv_object(obj, *, context=None, new_uv=None, **options):
                 raise ValueError("Use a free UV name for a new layout, not Pack mode")
             layer = None
         active_name = layer.name if layer is not None else None
-        vertices = _world_vertices(obj, mesh, context.scene)
-        faces, loop_rows, edges = _mesh_faces(mesh)
-        uvs, pins = _read_uvs(mesh, layer, loop_rows)
-        # Loose edges do not participate in UVs and keep their copied seam flags.
-        seams = [edge for edge, index in edges.items() if mesh.edges[index].use_seam]
-        result = uv_packing.pack_uv(vertices, faces, uvs=uvs, seams=seams, pins=pins, **options)
-        keep_pin_positions = options.get("mode") == "unwrap" or options.get("lock_pinned", True)
-        flat, seam_indices = _checked_result(result, loop_rows, edges, uvs, pins, keep_pin_positions)
+        result, flat, seam_indices = _layout(obj, mesh, layer, context.scene, options)
         new_obj = _publish(obj, mesh, collection, active_name, flat, seam_indices, context.view_layer, new_uv)
     except (AttributeError, OverflowError, ReferenceError, RuntimeError, TypeError) as exc:
         raise ValueError(f"UV object processing failed: {exc}") from exc

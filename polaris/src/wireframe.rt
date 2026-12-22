@@ -1,0 +1,649 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Turn mesh edges into a frame and locate bars that cross.
+//
+// Every face edge becomes a bar. Each vertex used by a face gets two points
+// along its unit vertex normal (corner angles weight the face normals):
+// "below" at ofs_orig = −(1 − Offset) / 2 × Thickness and "above" at
+// ofs_new = Thickness + ofs_orig. Each corner of each face gets one point
+// inside the face: from the vertex along the corner's inward direction by
+// Thickness / 2 (Even Thickness: divided by sin(corner angle / 2)), and
+// along the vertex normal by the middle offset (ofs_orig + ofs_new) / 2.
+// Each face edge then gives two quads: (inner a, inner b, below b, below a)
+// and (inner b, inner a, above a, above b). With Boundary, a vertex on the
+// open border gets one more point outside the border and each border edge
+// two more quads that close the bar on that side.
+//
+// Per vertex, all those distances are scaled by Relative Thickness (the mean
+// length of its edges) and by a vertex group's factor
+// floor + (1 − floor) × w (w inverted with invert). The inward direction at
+// a corner: the edge directions u = unit(prev − v) and w = unit(v − next),
+// d = u + w, and d × (u × w) with u × w turned to the face normal's side (d ×
+// face normal when u and w are equal). At a border vertex the outward point
+// uses the border neighbours the same way with the unit sum of the
+// neighbouring faces' normals in place of u × w, and the angle between the
+// border edges seen along that normal.
+//
+// Output order is Blender's: with Replace off the original vertices and faces
+// first; then the two points of every vertex used by a face, in vertex
+// order; then, face by face and corner by corner, the inner point and the
+// border points the corner's edge makes first; the faces face by face, edge
+// by edge. Crease marks the edges from each inner or border point to its
+// vertex's two points.
+//
+// Before the work: counts, finite coordinates, faces of 3+ distinct
+// corners, edges with at most two faces and border vertices with one border
+// edge in and one out, settings. After the work, besides the status, the
+// checks: corners whose bars run into each other along an edge (the inset
+// points of the two ends pass each other), the largest thickness that would
+// avoid it (the geometry is not changed to fit), and corners where Even
+// Thickness stretches the inset more than spike_limit times.
+
+use crate::numeric::{angle, real as whole, root};
+
+pub const NONE: usize = usize::MAX;
+
+pub const STATUS_DONE: usize = 0;
+pub const STATUS_INVALID: usize = 1;
+
+pub const INVALID_NONE: usize = 0;
+pub const INVALID_SETTINGS: usize = 1;
+pub const INVALID_MESH: usize = 2;        // counts, an index, a face under 3 corners or with a vertex twice
+pub const INVALID_COORDINATE: usize = 3;  // not finite or past MAX_COORD
+pub const INVALID_TOO_BIG: usize = 4;     // the output would pass max_faces (checked first)
+pub const INVALID_NON_MANIFOLD: usize = 5; // an edge with three or more faces, or a border vertex with two border fans (bad = vertex)
+pub const INVALID_DEGENERATE: usize = 6;  // a face without area or an edge of no length (bad = face)
+
+pub const MAX_VERTICES: usize = 4_000_000;
+pub const MAX_CORNERS: usize = 16_000_000;
+pub const MAX_COORD: f64 = 1_000_000.0;
+
+pub struct Mesh {
+    pub positions: Vec<[f64; 3]>,
+    pub face_starts: Vec<usize>, // face f uses corners[face_starts[f]..face_starts[f + 1]]
+    pub corners: Vec<usize>,
+    pub face_material: Vec<usize>, // per face, or empty: all 0
+}
+
+#[derive(Clone)]
+pub struct Settings {
+    pub thickness: f64,       // Blender's default 0.02
+    pub offset: f64,          // −1..1, default 0
+    pub even: bool,           // Even Thickness, default true
+    pub relative: bool,       // Relative Thickness, default false
+    pub boundary: bool,       // Boundary, default false
+    pub replace: bool,        // Replace Original, default true
+    pub crease: bool,         // Crease Edges, default false
+    pub crease_weight: f64,   // default 1
+    pub material_offset: usize,
+    pub material_count: usize, // the object's materials (the offset stops at the last); 0: no limit
+    pub weights: Vec<f64>,    // a vertex group (0..1) per vertex, or empty
+    pub weight_floor: f64,    // Factor (thickness at weight 0), 0..1
+    pub invert: bool,
+    pub max_faces: usize,
+    pub spike_limit: f64,     // Even Thickness stretch counted as a spike
+}
+
+pub fn settings() -> Settings {
+    Settings {
+        thickness: 0.02, offset: 0.0, even: true, relative: false, boundary: false, replace: true, crease: false,
+        crease_weight: 1.0, material_offset: 0, material_count: 0, weights: Vec::new(), weight_floor: 0.0, invert: false,
+        max_faces: 16_000_000, spike_limit: 4.0,
+    }
+}
+
+#[derive(Clone)]
+pub struct Checks {
+    pub used_vertices: usize,
+    pub loose_vertices: usize,     // in no face (dropped with Replace, kept as they are without)
+    pub border_edges: usize,
+    pub overlapping_edges: usize,  // face edges whose two inset points pass each other
+    pub worst_overlap: f64,        // largest (inset reach of both ends) / edge length
+    pub overlap_face: usize,       // the face of the worst, or NONE
+    pub max_safe_thickness: f64,   // the largest thickness without overlap (infinity when none limits)
+    pub spikes: usize,             // corners stretched past spike_limit by Even Thickness
+    pub worst_stretch: f64,
+    pub passed: bool,
+}
+
+fn no_checks() -> Checks {
+    Checks {
+        used_vertices: 0, loose_vertices: 0, border_edges: 0, overlapping_edges: 0, worst_overlap: 0.0, overlap_face: NONE,
+        max_safe_thickness: f64::INFINITY, spikes: 0, worst_stretch: 1.0, passed: false,
+    }
+}
+
+pub struct Output {
+    pub status: usize,
+    pub invalid: usize,
+    pub bad: usize,
+    pub positions: Vec<[f64; 3]>,
+    pub face_starts: Vec<usize>,
+    pub corners: Vec<usize>,
+    pub face_source: Vec<usize>,   // the original face each output face comes from
+    pub face_material: Vec<usize>,
+    pub vertex_source: Vec<usize>, // the original vertex each output vertex belongs to
+    pub crease_edges: Vec<[usize; 2]>,
+    pub crease_weight: f64,
+    pub checks: Checks,
+}
+
+fn refuse(why: usize, bad: usize) -> Output {
+    Output {
+        status: STATUS_INVALID, invalid: why, bad: bad, positions: Vec::new(), face_starts: vec![0], corners: Vec::new(),
+        face_source: Vec::new(), face_material: Vec::new(), vertex_source: Vec::new(), crease_edges: Vec::new(), crease_weight: 0.0,
+        checks: no_checks(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Vectors
+
+fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn scale(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+// A square root without division (inverse root from a bit-level guess, four
+// Newton steps, one correction): within one unit in the last place of
+// numeric::root.
+fn quick_root(a: f64) -> f64 {
+    if !(a > 0.0) || !a.is_finite() {
+        return if a == 0.0 || a.is_infinite() { a } else { root(a) };
+    }
+    let mut y = f64::from_bits(0x5fe6eb50c7b537a9u64 - (a.to_bits() >> 1));
+    for _ in 0..4 {
+        y = y * (1.5 - 0.5 * a * y * y);
+    }
+    let x = a * y;
+    x + 0.5 * y * (a - x * x)
+}
+
+fn length(a: [f64; 3]) -> f64 {
+    quick_root(dot(a, a))
+}
+
+fn unit(a: [f64; 3]) -> [f64; 3] {
+    let l = length(a);
+    if l > 0.0 && l.is_finite() { scale(a, 1.0 / l) } else { [0.0; 3] }
+}
+
+// The angle between unit vectors (0..π).
+fn between(a: [f64; 3], b: [f64; 3]) -> f64 {
+    angle(length(cross(a, b)), dot(a, b))
+}
+
+
+// sin(θ / 2) for an angle θ in 0..π, from cos θ (no trigonometry).
+fn half_sine(cos_theta: f64) -> f64 {
+    let c = if cos_theta > 1.0 { 1.0 } else if cos_theta < -1.0 { -1.0 } else { cos_theta };
+    quick_root(0.5 * (1.0 - c))
+}
+
+// Even Thickness's stretch 1 / sin(θ / 2); 1 where the sine is about 0
+// (Blender's guard against a corner folded flat onto itself).
+fn stretch(cos_theta: f64) -> f64 {
+    let s = half_sine(cos_theta);
+    if s < 1e-8 { 1.0 } else { 1.0 / s }
+}
+
+// ---------------------------------------------------------------------------
+
+fn check_mesh(m: &Mesh) -> (usize, usize) {
+    let nv = m.positions.len();
+    let nc = m.corners.len();
+    if nv > MAX_VERTICES || nc > MAX_CORNERS || m.face_starts.len() > nc / 3 + 1 {
+        return (INVALID_TOO_BIG, NONE);
+    }
+    let st = &m.face_starts;
+    if st.is_empty() || st[0] != 0 || st[st.len() - 1] != nc {
+        return (INVALID_MESH, NONE);
+    }
+    let nf = st.len() - 1;
+    if !m.face_material.is_empty() && m.face_material.len() != nf {
+        return (INVALID_MESH, NONE);
+    }
+    for v in 0..nv {
+        let p = m.positions[v];
+        if !(p[0].abs() <= MAX_COORD && p[1].abs() <= MAX_COORD && p[2].abs() <= MAX_COORD) {
+            return (INVALID_COORDINATE, v);
+        }
+    }
+    let mut face_marks = vec![NONE; nv];
+    for f in 0..nf {
+        let s = st[f];
+        let e = st[f + 1];
+        if e < s || e > nc || e - s < 3 {
+            return (INVALID_MESH, f);
+        }
+        for k in s..e {
+            if m.corners[k] >= nv {
+                return (INVALID_MESH, f);
+            }
+            let vertex = m.corners[k];
+            if face_marks[vertex] == f {
+                return (INVALID_MESH, f);
+            }
+            face_marks[vertex] = f;
+        }
+    }
+    (INVALID_NONE, NONE)
+}
+
+fn settings_ok(s: &Settings, nv: usize) -> bool {
+    let finite = |x: f64, lim: f64| x.abs() <= lim;
+    if !(s.thickness >= 0.0) || !finite(s.thickness, MAX_COORD) || !(s.offset >= -1.0 && s.offset <= 1.0)
+        || !(s.crease_weight >= 0.0 && s.crease_weight <= 1.0) || !(s.weight_floor >= 0.0 && s.weight_floor <= 1.0)
+        || !(s.spike_limit >= 1.0) || !finite(s.spike_limit, 1e12)
+    {
+        return false;
+    }
+    if !s.weights.is_empty() {
+        if s.weights.len() != nv {
+            return false;
+        }
+        for v in 0..nv {
+            if !(s.weights[v] >= 0.0 && s.weights[v] <= 1.0) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// Edges listed under their lower vertex in corner order: (starts per vertex,
+// (higher vertex, corner)).
+fn edge_lists(m: &Mesh) -> (Vec<usize>, Vec<[usize; 2]>) {
+    let nv = m.positions.len();
+    let nc = m.corners.len();
+    let mut starts = vec![0usize; nv + 1];
+    let mut ends = vec![[0usize; 2]; nc];
+    for f in 0..m.face_starts.len() - 1 {
+        let s = m.face_starts[f];
+        let e = m.face_starts[f + 1];
+        for k in s..e {
+            let a = m.corners[k];
+            let b = m.corners[if k + 1 == e { s } else { k + 1 }];
+            ends[k] = if a < b { [a, b] } else { [b, a] };
+            starts[ends[k][0] + 1] += 1;
+        }
+    }
+    for v in 0..nv {
+        starts[v + 1] += starts[v];
+    }
+    let mut fill = starts.clone();
+    let mut entries = vec![[0usize; 2]; nc];
+    for k in 0..nc {
+        let lo = ends[k][0];
+        entries[fill[lo]] = [ends[k][1], k];
+        fill[lo] += 1;
+    }
+    (starts, entries)
+}
+
+pub fn wireframe(m: &Mesh, s: &Settings) -> Output {
+    let (why, bad) = check_mesh(m);
+    if why != INVALID_NONE {
+        return refuse(why, bad);
+    }
+    let nv = m.positions.len();
+    let nf = m.face_starts.len() - 1;
+    let nc = m.corners.len();
+    if !settings_ok(s, nv) {
+        return refuse(INVALID_SETTINGS, NONE);
+    }
+    // Faces of each corner's edge, and the border corners (an edge in one
+    // face only); refuse edges of three or more faces.
+    let (starts, entries) = edge_lists(m);
+    let mut faces_on_edge = vec![0usize; nc]; // per corner: faces sharing its edge
+    let mut seen = vec![NONE; nv];
+    let mut count = vec![0usize; nv];
+    let mut edge_len_sum = vec![0.0; nv];
+    let mut edge_count = vec![0usize; nv];
+    for lo in 0..nv {
+        for i in starts[lo]..starts[lo + 1] {
+            let hi = entries[i][0];
+            if seen[hi] != lo {
+                seen[hi] = lo;
+                count[hi] = 0;
+                // A new edge: its length for Relative Thickness.
+                let l = length(sub(m.positions[hi], m.positions[lo]));
+                edge_len_sum[lo] += l;
+                edge_len_sum[hi] += l;
+                edge_count[lo] += 1;
+                edge_count[hi] += 1;
+            }
+            count[hi] += 1;
+        }
+        for i in starts[lo]..starts[lo + 1] {
+            let c = count[entries[i][0]];
+            if c > 2 {
+                return refuse(INVALID_NON_MANIFOLD, lo);
+            }
+            faces_on_edge[entries[i][1]] = c;
+        }
+    }
+    // Border neighbours: along each border edge a -> b (face order).
+    let mut border_next = vec![NONE; nv];
+    let mut border_prev = vec![NONE; nv];
+    let mut border_edges = 0usize;
+    for f in 0..nf {
+        let st = m.face_starts[f];
+        let e = m.face_starts[f + 1];
+        for k in st..e {
+            if faces_on_edge[k] != 1 {
+                continue;
+            }
+            border_edges += 1;
+            let a = m.corners[k];
+            let b = m.corners[if k + 1 == e { st } else { k + 1 }];
+            if border_next[a] != NONE || border_prev[b] != NONE {
+                return refuse(INVALID_NON_MANIFOLD, if border_next[a] != NONE { a } else { b });
+            }
+            border_next[a] = b;
+            border_prev[b] = a;
+        }
+    }
+    // Output counts, checked before anything is made.
+    let mut used = vec![false; nv];
+    for k in 0..nc {
+        used[m.corners[k]] = true;
+    }
+    let mut used_count = 0usize;
+    for v in 0..nv {
+        if used[v] {
+            used_count += 1;
+        }
+    }
+    let border_vertices = if s.boundary { border_edges } else { 0 };
+    let wire_faces = 2 * nc + if s.boundary { 2 * border_edges } else { 0 };
+    let out_faces = wire_faces + if s.replace { 0 } else { nf };
+    if out_faces > s.max_faces {
+        return refuse(INVALID_TOO_BIG, NONE);
+    }
+    // Face normals (Newell), unit; a face without area is refused.
+    let mut fnormal = Vec::with_capacity(nf);
+    for f in 0..nf {
+        let st = m.face_starts[f];
+        let e = m.face_starts[f + 1];
+        let mut n = [0.0; 3];
+        for k in st..e {
+            let a = m.positions[m.corners[k]];
+            let b = m.positions[m.corners[if k + 1 == e { st } else { k + 1 }]];
+            if a == b {
+                return refuse(INVALID_DEGENERATE, f);
+            }
+            n[0] += (a[1] - b[1]) * (a[2] + b[2]);
+            n[1] += (a[2] - b[2]) * (a[0] + b[0]);
+            n[2] += (a[0] - b[0]) * (a[1] + b[1]);
+        }
+        let u = unit(n);
+        if u == [0.0; 3] {
+            return refuse(INVALID_DEGENERATE, f);
+        }
+        fnormal.push(u);
+    }
+    // Vertex normals weighted by corner angle; the corners' cosines kept.
+    let mut vn = vec![[0.0; 3]; nv];
+    let mut normal_sum = vec![[0.0; 3]; nv]; // unweighted, for border points
+    let mut cosines = vec![0.0; nc];
+    for f in 0..nf {
+        let st = m.face_starts[f];
+        let e = m.face_starts[f + 1];
+        for k in st..e {
+            let p = m.positions[m.corners[k]];
+            let a = unit(sub(m.positions[m.corners[if k == st { e - 1 } else { k - 1 }]], p));
+            let b = unit(sub(m.positions[m.corners[if k + 1 == e { st } else { k + 1 }]], p));
+            cosines[k] = dot(a, b);
+            let w = between(a, b);
+            let v = m.corners[k];
+            vn[v] = add(vn[v], scale(fnormal[f], w));
+            normal_sum[v] = add(normal_sum[v], fnormal[f]);
+        }
+    }
+    for v in 0..nv {
+        vn[v] = unit(vn[v]);
+    }
+    // Per-vertex scale: Relative Thickness and the vertex group.
+    let mut factor = vec![1.0; nv];
+    for v in 0..nv {
+        if s.relative && edge_count[v] > 0 {
+            factor[v] = edge_len_sum[v] / whole(edge_count[v]);
+        }
+        if !s.weights.is_empty() {
+            let w = if s.invert { 1.0 - s.weights[v] } else { s.weights[v] };
+            factor[v] *= s.weight_floor + (1.0 - s.weight_floor) * w;
+        }
+    }
+    let depth = s.thickness;
+    let ofs_orig = -((1.0 - s.offset) * 0.5) * depth;
+    let ofs_new = depth + ofs_orig;
+    let ofs_mid = 0.5 * (ofs_orig + ofs_new);
+    let inset = 0.5 * depth;
+    // Output vertices.
+    let base = if s.replace { 0 } else { nv };
+    let total = base + 2 * used_count + nc + border_vertices;
+    let mut positions: Vec<[f64; 3]> = Vec::with_capacity(total);
+    let mut vertex_source: Vec<usize> = Vec::with_capacity(total);
+    if !s.replace {
+        for v in 0..nv {
+            positions.push(m.positions[v]);
+            vertex_source.push(v);
+        }
+    }
+    let mut pair = vec![NONE; nv];
+    for v in 0..nv {
+        if !used[v] {
+            continue;
+        }
+        pair[v] = positions.len();
+        positions.push(add(m.positions[v], scale(vn[v], ofs_orig * factor[v])));
+        positions.push(add(m.positions[v], scale(vn[v], ofs_new * factor[v])));
+        vertex_source.push(v);
+        vertex_source.push(v);
+    }
+    let mut checks = no_checks();
+    checks.used_vertices = used_count;
+    checks.loose_vertices = nv - used_count;
+    checks.border_edges = border_edges;
+    let mut inner = vec![0usize; nc];
+    let mut outer = vec![NONE; nv];
+    // The inset reach of each corner per unit thickness along its two edges.
+    let mut reach = vec![0.0; nc];
+    for f in 0..nf {
+        let st = m.face_starts[f];
+        let e = m.face_starts[f + 1];
+        for k in st..e {
+            let v = m.corners[k];
+            let p = m.positions[v];
+            let prev = m.positions[m.corners[if k == st { e - 1 } else { k - 1 }]];
+            let next = m.positions[m.corners[if k + 1 == e { st } else { k + 1 }]];
+            let u = unit(sub(prev, p));
+            let w = unit(sub(p, next));
+            let d = add(u, w);
+            let t = if (u[0] - w[0]).abs() > 1.2e-6 || (u[1] - w[1]).abs() > 1.2e-6 || (u[2] - w[2]).abs() > 1.2e-6 {
+                let mut nor = cross(u, w);
+                if dot(nor, fnormal[f]) < 0.0 {
+                    nor = scale(nor, -1.0);
+                }
+                unit(cross(d, nor))
+            } else {
+                unit(cross(d, fnormal[f]))
+            };
+            let st_k = if s.even { stretch(cosines[k]) } else { 1.0 };
+            if s.even && st_k > checks.worst_stretch {
+                checks.worst_stretch = st_k;
+            }
+            if s.even && st_k > s.spike_limit {
+                checks.spikes += 1;
+            }
+            let fac = inset * st_k * factor[v];
+            // Reach along an edge: the inset distance times cos(θ / 2), per
+            // unit thickness.
+            let half_cos = quick_root((0.5 * (1.0 + cosines[k])).max(0.0));
+            reach[k] = 0.5 * st_k * factor[v] * half_cos;
+            inner[k] = positions.len();
+            positions.push(add(add(p, scale(t, fac)), scale(vn[v], ofs_mid * factor[v])));
+            vertex_source.push(v);
+            if s.boundary && faces_on_edge[k] == 1 {
+                let b = m.corners[if k + 1 == e { st } else { k + 1 }];
+                let ends = [v, b];
+                for j in 0..2 {
+                    let x = ends[j];
+                    if outer[x] == NONE {
+                        outer[x] = positions.len();
+                        positions.push(border_point(m, x, border_prev[x], border_next[x], unit(normal_sum[x]), vn[x], s, factor[x], inset, ofs_mid));
+                        vertex_source.push(x);
+                    }
+                }
+            }
+        }
+    }
+    // Overlap along each face edge: the two ends' reaches against its length.
+    for f in 0..nf {
+        let st = m.face_starts[f];
+        let e = m.face_starts[f + 1];
+        for k in st..e {
+            let k1 = if k + 1 == e { st } else { k + 1 };
+            let l = length(sub(m.positions[m.corners[k1]], m.positions[m.corners[k]]));
+            let per = reach[k] + reach[k1]; // per unit thickness
+            if per > 0.0 {
+                let safe = l / per;
+                if safe < checks.max_safe_thickness {
+                    checks.max_safe_thickness = safe;
+                }
+                let ratio = per * depth / l;
+                if ratio > 1.0 {
+                    checks.overlapping_edges += 1;
+                }
+                if ratio > checks.worst_overlap {
+                    checks.worst_overlap = ratio;
+                    checks.overlap_face = f;
+                }
+            }
+        }
+    }
+    // Faces.
+    let mut face_starts = Vec::with_capacity(out_faces + 1);
+    let mut corners = Vec::with_capacity(4 * out_faces);
+    let mut face_source = Vec::with_capacity(out_faces);
+    let mut face_material = Vec::with_capacity(out_faces);
+    face_starts.push(0);
+    let material = |f: usize| -> usize { if m.face_material.is_empty() { 0 } else { m.face_material[f] } };
+    if !s.replace {
+        for f in 0..nf {
+            for k in m.face_starts[f]..m.face_starts[f + 1] {
+                corners.push(m.corners[k]);
+            }
+            face_starts.push(corners.len());
+            face_source.push(f);
+            face_material.push(material(f));
+        }
+    }
+    let mut crease_edges: Vec<[usize; 2]> = Vec::new();
+    for f in 0..nf {
+        let st = m.face_starts[f];
+        let e = m.face_starts[f + 1];
+        let mut mat = material(f).saturating_add(s.material_offset);
+        if s.material_count > 0 && mat >= s.material_count {
+            mat = s.material_count - 1;
+        }
+        for k in st..e {
+            let k1 = if k + 1 == e { st } else { k + 1 };
+            let a = m.corners[k];
+            let b = m.corners[k1];
+            let quads = [
+                [inner[k], inner[k1], pair[b], pair[a]],
+                [inner[k1], inner[k], pair[a] + 1, pair[b] + 1],
+            ];
+            for q in 0..2 {
+                for j in 0..4 {
+                    corners.push(quads[q][j]);
+                }
+                face_starts.push(corners.len());
+                face_source.push(f);
+                face_material.push(mat);
+            }
+            if s.boundary && faces_on_edge[k] == 1 {
+                let quads = [
+                    [outer[b], outer[a], pair[a], pair[b]],
+                    [outer[a], outer[b], pair[b] + 1, pair[a] + 1],
+                ];
+                for q in 0..2 {
+                    for j in 0..4 {
+                        corners.push(quads[q][j]);
+                    }
+                    face_starts.push(corners.len());
+                    face_source.push(f);
+                    face_material.push(mat);
+                }
+            }
+            if s.crease {
+                crease_edges.push([inner[k], pair[a]]);
+                crease_edges.push([inner[k], pair[a] + 1]);
+            }
+        }
+    }
+    if s.crease && s.boundary {
+        for v in 0..nv {
+            if outer[v] != NONE {
+                crease_edges.push([outer[v], pair[v]]);
+                crease_edges.push([outer[v], pair[v] + 1]);
+            }
+        }
+    }
+    for i in 0..positions.len() {
+        let p = positions[i];
+        if !(p[0].abs() <= MAX_COORD * 2.0 && p[1].abs() <= MAX_COORD * 2.0 && p[2].abs() <= MAX_COORD * 2.0) {
+            return refuse(INVALID_COORDINATE, vertex_source[i]);
+        }
+    }
+    checks.passed = checks.overlapping_edges == 0 && checks.spikes == 0;
+    Output {
+        status: STATUS_DONE,
+        invalid: INVALID_NONE,
+        bad: NONE,
+        positions: positions,
+        face_starts: face_starts,
+        corners: corners,
+        face_source: face_source,
+        face_material: face_material,
+        vertex_source: vertex_source,
+        crease_edges: crease_edges,
+        crease_weight: if s.crease { s.crease_weight } else { 0.0 },
+        checks: checks,
+    }
+}
+
+// The point outside a border vertex v (Boundary): from the border neighbours
+// prev -> v -> next, d = unit(prev − v) + unit(v − next); the normal n is the
+// unit sum of the normals of the faces around v; outward is −unit(d × n). The
+// Even stretch uses the angle between the border edges seen along n.
+fn border_point(m: &Mesh, v: usize, prev: usize, next: usize, n: [f64; 3], vn: [f64; 3], s: &Settings, factor: f64, inset: f64, ofs_mid: f64) -> [f64; 3] {
+    let p = m.positions[v];
+    let u = unit(sub(m.positions[prev], p));
+    let w = unit(sub(p, m.positions[next]));
+    let t = unit(cross(add(u, w), n));
+    let mut fac = inset * factor;
+    if s.even {
+        let pu = unit(sub(u, scale(n, dot(u, n))));
+        let pw = unit(sub(w, scale(n, dot(w, n))));
+        fac *= stretch(-dot(pu, pw));
+    }
+    add(sub(p, scale(t, fac)), scale(vn, ofs_mid * factor))
+}

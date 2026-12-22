@@ -55,6 +55,32 @@ _FIELDS = {
     "by_angle": ("Split by Angle", "角度で分離", "Use the angle between faces to find edges to split", "面の間の角度で分離する辺を決めます。"),
     "angle": ("Split Angle", "分離する角度", "Angle threshold for edge splitting", "辺を分離する角度のしきい値です。"),
     "by_sharp": ("Split Marked Sharp Edges", "シャープ指定の辺を分離", "Also split edges marked sharp", "シャープを指定した辺で分離します。"),
+    "width": ("Bar Thickness", "枠の太さ", "Width in local units, or a factor when Relative is on",
+              "通常は元メッシュのローカル単位です。辺の長さに比例させる場合は倍率になります。"),
+    "frame_offset": ("Offset", "枠の位置", "Place the bars inside at −1, around the middle at 0, or outside at 1",
+                     "−1で内側、0で中央、1で外側に枠を寄せます。"),
+    "uniform": ("Even Thickness", "太さをそろえる", "Compensate for the angles of face corners",
+                "面の角度に応じて枠の太さを補正します。"),
+    "relative": ("Relative", "辺の長さに比例", "Multiply thickness by the mean edge length at each vertex",
+                 "頂点ごとに、つながっている辺の平均長を太さに掛けます。"),
+    "boundary": ("Boundary", "外周を閉じる", "Add the outside half of bars along open borders",
+                 "開いた境界の外側にも枠を作ります。"),
+    "replace": ("Replace Faces", "元の面を除く", "Keep just the frame in the copy", "複製に枠だけを残します。"),
+    "crease": ("Crease Edges", "折り目を付ける", "Mark the corners of each bar for subdivision",
+               "細分割しても枠の角が残るように折り目を付けます。"),
+    "crease_weight": ("Crease Weight", "折り目の強さ", "Strength of the new creases", "新しい折り目の強さです。"),
+    "material_offset": ("Material Offset", "材質番号のずれ", "Advance the material slot on the bars",
+                        "枠の材質を元の面より何個先のスロットから選ぶか指定します。"),
+    "vertex_group": ("Vertex Group", "頂点グループ", "Use weights to vary thickness", "重みに合わせて太さを変えます。"),
+    "invert": ("Invert", "重みを反転", "Reverse the vertex group weights", "頂点グループの重みを反転して使います。"),
+    "weight_floor": ("Minimum Factor", "最小の倍率", "Thickness factor where the weight is zero",
+                     "重みが0の所に使う太さの倍率です。"),
+    "fit_thickness": ("Reduce Thickness if Needed", "交差したら枠を細くする",
+                      "Use a narrower width only if a new check succeeds. See the report for the width used",
+                      "細くした候補を再検査し、通った場合に限り採用します。適用した太さは結果に表示します。"),
+    "frame_uv": ("Create Frame UV", "枠用のUVを作る",
+                 "Unwrap the copy onto a new render UV map and keep the original maps",
+                 "複製に新しいUVを展開し、レンダーに使います。元のUVも残します。"),
 }
 _FAILED = ("Mesh generation failed. Check the source and settings.", "メッシュを生成できませんでした。元の形状と設定を確認してください。")
 _REPORT_FIELDS = (
@@ -107,6 +133,30 @@ def _report_result(action, obj, report):
                      else text("Open by edge count", "辺の使用回数による閉鎖判定なし"))
     notes.extend(text(en, ja).format(n=report[key]) for key, en, ja in _REPORT_FIELDS if report.get(key))
     warning = any(report.get(key) for key in ("nonmanifold_edges", "near_misses", "inverted_faces"))
+    if "frame_check" in report:
+        check = report["frame_check"]
+        warning = check["status"] != "checked"
+        notes.append(text("Thickness {w:.6g}", "太さ {w:.6g}").format(w=report["applied_thickness"]))
+        if check["overlapping_edges"] or check["pinched"]:
+            notes.append(text("Bars meet or cross", "枠同士が接触または交差しています"))
+        if check["intersection"]["pairs"]:
+            notes.append(text("Intersecting triangles {n:,} pairs", "三角形の交差 {n:,}組").format(
+                n=check["intersection"]["pairs"]))
+        if check["intersection"]["status"] != "checked":
+            notes.append(text("Triangle intersections unchecked", "三角形の交差は未確認です"))
+        if check["collapsed"]:
+            notes.append(text("Collapsed triangles {n:,}", "つぶれた三角形 {n:,}枚").format(n=check["collapsed"]))
+        if check["spikes"]:
+            notes.append(text("Sharp tips {n:,}", "角の突出 {n:,}か所").format(n=check["spikes"]))
+        if warning and report["recommended_thickness"] is not None:
+            notes.append(text("Try {w:.6g}", "再検査済みの太さ {w:.6g}").format(w=report["recommended_thickness"]))
+        if report.get("frame_uv"):
+            notes.append(text("Render UV {name}", "レンダー用UV {name}").format(name=report["frame_uv"]["name"]))
+        elif report.get("inherited_uv_collapsed"):
+            warning = True
+            notes.append(text("UVs collapse on {n:,} triangles. Try Create Frame UV.",
+                              "UVが{n:,}枚の三角形でつぶれます。「枠用のUVを作る」を試してください。").format(
+                                  n=report["inherited_uv_collapsed"]))
     action.report({'WARNING'} if warning else {'INFO'}, " · ".join(notes))
 
 
@@ -284,6 +334,53 @@ class OBJECT_OT_meldor_solidify(_GenerateAction, bpy.types.Operator):
         return self._options("thickness", "offset", "even", "rim", "flip")
 
 
+class OBJECT_OT_meldor_wireframe(_GenerateAction, bpy.types.Operator):
+    bl_idname = "object.meldor_wireframe"
+    caption = ("Meldor Wireframe", "Meldor ワイヤーフレーム")
+    bl_label = caption[0]
+    hint = ("Build bars along the edges on a copy and check their thickness.",
+            "複製の辺に沿って枠を作り、太すぎて交差する箇所を調べます。")
+    function = "wireframe_object"
+
+    width: _field("width", FloatProperty, default=0.02, min=0.0000001, max=_LIMIT, precision=6)
+    frame_offset: _field("frame_offset", FloatProperty, default=0.0, min=-1.0, max=1.0)
+    uniform: _field("uniform", BoolProperty, default=True)
+    relative: _field("relative", BoolProperty, default=False)
+    boundary: _field("boundary", BoolProperty, default=False)
+    replace: _field("replace", BoolProperty, default=True)
+    crease: _field("crease", BoolProperty, default=False)
+    crease_weight: _field("crease_weight", FloatProperty, default=1.0, min=0.0, max=1.0)
+    material_offset: _field("material_offset", IntProperty, default=0, min=0, max=32767)
+    vertex_group: _field("vertex_group", StringProperty, default="")
+    invert: _field("invert", BoolProperty, default=False)
+    weight_floor: _field("weight_floor", FloatProperty, default=0.0, min=0.0, max=1.0)
+    fit_thickness: _field("fit_thickness", BoolProperty, default=False)
+    frame_uv: _field("frame_uv", BoolProperty, default=False)
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == 'OBJECT' and super().poll(context)
+
+    def _draw_settings(self, context):
+        self._draw("width", "frame_offset", "uniform", "relative", "boundary", "replace", "crease")
+        if self.crease:
+            self._draw("crease_weight")
+        if len(context.active_object.material_slots) > 1:
+            self._draw("material_offset")
+        if context.active_object.vertex_groups:
+            self.layout.prop_search(self, "vertex_group", context.active_object, "vertex_groups",
+                                    text=text(*_FIELDS["vertex_group"][:2]), translate=False)
+            if self.vertex_group:
+                self._draw("invert", "weight_floor")
+        self._draw("fit_thickness", "frame_uv")
+
+    def _shape_options(self, _context, _source):
+        values = self._options("relative", "boundary", "replace", "crease", "crease_weight",
+                               "material_offset", "vertex_group", "invert", "weight_floor",
+                               "fit_thickness", "frame_uv")
+        return dict(values, thickness=self.width, offset=self.frame_offset, even=self.uniform)
+
+
 class OBJECT_OT_meldor_split_edges(_GenerateAction, bpy.types.Operator):
     bl_idname = "object.meldor_split_edges"
     caption = ("Meldor Split Edges", "Meldor 辺の分離")
@@ -307,7 +404,8 @@ class OBJECT_OT_meldor_split_edges(_GenerateAction, bpy.types.Operator):
 
 
 classes = (
-    OBJECT_OT_meldor_mirror, OBJECT_OT_meldor_array, OBJECT_OT_meldor_solidify, OBJECT_OT_meldor_split_edges,
+    OBJECT_OT_meldor_mirror, OBJECT_OT_meldor_array, OBJECT_OT_meldor_solidify,
+    OBJECT_OT_meldor_wireframe, OBJECT_OT_meldor_split_edges,
 )
 # Append these entries to meldor_mesh_ui._OPERATORS from the composition module.
 _OPERATORS = tuple((cls.__name__, cls.function) for cls in classes)

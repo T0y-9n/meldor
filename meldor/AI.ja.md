@@ -2,6 +2,41 @@
 
 [English](AI.en.md) ・ [操作ガイド](GUIDE.ja.md)
 
+## 枠を作り、太さとUVを確認する
+
+オブジェクトモードで、面のあるメッシュをアクティブにします。次の例は開いた縁も囲い、交差したときの太さの調整と、複製へのUV展開を許可します。元のメッシュと選択は変わりません。
+
+```python
+import bpy
+from meldor import wireframe_object
+
+frame, result = wireframe_object(
+    bpy.context.active_object, thickness=0.02, boundary=True,
+    fit_thickness=True, frame_uv=True,
+)
+report = result["report"]
+check = report["frame_check"]
+print(frame.name, report["requested_thickness"], report["applied_thickness"])
+print(check["status"], check["intersection"])
+print(report["frame_uv"]["name"], report["frame_uv"]["overlaps"])
+```
+
+`result["status"]` は生成の成否を示します。形を採用する前に `frame_check` も確認します。`checked` は対象の検査を通過、`issues` は交差や角の突出などの検出、`incomplete` は交差の未確認です。頂点を共有する三角形の組は調べません。同じ平面上の重なりは検出できない場合があります。
+
+`requested_check` は指定時の結果、`attempts` は太さを変えて試した記録です。`fit_thickness` の既定値は `False` です。候補があれば `recommended_thickness` で確認でき、許可した場合だけ採用されます。
+
+`inherited_uv_collapsed` は引き継いだレンダー用UVで面積が0の三角形の数です。元のUVがなければ `None` です。`frame_uv=True` で新しいUVと必要な切れ目を複製に作ります。展開できない場合は複製を残さずに止まります。名前が重複すると番号が付くので、結果の `name` を使ってください。
+
+シーンに追加する前に、頂点と面の配列だけで調べることもできます。面の頂点番号は0から数えます。配列版の `checks` は辺の重なりや角の突出を調べます。三角形どうしの交差の検査とUV展開はオブジェクト版で行います。
+
+```python
+from meldor import wireframe
+
+vertices = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)]
+result = wireframe(vertices, [(0, 1, 2, 3)], thickness=0.02, boundary=True)
+print(len(result["faces"]), result["checks"]["overlapping_edges"])
+```
+
 ## 動作を切り替えたときの指を確認する
 
 `meldor.retarget_action(source, target, inspect_only=True)` が返す報告で、`fingers` が真なら指の動きも移します。`finger_rest_count` が30なら、指のない動作を移すときに移動先の指を基準姿勢に戻すキーを付けます。別の動作で手を握ってから新しい動作に切り替えて確認してください。指を別に制御する場合は、確認時と作成時の両方で `rest_fingers=False` を渡します。

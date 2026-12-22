@@ -207,6 +207,7 @@ _COPY_ACTIONS = {
     "mirror": ("Mirror a Copy", "複製をミラー反転"),
     "array": ("Array on a Copy", "複製を配列"),
     "solidify": ("Solidify a Copy", "複製に厚みを付ける"),
+    "wireframe": ("Wireframe a Copy", "複製をワイヤーフレーム化"),
     "split_edges": ("Split Edges on a Copy", "複製の辺を分離"),
     "fillet": ("Bevel a Copy", "複製を面取り"),
     "subdivide": ("Subdivide a Copy", "複製を細分割"),

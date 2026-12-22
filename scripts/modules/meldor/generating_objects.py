@@ -23,6 +23,10 @@ _BUILTIN = {
     ".select_vert": ("POINT", "BOOLEAN"),
     ".select_edge": ("EDGE", "BOOLEAN"),
     ".select_poly": ("FACE", "BOOLEAN"),
+    # Blender can add UV selections when the viewport opens. Selection stays on the source.
+    ".uv_select_vert": ("CORNER", "BOOLEAN"),
+    ".uv_select_edge": ("CORNER", "BOOLEAN"),
+    ".uv_select_face": ("FACE", "BOOLEAN"),
     "material_index": ("FACE", "INT"),
     "sharp_face": ("FACE", "BOOLEAN"),
     "sharp_edge": ("EDGE", "BOOLEAN"),
@@ -41,8 +45,11 @@ def _edge(a, b):
     return (min(a, b), max(a, b))
 
 
-def _check_attributes(obj, mesh, layers):
-    if obj.vertex_groups or mesh.shape_keys or mesh.has_custom_normals:
+def _check_attributes(obj, mesh, layers, *, wireframe=False):
+    if wireframe and (mesh.shape_keys or mesh.has_custom_normals):
+        raise ValueError(_text("Wireframe cannot preserve shape keys or custom normals.",
+                               "ワイヤーフレームではシェイプキーとカスタム法線を引き継げません。"))
+    if not wireframe and (obj.vertex_groups or mesh.shape_keys or mesh.has_custom_normals):
         raise ValueError(_text("Vertex groups, shape keys and custom normals cannot be preserved.",
                                "頂点グループ、シェイプキー、カスタム法線は保持できません。"))
     uv_names = {layer.name for layer in layers}
@@ -51,6 +58,11 @@ def _check_attributes(obj, mesh, layers):
     }}
     for attr in mesh.attributes:
         kind = (attr.domain, attr.data_type)
+        if wireframe and (
+                (attr.name == "crease_edge" and kind == ("EDGE", "FLOAT"))
+                or (attr.name == "uv_seam" and kind == ("EDGE", "BOOLEAN"))
+                or (attr.domain in {"POINT", "CORNER"} and attr.data_type in {"FLOAT_COLOR", "BYTE_COLOR"})):
+            continue
         if (_BUILTIN.get(attr.name) == kind
                 or (attr.name in uv_names and kind == ("CORNER", "FLOAT2"))):
             continue
@@ -61,7 +73,7 @@ def _check_attributes(obj, mesh, layers):
                                f"保持できないメッシュ属性です（{attr.name}）"))
 
 
-def _input(obj, context, *, require_writable=True):
+def _input(obj, context, *, require_writable=True, wireframe=False):
     if (not isinstance(obj, bpy.types.Object) or obj.type != 'MESH' or obj.data is None
             or obj.mode != 'OBJECT' or context.mode != 'OBJECT' or obj.data.is_editmode):
         raise ValueError(_text("Choose a mesh in Object Mode.", "オブジェクトモードでメッシュを選んでください。"))
@@ -83,7 +95,7 @@ def _input(obj, context, *, require_writable=True):
         raise ValueError(_text("Loose edges cannot be preserved by this operation.",
                                "この操作では孤立辺を保持できません。"))
     layers = tuple(mesh.uv_layers)
-    _check_attributes(obj, mesh, layers)
+    _check_attributes(obj, mesh, layers, wireframe=wireframe)
     return mesh, layers
 
 

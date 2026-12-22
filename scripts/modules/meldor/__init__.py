@@ -68,6 +68,8 @@ _CALLS = {
     "uv_review": "uv_review",
     "weighted_object": "weighted_object",
     "weighting": "weighted_normals",
+    "wireframe": "wireframe",
+    "wireframe_object": "wireframe_object",
 }
 _SOURCE = {name: module for module, group in _CALLS.items() for name in group.split()}
 _MODULES = frozenset(_CALLS) | frozenset("""
