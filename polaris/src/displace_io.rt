@@ -1,0 +1,313 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// One checked mesh plus a modifier or a set of material displacement graphs.
+// The scene bridge owns data blocks. No paths or scripts cross this boundary.
+
+use crate::bake::Mesh;
+use crate::bake_io::{self, index, push_real, Input, InputResult, MAX_REQUEST, MAX_RESPONSE};
+use crate::displace::{self as disp, Checks, Surface};
+use crate::displace_modifier::{self as md, Matrix};
+use crate::displace_subdivide::{self as refine, Options, Refined, Source};
+use crate::material::{self, Input as Socket, NONE};
+use crate::material_images::Image;
+use crate::material_nodes_io::read_graph;
+use crate::subdivision;
+
+fn matrix(input: &mut Input) -> InputResult<Matrix> {
+    let mut m = md::IDENTITY;
+    for row in &mut m {
+        for v in row {
+            *v = input.scalar()?;
+        }
+    }
+    Ok(m)
+}
+
+fn socket(input: &mut Input, vector: bool) -> InputResult<Socket> {
+    let key = input.word()?;
+    socket_value(input, key, vector)
+}
+
+fn socket_value(input: &mut Input, key: &str, vector: bool) -> InputResult<Socket> {
+    match key {
+        "l" => Ok(material::link(input.count(127)?, input.count(63)?)),
+        "s" if !vector => Ok(material::constant(input.scalar()?)),
+        "v" if vector => Ok(material::vector(input.scalar()?, input.scalar()?, input.scalar()?)),
+        _ => Err("socket"),
+    }
+}
+
+fn materials<'a>(input: &mut Input, m: &Mesh, set: usize, object: Matrix,
+                 images: Vec<Image<'a>>) -> InputResult<Source<'a>> {
+    let inverse = md::inverse(&object).ok_or("object_matrix")?;
+    let count = input.count(128)?;
+    if count == 0 {
+        return Err("material_count");
+    }
+    let mut total = 0usize;
+    let mut plans = Vec::with_capacity(count);
+    let mut used = vec![false; images.len()];
+    for _ in 0..count {
+        let vector = input.flag()?;
+        let space = input.count(if vector { disp::SPACE_TANGENT } else { disp::SPACE_WORLD })?;
+        let graph = read_graph(input, &mut total)?;
+        let key = input.word()?;
+        let mut image = None;
+        let h = if key == "i" {
+            if images.is_empty() || set >= m.uvs.len() {
+                return Err("image_uv");
+            }
+            let index = input.count(images.len() - 1)?;
+            used[index] = true;
+            image = Some(disp::ImageInput {
+                index: index, interpolation: input.count(1)?, extension: input.count(3)?, channel: input.count(3)?,
+            });
+            material::constant(0.0)
+        } else {
+            socket_value(input, key, vector)?
+        };
+        let mut d = if vector { disp::vector(h) } else { disp::scalar(h) };
+        d.space = space;
+        d.uv_set = set;
+        d.midlevel = socket(input, false)?;
+        d.scale = socket(input, false)?;
+        if !vector && input.flag()? {
+            d.normal = socket(input, true)?;
+            if d.normal.node == NONE {
+                return Err("normal_link");
+            }
+        }
+        let mut pl = disp::plan(&graph, &d).map_err(|(why, _, _)| {
+            if why == disp::INVALID_MESH_NODES { "surface_required" } else { "graph_socket" }
+        })?;
+        if image.is_some() {
+            pl.image = image;
+            pl.work = pl.work.saturating_add(8);
+        }
+        plans.push(pl);
+    }
+    if used.contains(&false) {
+        return Err("unused_image");
+    }
+    let mut assignment = Vec::with_capacity(m.face_starts.len() - 1);
+    for _ in 1..m.face_starts.len() {
+        assignment.push(input.count(count - 1)?);
+    }
+    Ok(Source::Material(Surface { plans: plans, images: images, object: object, inverse: inverse }, assignment))
+}
+
+fn modifier(input: &mut Input, m: &Mesh, set: usize, object: Matrix, detail: bool) -> InputResult<Source<'static>> {
+    let mut d = md::modifier();
+    d.object = object;
+    d.uv_set = set;
+    d.direction = input.count(md::DIR_CUSTOM_NORMAL)?;
+    d.space = input.count(md::SPACE_GLOBAL)?;
+    d.coords = input.count(md::COORDS_UV)?;
+    d.strength = input.scalar()?;
+    d.midlevel = input.scalar()?;
+    if input.flag()? {
+        d.texture_object = Some(matrix(input)?);
+    }
+    if input.flag()? {
+        d.invert = input.flag()?;
+        for _ in 0..m.positions.len() {
+            d.weights.push(input.scalar()?);
+        }
+    }
+    if d.direction == md::DIR_CUSTOM_NORMAL {
+        for _ in 0..m.positions.len() {
+            d.normals.push(input.point()?);
+        }
+    }
+    let kind = input.count(md::TEX_SAMPLES)?;
+    if kind == md::TEX_BLEND || kind == md::TEX_WOOD {
+        d.texture = if kind == md::TEX_BLEND {
+            let mut t = md::blend(input.count(md::BLEND_RADIAL)?);
+            t.flip_axis = input.flag()?;
+            t
+        } else {
+            md::wood(input.count(md::WOOD_RINGS)?, input.count(md::WAVE_TRI)?)
+        };
+        d.texture.brightness = input.scalar()?;
+        d.texture.contrast = input.scalar()?;
+        d.texture.clamp = input.flag()?;
+    } else if kind == md::TEX_NODES {
+        let mut total = 0usize;
+        let graph = read_graph(input, &mut total)?;
+        d.texture = md::nodes(graph, socket(input, false)?);
+    } else if kind == md::TEX_SAMPLES {
+        d.texture.kind = md::TEX_SAMPLES;
+        let count = m.positions.len() + m.corners.len() *
+            ((d.coords == md::COORDS_UV) as usize + if detail { disp::EDGE_SAMPLES.len() } else { 0 });
+        if count * 68 > input.remaining + 1 {
+            return Err("texture_samples");
+        }
+        d.samples.reserve(count);
+        for _ in 0..count {
+            d.samples.push([input.scalar()?, input.scalar()?, input.scalar()?, input.scalar()?]);
+        }
+    }
+    Ok(Source::Modifier(d))
+}
+
+fn report(name: &str, c: &Checks) {
+    let mut real = String::new();
+    for x in [c.volume_before, c.volume_after, c.max_offset, c.mean_offset, c.worst_seam, c.worst_detail] {
+        push_real(&mut real, x);
+    }
+    println!("{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}", name,
+        c.passed as usize, disp::geometry_ok(c) as usize, c.moved, c.loose,
+        c.flipped_faces, index(c.flipped_face), c.collapsed_faces, c.winding_conflicts,
+        c.nonmanifold_edges, c.closed as usize, c.closed_shells, c.reversed_shells, c.flat_shells,
+        c.seam_vertices, c.seam_jumps, index(c.seam_vertex), c.edges, c.coarse_edges,
+        index(c.coarse_edge[0]), index(c.coarse_edge[1]), c.inside_out as usize, real);
+}
+
+fn emit(r: Refined) -> InputResult<()> {
+    let m = &r.mesh;
+    let out = &r.output;
+    let nv = out.positions.len();
+    let nf = r.face_source.len();
+    let nc = m.corners.len();
+    if nv != m.positions.len() || nv > 262_144 || nf > refine::MAX_FACES || nc > 4 * refine::MAX_FACES
+        || (r.levels > 0 && (nc != 4 * nf || m.uvs.len() > 1))
+        || 4096 + nv * 51 + nf * 46 + nc * 35 > MAX_RESPONSE {
+        return Err("response_size");
+    }
+    let mut changed = 0usize;
+    for v in 0..nv {
+        if !disp::finite3(out.positions[v], disp::MAX_COORD) {
+            return Err("result_coordinate");
+        }
+        if out.positions[v] != m.positions[v] {
+            changed += 1;
+        }
+    }
+    let mut line = String::with_capacity(128 * 48 + 4);
+    push_real(&mut line, r.factor);
+    println!("displacement 1 {} {} {} {} {} {} {} {} {} {} {} {}", r.stop, r.levels, r.steps.len(),
+        nv, nf, nc, m.uvs.len(), r.attempts, r.evaluations, r.work, changed, line);
+    report("before", &r.initial);
+    report("checks", &out.checks);
+    for step in &r.steps {
+        line.clear();
+        push_real(&mut line, step.worst_detail);
+        println!("level {} {} {} {} {} {} {}", step.levels, step.vertices, step.faces,
+            step.coarse_edges, step.flipped_faces, step.seam_jumps, line);
+    }
+    for chunk in out.positions.chunks(128) {
+        line.clear();
+        line.push_str("p ");
+        for row in chunk {
+            for &x in row {
+                push_real(&mut line, x);
+            }
+        }
+        println!("{}", line);
+    }
+    if r.levels > 0 {
+        for f in 0..nf {
+            let i = 4 * f;
+            println!("q {} {} {} {} {}", r.face_source[f], m.corners[i], m.corners[i+1],
+                m.corners[i+2], m.corners[i+3]);
+        }
+        for layer in &m.uvs {
+            for chunk in layer.chunks(128) {
+                line.clear();
+                line.push_str("uv ");
+                for row in chunk {
+                    push_real(&mut line, row[0]);
+                    push_real(&mut line, row[1]);
+                }
+                println!("{}", line);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn request(input: &mut Input, images: Vec<Image>) -> InputResult<()> {
+    if input.word()? != "1" {
+        return Err("version");
+    }
+    let op = input.word()?;
+    let mut s = disp::settings();
+    s.seam_tolerance = input.scalar()?;
+    s.detail_tolerance = input.scalar()?;
+    s.check_detail = input.flag()?;
+    let adjust = input.flag()?;
+    s.max_work = input.count(refine::MAX_WORK)?;
+    let mut sub = subdivision::settings();
+    sub.levels = input.count(subdivision::MAX_LEVELS)?;
+    let top = input.count(subdivision::MAX_LEVELS)?;
+    sub.max_faces = input.count(refine::MAX_FACES)?;
+    sub.limit = input.flag()?;
+    sub.boundary = input.count(1)?;
+    sub.uv_smooth = input.count(5)?;
+    let set = input.count(3)?;
+    if input.flag()? {
+        s.texture_space = Some([input.point()?, input.point()?]);
+    }
+    let object = matrix(input)?;
+    let mesh = bake_io::read_mesh(input)?.mesh;
+    if s.seam_tolerance < 0.0 || s.detail_tolerance < 0.0 || s.max_work == 0 || sub.levels > top
+        || sub.max_faces < mesh.face_starts.len() - 1 || (!s.check_detail && top > sub.levels)
+        || (sub.uv_smooth == 2 || sub.uv_smooth == 3) {
+        return Err("settings");
+    }
+    if set >= mesh.uvs.len().max(1) {
+        return Err("uv_set");
+    }
+    if top > 0 && (op != "material" || mesh.uvs.len() > 1 || !mesh.normals.is_empty()
+        || !mesh.colors.is_empty()) {
+        return Err("refinement_attributes");
+    }
+    let source = match op {
+        "material" => materials(input, &mesh, set, object, images)?,
+        "modifier" => modifier(input, &mesh, set, object, s.check_detail)?,
+        _ => return Err("operation"),
+    };
+    input.end()?;
+    let opt = Options { settings: s, subdivision: sub, max_levels: top, adjust: adjust };
+    match refine::run(mesh, &source, opt) {
+        Ok(result) => emit(result),
+        Err(e) => {
+            println!("rejected {} {} {} {}", e.stage, e.reason, index(e.at), e.extra);
+            Ok(())
+        }
+    }
+}
+
+pub fn dispatch(source: &str) -> bool {
+    if !source.lines().any(|line| line.split_whitespace().next() == Some("displace")) {
+        return false;
+    }
+    let result = if source.len() > MAX_REQUEST {
+        Err("request_size")
+    } else if !source.is_ascii() || source.as_bytes().contains(&0)
+        || source.lines().filter(|l| !l.trim().is_empty()).count() != 1 {
+        Err("request_layout")
+    } else {
+        let mut input = Input { words: source.split_ascii_whitespace(), remaining: source.len() };
+        let _ = input.word();
+        request(&mut input, Vec::new())
+    };
+    if let Err(reason) = result {
+        println!("rejected {}", reason);
+    }
+    true
+}
+
+pub fn binary(packet: &[u8]) {
+    let result = match crate::material_texture::displacement(packet, MAX_REQUEST) {
+        Some((text, images)) => {
+            let mut input = Input { words: text.split_ascii_whitespace(), remaining: text.len() };
+            let _ = input.word();
+            request(&mut input, images)
+        }
+        None => Err("image_packet"),
+    };
+    if let Err(reason) = result {
+        println!("rejected {}", reason);
+    }
+}

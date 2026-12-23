@@ -27,6 +27,8 @@ _CALLS = {
     "cleanup_object": "cleanup_object",
     "curve_budget": "arc_segments",
     "curve_object": "evaluate_curve_object sweep_curve_object bevel_curve_object",
+    "displacement": "displace_material displace_modifier",
+    "displacement_object": "inspect_displacement displace_object",
     "edit_object": "edit_object edit_object_batch select_object mark_object",
     "editing": "edit_mesh select_mesh mark_mesh",
     "fillet": "bevel FilletError",

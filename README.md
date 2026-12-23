@@ -1,20 +1,20 @@
-# Meldor 0.25.1
+# Meldor 0.26.0
 
-[日本語の使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.25.1/meldor/GUIDE.ja.md) · [AI向けの実行例](https://github.com/T0y-9n/meldor/blob/meldor-v0.25.1/meldor/AI.ja.md)
+[日本語の使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.26.0/meldor/GUIDE.ja.md) · [AI向けの実行例](https://github.com/T0y-9n/meldor/blob/meldor-v0.26.0/meldor/AI.ja.md)
 
-[English guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.25.1/meldor/GUIDE.en.md) · [Examples for AI agents](https://github.com/T0y-9n/meldor/blob/meldor-v0.25.1/meldor/AI.en.md)
+[English guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.26.0/meldor/GUIDE.en.md) · [Examples for AI agents](https://github.com/T0y-9n/meldor/blob/meldor-v0.26.0/meldor/AI.en.md)
 
 Meldorはゲーム用の3D素材を作り、形を検査できる造形ソフトです。形状の計算にはRattleを使います。
 
-取っ手や支柱の中心を通る線をメッシュの辺で描き、「オブジェクト」の「モディファイアー」から「辺から肉付け」を選びます。元の辺を残して、両端をふさいだ立体を作れます。スキンで各点の太さを決めてある場合は、その設定を使います。
+材質やディスプレイスで付けた凹凸を、編集できるメッシュに移せます。オブジェクトモードで「オブジェクト」の「モディファイアー」から「複製に変位を適用」を選びます。元の形と設定が残るので、深さを変えて比べられます。
 
-内側に折れ込む角があれば「半径を局所調整」を試してください。曲がり角の近くで半径を小さくし、表面全体を再検査します。この版では、枝分かれのない開いた線と孤立した点を扱えます。
+材質から作るときは、辺の途中のずれを測り、指定した上限まで必要に応じて細分割します。面がつぶれたり部品が裏返ったりしたときは「反転時に強さを調整」を選ぶと、強さを下げて調べ直します。
 
 Meldor is a 3D modeling application for making and inspecting game assets. It uses Rattle for geometry calculations.
 
-Draw the centerline of a handle or support with mesh edges. In Object Mode, open **Object**, then **Modifiers**, and choose **Skin from Edges**. Meldor creates a capped surface and keeps the original edges. If you have a Skin modifier, Meldor uses its radii and roots.
+Turn relief from a material or a Displace modifier into an editable mesh. In Object Mode, open **Object**, then **Modifiers**, and choose **Displace a Copy**. The original keeps its shape and settings so you can compare different depths.
 
-If a bend folds inward, try **Fit Radius at Bend**. Meldor tests smaller radii near the fold and checks the whole surface again. This release supports open chains without branches and isolated points.
+For material displacement, Meldor measures how far the surface bends along edges and adds subdivision levels as needed, up to the limit you set. If faces collapse or a component turns inside out, enable **Reduce Strength if Needed** to try a lower strength and check the result again.
 
 Blender 5.3.1から派生したWindows x64向けのソース版です。  
 This is a Windows x64 source release based on Blender 5.3.1.

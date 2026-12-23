@@ -18,6 +18,9 @@
 #ifdef WITH_POLARIS_BOOLEAN
 #  include <cstring>
 #  include <vector>
+#  include <cmath>
+#  include "BKE_texture.h"
+#  include "RE_texture.h"
 #endif
 
 #include "BLI_string.hh"
@@ -696,6 +699,10 @@ static PyMethodDef bpy_methods[] = {
      reinterpret_cast<PyCFunction>(bpy_polaris_evaluate),
      METH_O,
      "Evaluate a validated Polaris model in memory."},
+    {"meldor_texture_samples",
+     reinterpret_cast<PyCFunction>(bpy_meldor_texture_samples),
+     METH_VARARGS,
+     "Sample a modifier texture at packed xyz coordinates. Return packed RGB and intensity."},
     {"polaris_evaluate_binary",
      reinterpret_cast<PyCFunction>(bpy_polaris_evaluate_binary),
      METH_VARARGS,

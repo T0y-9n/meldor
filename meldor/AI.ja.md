@@ -2,6 +2,73 @@
 
 [English](AI.en.md) ・ [操作ガイド](GUIDE.ja.md)
 
+## 変位で形が崩れないか調べる
+
+オブジェクトモードで静止メッシュを選びます。ディスプレイスが一つあればその設定を、モディファイアーがなければ各面の材質出力につないだ変位を使います。次の例は、まず形状を調べ、材質の凹凸が粗い場合だけ細分割を許します。複製はまだ作りません。
+
+```python
+import bpy
+import meldor
+
+source = bpy.context.active_object
+info = meldor.inspect_displacement(source)
+options = {"detail_tolerance": 0.005}
+if info["source"] == "material" and info["checks"]["worst_detail"] > 0.005:
+    options["max_levels"] = 4
+
+_, preview = meldor.displace_object(source, dry_run=True, **options)
+report = preview["report"]
+check = report["displacement_check"]
+print(report["steps"], report["stop"])
+print(check["status"], check["checks"], check["intersection"])
+```
+
+最初の `inspect_displacement` は数値だけを返します。`displace_object` に `dry_run=True` を渡すと、実際のメッシュと同じ精度で三角形のつぶれと交差も調べます。`checked` は実施した検査を通った状態です。`issues` のときは `checks` の反転数や継ぎ目のずれ、`intersection` の交差数を読みます。`not_checked` は交差の検査を完了できなかった状態です。
+
+次の例で、確認できたものだけを横に並べます。APIは元の選択を保ちます。複製の `meldor_report` に元の名前と検査結果がJSONで残ります。
+
+```python
+if check["status"] == "checked":
+    copy, result = meldor.displace_object(source, beside=True, **options)
+    print(copy.name, result["report"]["changed"])
+```
+
+辺の途中の最大のずれは `worst_detail`、その辺の頂点番号は `coarse_edge` です。継ぎ目には `worst_seam` と `seam_vertex` を使います。距離はローカル単位で、番号は0から始まります。細分割後の面から元の面へ戻るには `result["face_source"]` を使います。
+
+### 物体を作らずに強さと面数を試す
+
+一枚の板で二つの設定を試します。最初は左側の頂点だけを右に動かす例です。次はUVの横座標を2乗した高さで板を曲げます。
+
+```python
+from meldor import displace_material, displace_modifier
+
+panel = {
+    "positions": [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)],
+    "faces": [(0, 1, 2, 3)],
+    "uvs": [[(0, 0), (1, 0), (1, 1), (0, 1)]],
+}
+trial = displace_modifier(
+    panel, direction="x", strength=3.0, weights=[1, 0, 0, 1], adjust=True
+)
+print(trial["before"]["flipped_faces"], trial["factor"], trial["checks"]["passed"])
+
+nodes = [
+    {"kind": "texcoord"},
+    {"kind": "separate_xyz", "inputs": {0: {"link": (0, 2)}}},
+    {"kind": "math_full", "params": [2, 0],
+     "inputs": {0: {"link": (1, 0)}, 1: {"link": (1, 0)}}},
+]
+surface = {"nodes": nodes, "height": {"link": (2, 0)}, "midlevel": 0}
+curve = displace_material(panel, [surface], max_levels=4, detail_tolerance=0.005)
+print(curve["levels"], [step["worst_detail"] for step in curve["steps"]])
+```
+
+最初の例では面が1枚反転するので、`adjust=True` で強さの倍率を最大10回探し直します。この例では倍率が0.666015625になります。次の例では最大のずれが0.25、0.0625、0.015625、0.00390625と減り、3段目で許容差に収まります。面数や計算量の上限で止まった場合は `stop` が `face_limit` か `work_limit` になります。
+
+複数の材質は `face_material` で各面に材質番号を指定します。画像の高さには `{"image": 0, "channel": "red"}` のように書き、`images` に幅 `width`、高さ `height`、左下から行順に並べたリニアRGBAの `pixels` を渡します。接線空間のベクトル変位にはUVのある三角形か四角形が必要です。
+
+数値だけを扱う二つの関数は三角形同士の交差を検査しません。辺で測るのは内部の5点です。面の内部だけにある起伏は別途確認してください。交差検査は頂点を共有する三角形を除き、同じ平面の重なりを見落とす場合があります。
+
 ## 辺から立体を作る前に調べる
 
 オブジェクトモードで面のないメッシュを選びます。次の例は、検査結果と半径の候補を返します。シーンには何も足しません。

@@ -1,0 +1,594 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: the Displace modifier, as Blender 5.3.1's,
+// measured on its result, plus a texture made of
+// material nodes.
+//
+// For every vertex: a texture value at the vertex's texture coordinate,
+// d = (value − Midlevel) × Strength × weight, and
+// - X, Y, Z: d along that axis (Local space), or in Global space along row
+//   X, Y or Z of the object's 3 x 3 matrix (Blender's rule: the world axis
+//   in the object's coordinates when the object is only turned; with a
+//   scale the step is scaled, not divided, as Blender does);
+// - Normal: d along the unit vertex normal (corner angles weight the face
+//   normals; the input mesh's);
+// - RGB to XYZ: (colour − Midlevel) × Strength × weight per axis, in the
+//   object's axes (Local), or that vector times the transposed object
+//   matrix (Global, the same rule).
+// Without a texture the scalar value is 1 and RGB gives no offset.
+// Clamp scalar displacement to +/-10000. Weights come from a vertex group (0..1;
+// with invert 1 − w); a vertex of weight 0 does not move.
+//
+// Texture coordinates: Local (the vertex), Global (object matrix ×
+// vertex), Object (the texture object's inverse × object matrix × vertex;
+// without a texture object, Local, as Blender), UV (u × 2 − 1, v × 2 − 1,
+// 0) from the vertex's first corner in face order.
+//
+// Textures: none; Blend (Blender's seven progressions and Flip Axis);
+// Wood without noise (Bands or Rings with the Sine, Saw or Triangle wave);
+// these two with Brightness, Contrast and Clamp as Blender's legacy
+// textures. TEX_SAMPLES takes the modifier's RGB and intensity from
+// Blender, including image textures and color ramps. TEX_NODES uses a
+// material node graph evaluated at the
+// vertex (the same surface point as displace.rt: position, unit vertex
+// normal, the first corner's UV, Generated). A colour output gives the
+// value (r + g + b) / 3, as Blender does for colour textures; a value
+// output gives (v, v, v) as colour.
+//
+// Checks as displace.rt: flipped faces, seam jumps (UV coordinates or a
+// node texture), coarse edges (texture detail between the vertices).
+
+use crate::bake::Mesh;
+use crate::displace::{geometry_ok, EDGE_SAMPLES, lerp3, detail_check};
+use crate::displace::{
+    add, bounds, check_mesh, cross, dot, edge_sides, face_normal, fold_checks, finite3, first_corners, length, no_checks, plan_value, point_at, read_texture, refuse, scale3,
+    sub, unit, vertex_normals, Checks, Output, INVALID_NONE, INVALID_SETTINGS, INVALID_TOO_BIG, INVALID_VALUE, MAX_OFFSET, STATUS_DONE,
+};
+use crate::material::{Input, Node, NONE};
+use crate::material_hash::{floor_f, fmod};
+use crate::numeric::{angle, root, sine, TAU};
+
+pub const DIR_X: usize = 0;
+pub const DIR_Y: usize = 1;
+pub const DIR_Z: usize = 2;
+pub const DIR_NORMAL: usize = 3;
+pub const DIR_RGB_TO_XYZ: usize = 4;
+pub const DIR_CUSTOM_NORMAL: usize = 5;
+
+pub const COORDS_LOCAL: usize = 0;
+pub const COORDS_GLOBAL: usize = 1;
+pub const COORDS_OBJECT: usize = 2;
+pub const COORDS_UV: usize = 3;
+
+pub const SPACE_LOCAL: usize = 0;
+pub const SPACE_GLOBAL: usize = 1;
+
+pub const TEX_NONE: usize = 0;
+pub const TEX_BLEND: usize = 1;
+pub const TEX_WOOD: usize = 2;
+pub const TEX_NODES: usize = 3;
+pub const TEX_SAMPLES: usize = 4;
+
+pub const BLEND_LINEAR: usize = 0;
+pub const BLEND_QUADRATIC: usize = 1;
+pub const BLEND_EASING: usize = 2;
+pub const BLEND_DIAGONAL: usize = 3;
+pub const BLEND_SPHERICAL: usize = 4;
+pub const BLEND_QUADRATIC_SPHERE: usize = 5;
+pub const BLEND_RADIAL: usize = 6;
+
+pub const WOOD_BANDS: usize = 0;
+pub const WOOD_RINGS: usize = 1;
+pub const WAVE_SIN: usize = 0;
+pub const WAVE_SAW: usize = 1;
+pub const WAVE_TRI: usize = 2;
+
+// A row-major affine matrix: world = m × (x, y, z, 1).
+pub type Matrix = [[f64; 4]; 3];
+
+pub const IDENTITY: Matrix = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+
+#[derive(Clone)]
+pub struct Texture {
+    pub kind: usize,        // TEX_*
+    pub progression: usize, // Blend: BLEND_*
+    pub flip_axis: bool,    // Blend: x and y swapped
+    pub wood: usize,        // Wood: WOOD_*
+    pub wave: usize,        // Wood: WAVE_*
+    pub brightness: f64,    // legacy textures: 1
+    pub contrast: f64,      // legacy textures: 1
+    pub clamp: bool,        // legacy textures: true
+    pub graph: Vec<Node>,   // TEX_NODES: a checked material graph
+    pub output: Input,      // TEX_NODES: the output read (a link into graph)
+}
+
+pub fn no_texture() -> Texture {
+    Texture { kind: TEX_NONE, progression: BLEND_LINEAR, flip_axis: false, wood: WOOD_BANDS, wave: WAVE_SIN, brightness: 1.0, contrast: 1.0, clamp: true, graph: Vec::new(), output: Input { node: NONE, out: 0, value: [0.0; 4] } }
+}
+
+pub fn blend(progression: usize) -> Texture {
+    let mut t = no_texture();
+    t.kind = TEX_BLEND;
+    t.progression = progression;
+    t
+}
+
+pub fn wood(kind: usize, wave: usize) -> Texture {
+    let mut t = no_texture();
+    t.kind = TEX_WOOD;
+    t.wood = kind;
+    t.wave = wave;
+    t
+}
+
+pub fn nodes(graph: Vec<Node>, output: Input) -> Texture {
+    let mut t = no_texture();
+    t.kind = TEX_NODES;
+    t.graph = graph;
+    t.output = output;
+    t
+}
+
+#[derive(Clone)]
+pub struct Modifier {
+    pub direction: usize,  // DIR_*
+    pub space: usize,      // SPACE_*: X, Y, Z and RGB to XYZ
+    pub coords: usize,     // COORDS_*
+    pub strength: f64,
+    pub midlevel: f64,
+    pub texture: Texture,
+    pub object: Matrix,    // the object's world matrix (Global coordinates and space)
+    pub texture_object: Option<Matrix>, // Object coordinates
+    pub uv_set: usize,
+    pub weights: Vec<f64>, // per vertex, or empty: every vertex 1
+    pub invert: bool,
+    pub normals: Vec<[f64; 3]>, // vertex normals for Custom Normal
+    pub samples: Vec<[f64; 4]>, // vertex, optional UV corner, then EDGE_SAMPLES per outgoing side
+}
+
+// Blender's defaults: Normal, Local coordinates, Strength 1, Midlevel 0.5,
+// no texture.
+pub fn modifier() -> Modifier {
+    Modifier {
+        direction: DIR_NORMAL, space: SPACE_LOCAL, coords: COORDS_LOCAL, strength: 1.0, midlevel: 0.5,
+        texture: no_texture(), object: IDENTITY, texture_object: None, uv_set: 0, weights: Vec::new(), invert: false,
+        normals: Vec::new(), samples: Vec::new(),
+    }
+}
+
+fn apply(m: &Matrix, p: [f64; 3]) -> [f64; 3] {
+    let mut r = [0.0; 3];
+    for i in 0..3 {
+        r[i] = m[i][0] * p[0] + m[i][1] * p[1] + m[i][2] * p[2] + m[i][3];
+    }
+    r
+}
+
+// The inverse of an affine matrix, or None when singular.
+pub fn inverse(m: &Matrix) -> Option<Matrix> {
+    let a = [m[0][0], m[0][1], m[0][2]];
+    let b = [m[1][0], m[1][1], m[1][2]];
+    let c = [m[2][0], m[2][1], m[2][2]];
+    // Columns of the inverse's 3 x 3 are the cross products over det.
+    let r0 = cross(b, c);
+    let r1 = cross(c, a);
+    let r2 = cross(a, b);
+    let det = dot(a, r0);
+    if !(det.abs() > 1e-300) || !det.is_finite() {
+        return None;
+    }
+    let inv = 1.0 / det;
+    let mut out = [[0.0; 4]; 3];
+    for i in 0..3 {
+        out[i][0] = r0[i] * inv;
+        out[i][1] = r1[i] * inv;
+        out[i][2] = r2[i] * inv;
+    }
+    let t = [m[0][3], m[1][3], m[2][3]];
+    for i in 0..3 {
+        out[i][3] = -(out[i][0] * t[0] + out[i][1] * t[1] + out[i][2] * t[2]);
+    }
+    if matrix_ok(&out) { Some(out) } else { None }
+}
+
+fn multiply(a: &Matrix, b: &Matrix) -> Matrix {
+    let mut r = [[0.0; 4]; 3];
+    for i in 0..3 {
+        for j in 0..4 {
+            let mut s = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j];
+            if j == 3 {
+                s += a[i][3];
+            }
+            r[i][j] = s;
+        }
+    }
+    r
+}
+
+fn matrix_ok(m: &Matrix) -> bool {
+    for i in 0..3 {
+        for j in 0..4 {
+            if !(m[i][j].abs() <= 1e12) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Legacy textures
+
+// A sine wave 0..1 for any finite argument (numeric::sine takes |a| < 100).
+fn wave_sin(a: f64) -> f64 {
+    let r = fmod(a, TAU);
+    0.5 + 0.5 * sine(r)
+}
+
+fn wave_saw(a: f64) -> f64 {
+    let r = fmod(a, TAU) / TAU;
+    r - floor_f(r)
+}
+
+fn wave_tri(a: f64) -> f64 {
+    let r = fmod(a, TAU) / TAU;
+    1.0 - 2.0 * (floor_f(r + 0.5) - r).abs()
+}
+
+// Intensity of a legacy texture at co, before brightness and contrast.
+pub fn legacy_value(t: &Texture, co: [f64; 3]) -> f64 {
+    if t.kind == TEX_BLEND {
+        let (x, y) = if t.flip_axis { (co[1], co[0]) } else { (co[0], co[1]) };
+        let lin = (1.0 + x) / 2.0;
+        return match t.progression {
+            BLEND_LINEAR => lin,
+            BLEND_QUADRATIC => if lin < 0.0 { 0.0 } else { lin * lin },
+            BLEND_EASING => if lin <= 0.0 { 0.0 } else if lin >= 1.0 { 1.0 } else { lin * lin * (3.0 - 2.0 * lin) },
+            BLEND_DIAGONAL => (2.0 + x + y) / 4.0,
+            BLEND_RADIAL => angle(y, x) / TAU + 0.5,
+            _ => {
+                let r = 1.0 - root(x * x + y * y + co[2] * co[2]);
+                let r = if r < 0.0 { 0.0 } else { r };
+                if t.progression == BLEND_QUADRATIC_SPHERE { r * r } else { r }
+            }
+        };
+    }
+    // Wood without noise.
+    let a = if t.wood == WOOD_RINGS { root(dot(co, co)) * 20.0 } else { (co[0] + co[1] + co[2]) * 10.0 };
+    match t.wave {
+        WAVE_SAW => wave_saw(a),
+        WAVE_TRI => wave_tri(a),
+        _ => wave_sin(a),
+    }
+}
+
+// Brightness, contrast and the clamp of Blender's legacy textures.
+pub fn bright_contrast(t: &Texture, v: f64) -> f64 {
+    let v = (v - 0.5) * t.contrast + t.brightness - 0.5;
+    if t.clamp { v.max(0.0).min(1.0) } else { v }
+}
+
+// ---------------------------------------------------------------------------
+
+fn texture_ok(t: &Texture) -> bool {
+    if t.kind > TEX_SAMPLES || t.progression > BLEND_RADIAL || t.wood > WOOD_RINGS || t.wave > WAVE_TRI {
+        return false;
+    }
+    t.brightness.is_finite() && t.contrast.is_finite() && t.brightness.abs() <= 1e6 && t.contrast.abs() <= 1e6
+}
+
+pub fn apply_modifier(m: &Mesh, md: &Modifier, s: &crate::displace::Settings, factor: f64) -> Output {
+    if md.direction > DIR_CUSTOM_NORMAL || md.coords > COORDS_UV || md.space > SPACE_GLOBAL
+        || !(factor >= 0.0 && factor <= 1.0)
+        || !(md.strength.abs() <= 1e6) || !(md.midlevel.abs() <= 1e6) || !texture_ok(&md.texture)
+        || !matrix_ok(&md.object) || !(s.seam_tolerance >= 0.0) || !(s.detail_tolerance >= 0.0)
+        || !s.seam_tolerance.is_finite() || !s.detail_tolerance.is_finite()
+    {
+        return refuse(INVALID_SETTINGS, NONE);
+    }
+    let uses_texture = md.texture.kind != TEX_NONE;
+    let need_uv = if uses_texture && md.coords == COORDS_UV && md.texture.kind != TEX_NODES { md.uv_set } else { NONE };
+    let (why, bad) = check_mesh(m, need_uv);
+    if why != INVALID_NONE {
+        return refuse(why, bad);
+    }
+    let nv = m.positions.len();
+    let edge_start = nv + if md.coords == COORDS_UV { m.corners.len() } else { 0 };
+    let sample_count = if md.texture.kind == TEX_SAMPLES {
+        edge_start + if s.check_detail { m.corners.len() * EDGE_SAMPLES.len() } else { 0 }
+    } else { 0 };
+    if md.samples.len() != sample_count || md.normals.len() != if md.direction == DIR_CUSTOM_NORMAL { nv } else { 0 } {
+        return refuse(INVALID_SETTINGS, NONE);
+    }
+    for v in 0..md.normals.len() {
+        let n = md.normals[v];
+        if !finite3(n, 1.0001) || (length(n) - 1.0).abs() > 0.0001 && n != [0.0; 3] {
+            return refuse(INVALID_SETTINGS, v);
+        }
+    }
+    if !md.weights.is_empty() {
+        if md.weights.len() != nv {
+            return refuse(INVALID_SETTINGS, NONE);
+        }
+        for v in 0..nv {
+            if !(md.weights[v] >= 0.0 && md.weights[v] <= 1.0) {
+                return refuse(INVALID_SETTINGS, v);
+            }
+        }
+    }
+    // Reject singular object transforms before mapping texture coordinates.
+    if inverse(&md.object).is_none() {
+        return refuse(INVALID_SETTINGS, NONE);
+    }
+    let to_texture: Matrix = match md.coords {
+        COORDS_GLOBAL => md.object,
+        COORDS_OBJECT => match &md.texture_object {
+            Some(t) => {
+                if !matrix_ok(t) {
+                    return refuse(INVALID_SETTINGS, NONE);
+                }
+                match inverse(t) {
+                    Some(ti) => multiply(&ti, &md.object),
+                    None => return refuse(INVALID_SETTINGS, NONE),
+                }
+            }
+            None => IDENTITY,
+        },
+        _ => IDENTITY,
+    };
+    if !matrix_ok(&to_texture) {
+        return refuse(INVALID_SETTINGS, NONE);
+    }
+    // A node texture: checked and pruned like a Displacement height.
+    let pl = if md.texture.kind == TEX_NODES {
+        match plan_value(&md.texture.graph, &md.texture.output, md.uv_set) {
+            Ok(p) => Some(p),
+            Err((why, bad, reason)) => {
+                let mut r = refuse(why, bad);
+                r.graph_reason = reason;
+                return r;
+            }
+        }
+    } else {
+        None
+    };
+    let per = match &pl { Some(p) => p.work.max(1), None => 1 };
+    let corners = m.corners.len();
+    let bound = nv.saturating_add(corners).saturating_add(if s.check_detail { corners.saturating_mul(EDGE_SAMPLES.len()) } else { 0 });
+    let work = bound.saturating_mul(per);
+    if work > s.max_work {
+        return refuse(INVALID_TOO_BIG, NONE);
+    }
+    let nf = m.face_starts.len() - 1;
+    // Normals only where something reads them: the Normal direction, a node
+    // texture, the fold check.
+    let wants_vn = md.direction == DIR_NORMAL || md.texture.kind == TEX_NODES;
+    let mut fnormal = Vec::new();
+    if wants_vn || s.check_folds {
+        fnormal.reserve(nf);
+        for f in 0..nf {
+            fnormal.push(face_normal(m, f));
+        }
+    }
+    let (first, face_of) = first_corners(m);
+    // A vertex in no face has its position's direction as normal (Blender's).
+    let mut vn = if md.direction == DIR_CUSTOM_NORMAL { md.normals.clone() }
+        else if wants_vn { vertex_normals(m, &fnormal) } else { vec![[0.0; 3]; nv] };
+    if wants_vn && md.direction != DIR_CUSTOM_NORMAL {
+        for v in 0..nv {
+            if first[v] == NONE {
+                vn[v] = unit(m.positions[v]);
+            }
+        }
+    }
+    let (mid, half) = match s.texture_space {
+        Some(t) => (t[0], t[1]),
+        None => bounds(m),
+    };
+    if !crate::displace::valid_space(mid, half) {
+        return refuse(INVALID_SETTINGS, NONE);
+    }
+    let set = md.uv_set;
+    let uv_at = |k: usize| -> [f64; 2] {
+        if k != NONE && set < m.uvs.len() { m.uvs[set][k] } else { [0.0, 0.0] }
+    };
+    // Value and colour of the texture at a vertex position pos with normal n
+    // and UV uv (pos is local).
+    let sample = |pos: [f64; 3], n: [f64; 3], ng: [f64; 3], uv: [f64; 2], index: usize| -> (f64, [f64; 3]) {
+        match md.texture.kind {
+            TEX_SAMPLES => {
+                let row = md.samples[index];
+                (row[3], [row[0], row[1], row[2]])
+            }
+            TEX_NONE => (1.0, [1.0, 1.0, 1.0]),
+            TEX_NODES => {
+                let p = point_at(pos, n, ng, uv, mid, half);
+                match &pl {
+                    Some(pp) => read_texture(pp, &p),
+                    None => (0.0, [0.0; 3]),
+                }
+            }
+            _ => {
+                let co = if md.coords == COORDS_UV { [uv[0] * 2.0 - 1.0, uv[1] * 2.0 - 1.0, 0.0] } else { apply(&to_texture, pos) };
+                let v = bright_contrast(&md.texture, legacy_value(&md.texture, co));
+                (v, [v, v, v])
+            }
+        }
+    };
+    let weight = |v: usize| -> f64 {
+        if md.weights.is_empty() {
+            return 1.0;
+        }
+        if md.invert { 1.0 - md.weights[v] } else { md.weights[v] }
+    };
+    // The offset for texture (value, colour), vertex normal n and weight w.
+    let offset = |tv: (f64, [f64; 3]), n: [f64; 3], w: f64| -> [f64; 3] {
+        let k = md.strength * factor * w;
+        if md.direction == DIR_RGB_TO_XYZ && !uses_texture {
+            return [0.0; 3];
+        }
+        if md.direction == DIR_RGB_TO_XYZ {
+            let c = tv.1;
+            let local = [(c[0] - md.midlevel) * k, (c[1] - md.midlevel) * k, (c[2] - md.midlevel) * k];
+            if md.space == SPACE_GLOBAL {
+                // Blender's rule: the transposed object matrix times the
+                // colour vector (for a pure rotation, the world vector in the
+                // object's coordinates; with scale, scaled rather than divided).
+                let o = &md.object;
+                return [
+                    o[0][0] * local[0] + o[1][0] * local[1] + o[2][0] * local[2],
+                    o[0][1] * local[0] + o[1][1] * local[1] + o[2][1] * local[2],
+                    o[0][2] * local[0] + o[1][2] * local[1] + o[2][2] * local[2],
+                ];
+            }
+            return local;
+        }
+        let delta = (tv.0 - md.midlevel) * k;
+        if !delta.is_finite() {
+            return [f64::NAN; 3];
+        }
+        let d = delta.max(-10000.0).min(10000.0);
+        if md.direction == DIR_NORMAL || md.direction == DIR_CUSTOM_NORMAL {
+            return scale3(n, d);
+        }
+        let axis = md.direction;
+        if md.space == SPACE_GLOBAL {
+            // Blender's rule: row `axis` of the object matrix (the world axis
+            // in the object's coordinates for a pure rotation).
+            return [md.object[axis][0] * d, md.object[axis][1] * d, md.object[axis][2] * d];
+        }
+        let mut r = [0.0; 3];
+        r[axis] = d;
+        r
+    };
+    let tri_n = |k: usize| -> [f64; 3] { if fnormal.is_empty() { [0.0; 3] } else { fnormal[face_of[k]] } };
+    let mut checks: Checks = no_checks();
+    let mut offsets = vec![[0.0; 3]; nv];
+    let mut evaluations = 0usize;
+    let mut total = 0.0;
+    for v in 0..nv {
+        let k = first[v];
+        let w = weight(v);
+        if k == NONE {
+            checks.loose += 1;
+        }
+        // Blender moves loose vertices too (every vertex of the mesh); a
+        // node texture or UV coordinates read the first corner (none: 0).
+        if w == 0.0 {
+            continue;
+        }
+        let ng = if k == NONE { vn[v] } else { tri_n(k) };
+        let tv = sample(m.positions[v], vn[v], ng, uv_at(k), v);
+        if uses_texture {
+            evaluations += 1;
+        }
+        let off = offset(tv, vn[v], w);
+        if !finite3(off, MAX_OFFSET) {
+            let mut r = refuse(INVALID_VALUE, v);
+            r.evaluations = evaluations;
+            return r;
+        }
+        offsets[v] = off;
+        let l = length(off);
+        checks.max_offset = checks.max_offset.max(l);
+        total += l;
+        checks.moved += 1;
+    }
+    if checks.moved > 0 {
+        checks.mean_offset = total / crate::material_hash::whole_real(checks.moved as u64);
+    }
+    let mut after: Vec<[f64; 3]> = Vec::with_capacity(nv);
+    for v in 0..nv {
+        after.push(add(m.positions[v], offsets[v]));
+    }
+    // Seams: only where the texture reads the UV.
+    let reads_uv = (md.texture.kind == TEX_NODES) || (uses_texture && md.coords == COORDS_UV);
+    if reads_uv && set < m.uvs.len() {
+        let mut seen = vec![false; nv];
+        let mut jump = vec![false; nv];
+        for k in 0..corners {
+            let v = m.corners[k];
+            let k0 = first[v];
+            if k == k0 || m.uvs[set][k] == m.uvs[set][k0] || weight(v) == 0.0 {
+                continue;
+            }
+            if !seen[v] {
+                seen[v] = true;
+                checks.seam_vertices += 1;
+            }
+            let off = offset(sample(m.positions[v], vn[v], tri_n(k), uv_at(k), nv + k), vn[v], weight(v));
+            evaluations += 1;
+            if !finite3(off, MAX_OFFSET) {
+                let mut r = refuse(INVALID_VALUE, v);
+                r.evaluations = evaluations;
+                return r;
+            }
+            let gap = length(sub(off, offsets[v]));
+            let gap = if gap.is_finite() { gap } else { f64::INFINITY };
+            if gap > s.seam_tolerance && !jump[v] {
+                jump[v] = true;
+                checks.seam_jumps += 1;
+            }
+            if gap > checks.worst_seam {
+                checks.worst_seam = gap;
+                checks.seam_vertex = v;
+            }
+        }
+    }
+    if s.check_folds {
+        fold_checks(m, &after, &fnormal, &mut checks);
+    }
+    if s.check_detail && uses_texture {
+        let (count, first_side) = edge_sides(m);
+        checks.edges = count;
+        let mut counted = vec![false; corners];
+        for k0 in 0..corners {
+            let f = face_of[k0];
+            let k1 = if k0 + 1 == m.face_starts[f + 1] { m.face_starts[f] } else { k0 + 1 };
+            let (a, b) = (m.corners[k0], m.corners[k1]);
+            let side = first_side[k0];
+            if side != k0 && md.texture.kind != TEX_SAMPLES {
+                let sf = face_of[side];
+                let end = if side + 1 == m.face_starts[sf + 1] { m.face_starts[sf] } else { side + 1 };
+                let (j0, j1) = if m.corners[side] == a { (side, end) } else { (end, side) };
+                if !reads_uv || (uv_at(k0) == uv_at(j0) && uv_at(k1) == uv_at(j1)) {
+                    continue;
+                }
+            }
+            let mut worst = 0.0f64;
+            for sample_index in 0..EDGE_SAMPLES.len() {
+                let t = EDGE_SAMPLES[sample_index];
+                let pos = lerp3(m.positions[a], m.positions[b], t);
+                let n = unit(lerp3(vn[a], vn[b], t));
+                let u0 = uv_at(k0);
+                let u1 = uv_at(k1);
+                let w = (1.0 - t) * weight(a) + t * weight(b);
+                let uv = [(1.0 - t) * u0[0] + t * u1[0], (1.0 - t) * u0[1] + t * u1[1]];
+                let index = edge_start + k0 * EDGE_SAMPLES.len() + sample_index;
+                let off = offset(sample(pos, n, tri_n(k0), uv, index), n, w);
+                evaluations += 1;
+                if !finite3(off, MAX_OFFSET) {
+                    let mut r = refuse(INVALID_VALUE, a);
+                    r.evaluations = evaluations;
+                    return r;
+                }
+                let line = lerp3(after[a], after[b], t);
+                let dev = length(sub(add(pos, off), line));
+                worst = if dev.is_finite() { worst.max(dev) } else { f64::INFINITY };
+            }
+            detail_check(&mut checks, &mut counted[side], a, b, worst, s.detail_tolerance);
+        }
+    }
+    checks.passed = geometry_ok(&checks) && checks.seam_jumps == 0 && checks.coarse_edges == 0;
+    Output {
+        status: STATUS_DONE,
+        invalid: INVALID_NONE,
+        bad: NONE,
+        graph_reason: 0,
+        positions: after,
+        offsets: offsets,
+        evaluations: evaluations,
+        work: work,
+        checks: checks,
+    }
+}

@@ -3551,7 +3551,7 @@ class VIEW3D_MT_object_modifiers(Menu):
 
         if meldor_mesh_ui.mesh_object(_context):
             meldor_mesh_ui.draw_actions(layout, "mirror", "array", "solidify", "wireframe", "skin", "split_edges",
-                                        "fillet", "subdivide", "reduce", separate=True)
+                                        "fillet", "subdivide", "displace", "reduce", separate=True)
             if hasattr(bpy.types, "VIEW3D_OT_meldor_review"):
                 row = layout.row()
                 row.operator_context = 'INVOKE_REGION_WIN'

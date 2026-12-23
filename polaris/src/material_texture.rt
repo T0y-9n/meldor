@@ -107,6 +107,31 @@ pub(crate) fn decode(packet: &[u8], max_text: usize, max_graphs: usize) -> Optio
     if !assigned {
         return None;
     }
+    let images = image_block(reader, count)?;
+    Some((command, Textures { links, images }))
+}
+
+// Displacement sockets refer to images directly in the text command.
+// The pixels use exactly the same storage and bounds as surface baking.
+pub(crate) fn displacement(packet: &[u8], max_text: usize) -> Option<(&str, Vec<Image<'_>>)> {
+    if packet.len() > MAX_PACKET {
+        return None;
+    }
+    let mut reader = Reader { remaining: packet };
+    let size = reader.number()?;
+    let count = reader.number()?;
+    if size == 0 || size > max_text || count == 0 || count > MAX_IMAGES {
+        return None;
+    }
+    let command = std::str::from_utf8(reader.take(size)?).ok()?;
+    if !command.starts_with("displace 1 material ") || !command.bytes().all(|b| (32..=126).contains(&b)) {
+        return None;
+    }
+    Some((command, image_block(reader, count)?))
+}
+
+fn image_block(reader: Reader<'_>, count: usize) -> Option<Vec<Image<'_>>> {
+    let mut reader = reader;
     let mut images = Vec::with_capacity(count);
     let mut left = MAX_PIXELS;
     for _ in 0..count {
@@ -121,7 +146,7 @@ pub(crate) fn decode(packet: &[u8], max_text: usize, max_graphs: usize) -> Optio
     if !reader.remaining.is_empty() {
         return None;
     }
-    Some((command, Textures { links, images }))
+    Some(images)
 }
 
 pub(crate) struct RasterPoint {

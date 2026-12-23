@@ -100,6 +100,13 @@ pub unsafe extern "C" fn polaris_evaluate_binary(
             println!("end");
         });
     }
+    if command == "displacemaps 1" {
+        let input = std::slice::from_raw_parts(data, len);
+        return run_reply(reply, || {
+            displace_io::binary(input);
+            println!("end");
+        });
+    }
     if command == "materialmaps 1" {
         let input = std::slice::from_raw_parts(data, len);
         return run_reply(reply, || {

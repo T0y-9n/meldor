@@ -91,6 +91,20 @@ _FIELDS = {
     "fit_radius": ("Fit Radius at Bend", "半径を局所調整",
                    "Try smaller radii at the sharpest fold and its nearer neighbor. Recheck the whole surface",
                    "折れ込みの大きい点と近い方の隣の点で半径を小さくし、表面全体を再検査します。"),
+    "seam_tolerance": ("Seam Tolerance", "継ぎ目の許容差",
+                       "Maximum distance between offsets at a shared vertex",
+                       "一つの頂点を共有する面ごとに求めた変位の差を、この距離まで許容します。"),
+    "detail_tolerance": ("Edge Tolerance", "辺の許容差",
+                         "Compare five samples with the straight line between the displaced ends",
+                         "変位した両端を結ぶ直線と、辺の途中で測った5点との距離を調べます。"),
+    "max_levels": ("Subdivision Limit", "細分割の上限",
+                   "Add levels if edges are too coarse. Zero keeps the original topology",
+                   "辺のずれが許容差を超えると細分割します。0にすると元の面構成を保ちます。"),
+    "uv_map": ("UV Map", "UVマップ", "Use the render UV map when empty",
+               "空欄ではレンダー用のUVマップを使います。"),
+    "adjust": ("Reduce Strength if Needed", "反転時に強さを調整",
+               "Try lower strengths for flipped or collapsed faces and verify the new shape",
+               "面が反転したりつぶれたりしたときに、変位を弱めて形を再検査します。"),
     "allow_issues": ("Allow Unverified Surface", "問題が残っても作成",
                      "Create a copy even if folds, intersections or incomplete checks remain",
                      "折れ込みや交差、未検査の項目が残っていても確認用に複製を作ります。"),
@@ -146,6 +160,17 @@ def _report_result(action, obj, report):
                      else text("Open by edge count", "辺の使用回数による閉鎖判定なし"))
     notes.extend(text(en, ja).format(n=report[key]) for key, en, ja in _REPORT_FIELDS if report.get(key))
     warning = any(report.get(key) for key in ("nonmanifold_edges", "near_misses", "inverted_faces"))
+    if "displacement_check" in report:
+        from meldor.displacement_object import _diagnosis
+        warning = report["displacement_check"]["status"] != "checked"
+        notes.append(text("Moved {n:,} vertices", "移動した頂点 {n:,}個").format(n=report["changed"]))
+        if report["levels"]:
+            notes.append(text("Subdivision level {n}", "細分割 {n}段").format(n=report["levels"]))
+        if report["factor"] < 1.0:
+            notes.append(text("Strength {x:.2%}", "適用した強さ {x:.2%}").format(x=report["factor"]))
+        diagnosis = _diagnosis(report)
+        if diagnosis:
+            notes.append(diagnosis)
     if "skin_check" in report:
         from meldor.skin_object import _warning
         check = report["skin_check"]
@@ -449,6 +474,68 @@ class OBJECT_OT_meldor_skin(_GenerateAction, bpy.types.Operator):
         return options
 
 
+class OBJECT_OT_meldor_displace(_GenerateAction, bpy.types.Operator):
+    bl_idname = "object.meldor_displace"
+    caption = ("Meldor Displace a Copy", "Meldor 複製に変位を適用")
+    bl_label = caption[0]
+    hint = ("Inspect a Displace modifier or material displacement and create an editable copy.",
+            "ディスプレイスまたは材質の変位を検査し、編集できる複製を作ります。")
+    function = "displace_object"
+
+    seam_tolerance: _distance("seam_tolerance", 0.0001)
+    detail_tolerance: _distance("detail_tolerance", 0.001)
+    max_levels: _field("max_levels", IntProperty, default=0, min=0, max=6, options={'SKIP_SAVE'})
+    uv_map: _field("uv_map", StringProperty, options={'SKIP_SAVE'})
+    beside: _field("beside", BoolProperty, default=True, options={'SKIP_SAVE'})
+    adjust: _field("adjust", BoolProperty, default=False, options={'SKIP_SAVE'})
+    allow_issues: _field("allow_issues", BoolProperty, default=False, options={'SKIP_SAVE'})
+
+    @classmethod
+    def poll(cls, context):
+        if context.mode != 'OBJECT' or not super().poll(context):
+            return False
+        obj = context.active_object
+        if not obj.data.polygons:
+            return False
+        if obj.modifiers:
+            return len(obj.modifiers) == 1 and obj.modifiers[0].type == 'DISPLACE'
+        return bool(obj.material_slots)
+
+    def invoke(self, context, event):
+        obj = context.active_object
+        self._input_mesh = obj.data
+        self._modifier = obj.modifiers[0] if obj.modifiers else None
+        return super().invoke(context, event)
+
+    def _draw_settings(self, context):
+        obj = context.active_object
+        if obj.modifiers:
+            self.layout.label(text=text("Using the Displace modifier", "ディスプレイスの設定を使います"),
+                              translate=False)
+            if not obj.modifiers[0].show_viewport:
+                self.layout.label(text=text("Viewport display is off. The copy will still use this modifier.",
+                                            "非表示のモディファイアーも複製に適用します。"),
+                                  icon='INFO', translate=False)
+        else:
+            self.layout.label(text=text("Using material displacement", "材質出力の変位を使います"), translate=False)
+            if obj.data.uv_layers:
+                self.layout.prop_search(self, "uv_map", obj.data, "uv_layers",
+                                        text=text(*_FIELDS["uv_map"][:2]), translate=False)
+            self._draw("max_levels")
+        self._draw("detail_tolerance", "seam_tolerance", "adjust", "beside", "allow_issues")
+
+    def _shape_options(self, _context, source):
+        mod = source.modifiers[0] if source.modifiers else None
+        if (getattr(self, "_input_mesh", source.data) != source.data
+                or getattr(self, "_modifier", mod) != mod):
+            raise ValueError(text("Displacement source changed. Reopen the tool.",
+                                  "変位元が変わりました。操作を開き直してください。"))
+        options = self._options("detail_tolerance", "seam_tolerance", "adjust", "beside", "allow_issues")
+        if not mod:
+            options.update(max_levels=self.max_levels, uv_map=self.uv_map or None)
+        return options
+
+
 class OBJECT_OT_meldor_split_edges(_GenerateAction, bpy.types.Operator):
     bl_idname = "object.meldor_split_edges"
     caption = ("Meldor Split Edges", "Meldor 辺の分離")
@@ -473,7 +560,7 @@ class OBJECT_OT_meldor_split_edges(_GenerateAction, bpy.types.Operator):
 
 classes = (
     OBJECT_OT_meldor_mirror, OBJECT_OT_meldor_array, OBJECT_OT_meldor_solidify,
-    OBJECT_OT_meldor_wireframe, OBJECT_OT_meldor_skin, OBJECT_OT_meldor_split_edges,
+    OBJECT_OT_meldor_wireframe, OBJECT_OT_meldor_skin, OBJECT_OT_meldor_displace, OBJECT_OT_meldor_split_edges,
 )
 # Append these entries to meldor_mesh_ui._OPERATORS from the composition module.
 _OPERATORS = tuple((cls.__name__, cls.function) for cls in classes)

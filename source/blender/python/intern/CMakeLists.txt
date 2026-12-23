@@ -366,7 +366,7 @@ endif()
 if(TARGET polaris_boolean_kernel)
   set_property(SOURCE bpy.cc APPEND PROPERTY COMPILE_DEFINITIONS WITH_POLARIS_BOOLEAN)
   set_property(SOURCE bpy.cc APPEND PROPERTY
-    INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/polaris/native")
+    INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/polaris/native" "${CMAKE_SOURCE_DIR}/source/blender/render")
   set_property(SOURCE bpy.cc APPEND PROPERTY
     OBJECT_DEPENDS
     "${CMAKE_SOURCE_DIR}/polaris/native/polaris_panel.hh"

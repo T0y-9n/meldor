@@ -209,6 +209,7 @@ _COPY_ACTIONS = {
     "solidify": ("Solidify a Copy", "複製に厚みを付ける"),
     "wireframe": ("Wireframe a Copy", "複製をワイヤーフレーム化"),
     "skin": ("Skin from Edges", "辺から肉付け"),
+    "displace": ("Displace a Copy", "複製に変位を適用"),
     "split_edges": ("Split Edges on a Copy", "複製の辺を分離"),
     "fillet": ("Bevel a Copy", "複製を面取り"),
     "subdivide": ("Subdivide a Copy", "複製を細分割"),

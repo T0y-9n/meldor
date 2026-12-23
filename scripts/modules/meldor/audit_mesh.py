@@ -157,6 +157,44 @@ def _topology(count, edges, faces):
     return stats, roots, blocked, degenerate_faces
 
 
+def _projected_budget(horizontal, vertical):
+    # Sweep rectangles in one projection. Two Fenwick trees count the active
+    # intervals that start at or before the top, minus those ending below the
+    # bottom. Include touching boundaries. Never allocate a list of pairs.
+    coords = sorted({y for interval in vertical for y in interval})
+    rank = {value: i + 1 for i, value in enumerate(coords)}
+    starts = [0] * (len(coords) + 1)
+    ends = [0] * len(starts)
+
+    def update(tree, i, delta):
+        while i < len(tree):
+            tree[i] += delta
+            i += i & -i
+
+    def prefix(tree, i):
+        total = 0
+        while i:
+            total += tree[i]
+            i -= i & -i
+        return total
+
+    active = []
+    pairs = 0
+    for (left, right), (bottom, top) in sorted(zip(horizontal, vertical, strict=True)):
+        while active and active[0][0] < left:
+            _, lo, hi = heapq.heappop(active)
+            update(starts, lo, -1)
+            update(ends, hi, -1)
+        lo, hi = rank[bottom], rank[top]
+        pairs += prefix(starts, hi) - prefix(ends, lo - 1)
+        if pairs > _MAX_OVERLAP_PAIRS:
+            return False
+        update(starts, lo, 1)
+        update(ends, hi, 1)
+        heapq.heappush(active, (right, lo, hi))
+    return True
+
+
 def _intersection_budget(points, triangles):
     if len(triangles) > _MAX_INTERSECTION_TRIANGLES:
         return False
@@ -164,11 +202,13 @@ def _intersection_budget(points, triangles):
         return True
     # An overlap must overlap in projection. Bound the number of possible
     # pairs before asking Blender to materialize its overlap list.
+    projections = []
     for axis in range(3):
         ranges = []
         for a, b, c in triangles:
             extent = (points[a][axis], points[b][axis], points[c][axis])
             ranges.append((min(extent), max(extent)))
+        projections.append(ranges)
         ends = []
         pairs = 0
         for low, high in sorted(ranges):
@@ -180,7 +220,9 @@ def _intersection_budget(points, triangles):
             heapq.heappush(ends, high)
         else:
             return True
-    return False
+    # A subdivided panel can have long rows and columns even though very
+    # few faces overlap in both directions. Keep the same pair limit.
+    return any(_projected_budget(projections[i], projections[j]) for i, j in ((0, 1), (0, 2), (1, 2)))
 
 
 def _intersection(points, triangles):

@@ -1,0 +1,228 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Refine material displacement when interior samples show an edge is
+// too coarse. Subdivision already returns the final corner order and UVs.
+// Keep the measured steps and original checks when trying a lower strength.
+// A budget stop leaves the last evaluated mesh available for inspection.
+
+use crate::bake::Mesh;
+use crate::displace::{self, Checks, Output, Settings, Surface, STATUS_DONE};
+use crate::displace_modifier::{self, Modifier};
+use crate::subdivision::{self, Mesh as SubMesh, Settings as SubSettings};
+
+pub const STOP_PASSED: usize = 0;
+pub const STOP_MAX_LEVEL: usize = 1;
+pub const STOP_FACES: usize = 2;
+pub const STOP_WORK: usize = 3;
+pub const STOP_NO_DETAIL: usize = 4;
+pub const STOP_GEOMETRY: usize = 5;
+pub const MAX_WORK: usize = 250_000_000;
+pub const MAX_FACES: usize = 65_536;
+
+#[derive(Clone, Copy)]
+pub struct Step {
+    pub levels: usize,
+    pub faces: usize,
+    pub vertices: usize,
+    pub worst_detail: f64,
+    pub coarse_edges: usize,
+    pub flipped_faces: usize,
+    pub seam_jumps: usize,
+}
+
+pub struct Refined {
+    pub stop: usize,
+    pub levels: usize,           // of the returned result
+    pub steps: Vec<Step>,
+    pub output: Output,
+    pub mesh: Mesh,               // before displacement at the selected level
+    pub face_source: Vec<usize>,
+    pub factor: f64,
+    pub attempts: usize,
+    pub evaluations: usize,
+    pub work: usize,
+    pub initial: Checks,
+}
+
+// The subdivided mesh as bake.rt's mesh (one UV set when it has UVs).
+pub fn as_bake_mesh(m: &SubMesh, flat: bool) -> Mesh {
+    let nf = if m.face_starts.is_empty() { 0 } else { m.face_starts.len() - 1 };
+    Mesh {
+        positions: m.positions.clone(),
+        face_starts: m.face_starts.clone(),
+        corners: m.corners.clone(),
+        uvs: if m.uvs.is_empty() { Vec::new() } else { vec![m.uvs.clone()] },
+        normals: Vec::new(),
+        flat: if flat { vec![true; nf] } else { Vec::new() },
+        colors: Vec::new(),
+    }
+}
+
+pub enum Source<'a> {
+    Material(Surface<'a>, Vec<usize>),
+    Modifier(Modifier),
+}
+
+pub struct Options {
+    pub settings: Settings,
+    pub subdivision: SubSettings,
+    pub max_levels: usize,
+    pub adjust: bool,
+}
+
+pub struct Failure {
+    pub stage: &'static str,
+    pub reason: usize,
+    pub at: usize,
+    pub extra: usize,
+}
+
+fn check_output(o: &Output) -> Result<(), Failure> {
+    if o.status == STATUS_DONE {
+        Ok(())
+    } else {
+        Err(Failure { stage: "displacement", reason: o.invalid, at: o.bad, extra: o.graph_reason })
+    }
+}
+
+fn settings(s: &Settings, remaining: usize) -> Settings {
+    Settings {
+        max_work: remaining, texture_space: s.texture_space, check_detail: s.check_detail,
+        seam_tolerance: s.seam_tolerance, detail_tolerance: s.detail_tolerance, check_folds: true,
+    }
+}
+
+fn evaluate(mesh: &Mesh, faces: &[usize], source: &Source, s: &Settings, factor: f64) -> Output {
+    match source {
+        Source::Material(surface, assignment) => {
+            let mut slots = Vec::with_capacity(faces.len());
+            for &f in faces {
+                slots.push(assignment[f]);
+            }
+            displace::displace(mesh, surface, &slots, s, factor)
+        }
+        Source::Modifier(md) => displace_modifier::apply_modifier(mesh, md, s, factor),
+    }
+}
+
+// Keep the last measured safe result, never a value interpolated from a
+// pass and a failure. Do not reduce detail or seam errors by fading a map.
+fn adjust(result: &mut Refined, source: &Source, s: &Settings) -> Result<(), Failure> {
+    let c = &result.initial;
+    if displace::geometry_ok(c) || c.winding_conflicts > 0 || c.nonmanifold_edges > 0 {
+        return Ok(());
+    }
+    let mut low = 0.0;
+    let mut high = 1.0;
+    for _ in 0..10 {
+        let factor = (low + high) * 0.5;
+        let work = s.max_work.saturating_sub(result.work);
+        if result.output.work > work {
+            result.stop = STOP_WORK;
+            break;
+        }
+        let o = evaluate(&result.mesh, &result.face_source, source, &settings(s, work), factor);
+        check_output(&o)?;
+        result.work += o.work;
+        result.evaluations += o.evaluations;
+        result.attempts += 1;
+        if displace::geometry_ok(&o.checks) {
+            low = factor;
+            result.output = o;
+            result.factor = factor;
+        } else {
+            high = factor;
+        }
+    }
+    Ok(())
+}
+
+pub fn run(mut base: Mesh, source: &Source, mut opt: Options) -> Result<Refined, Failure> {
+    let base_faces = base.face_starts.len() - 1;
+    let mut level = opt.subdivision.levels;
+    let mut used = 0usize;
+    let mut evaluations = 0usize;
+    let mut steps = Vec::new();
+    let mut last: Option<Refined> = None;
+    let (mid, half) = displace::bounds(&base);
+    if opt.settings.texture_space.is_none() {
+        opt.settings.texture_space = Some([mid, half]);
+    }
+    let mut original = subdivision::empty_mesh();
+    if opt.max_levels > 0 {
+        original.positions = base.positions.clone();
+        original.face_starts = base.face_starts.clone();
+        original.corners = base.corners.clone();
+        if !base.uvs.is_empty() {
+            original.uvs = base.uvs[0].clone();
+        }
+    }
+    let flat = base.flat.clone();
+    let mut stop;
+    loop {
+        let (mesh, parents) = if level == 0 {
+            let mut ids = Vec::with_capacity(base_faces);
+            for f in 0..base_faces {
+                ids.push(f);
+            }
+            let mesh = base;
+            base = displace::empty_mesh();
+            (mesh, ids)
+        } else {
+            opt.subdivision.levels = level;
+            let so = subdivision::subdivide(&original, &opt.subdivision);
+            if so.status == subdivision::STATUS_PARTIAL && last.is_some() {
+                stop = STOP_FACES;
+                break;
+            }
+            if so.status != subdivision::STATUS_DONE {
+                return Err(Failure { stage: "subdivision", reason: so.invalid,
+                    at: so.bad[0], extra: so.status });
+            }
+            let mut mesh = as_bake_mesh(&so.mesh, false);
+            if !flat.is_empty() {
+                for &f in &so.face_source {
+                    mesh.flat.push(flat[f]);
+                }
+            }
+            (mesh, so.face_source)
+        };
+        let work = opt.settings.max_work.saturating_sub(used);
+        let o = evaluate(&mesh, &parents, source, &settings(&opt.settings, work), 1.0);
+        if o.invalid == displace::INVALID_TOO_BIG && last.is_some() {
+            stop = STOP_WORK;
+            break;
+        }
+        check_output(&o)?;
+        used += o.work;
+        evaluations += o.evaluations;
+        let c = &o.checks;
+        steps.push(Step {
+            levels: level, faces: parents.len(), vertices: o.positions.len(),
+            worst_detail: c.worst_detail, coarse_edges: c.coarse_edges,
+            flipped_faces: c.flipped_faces, seam_jumps: c.seam_jumps,
+        });
+        let refine = c.coarse_edges > 0 && level < opt.max_levels;
+        stop = if !opt.settings.check_detail || c.edges == 0 { STOP_NO_DETAIL }
+            else if c.coarse_edges > 0 { STOP_MAX_LEVEL } else { STOP_PASSED };
+        last = Some(Refined {
+            stop: stop, levels: level, steps: Vec::new(), initial: c.clone(), output: o,
+            mesh: mesh, face_source: parents, factor: 1.0, attempts: 1, evaluations: evaluations,
+            work: used,
+        });
+        if !refine {
+            break;
+        }
+        level += 1;
+    }
+    let mut result = last.ok_or(Failure { stage: "subdivision", reason: 0, at: level, extra: 0 })?;
+    result.steps = steps;
+    result.stop = stop;
+    if opt.adjust {
+        adjust(&mut result, source, &opt.settings)?;
+    }
+    if !displace::geometry_ok(&result.output.checks) && result.stop != STOP_WORK {
+        result.stop = STOP_GEOMETRY;
+    }
+    Ok(result)
+}

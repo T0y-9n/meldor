@@ -93,7 +93,7 @@ fn read_node(input: &mut Input, graph: &Vec<Node>) -> InputResult<Node> {
     Ok(node)
 }
 
-fn read_graph(input: &mut Input, total: &mut usize) -> Result<Vec<Node>, &'static str> {
+pub(crate) fn read_graph(input: &mut Input, total: &mut usize) -> Result<Vec<Node>, &'static str> {
     let count = input.count(128)?;
     if count == 0 || count > MAX_TOTAL_NODES.saturating_sub(*total) {
         return Err("node_count");

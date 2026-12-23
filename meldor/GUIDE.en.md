@@ -1,5 +1,27 @@
 # Meldor
 
+## Turn surface relief into editable geometry
+
+Use displacement to cut a pattern into a panel or give a landscape real contours. Keep the source object so you can change the pattern or depth and try again.
+
+1. Select a mesh with faces in Object Mode. Add a single Displace modifier, or use a mesh with no modifiers and connect a Displacement or Vector Displacement node to the Displacement input of Material Output.
+2. Open **Object**, then **Modifiers**, and choose **Displace a Copy**. The command applies the modifier even when viewport display is off. For an image in a material, select its UV map or leave the field blank to use the render map.
+3. Choose **Create Mesh**. The new object appears beside the original. For material displacement, Meldor copies the affected materials and disconnects the displacement input on those copies to avoid applying the effect twice. Other objects that share the original materials keep their connections.
+
+### When shallow details disappear
+
+The corners of a large face can all sit at the same height even when a ridge runs across it. **Edge Tolerance** sets the allowed deviation between five samples along an edge and the straight line joining its displaced ends. Distances use the source mesh’s local units. For materials, raise **Subdivision Limit** to subdivide the whole mesh one level at a time while the deviation exceeds the tolerance. Leave it at zero to keep the face count. For a Displace modifier, subdivide a working mesh first.
+
+When faces give different offsets for the same vertex, the first face supplies the offset. If the difference exceeds **Seam Tolerance**, check the heights and UVs on both sides. Features that fall between samples or entirely inside a face can go undetected.
+
+### When faces collapse
+
+Enable **Reduce Strength if Needed** to try lower strengths if faces flip or collapse. Meldor also checks the sign of the volume of each closed component. Seam gaps and triangle intersections alone do not trigger a reduction.
+
+Meldor stops if a problem remains or the triangle check cannot finish. Use **Allow Unverified Surface** to make a copy for inspection. The intersection check skips triangles that share a vertex and can miss coplanar overlaps.
+
+Use a static mesh without a parent, constraints, shape keys or animation. Subdivision supports one UV map at most. It stops if it cannot retain vertex groups, custom attributes or other data. For displacement from an image in a material, use a still image with Flat projection and Linear or Closest interpolation. Connect the Color output directly or use Separate Color in RGB mode to select a channel.
+
 ## Make a handle or support from edges
 
 Draw the centerline of a handle with mesh edges. You can try different thicknesses while keeping the path intact. Meldor joins rectangular sections along each open chain and caps both ends. An isolated point becomes a box.

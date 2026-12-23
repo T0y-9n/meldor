@@ -1,0 +1,1264 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Engine: material displacement. Moves the vertices of
+// a mesh by a material's Displacement or Vector Displacement node, as
+// Cycles does with "Displacement Only" (and the geometry part of
+// "Displacement and Bump"): no adaptive subdivision, the mesh as given
+// (subdivide it first, see displace_subdivide.rt).
+//
+// What Cycles does, measured with Blender 5.3.1:
+// - Every vertex of a face is evaluated once, at the corner of the first
+//   face that uses it (in face order). Its UV is that corner's UV, so at a
+//   UV seam the other faces' UVs are not used; Generated is the place in
+//   the undisplaced mesh's bounds; the normal is the smooth vertex normal
+//   (corner angles weight the face normals), also on flat faces. Vertices
+//   in no face stay where they are.
+// - Displacement: offset = (Height − Midlevel) × Scale × the normal (the
+//   unit vertex normal by default). A linked normal has unit length in
+//   Object space and keeps its full length in World space.
+// - Vector Displacement: v = (Vector − Midlevel) × Scale per component;
+//   in Object or World space the offset is v; in Tangent space it is
+//   T × v.x + N × v.y + B × v.z with the MikkTSpace tangent T of that
+//   corner (the UV set's, made on the triangles Cycles renders, see
+//   corner_tangents), N the vertex normal and B = sign × (N × T).
+// Material inputs are evaluated in mesh coordinates. The object transform
+// maps normals and displacements between object and world coordinates.
+//
+// Before the work: counts, finite coordinates, the graph (check_full of
+// material_nodes), the sockets (a link to a non-shader output, finite
+// constants), the nodes the displacement reads (none that look at the
+// mesh: AO, Bevel and Geometry need a surface that is not made yet; Cycles
+// has no rays there either) and the evaluations against max_work.
+//
+// After the work, apart from the status, the checks an AI can act on:
+// - flipped faces (the face normal turned by more than 90°, the surface
+//   folded over), and a surface turned inside out (its signed volume
+//   changed sign, as when pushed through its centre),
+// - seam jumps: at a vertex where the corners' UVs (or tangents) differ,
+//   the offset its other corners would give; past seam_tolerance the
+//   surface tears visibly in Blender too, as the first face decides,
+// - coarse edges: compare interior points on both sides with the straight
+//   line between displaced ends. Refinement can reduce this sampling error.
+// checks.passed covers only the requested checks.
+
+use crate::bake::Mesh;
+use crate::bake_tangent::tangents;
+use crate::displace_modifier::Matrix;
+use crate::material::{Input, Node, Point, NONE};
+use crate::material_hash::whole_real;
+use crate::material_images::{Image, sample};
+use crate::material_nodes::{check_full, output_type, probe, shape, uses_mesh, work_of, T_COLOR, T_SHADER, T_VECTOR};
+use crate::material_nodes_ops::luminance;
+use crate::numeric::angle;
+
+pub const STATUS_DONE: usize = 0;
+pub const STATUS_INVALID: usize = 1;
+
+pub const INVALID_NONE: usize = 0;
+pub const INVALID_SETTINGS: usize = 1;  // a space, UV set or tolerance out of range
+pub const INVALID_MESH: usize = 2;      // counts, indices, a face under 3 corners or with a vertex twice
+pub const INVALID_COORDINATE: usize = 3; // a position or UV not finite or past MAX_COORD
+pub const INVALID_TOO_BIG: usize = 4;   // past a count or the work allowed (before any evaluation)
+pub const INVALID_GRAPH: usize = 5;     // the graph fails check_full (graph_reason, bad = its node)
+pub const INVALID_SOCKET: usize = 6;    // a displacement input links to a missing or shader output, or is not finite
+pub const INVALID_MESH_NODES: usize = 7; // the displacement reads AO, Bevel or Geometry
+pub const INVALID_NO_UV: usize = 8;     // tangent space without the UV set
+pub const INVALID_UNSUPPORTED: usize = 9; // tangent space on a face over 4 corners
+pub const INVALID_VALUE: usize = 10;    // an offset not finite or past MAX_OFFSET (bad = the vertex)
+
+pub const SPACE_OBJECT: usize = 0;
+pub const SPACE_WORLD: usize = 1;
+pub const SPACE_TANGENT: usize = 2;
+
+pub const MAX_VERTICES: usize = 4_000_000;
+pub const MAX_CORNERS: usize = 16_000_000;
+pub const MAX_TANGENT_CORNERS: usize = 262_144; // bake_tangent's limit
+pub const MAX_COORD: f64 = 1_000_000.0;
+pub const MAX_OFFSET: f64 = 1_000_000.0; // Per component. Reports use the length of the vector.
+pub const MAX_UV_SETS: usize = 64;
+
+// One material's displacement output: the Displacement node (vector false)
+// or the Vector Displacement node (vector true). Links point into the graph
+// passed with it.
+#[derive(Clone)]
+pub struct Displacement {
+    pub vector: bool,
+    pub height: Input,   // Height (a value), or Vector
+    pub midlevel: Input,
+    pub scale: Input,
+    pub normal: Input,   // Displacement only; unlinked: the vertex normal
+    pub space: usize,    // SPACE_*
+    pub uv_set: usize,   // the UV set for UV coordinates and tangents
+}
+
+fn unlinked(v: f64) -> Input {
+    Input { node: NONE, out: 0, value: [v, v, v, 0.0] }
+}
+
+// Blender's Displacement node: Midlevel 0.5, Scale 1, Object space.
+pub fn scalar(height: Input) -> Displacement {
+    Displacement { vector: false, height: height, midlevel: unlinked(0.5), scale: unlinked(1.0), normal: unlinked(0.0), space: SPACE_OBJECT, uv_set: 0 }
+}
+
+// Blender's Vector Displacement node: Midlevel 0, Scale 1, Tangent space.
+pub fn vector(v: Input) -> Displacement {
+    Displacement { vector: true, height: v, midlevel: unlinked(0.0), scale: unlinked(1.0), normal: unlinked(0.0), space: SPACE_TANGENT, uv_set: 0 }
+}
+
+pub struct Settings {
+    pub max_work: usize,        // node evaluations x their work units (work_of)
+    pub seam_tolerance: f64,    // distance; 0 or more
+    pub detail_tolerance: f64,  // distance; 0 or more
+    pub check_detail: bool,     // compare interior samples with each chord
+    pub check_folds: bool,      // flipped faces, closed and signed volumes
+    // Generated coordinates' (mid, half size) per axis; None: the mesh's own
+    // bounds. A mesh made by a modifier (a subdivision) keeps its original's
+    // texture space in Blender (displace_subdivide.rt sets it).
+    pub texture_space: Option<[[f64; 3]; 2]>,
+}
+
+pub fn settings() -> Settings {
+    Settings { max_work: 4_000_000_000, seam_tolerance: 1e-4, detail_tolerance: 1e-3, check_detail: true, check_folds: true, texture_space: None }
+}
+
+#[derive(Clone)]
+pub struct Checks {
+    pub moved: usize,           // vertices evaluated (in a face)
+    pub loose: usize,           // vertices in no face (left in place)
+    pub max_offset: f64,
+    pub mean_offset: f64,
+    pub flipped_faces: usize,
+    pub collapsed_faces: usize,
+    pub winding_conflicts: usize,
+    pub nonmanifold_edges: usize,
+    pub closed_shells: usize,
+    pub reversed_shells: usize,
+    pub flat_shells: usize,
+    pub flipped_face: usize,    // the first, or NONE
+    pub volume_before: f64,     // signed volume of all closed shells, outward positive
+    pub volume_after: f64,
+    pub closed: bool,           // every edge belongs to two oppositely oriented faces
+    pub inside_out: bool,       // a closed shell changed sign
+    pub seam_vertices: usize,   // vertices whose corners differ in UV or tangent
+    pub seam_jumps: usize,      // of those, past seam_tolerance
+    pub worst_seam: f64,
+    pub seam_vertex: usize,     // the worst, or NONE
+    pub edges: usize,           // edges checked for detail (0 without check_detail)
+    pub coarse_edges: usize,
+    pub worst_detail: f64,
+    pub coarse_edge: [usize; 2], // the worst, or NONE
+    pub passed: bool,
+}
+
+pub fn no_checks() -> Checks {
+    Checks {
+        moved: 0, loose: 0, max_offset: 0.0, mean_offset: 0.0, flipped_faces: 0, flipped_face: NONE,
+        collapsed_faces: 0, winding_conflicts: 0, nonmanifold_edges: 0,
+        closed_shells: 0, reversed_shells: 0, flat_shells: 0,
+        volume_before: 0.0, volume_after: 0.0, closed: false, inside_out: false,
+        seam_vertices: 0, seam_jumps: 0, worst_seam: 0.0, seam_vertex: NONE,
+        edges: 0, coarse_edges: 0, worst_detail: 0.0, coarse_edge: [NONE, NONE], passed: false,
+    }
+}
+
+pub struct Output {
+    pub status: usize,
+    pub invalid: usize,
+    pub bad: usize,             // vertex, face or node behind the reason, or NONE
+    pub graph_reason: usize,    // check_full's reason with INVALID_GRAPH
+    pub positions: Vec<[f64; 3]>, // the displaced vertices (faces, UVs as the input; to_mesh joins them)
+    pub offsets: Vec<[f64; 3]>, // per vertex
+    pub evaluations: usize,
+    pub work: usize,            // what was counted against max_work
+    pub checks: Checks,
+}
+
+// The displaced mesh: the input's faces, UVs, flat flags and colours with
+// the new positions; corner normals dropped (recompute them).
+pub fn to_mesh(m: &Mesh, positions: Vec<[f64; 3]>) -> Mesh {
+    Mesh { positions: positions, face_starts: m.face_starts.clone(), corners: m.corners.clone(), uvs: m.uvs.clone(), normals: Vec::new(), flat: m.flat.clone(), colors: m.colors.clone() }
+}
+
+pub fn empty_mesh() -> Mesh {
+    Mesh { positions: Vec::new(), face_starts: vec![0], corners: Vec::new(), uvs: Vec::new(), normals: Vec::new(), flat: Vec::new(), colors: Vec::new() }
+}
+
+pub fn refuse(why: usize, bad: usize) -> Output {
+    Output { status: STATUS_INVALID, invalid: why, bad: bad, graph_reason: 0, positions: Vec::new(), offsets: Vec::new(), evaluations: 0, work: 0, checks: no_checks() }
+}
+
+// ---------------------------------------------------------------------------
+// Small vector helpers
+
+pub fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+pub fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+pub fn scale3(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+pub fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+pub fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+// A square root without division: the inverse square root from a bit-level
+// first guess (within 4 %), four Newton steps (each squares the error, to
+// about 1e-17), then one correction of the root. Within one unit in the last
+// place of numeric::root; used for the many normals and lengths here.
+pub fn quick_root(a: f64) -> f64 {
+    if !(a > 0.0) || !a.is_finite() {
+        return if a == 0.0 || a == f64::INFINITY { a } else { f64::NAN };
+    }
+    let mut y = f64::from_bits(0x5fe6eb50c7b537a9u64 - (a.to_bits() >> 1));
+    for _ in 0..4 {
+        y = y * (1.5 - 0.5 * a * y * y);
+    }
+    let x = a * y;
+    x + 0.5 * y * (a - x * x)
+}
+
+pub fn length(a: [f64; 3]) -> f64 {
+    quick_root(dot(a, a))
+}
+
+pub fn unit(a: [f64; 3]) -> [f64; 3] {
+    let l = length(a);
+    if l > 0.0 && l.is_finite() { scale3(a, 1.0 / l) } else { [0.0; 3] }
+}
+
+pub fn finite3(a: [f64; 3], limit: f64) -> bool {
+    a[0].abs() <= limit && a[1].abs() <= limit && a[2].abs() <= limit
+}
+
+// ---------------------------------------------------------------------------
+// Mesh
+
+// Counts, indices and coordinates. (why, bad); uv_needed: the set that must
+// exist and is read (its values are checked), or NONE.
+pub fn check_mesh(m: &Mesh, uv_needed: usize) -> (usize, usize) {
+    let nv = m.positions.len();
+    let nc = m.corners.len();
+    if nv > MAX_VERTICES || nc > MAX_CORNERS || m.uvs.len() > MAX_UV_SETS || m.face_starts.len() > nc / 3 + 1 {
+        return (INVALID_TOO_BIG, NONE);
+    }
+    let st = &m.face_starts;
+    if st.is_empty() || st[0] != 0 || st[st.len() - 1] != nc {
+        return (INVALID_MESH, NONE);
+    }
+    let nf = st.len() - 1;
+    if (!m.normals.is_empty() && m.normals.len() != nc) || (!m.flat.is_empty() && m.flat.len() != nf) || (!m.colors.is_empty() && m.colors.len() != nc) {
+        return (INVALID_MESH, NONE);
+    }
+    if uv_needed != NONE && uv_needed >= m.uvs.len() {
+        return (INVALID_NO_UV, NONE);
+    }
+    for u in 0..m.uvs.len() {
+        if m.uvs[u].len() != nc {
+            return (INVALID_MESH, NONE);
+        }
+        // Graphs may read UVs without a tangent requirement.
+        if uv_needed != NONE && u != uv_needed {
+            continue;
+        }
+        for k in 0..nc {
+            if !(m.uvs[u][k][0].abs() <= MAX_COORD) || !(m.uvs[u][k][1].abs() <= MAX_COORD) {
+                return (INVALID_COORDINATE, NONE);
+            }
+        }
+    }
+    for k in 0..m.normals.len() {
+        if !finite3(m.normals[k], MAX_COORD) {
+            return (INVALID_COORDINATE, k);
+        }
+    }
+    for v in 0..nv {
+        if !finite3(m.positions[v], MAX_COORD) {
+            return (INVALID_COORDINATE, v);
+        }
+    }
+    // The face number lets adjacent faces share a vertex without
+    // allowing a second visit on the same face, regardless of its size.
+    let mut last_face = vec![nf; nv];
+    for f in 0..nf {
+        let s = st[f];
+        let e = st[f + 1];
+        if e < s || e > nc || e - s < 3 {
+            return (INVALID_MESH, f);
+        }
+        for k in s..e {
+            let v = m.corners[k];
+            if v >= nv || last_face[v] == f {
+                return (INVALID_MESH, f);
+            }
+            last_face[v] = f;
+        }
+    }
+    (INVALID_NONE, NONE)
+}
+
+// Face normal by Newell's method (a triangle's cross product, half the
+// diagonals' cross product on a quad), unit or zero.
+pub fn face_normal(m: &Mesh, f: usize) -> [f64; 3] {
+    face_normal_at(m, &m.positions, f)
+}
+
+// The same with other positions for the mesh's vertices.
+pub fn face_normal_at(m: &Mesh, positions: &Vec<[f64; 3]>, f: usize) -> [f64; 3] {
+    let s = m.face_starts[f];
+    let e = m.face_starts[f + 1];
+    let mut n = [0.0; 3];
+    for k in s..e {
+        let a = positions[m.corners[k]];
+        let b = positions[m.corners[if k + 1 == e { s } else { k + 1 }]];
+        n[0] += (a[1] - b[1]) * (a[2] + b[2]);
+        n[1] += (a[2] - b[2]) * (a[0] + b[0]);
+        n[2] += (a[0] - b[0]) * (a[1] + b[1]);
+    }
+    unit(n)
+}
+
+// atan2 for corner angles, as numeric::angle but quicker (the idea of
+// bake.rt's table): the ratio (at most 1) goes to the nearest of 33 points
+// i/32, whose angles come from numeric::angle once; the rest is the
+// arctangent series of an argument under 1/63, six terms (full precision).
+pub struct Arc {
+    at: Vec<f64>,
+    step: Vec<f64>,
+}
+
+pub fn arc_table() -> Arc {
+    let mut at = Vec::with_capacity(33);
+    let mut step = Vec::with_capacity(33);
+    for i in 0..33 {
+        let c = whole_real(i as u64) / 32.0;
+        step.push(c);
+        at.push(angle(c, 1.0));
+    }
+    Arc { at: at, step: step }
+}
+
+// The angle of (x, y) for y >= 0 (0..π), as numeric::angle.
+pub fn arc(t: &Arc, y: f64, x: f64) -> f64 {
+    let a = x.abs();
+    let b = y.abs();
+    if a + b == 0.0 {
+        return 0.0;
+    }
+    let r = if a >= b { b / a } else { a / b };
+    // The nearest of i/32: round r × 32 with the 2^52 trick.
+    let i = ((r * 32.0 + 4503599627370496.0).to_bits() - 0x4330000000000000u64) as usize;
+    let c = t.step[i];
+    let u = (r - c) / (1.0 + r * c);
+    let u2 = u * u;
+    let mut sum = t.at[i] + u * (1.0 - u2 * (1.0 / 3.0 - u2 * (1.0 / 5.0 - u2 * (1.0 / 7.0 - u2 * (1.0 / 9.0 - u2 / 11.0)))));
+    if b > a {
+        sum = crate::numeric::TAU * 0.25 - sum;
+    }
+    if x < 0.0 {
+        sum = crate::numeric::TAU * 0.5 - sum;
+    }
+    sum
+}
+
+// Vertex normals: face normals weighted by the corner angle (Blender's).
+pub fn vertex_normals(m: &Mesh, fnormal: &Vec<[f64; 3]>) -> Vec<[f64; 3]> {
+    let nv = m.positions.len();
+    let nf = m.face_starts.len() - 1;
+    let mut vn = vec![[0.0; 3]; nv];
+    let table = arc_table();
+    for f in 0..nf {
+        let s = m.face_starts[f];
+        let e = m.face_starts[f + 1];
+        for k in s..e {
+            let p = m.positions[m.corners[k]];
+            let a = sub(m.positions[m.corners[if k == s { e - 1 } else { k - 1 }]], p);
+            let b = sub(m.positions[m.corners[if k + 1 == e { s } else { k + 1 }]], p);
+            let w = arc(&table, length(cross(a, b)), dot(a, b));
+            let v = m.corners[k];
+            vn[v] = add(vn[v], scale3(fnormal[f], w));
+        }
+    }
+    for v in 0..nv {
+        vn[v] = unit(vn[v]);
+    }
+    vn
+}
+
+// The first corner of every vertex in face order (NONE for a loose one),
+// and the face of each corner.
+pub fn first_corners(m: &Mesh) -> (Vec<usize>, Vec<usize>) {
+    let mut first = vec![NONE; m.positions.len()];
+    let mut face_of = vec![0usize; m.corners.len()];
+    for f in 0..m.face_starts.len() - 1 {
+        for k in m.face_starts[f]..m.face_starts[f + 1] {
+            face_of[k] = f;
+            if first[m.corners[k]] == NONE {
+                first[m.corners[k]] = k;
+            }
+        }
+    }
+    (first, face_of)
+}
+
+// The normal of the triangle Blender makes for corner k: a quad splits
+// (0, 1, 2), (0, 2, 3); a triangle is itself; larger faces use the face's.
+fn triangle_normal(m: &Mesh, f: usize, k: usize, fnormal: &Vec<[f64; 3]>) -> [f64; 3] {
+    let s = m.face_starts[f];
+    let c = m.face_starts[f + 1] - s;
+    let p = |i: usize| m.positions[m.corners[s + i]];
+    if c == 3 {
+        return unit(cross(sub(p(1), p(0)), sub(p(2), p(0))));
+    }
+    if c == 4 {
+        let n = if k - s == 3 { cross(sub(p(2), p(0)), sub(p(3), p(0))) } else { cross(sub(p(1), p(0)), sub(p(2), p(0))) };
+        return unit(n);
+    }
+    fnormal[f]
+}
+
+// Generated coordinates: the place in the mesh's bounds (Blender's auto
+// texture space), per axis (mid, half).
+pub fn bounds(m: &Mesh) -> ([f64; 3], [f64; 3]) {
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for v in 0..m.positions.len() {
+        for c in 0..3 {
+            lo[c] = lo[c].min(m.positions[v][c]);
+            hi[c] = hi[c].max(m.positions[v][c]);
+        }
+    }
+    let mut mid = [0.0; 3];
+    let mut half = [1.0; 3];
+    if m.positions.is_empty() {
+        return (mid, half);
+    }
+    for c in 0..3 {
+        mid[c] = 0.5 * (lo[c] + hi[c]);
+        half[c] = 0.5 * (hi[c] - lo[c]);
+        if half[c] == 0.0 {
+            half[c] = 1.0;
+        } else if half[c] < 0.00001 {
+            half[c] = 0.00001;
+        }
+    }
+    (mid, half)
+}
+
+// Signed volume: the sum over faces (fanned into triangles from their first
+// corner) of a · (b × c) / 6. Outward faces of a closed mesh give a positive
+// value; an open mesh gives the volume of the cone to the origin.
+pub fn signed_volume(m: &Mesh, positions: &Vec<[f64; 3]>) -> f64 {
+    let mut v = 0.0;
+    for f in 0..m.face_starts.len() - 1 {
+        let s = m.face_starts[f];
+        let a = positions[m.corners[s]];
+        for k in (s + 1)..(m.face_starts[f + 1] - 1) {
+            v += dot(a, cross(positions[m.corners[k]], positions[m.corners[k + 1]]));
+        }
+    }
+    v / 6.0
+}
+
+// Match two-sided edges, then measure each closed shell from one of its
+// own vertices. An open surface or a larger shell must not mask an inversion.
+fn shell_root(parent: &mut Vec<usize>, f: usize) -> usize {
+    let mut i = f;
+    while parent[i] != i {
+        let p = parent[i];
+        parent[i] = parent[p];
+        i = parent[i];
+    }
+    i
+}
+
+fn shell_checks(m: &Mesh, after: &Vec<[f64; 3]>, checks: &mut Checks) {
+    let nf = m.face_starts.len() - 1;
+    if nf == 0 {
+        return;
+    }
+    let mut parent = Vec::with_capacity(nf);
+    let mut size = vec![1usize; nf];
+    let mut bad = vec![false; nf];
+    let mut faces = vec![0usize; m.corners.len()];
+    for f in 0..nf {
+        parent.push(f);
+        for k in m.face_starts[f]..m.face_starts[f + 1] {
+            faces[k] = f;
+        }
+    }
+    let nv = m.positions.len();
+    let (start, entries) = edge_lists(m);
+    let mut first = vec![NONE; nv];
+    let mut count = vec![0usize; nv];
+    for lo in 0..nv {
+        for i in start[lo]..start[lo + 1] {
+            let [hi, k] = entries[i];
+            if first[hi] < start[lo] || first[hi] == NONE {
+                first[hi] = i;
+                count[hi] = 0;
+            } else {
+                let j = entries[first[hi]][1];
+                let mut a = shell_root(&mut parent, faces[j]);
+                let mut b = shell_root(&mut parent, faces[k]);
+                if a != b {
+                    if size[a] < size[b] {
+                        let swap = b;
+                        b = a;
+                        a = swap;
+                    }
+                    parent[b] = a;
+                    size[a] += size[b];
+                }
+            }
+            count[hi] += 1;
+        }
+        for i in start[lo]..start[lo + 1] {
+            let [hi, k] = entries[i];
+            if first[hi] == i {
+                if count[hi] != 2 {
+                    bad[faces[k]] = true;
+                    if count[hi] > 2 {
+                        checks.nonmanifold_edges += 1;
+                    }
+                }
+            } else if count[hi] == 2 && m.corners[entries[first[hi]][1]] == m.corners[k] {
+                checks.winding_conflicts += 1;
+                bad[faces[k]] = true;
+            }
+        }
+    }
+    let mut volumes = vec![[0.0; 2]; nf];
+    for f in 0..nf {
+        let root = shell_root(&mut parent, f);
+        if bad[f] {
+            bad[root] = true;
+        }
+        let origin = m.corners[m.face_starts[root]];
+        let s = m.face_starts[f];
+        for which in 0..2 {
+            let pos = if which == 0 { &m.positions } else { after };
+            let a = sub(pos[m.corners[s]], pos[origin]);
+            for k in s + 1..m.face_starts[f + 1] - 1 {
+                let b = sub(pos[m.corners[k]], pos[origin]);
+                let c = sub(pos[m.corners[k + 1]], pos[origin]);
+                volumes[root][which] += dot(a, cross(b, c));
+            }
+        }
+    }
+    checks.closed = true;
+    for f in 0..nf {
+        if parent[f] != f {
+            continue;
+        }
+        if bad[f] {
+            checks.closed = false;
+            continue;
+        }
+        checks.closed_shells += 1;
+        let [v, w] = volumes[f];
+        checks.volume_before += v / 6.0;
+        checks.volume_after += w / 6.0;
+        if (v > 0.0 && w < 0.0) || (v < 0.0 && w > 0.0) {
+            checks.reversed_shells += 1;
+        }
+        if v == 0.0 || w == 0.0 {
+            checks.flat_shells += 1;
+        }
+    }
+    checks.inside_out = checks.reversed_shells > 0;
+}
+
+pub fn fold_checks(before: &Mesh, after: &Vec<[f64; 3]>, fnormal: &Vec<[f64; 3]>, checks: &mut Checks) {
+    for f in 0..before.face_starts.len() - 1 {
+        let n = face_normal_at(before, after, f);
+        if n == [0.0; 3] || fnormal[f] == [0.0; 3] {
+            checks.collapsed_faces += 1;
+        } else if dot(n, fnormal[f]) < 0.0 {
+            checks.flipped_faces += 1;
+            if checks.flipped_face == NONE {
+                checks.flipped_face = f;
+            }
+        }
+    }
+    shell_checks(before, after, checks);
+}
+
+pub fn geometry_ok(c: &Checks) -> bool {
+    c.flipped_faces == 0 && !c.inside_out && c.flat_shells == 0
+        && c.collapsed_faces == 0 && c.winding_conflicts == 0 && c.nonmanifold_edges == 0
+}
+
+// Offset a symmetric pair from the quarter grid. A periodic height map
+// with four whole waves on an edge can be flat at every quarter point.
+pub const EDGE_SAMPLES: [f64; 5] = [0.19098300562505255, 0.25, 0.5, 0.75, 0.8090169943749475];
+
+pub fn lerp3(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
+    add(scale3(a, 1.0 - t), scale3(b, t))
+}
+
+pub fn detail_check(c: &mut Checks, counted: &mut bool, a: usize, b: usize, dev: f64, tolerance: f64) {
+    if dev > tolerance && !*counted {
+        c.coarse_edges += 1;
+        *counted = true;
+    }
+    if dev > c.worst_detail {
+        c.worst_detail = dev;
+        c.coarse_edge = [a, b];
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// The graph
+
+// The nodes the inputs read, in order, with links renumbered; and the new
+// index of each kept node (NONE for the dropped ones).
+pub fn prune(g: &Vec<Node>, roots: &[Input]) -> (Vec<Node>, Vec<usize>) {
+    let n = g.len();
+    let mut keep = vec![false; n];
+    for r in 0..roots.len() {
+        if roots[r].node != NONE && roots[r].node < n {
+            keep[roots[r].node] = true;
+        }
+    }
+    let mut i = n;
+    while i > 0 {
+        i -= 1;
+        if !keep[i] {
+            continue;
+        }
+        for k in 0..g[i].inputs.len() {
+            let src = g[i].inputs[k].node;
+            if src != NONE && src < i {
+                keep[src] = true;
+            }
+        }
+    }
+    let mut map = vec![NONE; n];
+    let mut out: Vec<Node> = Vec::new();
+    for i in 0..n {
+        if !keep[i] {
+            continue;
+        }
+        let mut node = g[i].clone();
+        for k in 0..node.inputs.len() {
+            if node.inputs[k].node != NONE {
+                node.inputs[k].node = map[node.inputs[k].node];
+            }
+        }
+        map[i] = out.len();
+        out.push(node);
+    }
+    (out, map)
+}
+
+// A socket's check: a link to an existing non-shader output, or a finite
+// constant.
+fn socket_ok(g: &Vec<Node>, inp: &Input) -> bool {
+    if inp.node == NONE {
+        return inp.value[0].is_finite() && inp.value[1].is_finite() && inp.value[2].is_finite();
+    }
+    inp.node < g.len() && inp.out < shape(g[inp.node].kind).1 && output_type(&g[inp.node], inp.out) != T_SHADER
+}
+
+fn remap(inp: &Input, map: &Vec<usize>) -> Input {
+    let mut r = inp.clone();
+    if r.node != NONE {
+        r.node = map[r.node];
+    }
+    r
+}
+
+// A prepared displacement: the pruned graph and its inputs.
+pub struct ImageInput {
+    pub index: usize,
+    pub interpolation: usize,
+    pub extension: usize,
+    pub channel: usize, // 0 = color, 1..3 = R, G, B
+}
+
+pub struct Plan {
+    pub graph: Vec<Node>,
+    pub d: Displacement,
+    pub image: Option<ImageInput>,
+    pub work: usize, // per evaluation (all linked inputs)
+}
+
+pub struct Surface<'a> {
+    pub plans: Vec<Plan>,
+    pub images: Vec<Image<'a>>,
+    pub object: Matrix,
+    pub inverse: Matrix,
+}
+
+fn direction(m: &Matrix, v: [f64; 3]) -> [f64; 3] {
+    let mut r = [0.0; 3];
+    for i in 0..3 {
+        r[i] = m[i][0] * v[0] + m[i][1] * v[1] + m[i][2] * v[2];
+    }
+    r
+}
+
+fn normal(m: &Matrix, v: [f64; 3]) -> [f64; 3] {
+    let mut r = [0.0; 3];
+    for i in 0..3 {
+        r[i] = m[0][i] * v[0] + m[1][i] * v[1] + m[2][i] * v[2];
+    }
+    unit(r)
+}
+
+// Checks the graph and sockets and prunes the graph to what d reads.
+// Err((why, bad, graph_reason)).
+pub fn plan(g: &Vec<Node>, d: &Displacement) -> Result<Plan, (usize, usize, usize)> {
+    if d.space > SPACE_TANGENT || (!d.vector && d.space == SPACE_TANGENT) || d.uv_set >= MAX_UV_SETS {
+        return Err((INVALID_SETTINGS, NONE, 0));
+    }
+    let (why, at) = check_full(g);
+    if why != crate::material_nodes::INVALID_NONE {
+        return Err((INVALID_GRAPH, at, why));
+    }
+    let roots = [d.height.clone(), d.midlevel.clone(), d.scale.clone(), d.normal.clone()];
+    let count = if d.vector { 3 } else { 4 };
+    for r in 0..count {
+        if !socket_ok(g, &roots[r]) {
+            return Err((INVALID_SOCKET, r, 0));
+        }
+    }
+    let (graph, map) = prune(g, &roots[0..count]);
+    if uses_mesh(&graph) {
+        let mut bad = NONE;
+        for i in 0..g.len() {
+            if map[i] != NONE && bad == NONE {
+                let k = g[i].kind;
+                if k == crate::material_nodes::GEOMETRY || k == crate::material_nodes::AMBIENT_OCCLUSION || k == crate::material_nodes::BEVEL {
+                    bad = i;
+                }
+            }
+        }
+        return Err((INVALID_MESH_NODES, bad, 0));
+    }
+    let mut dd = d.clone();
+    dd.height = remap(&d.height, &map);
+    dd.midlevel = remap(&d.midlevel, &map);
+    dd.scale = remap(&d.scale, &map);
+    dd.normal = if d.vector { unlinked(0.0) } else { remap(&d.normal, &map) };
+    let mut linked = 0usize;
+    for r in 0..count {
+        if roots[r].node != NONE {
+            linked += 1;
+        }
+    }
+    let (w, bumps) = work_of(&graph);
+    let work = w.saturating_add(1).saturating_mul(1 + 2 * bumps).saturating_mul(linked);
+    Ok(Plan { graph: graph, d: dd, work: work, image: None })
+}
+
+// A socket's value at p as a value (Blender's conversions: a colour's
+// luminance, a vector's average).
+fn read_value(g: &Vec<Node>, inp: &Input, p: &Point) -> f64 {
+    if inp.node == NONE {
+        return inp.value[0];
+    }
+    let v = probe(g, p, inp.node, inp.out);
+    match output_type(&g[inp.node], inp.out) {
+        T_VECTOR => (v[0] + v[1] + v[2]) / 3.0,
+        T_COLOR => luminance([v[0], v[1], v[2]]),
+        _ => v[0],
+    }
+}
+
+// A socket's value at p as a vector (a value read as (v, v, v)).
+fn read_vector(g: &Vec<Node>, inp: &Input, p: &Point) -> [f64; 3] {
+    if inp.node == NONE {
+        return [inp.value[0], inp.value[1], inp.value[2]];
+    }
+    let v = probe(g, p, inp.node, inp.out);
+    if output_type(&g[inp.node], inp.out) == T_COLOR || output_type(&g[inp.node], inp.out) == T_VECTOR {
+        [v[0], v[1], v[2]]
+    } else {
+        [v[0], v[0], v[0]]
+    }
+}
+
+// The frame at a point: N (unit vertex normal) and, in tangent space, the
+// tangent and its sign.
+#[derive(Clone, Copy)]
+pub struct Frame {
+    pub n: [f64; 3],
+    pub t: [f64; 3],
+    pub sign: f64,
+}
+
+// The offset of the plan at p with frame fr.
+fn offset_at(surface: &Surface, pl: &Plan, p: &Point, fr: &Frame, factor: f64) -> [f64; 3] {
+    let d = &pl.d;
+    let g = &pl.graph;
+    let mid = read_value(g, &d.midlevel, p);
+    let sc = read_value(g, &d.scale, p) * factor;
+    let mapped = match &pl.image {
+        None => None,
+        Some(binding) => {
+            let rgba = sample(&surface.images[binding.index], [p.uv[0], p.uv[1]],
+                              binding.interpolation, binding.extension);
+            if binding.channel == 0 {
+                Some([rgba[0], rgba[1], rgba[2]])
+            } else {
+                Some([rgba[binding.channel - 1]; 3])
+            }
+        }
+    };
+    if !d.vector {
+        let h = match mapped {
+            Some(rgb) => if rgb[0] == rgb[1] && rgb[1] == rgb[2] { rgb[0] } else { luminance(rgb) },
+            None => read_value(g, &d.height, p),
+        };
+        // A linked normal is supplied in world space. The World mode uses
+        // its length. Only Object normalizes it after the inverse transform.
+        let n = if d.space == SPACE_WORLD {
+            let world = if d.normal.node == NONE {
+                normal(&surface.inverse, fr.n)
+            } else {
+                read_vector(g, &d.normal, p)
+            };
+            direction(&surface.inverse, world)
+        } else if d.normal.node == NONE {
+            fr.n
+        } else {
+            normal(&surface.object, read_vector(g, &d.normal, p))
+        };
+        return scale3(n, (h - mid) * sc);
+    }
+    let v = match mapped { Some(rgb) => rgb, None => read_vector(g, &d.height, p) };
+    let v = [(v[0] - mid) * sc, (v[1] - mid) * sc, (v[2] - mid) * sc];
+    if d.space == SPACE_WORLD {
+        return direction(&surface.inverse, v);
+    }
+    if d.space == SPACE_OBJECT {
+        return v;
+    }
+    let b = scale3(unit(cross(fr.n, fr.t)), fr.sign);
+    add(add(scale3(fr.t, v[0]), scale3(fr.n, v[1])), scale3(b, v[2]))
+}
+
+// Reject extreme user-specified scales before dividing in point_at.
+pub fn valid_space(mid: [f64; 3], half: [f64; 3]) -> bool {
+    finite3(mid, MAX_COORD) && finite3(half, MAX_COORD)
+        && half[0] >= 1e-12 && half[1] >= 1e-12 && half[2] >= 1e-12
+}
+
+// The surface point a displacement shader sees at a vertex (or between two):
+// position, normal, UV and Generated; no derivatives (Cycles gives the
+// displacement shader none).
+pub fn point_at(pos: [f64; 3], n: [f64; 3], ng: [f64; 3], uv: [f64; 2], mid: [f64; 3], half: [f64; 3]) -> Point {
+    let mut generated = [0.0; 3];
+    for c in 0..3 {
+        generated[c] = (pos[c] - mid[c]) / half[c] * 0.5 + 0.5;
+    }
+    Point {
+        position: pos,
+        normal: n,
+        geo_normal: ng,
+        generated,
+        uv: [uv[0], uv[1], 0.0],
+        footprint: 0.0,
+        d_generated: [[0.0; 3]; 3],
+        d_uv: [[0.0; 3]; 2],
+    }
+}
+
+// Per-corner tangents (x, y, z, sign) of the UV set, for tangent space;
+// empty when not needed. Err: (why, bad).
+pub fn corner_tangents(m: &Mesh, d: &Displacement, fnormal: &Vec<[f64; 3]>, vn: &Vec<[f64; 3]>) -> Result<Vec<[f64; 4]>, (usize, usize)> {
+    if !d.vector || d.space != SPACE_TANGENT {
+        return Ok(Vec::new());
+    }
+    if m.corners.len() > MAX_TANGENT_CORNERS {
+        return Err((INVALID_TOO_BIG, NONE));
+    }
+    let nf = m.face_starts.len() - 1;
+    for f in 0..nf {
+        if m.face_starts[f + 1] - m.face_starts[f] > 4 {
+            return Err((INVALID_UNSUPPORTED, f));
+        }
+    }
+    // The corner normals the tangents are made with (Blender's split
+    // normals): given, or the face normal on flat faces, else the vertex's.
+    let mut cn = Vec::with_capacity(m.corners.len());
+    for f in 0..nf {
+        let flat = !m.flat.is_empty() && m.flat[f];
+        for k in m.face_starts[f]..m.face_starts[f + 1] {
+            cn.push(if !m.normals.is_empty() { unit(m.normals[k]) } else if flat { fnormal[f] } else { vn[m.corners[k]] });
+        }
+    }
+    // Cycles computes its own tangents with MikkTSpace on the triangles it
+    // renders (a quad split (0, 1, 2), (0, 2, 3), as Blender splits it),
+    // not on the quads (MikkTSpace would split a quad along its shorter UV
+    // diagonal, as Blender's mesh tangents and bake.rt do). Each corner takes
+    // the tangent from the first triangle that has it.
+    let uvs = &m.uvs[d.uv_set];
+    let mut tri_starts = vec![0usize];
+    let mut tri_corners: Vec<usize> = Vec::with_capacity(2 * m.corners.len());
+    let mut tri_normals: Vec<[f64; 3]> = Vec::with_capacity(2 * m.corners.len());
+    let mut tri_uvs: Vec<[f64; 2]> = Vec::with_capacity(2 * m.corners.len());
+    let mut slot = vec![NONE; m.corners.len()];
+    for f in 0..nf {
+        let s = m.face_starts[f];
+        let c = m.face_starts[f + 1] - s;
+        let tris: Vec<[usize; 3]> = if c == 3 { vec![[s, s + 1, s + 2]] } else { vec![[s, s + 1, s + 2], [s, s + 2, s + 3]] };
+        for t in 0..tris.len() {
+            for j in 0..3 {
+                let k = tris[t][j];
+                if slot[k] == NONE {
+                    slot[k] = tri_corners.len();
+                }
+                tri_corners.push(m.corners[k]);
+                tri_normals.push(cn[k]);
+                tri_uvs.push(uvs[k]);
+            }
+            tri_starts.push(tri_corners.len());
+        }
+    }
+    if tri_corners.len() > MAX_TANGENT_CORNERS {
+        return Err((INVALID_TOO_BIG, NONE));
+    }
+    let tt = tangents(&m.positions, &tri_starts, &tri_corners, &tri_normals, &tri_uvs, &Vec::new());
+    if tt.len() != tri_corners.len() {
+        return Err((INVALID_MESH, NONE));
+    }
+    let mut t = Vec::with_capacity(m.corners.len());
+    for k in 0..m.corners.len() {
+        t.push(tt[slot[k]]);
+    }
+    Ok(t)
+}
+
+fn frame_of(vn: [f64; 3], tan: &Vec<[f64; 4]>, k: usize) -> Frame {
+    if tan.is_empty() {
+        return Frame { n: vn, t: [0.0; 3], sign: 1.0 };
+    }
+    let t = tan[k];
+    Frame { n: vn, t: [t[0], t[1], t[2]], sign: if t[3] < 0.0 { -1.0 } else { 1.0 } }
+}
+
+fn uv_of(m: &Mesh, set: usize, k: usize) -> [f64; 2] {
+    if set < m.uvs.len() { m.uvs[set][k] } else { [0.0, 0.0] }
+}
+
+// Every corner's edge (to the next corner) listed under its lower vertex, in
+// corner order: (starts per vertex, (higher vertex, corner) entries).
+fn edge_lists(m: &Mesh) -> (Vec<usize>, Vec<[usize; 2]>) {
+    let nv = m.positions.len();
+    let nc = m.corners.len();
+    let mut starts = vec![0usize; nv + 1];
+    let mut ends = vec![[0usize; 2]; nc];
+    for f in 0..m.face_starts.len() - 1 {
+        let s = m.face_starts[f];
+        let e = m.face_starts[f + 1];
+        for k in s..e {
+            let a = m.corners[k];
+            let b = m.corners[if k + 1 == e { s } else { k + 1 }];
+            ends[k] = if a < b { [a, b] } else { [b, a] };
+            starts[ends[k][0] + 1] += 1;
+        }
+    }
+    for v in 0..nv {
+        starts[v + 1] += starts[v];
+    }
+    let mut fill = starts.clone();
+    let mut entries = vec![[0usize; 2]; nc];
+    for k in 0..nc {
+        let lo = ends[k][0];
+        entries[fill[lo]] = [ends[k][1], k];
+        fill[lo] += 1;
+    }
+    (starts, entries)
+}
+
+// Group directed sides by the first corner of their undirected edge.
+// Both sides can have the same endpoints and different interior samples.
+pub fn edge_sides(m: &Mesh) -> (usize, Vec<usize>) {
+    let nv = m.positions.len();
+    let (starts, entries) = edge_lists(m);
+    let mut seen = vec![NONE; nv];
+    let mut first = vec![NONE; nv];
+    let mut sides = vec![NONE; m.corners.len()];
+    let mut count = 0usize;
+    for lo in 0..nv {
+        for i in starts[lo]..starts[lo + 1] {
+            let [hi, k] = entries[i];
+            if seen[hi] != lo {
+                seen[hi] = lo;
+                first[hi] = k;
+                count += 1;
+            }
+            sides[k] = first[hi];
+        }
+    }
+    (count, sides)
+}
+
+// Whether every edge is used by exactly two faces.
+pub fn is_closed(m: &Mesh) -> bool {
+    let nv = m.positions.len();
+    if m.corners.is_empty() {
+        return false;
+    }
+    let (starts, entries) = edge_lists(m);
+    let mut seen = vec![NONE; nv];
+    let mut count = vec![0usize; nv];
+    for lo in 0..nv {
+        for i in starts[lo]..starts[lo + 1] {
+            let hi = entries[i][0];
+            if seen[hi] != lo {
+                seen[hi] = lo;
+                count[hi] = 0;
+            }
+            count[hi] += 1;
+        }
+        for i in starts[lo]..starts[lo + 1] {
+            if count[entries[i][0]] != 2 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn next_in_face(m: &Mesh, f: usize, k: usize) -> usize {
+    if k + 1 == m.face_starts[f + 1] { m.face_starts[f] } else { k + 1 }
+}
+
+// ---------------------------------------------------------------------------
+// Displacing
+
+pub fn displace(m: &Mesh, surface: &Surface, assignment: &[usize], s: &Settings, factor: f64) -> Output {
+    if !(s.seam_tolerance >= 0.0) || !(s.detail_tolerance >= 0.0) || !s.seam_tolerance.is_finite() || !s.detail_tolerance.is_finite() {
+        return refuse(INVALID_SETTINGS, NONE);
+    }
+    if surface.plans.is_empty() || assignment.len() + 1 != m.face_starts.len()
+        || assignment.iter().any(|&a| a >= surface.plans.len()) || !(factor >= 0.0 && factor <= 1.0) {
+        return refuse(INVALID_SETTINGS, NONE);
+    }
+    let mut d = &surface.plans[0].d;
+    let mut per = 1usize;
+    for pl in &surface.plans {
+        if let Some(link) = &pl.image {
+            if link.index >= surface.images.len() || link.channel > 3 || link.interpolation > 1 || link.extension > 3 {
+                return refuse(INVALID_SETTINGS, NONE);
+            }
+            if pl.d.uv_set >= m.uvs.len() {
+                return refuse(INVALID_NO_UV, NONE);
+            }
+        }
+        if pl.d.uv_set != d.uv_set {
+            return refuse(INVALID_SETTINGS, NONE);
+        }
+        if pl.d.space == SPACE_TANGENT {
+            d = &pl.d;
+        }
+        per = per.max(pl.work);
+    }
+    let need_uv = if d.vector && d.space == SPACE_TANGENT { d.uv_set } else { NONE };
+    let (why, bad) = check_mesh(m, need_uv);
+    if why != INVALID_NONE {
+        return refuse(why, bad);
+    }
+    let nv = m.positions.len();
+    let nf = m.face_starts.len() - 1;
+    let (first, face_of) = first_corners(m);
+    // Count the evaluations before any: one per vertex in a face, one per
+    // other corner at a seam, and up to EDGE_SAMPLES.len() per corner.
+    let corners = m.corners.len();
+    let bound = nv.saturating_add(corners).saturating_add(if s.check_detail { corners.saturating_mul(EDGE_SAMPLES.len()) } else { 0 });
+    let work = bound.saturating_mul(per);
+    if work > s.max_work {
+        return refuse(INVALID_TOO_BIG, NONE);
+    }
+    let mut fnormal = Vec::with_capacity(nf);
+    for f in 0..nf {
+        fnormal.push(face_normal(m, f));
+    }
+    let vn = vertex_normals(m, &fnormal);
+    let tan = match corner_tangents(m, d, &fnormal, &vn) {
+        Ok(t) => t,
+        Err((why, bad)) => return refuse(why, bad),
+    };
+    let (mid, half) = match s.texture_space {
+        Some(t) => (t[0], t[1]),
+        None => bounds(m),
+    };
+    if !valid_space(mid, half) {
+        return refuse(INVALID_SETTINGS, NONE);
+    }
+    let set = d.uv_set;
+    let at_corner = |k: usize| -> [f64; 3] {
+        let v = m.corners[k];
+        let f = face_of[k];
+        let p = point_at(m.positions[v], vn[v], triangle_normal(m, f, k, &fnormal), uv_of(m, set, k), mid, half);
+        offset_at(surface, &surface.plans[assignment[f]], &p, &frame_of(vn[v], &tan, k), factor)
+    };
+    let mut checks = no_checks();
+    let mut offsets = vec![[0.0; 3]; nv];
+    let mut evaluations = 0usize;
+    let mut total = 0.0;
+    for v in 0..nv {
+        let k = first[v];
+        if k == NONE {
+            checks.loose += 1;
+            continue;
+        }
+        let off = at_corner(k);
+        evaluations += 1;
+        if !finite3(off, MAX_OFFSET) {
+            let mut r = refuse(INVALID_VALUE, v);
+            r.evaluations = evaluations;
+            return r;
+        }
+        offsets[v] = off;
+        let l = length(off);
+        checks.max_offset = checks.max_offset.max(l);
+        total += l;
+        checks.moved += 1;
+    }
+    if checks.moved > 0 {
+        checks.mean_offset = total / whole_real(checks.moved as u64);
+    }
+    let mut after: Vec<[f64; 3]> = Vec::with_capacity(nv);
+    for v in 0..nv {
+        after.push(add(m.positions[v], offsets[v]));
+    }
+    // Seams: the other corners of a vertex whose UV (or tangent) differs from
+    // the first corner's; a vertex counts once however many corners jump.
+    let mut seen = vec![false; nv];
+    let mut jump = vec![false; nv];
+    for k in 0..corners {
+        let v = m.corners[k];
+        let k0 = first[v];
+        if k == k0 {
+            continue;
+        }
+        let same_uv = set >= m.uvs.len() || (m.uvs[set][k] == m.uvs[set][k0]);
+        let same_t = tan.is_empty() || tan[k] == tan[k0];
+        if same_uv && same_t && assignment[face_of[k]] == assignment[face_of[k0]] {
+            continue;
+        }
+        if !seen[v] {
+            seen[v] = true;
+            checks.seam_vertices += 1;
+        }
+        let off = at_corner(k);
+        evaluations += 1;
+        if !finite3(off, MAX_OFFSET) {
+            let mut r = refuse(INVALID_VALUE, v);
+            r.evaluations = evaluations;
+            return r;
+        }
+        let gap = length(sub(off, offsets[v]));
+        let gap = if gap.is_finite() { gap } else { f64::INFINITY };
+        if gap > s.seam_tolerance && !jump[v] {
+            jump[v] = true;
+            checks.seam_jumps += 1;
+        }
+        if gap > checks.worst_seam {
+            checks.worst_seam = gap;
+            checks.seam_vertex = v;
+        }
+    }
+    if s.check_folds {
+        fold_checks(m, &after, &fnormal, &mut checks);
+    }
+    // Identical sides share the work. A seam or material boundary needs both.
+    if s.check_detail {
+        let (count, first_side) = edge_sides(m);
+        checks.edges = count;
+        let mut counted = vec![false; corners];
+        for k0 in 0..corners {
+            let f = face_of[k0];
+            let k1 = next_in_face(m, f, k0);
+            let (a, b) = (m.corners[k0], m.corners[k1]);
+            let side = first_side[k0];
+            if side != k0 && assignment[f] == assignment[face_of[side]] {
+                let end = next_in_face(m, face_of[side], side);
+                let (j0, j1) = if m.corners[side] == a { (side, end) } else { (end, side) };
+                if (tan.is_empty() || (tan[k0] == tan[j0] && tan[k1] == tan[j1]))
+                    && uv_of(m, set, k0) == uv_of(m, set, j0) && uv_of(m, set, k1) == uv_of(m, set, j1) {
+                    continue;
+                }
+            }
+            let mut worst = 0.0f64;
+            for sample_index in 0..EDGE_SAMPLES.len() {
+                let t = EDGE_SAMPLES[sample_index];
+                let pos = lerp3(m.positions[a], m.positions[b], t);
+                let n = unit(lerp3(vn[a], vn[b], t));
+                let uv0 = uv_of(m, set, k0);
+                let uv1 = uv_of(m, set, k1);
+                let uv = [(1.0 - t) * uv0[0] + t * uv1[0], (1.0 - t) * uv0[1] + t * uv1[1]];
+                let p = point_at(pos, n, fnormal[f], uv, mid, half);
+                let fr = if tan.is_empty() {
+                    Frame { n: n, t: [0.0; 3], sign: 1.0 }
+                } else {
+                    let t = unit(lerp3([tan[k0][0], tan[k0][1], tan[k0][2]], [tan[k1][0], tan[k1][1], tan[k1][2]], t));
+                    Frame { n: n, t: t, sign: if tan[k0][3] < 0.0 { -1.0 } else { 1.0 } }
+                };
+                let off = offset_at(surface, &surface.plans[assignment[f]], &p, &fr, factor);
+                evaluations += 1;
+                if !finite3(off, MAX_OFFSET) {
+                    let mut r = refuse(INVALID_VALUE, a);
+                    r.evaluations = evaluations;
+                    return r;
+                }
+                let line = lerp3(after[a], after[b], t);
+                let dev = length(sub(add(pos, off), line));
+                worst = if dev.is_finite() { worst.max(dev) } else { f64::INFINITY };
+            }
+            detail_check(&mut checks, &mut counted[side], a, b, worst, s.detail_tolerance);
+        }
+    }
+    checks.passed = geometry_ok(&checks) && checks.seam_jumps == 0 && checks.coarse_edges == 0;
+    Output {
+        status: STATUS_DONE,
+        invalid: INVALID_NONE,
+        bad: NONE,
+        graph_reason: 0,
+        positions: after,
+        offsets: offsets,
+        evaluations: evaluations,
+        work: work,
+        checks: checks,
+    }
+}
+
+// A texture made of nodes (displace_modifier.rt): one output, checked and
+// pruned as a Vector Displacement input.
+pub fn plan_value(g: &Vec<Node>, output: &Input, uv_set: usize) -> Result<Plan, (usize, usize, usize)> {
+    if output.node == NONE {
+        return Err((INVALID_SOCKET, 0, 0));
+    }
+    let mut d = vector(output.clone());
+    d.space = SPACE_OBJECT;
+    d.uv_set = uv_set;
+    plan(g, &d)
+}
+
+// The value and colour of a node texture at p: a colour (or vector) output
+// gives (r + g + b) / 3 as value, a value output (v, v, v) as colour.
+pub fn read_texture(pl: &Plan, p: &Point) -> (f64, [f64; 3]) {
+    let inp = &pl.d.height;
+    let g = &pl.graph;
+    let v = probe(g, p, inp.node, inp.out);
+    let t = output_type(&g[inp.node], inp.out);
+    if t == T_COLOR || t == T_VECTOR {
+        ((v[0] + v[1] + v[2]) / 3.0, [v[0], v[1], v[2]])
+    } else {
+        (v[0], [v[0], v[0], v[0]])
+    }
+}

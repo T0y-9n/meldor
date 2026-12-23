@@ -2,6 +2,73 @@
 
 [日本語](AI.ja.md) · [User guide](GUIDE.en.md)
 
+## Check a displacement before making a copy
+
+Select a static mesh in Object Mode. Meldor reads a single Displace modifier. On a mesh without modifiers, it reads the displacement connected to the material output on each face. This example inspects the source and allows subdivision only if the material needs more detail. It leaves the scene unchanged.
+
+```python
+import bpy
+import meldor
+
+source = bpy.context.active_object
+info = meldor.inspect_displacement(source)
+options = {"detail_tolerance": 0.005}
+if info["source"] == "material" and info["checks"]["worst_detail"] > 0.005:
+    options["max_levels"] = 4
+
+_, preview = meldor.displace_object(source, dry_run=True, **options)
+report = preview["report"]
+check = report["displacement_check"]
+print(report["steps"], report["stop"])
+print(check["status"], check["checks"], check["intersection"])
+```
+
+The initial call to `inspect_displacement` returns numerical results. Calling `displace_object` with `dry_run=True` also checks for collapsed triangles and intersections at the precision of the editable mesh. A status of `checked` means the requested checks passed. For `issues`, inspect the flip counts and seam offsets in `checks` and the pair count in `intersection`. A status of `not_checked` means the intersection check could not finish.
+
+Continue with the following code to make a copy only after the checks pass. The API preserves the current selection. The copy stores the source name and report as JSON in `meldor_report`.
+
+```python
+if check["status"] == "checked":
+    copy, result = meldor.displace_object(source, beside=True, **options)
+    print(copy.name, result["report"]["changed"])
+```
+
+Read `worst_detail` for the largest sampled deviation and `coarse_edge` for the two vertex indices. For seams, read `worst_seam` and `seam_vertex`. Distances use local units and indices start at zero. Use `result["face_source"]` to trace each subdivided face back to its original face.
+
+### Try strengths and face counts without creating an object
+
+Both examples use one panel. The first pushes the left vertices to the right. The second bends the panel by setting the height to the square of the horizontal UV coordinate.
+
+```python
+from meldor import displace_material, displace_modifier
+
+panel = {
+    "positions": [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)],
+    "faces": [(0, 1, 2, 3)],
+    "uvs": [[(0, 0), (1, 0), (1, 1), (0, 1)]],
+}
+trial = displace_modifier(
+    panel, direction="x", strength=3.0, weights=[1, 0, 0, 1], adjust=True
+)
+print(trial["before"]["flipped_faces"], trial["factor"], trial["checks"]["passed"])
+
+nodes = [
+    {"kind": "texcoord"},
+    {"kind": "separate_xyz", "inputs": {0: {"link": (0, 2)}}},
+    {"kind": "math_full", "params": [2, 0],
+     "inputs": {0: {"link": (1, 0)}, 1: {"link": (1, 0)}}},
+]
+surface = {"nodes": nodes, "height": {"link": (2, 0)}, "midlevel": 0}
+curve = displace_material(panel, [surface], max_levels=4, detail_tolerance=0.005)
+print(curve["levels"], [step["worst_detail"] for step in curve["steps"]])
+```
+
+In the first example one face flips. With `adjust=True`, Meldor tries up to ten lower strengths and returns a multiplier of 0.666015625 for this panel. In the second example the largest deviation falls from 0.25 to 0.0625, then 0.015625, then 0.00390625. The third level meets the tolerance. If a face or work budget prevents further refinement, `stop` reads `face_limit` or `work_limit`.
+
+For multiple materials, pass one material index per face in `face_material`. To use an image for height, set `height` to a value such as `{"image": 0, "channel": "red"}`. Each entry in `images` needs `width`, `height` and linear RGBA `pixels` in row order, starting at the bottom left. Tangent-space vectors require triangles or quads with UVs.
+
+Neither numerical function tests triangle intersections. Edge checks sample five interior points and can miss relief inside a face. The object-level intersection check skips triangle pairs that share a vertex and can miss coplanar overlaps.
+
 ## Inspect a chain before creating a surface
 
 Select a mesh with no faces in Object Mode. A dry run returns the checks and any suggested radius changes without adding an object to the scene.
