@@ -18,6 +18,14 @@
 #include "GEO_mesh_primitive_line.hh"
 #include "GEO_mesh_primitive_uv_sphere.hh"
 
+#ifdef MELDOR_GEOMETRY_ACCEL
+
+#include <atomic>
+#include "BLI_task.hh"
+extern "C" void *plan192(int,int,int,float,float,float,int,int,int,int,int,int*);
+extern "C" int rows192(const void*,int,int,void*,void*,void*,void*,void*);
+extern "C" void release192(void*);
+#endif
 namespace blender::geometry {
 
 struct ConeConfig {
@@ -694,11 +702,47 @@ Mesh *create_cylinder_or_cone_mesh(const float radius_top,
   bke::mesh_smooth_set(*mesh, false);
 
   calculate_cone_verts(config, positions);
+#ifdef MELDOR_GEOMETRY_ACCEL
+
+  int rows = 0;
+  const int fill = fill_type == ConeFillType::Triangles ? 2 : fill_type == ConeFillType::NGon ? 1 : 0;
+  void *plan = config.tot_faces >= 65536 && circle_segments >= 3 ?
+      plan192(circle_segments,side_segments,fill_segments,radius_top,radius_bottom,depth,fill,
+              config.tot_verts,config.tot_edges,config.tot_faces,config.tot_corners,&rows) : nullptr;
+  std::atomic<bool> complete{plan != nullptr};
+  if (plan) {
+    static_assert(sizeof(int2)==8 && sizeof(float2)==8);
+    auto fill_rows = [&](float2 *uv) {
+      threading::parallel_for(IndexRange(rows),std::max(1,32768/circle_segments),[&](IndexRange r){
+        if (!rows192(plan,int(r.start()),int(r.one_after_last()),edges.data(),face_offsets.data(),
+                     corner_verts.data(),corner_edges.data(),uv)) {
+          complete.store(false);
+        }
+      });
+    };
+    if (attribute_outputs.uv_map_id) {
+      auto attr=mesh->attributes_for_write().lookup_or_add_for_write_only_span<float2>(
+          *attribute_outputs.uv_map_id,bke::AttrDomain::Corner);
+      if (attr) {fill_rows(attr.span.data()); attr.finish();}
+      else {complete.store(false);}
+    }
+    else {fill_rows(nullptr);}
+    release192(plan);
+  }
+  if (!complete.load()) {
   calculate_cone_edges(config, edges);
   calculate_cone_faces(config, corner_verts, corner_edges, face_offsets.drop_back(1));
   offset_indices::accumulate_counts_to_offsets(face_offsets);
   if (attribute_outputs.uv_map_id) {
     calculate_cone_uvs(config, mesh, *attribute_outputs.uv_map_id);
+  }
+#else
+  calculate_cone_edges(config, edges);
+  calculate_cone_faces(config, corner_verts, corner_edges, face_offsets.drop_back(1));
+  offset_indices::accumulate_counts_to_offsets(face_offsets);
+  if (attribute_outputs.uv_map_id) {
+    calculate_cone_uvs(config, mesh, *attribute_outputs.uv_map_id);
+#endif
   }
   calculate_selection_outputs(config, attribute_outputs, mesh->attributes_for_write());
 

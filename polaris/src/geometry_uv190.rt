@@ -1,0 +1,496 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
+// UV Sphere (Issue #128, group 3): Blender 5.3.1's UV Sphere node, worked
+// out from the meshes it makes (no code copied): see
+// work/mesh_primitive_uv_sphere/README.md. The mesh is the Primitive of
+// mesh_primitive.rt (lab PR #173), with the node's UV Map per corner.
+//
+//   let s = mesh_primitive_uv_sphere::uv_sphere(32, 16, 1.0);
+//
+// Measured:
+// - Fewer than 3 segments or 2 rings: nothing.
+// - Vertices: the top pole (0, 0, Radius); then for ring k = 1 .. Rings - 1
+//   (polar angle pi k / Rings, so height Radius cos and circle radius
+//   Radius sin) the points j = 1 .. Segments at angle 2 pi j / Segments
+//   (the last one on +X); then the bottom pole (0, 0, -Radius).
+// - Edges: the top pole to each point of ring 1, ring 1 round ((i, i + 1),
+//   the last back to the first); for every next ring the edges down to it
+//   and then round it; last the bottom pole to each point of the last ring
+//   (the pole first).
+// - Faces: the top fan (pole, i, i + 1), the quads between rings
+//   (a i, b i, b i+1, a i+1), the bottom fan (pole, i + 1, i).
+// - UV Map: column j of faces spans u j / Segments .. (j + 1) / Segments
+//   and ring k sits at v k / Rings (the top pole 0, the bottom 1); the
+//   poles take the middle of their column, u (j + 0.5) / Segments.
+// - More than mesh_primitive's STEPS segments or rings (numeric::real
+//   takes no more), or more than its MOST corners (Segments x Rings
+//   compared with MOST / 4), is refused before anything is converted or set
+//   aside (`refused`).
+
+use crate::geometry_accel::mesh_primitive::{single, Mesh32, Primitive, MOST, STEPS};
+use crate::geometry_accel::numeric::{cosine, real, sine, TAU};
+
+fn nothing(refused: bool) -> Primitive {
+    Primitive { refused: refused, positions: Vec::new(), edges: Vec::new(), face_starts: vec![0], corner_vertex: Vec::new(), uv: Vec::new() }
+}
+
+// The checks shared by both forms: Ok(segments, rings), or Err(true) when
+// refused and Err(false) when there is nothing.
+fn plan(segments: i64, rings: i64) -> std::result::Result<(usize, usize), bool> {
+    if segments < 3 || rings < 2 {
+        return Err(false);
+    }
+    if segments as u64 > STEPS as u64 || rings as u64 > STEPS as u64 {
+        return Err(true);
+    }
+    let (s, r) = (segments as usize, rings as usize);
+    if (s as u128) * (r as u128) > MOST as u128 / 4 {
+        return Err(true);
+    }
+    Ok((s, r))
+}
+
+// The turns round (cos, sin of 2 pi (j + 1) / s) and the rings' (circle
+// radius, height), measured once each.
+fn turns(s: usize, r: usize, radius: f64) -> (Vec<(f64, f64)>, Vec<(f64, f64)>) {
+    let round: Vec<(f64, f64)> = (0..s).map(|j| {
+        let a = TAU * real(j + 1) / real(s);
+        (cosine(a), sine(a))
+    }).collect();
+    let down: Vec<(f64, f64)> = (0..r - 1).map(|k| {
+        let a = TAU / 2.0 * real(k + 1) / real(r);
+        (radius * sine(a), radius * cosine(a))
+    }).collect();
+    (round, down)
+}
+
+pub fn uv_sphere(segments: i64, rings: i64, radius: f64) -> Primitive {
+    let (s, r) = match plan(segments, rings) {
+        Ok(p) => p,
+        Err(refused) => return nothing(refused),
+    };
+    let mut out = nothing(false);
+    let rows = r - 1; // rings of points between the poles
+    out.positions.reserve(s * rows + 2);
+    out.edges.reserve(s * (2 * rows + 1));
+    let faces = s * r;
+    out.face_starts.reserve(faces);
+    out.corner_vertex.reserve(4 * faces);
+    out.uv.reserve(4 * faces);
+    let (round, down) = turns(s, r, radius);
+    out.positions.push([0.0, 0.0, radius]);
+    for k in 0..rows {
+        let (rho, z) = down[k];
+        for j in 0..s {
+            out.positions.push([rho * round[j].0, rho * round[j].1, z]);
+        }
+    }
+    let bottom = s * rows + 1;
+    out.positions.push([0.0, 0.0, -radius]);
+    // ring k's point j is 1 + k s + j
+    let at = |k: usize, j: usize| -> usize { 1 + k * s + j };
+    let nx = |j: usize| -> usize { if j + 1 == s { 0 } else { j + 1 } };
+    for j in 0..s {
+        out.edges.push([0, at(0, j)]);
+    }
+    for k in 0..rows {
+        if k > 0 {
+            for j in 0..s {
+                out.edges.push([at(k - 1, j), at(k, j)]);
+            }
+        }
+        for j in 0..s {
+            out.edges.push([at(k, j), at(k, nx(j))]);
+        }
+    }
+    for j in 0..s {
+        out.edges.push([bottom, at(rows - 1, j)]);
+    }
+    // UV columns and rows
+    let us: Vec<f64> = (0..s + 1).map(|j| real(j) / real(s)).collect();
+    let mids: Vec<f64> = (0..s).map(|j| (real(j) + 0.5) / real(s)).collect();
+    let vs: Vec<f64> = (0..r + 1).map(|k| real(k) / real(r)).collect();
+    for j in 0..s {
+        out.corner_vertex.push(0);
+        out.corner_vertex.push(at(0, j));
+        out.corner_vertex.push(at(0, nx(j)));
+        out.uv.push([mids[j], 0.0]);
+        out.uv.push([us[j], vs[1]]);
+        out.uv.push([us[j + 1], vs[1]]);
+        out.face_starts.push(out.corner_vertex.len());
+    }
+    for k in 0..rows - 1 {
+        for j in 0..s {
+            out.corner_vertex.push(at(k, j));
+            out.corner_vertex.push(at(k + 1, j));
+            out.corner_vertex.push(at(k + 1, nx(j)));
+            out.corner_vertex.push(at(k, nx(j)));
+            out.uv.push([us[j], vs[k + 1]]);
+            out.uv.push([us[j], vs[k + 2]]);
+            out.uv.push([us[j + 1], vs[k + 2]]);
+            out.uv.push([us[j + 1], vs[k + 1]]);
+            out.face_starts.push(out.corner_vertex.len());
+        }
+    }
+    for j in 0..s {
+        out.corner_vertex.push(bottom);
+        out.corner_vertex.push(at(rows - 1, nx(j)));
+        out.corner_vertex.push(at(rows - 1, j));
+        out.uv.push([mids[j], 1.0]);
+        out.uv.push([us[j + 1], vs[r - 1]]);
+        out.uv.push([us[j], vs[r - 1]]);
+        out.face_starts.push(out.corner_vertex.len());
+    }
+    out
+}
+
+// The same sphere written straight into the caller's single-precision,
+// 32-bit lists (mesh_primitive's Mesh32, cleared first, its space kept from
+// one call to the next): positions and angles worked out in doubles as
+// uv_sphere does and stored as floats; the UV columns, middles and rows
+// made as floats once. The values are uv_sphere's rounded to single
+// precision (asked on Issue #128 on 24 Dec at 22:18).
+pub fn uv_sphere_into(segments: i64, rings: i64, radius: f64, out: &mut Mesh32) {
+    let mut none: Vec<i32> = Vec::new();
+    uv_sphere_into_wanted(segments, rings, radius, WITH_UV, out, &mut none);
+}
+
+// Which of the lists beside the mesh to make (asked on 25 Dec at 00:03).
+#[derive(Clone, Copy)]
+pub struct Wanted {
+    pub uv: bool,           // the UV Map per corner (out.uv); false leaves it empty
+    pub corner_edges: bool, // each corner's edge, as Blender's loops' edge_index
+}
+
+pub const WITH_UV: Wanted = Wanted { uv: true, corner_edges: false };
+pub const MESH_ONLY: Wanted = Wanted { uv: false, corner_edges: false };
+pub const WITH_EDGES: Wanted = Wanted { uv: false, corner_edges: true };
+pub const EVERYTHING: Wanted = Wanted { uv: true, corner_edges: true };
+
+// uv_sphere_into with the UV Map only when wanted, and each corner's edge
+// written into `corner_edges` (cleared first, its space kept) when wanted:
+// the edge from that corner to the next one round its face, as an index
+// into out.edges. The edges come in a set order (see the notes at the
+// top), so each corner's edge is worked out from its ring and column, with
+// no search:
+//   top pole to ring 0 point j: j; ring k round from point j: (2k + 1) s + j;
+//   ring k - 1 down to ring k at point j: 2ks + j; bottom pole to the last
+//   ring's point j: 2 (Rings - 1) s + j.
+pub fn uv_sphere_into_wanted(segments: i64, rings: i64, radius: f64, want: Wanted, out: &mut Mesh32, corner_edges: &mut Vec<i32>) {
+    out.positions.clear();
+    out.edges.clear();
+    out.face_offsets.clear();
+    out.face_offsets.push(0);
+    out.corner_verts.clear();
+    out.uv.clear();
+    corner_edges.clear();
+    let (s, r) = match plan(segments, rings) {
+        Ok(p) => p,
+        Err(refused) => {
+            out.refused = refused;
+            return;
+        }
+    };
+    out.refused = false;
+    let rows = r - 1;
+    let (round, down) = turns(s, r, radius);
+    out.positions.reserve(s * rows + 2);
+    out.edges.reserve(s * (2 * rows + 1));
+    let faces = s * r;
+    let corners = 3 * s * 2 + 4 * s * (rows - 1);
+    out.face_offsets.reserve(faces);
+    out.corner_verts.reserve(corners);
+    if want.uv {
+        out.uv.reserve(corners);
+    }
+    if want.corner_edges {
+        corner_edges.reserve(corners);
+    }
+    out.positions.push([0.0, 0.0, single(radius)]);
+    for k in 0..rows {
+        let (rho, z) = down[k];
+        let z32 = single(z);
+        for j in 0..s {
+            out.positions.push([single(rho * round[j].0), single(rho * round[j].1), z32]);
+        }
+    }
+    out.positions.push([0.0, 0.0, single(-radius)]);
+    let (s32, bottom) = (s as i32, (s * rows + 1) as i32);
+    let at = |k: usize, j: i32| -> i32 { 1 + (k as i32) * s32 + j };
+    let nx = |j: i32| -> i32 { if j + 1 == s32 { 0 } else { j + 1 } };
+    for j in 0..s32 {
+        out.edges.push([0, at(0, j)]);
+    }
+    for k in 0..rows {
+        if k > 0 {
+            for j in 0..s32 {
+                out.edges.push([at(k - 1, j), at(k, j)]);
+            }
+        }
+        for j in 0..s32 {
+            out.edges.push([at(k, j), at(k, nx(j))]);
+        }
+    }
+    for j in 0..s32 {
+        out.edges.push([bottom, at(rows - 1, j)]);
+    }
+    // the edges' indices (see above)
+    let ring = |k: usize, j: i32| -> i32 { (2 * k as i32 + 1) * s32 + j };
+    let downward = |k: usize, j: i32| -> i32 { 2 * k as i32 * s32 + j };
+    let to_bottom = |j: i32| -> i32 { 2 * rows as i32 * s32 + j };
+    // the UV columns, middles and rows, only when the UV Map is wanted
+    let (us, mids, vs): (Vec<f32>, Vec<f32>, Vec<f32>) = if want.uv {
+        ((0..s + 1).map(|j| single(real(j) / real(s))).collect(), (0..s).map(|j| single((real(j) + 0.5) / real(s))).collect(), (0..r + 1).map(|k| single(real(k) / real(r))).collect())
+    } else {
+        (Vec::new(), Vec::new(), Vec::new())
+    };
+    let mut c = 0i32;
+    for j in 0..s {
+        let jj = j as i32;
+        out.corner_verts.push(0);
+        out.corner_verts.push(at(0, jj));
+        out.corner_verts.push(at(0, nx(jj)));
+        if want.uv {
+            out.uv.push([mids[j], 0.0]);
+            out.uv.push([us[j], vs[1]]);
+            out.uv.push([us[j + 1], vs[1]]);
+        }
+        if want.corner_edges {
+            corner_edges.push(jj);
+            corner_edges.push(ring(0, jj));
+            corner_edges.push(nx(jj));
+        }
+        c += 3;
+        out.face_offsets.push(c);
+    }
+    for k in 0..rows - 1 {
+        for j in 0..s {
+            let jj = j as i32;
+            out.corner_verts.push(at(k, jj));
+            out.corner_verts.push(at(k + 1, jj));
+            out.corner_verts.push(at(k + 1, nx(jj)));
+            out.corner_verts.push(at(k, nx(jj)));
+            if want.uv {
+                let (v0, v1) = (vs[k + 1], vs[k + 2]);
+                out.uv.push([us[j], v0]);
+                out.uv.push([us[j], v1]);
+                out.uv.push([us[j + 1], v1]);
+                out.uv.push([us[j + 1], v0]);
+            }
+            if want.corner_edges {
+                corner_edges.push(downward(k + 1, jj));
+                corner_edges.push(ring(k + 1, jj));
+                corner_edges.push(downward(k + 1, nx(jj)));
+                corner_edges.push(ring(k, jj));
+            }
+            c += 4;
+            out.face_offsets.push(c);
+        }
+    }
+    for j in 0..s {
+        let jj = j as i32;
+        out.corner_verts.push(bottom);
+        out.corner_verts.push(at(rows - 1, nx(jj)));
+        out.corner_verts.push(at(rows - 1, jj));
+        if want.uv {
+            out.uv.push([mids[j], 1.0]);
+            out.uv.push([us[j + 1], vs[r - 1]]);
+            out.uv.push([us[j], vs[r - 1]]);
+        }
+        if want.corner_edges {
+            corner_edges.push(to_bottom(nx(jj)));
+            corner_edges.push(ring(rows - 1, jj));
+            corner_edges.push(to_bottom(jj));
+        }
+        c += 3;
+        out.face_offsets.push(c);
+    }
+}
+
+// The sizes of every list of a sphere, for a caller that sets them aside
+// itself (asked on 25 Dec at 00:31): Err(true) refused, Err(false) nothing,
+// as uv_sphere_into.
+pub struct Layout {
+    pub segments: usize,
+    pub rings: usize,
+    pub vertices: usize,
+    pub edges: usize,
+    pub faces: usize,
+    pub corners: usize,
+}
+
+pub fn layout(segments: i64, rings: i64) -> std::result::Result<Layout, bool> {
+    match plan(segments, rings) {
+        Ok((s, r)) => Ok(Layout { segments: s, rings: r, vertices: s * (r - 1) + 2, edges: s * (2 * r - 1), faces: s * r, corners: s * (4 * r - 2) }),
+        Err(refused) => Err(refused),
+    }
+}
+
+// Where rows first_row .. end_row (0 .. Rings) fall in each list, as
+// (start, end): row 0 is the top fan, rows 1 .. Rings - 2 the quads between
+// ring k - 1 and ring k of points, row Rings - 1 the bottom fan. A row owns
+// its faces, their corners, and the edges listed with it: row 0 the top
+// pole's and ring 0's round, row k the ones down to ring k and ring k's
+// round, the last row the bottom pole's. `offsets` is the face offsets'
+// part, the closing entry (the corner count) going with the last row.
+pub struct Span {
+    pub edges: (usize, usize),
+    pub faces: (usize, usize),
+    pub offsets: (usize, usize),
+    pub corners: (usize, usize),
+}
+
+fn corner_start(l: &Layout, k: usize) -> usize {
+    let s = l.segments;
+    if k == 0 {
+        0
+    } else if k >= l.rings {
+        l.corners
+    } else {
+        3 * s + 4 * s * (k - 1)
+    }
+}
+
+fn edge_start(l: &Layout, k: usize) -> usize {
+    if k >= l.rings { l.edges } else { 2 * k * l.segments }
+}
+
+pub fn span(l: &Layout, first_row: usize, end_row: usize) -> Span {
+    let (a, b) = (first_row.min(l.rings), end_row.min(l.rings).max(first_row.min(l.rings)));
+    let s = l.segments;
+    Span {
+        edges: (edge_start(l, a), edge_start(l, b)),
+        faces: (a * s, b * s),
+        offsets: (a * s, b * s + if b == l.rings && b > a { 1 } else { 0 }),
+        corners: (corner_start(l, a), corner_start(l, b)),
+    }
+}
+
+// Rows first_row .. end_row written straight into the caller's lists, with
+// no positions (the caller makes those): `edges`, `offsets` and
+// `corner_verts` are exactly the parts span gives for these rows; `uv` and
+// `corner_edges` the corners' part, or None to leave them out. Indices are
+// those of the whole sphere, so calls on separate rows can go to separate
+// threads with the lists split at the spans. The values are those of
+// uv_sphere_into_wanted, bit for bit. False (nothing written) when the rows
+// are not within 0 .. Rings or a part has the wrong length.
+pub fn write_rows(l: &Layout, first_row: usize, end_row: usize, edges: &mut [[i32; 2]], offsets: &mut [i32], corner_verts: &mut [i32], corner_edges: Option<&mut [i32]>, uv: Option<&mut [[f32; 2]]>) -> bool {
+    let (s, r) = (l.segments, l.rings);
+    if first_row > end_row || end_row > r {
+        return false;
+    }
+    let sp = span(l, first_row, end_row);
+    let corners = sp.corners.1 - sp.corners.0;
+    if edges.len() != sp.edges.1 - sp.edges.0 || offsets.len() != sp.offsets.1 - sp.offsets.0 || corner_verts.len() != corners {
+        return false;
+    }
+    let mut ce = corner_edges;
+    let mut uvs = uv;
+    if ce.as_ref().map_or(false, |c| c.len() != corners) || uvs.as_ref().map_or(false, |u| u.len() != corners) {
+        return false;
+    }
+    let rows = r - 1;
+    let (s32, bottom) = (s as i32, (s * rows + 1) as i32);
+    let at = |k: usize, j: i32| -> i32 { 1 + (k as i32) * s32 + j };
+    let nx = |j: i32| -> i32 { if j + 1 == s32 { 0 } else { j + 1 } };
+    let ring = |k: usize, j: i32| -> i32 { (2 * k as i32 + 1) * s32 + j };
+    let downward = |k: usize, j: i32| -> i32 { 2 * k as i32 * s32 + j };
+    let to_bottom = |j: i32| -> i32 { 2 * rows as i32 * s32 + j };
+    let want_uv = uvs.is_some();
+    let (us, mids): (Vec<f32>, Vec<f32>) = if want_uv {
+        ((0..s + 1).map(|j| single(real(j) / real(s))).collect(), (0..s).map(|j| single((real(j) + 0.5) / real(s))).collect())
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let v_at = |k: usize| -> f32 { single(real(k) / real(r)) };
+    let (mut e, mut o, mut c) = (0usize, 0usize, 0usize);
+    for k in first_row..end_row {
+        // the row's edges
+        if k == 0 {
+            for j in 0..s32 {
+                edges[e] = [0, at(0, j)];
+                e += 1;
+            }
+            for j in 0..s32 {
+                edges[e] = [at(0, j), at(0, nx(j))];
+                e += 1;
+            }
+        } else if k < rows {
+            for j in 0..s32 {
+                edges[e] = [at(k - 1, j), at(k, j)];
+                e += 1;
+            }
+            for j in 0..s32 {
+                edges[e] = [at(k, j), at(k, nx(j))];
+                e += 1;
+            }
+        } else {
+            for j in 0..s32 {
+                edges[e] = [bottom, at(rows - 1, j)];
+                e += 1;
+            }
+        }
+        // the row's faces
+        let base = corner_start(l, k) as i32;
+        if k == 0 || k == rows {
+            let top = k == 0;
+            let v_ring = if top { v_at(1) } else { v_at(r - 1) };
+            for j in 0..s {
+                let jj = j as i32;
+                offsets[o] = base + 3 * jj;
+                o += 1;
+                let corner = if top { [0, at(0, jj), at(0, nx(jj))] } else { [bottom, at(rows - 1, nx(jj)), at(rows - 1, jj)] };
+                corner_verts[c] = corner[0];
+                corner_verts[c + 1] = corner[1];
+                corner_verts[c + 2] = corner[2];
+                if let Some(ce) = ce.as_mut() {
+                    let x = if top { [jj, ring(0, jj), nx(jj)] } else { [to_bottom(nx(jj)), ring(rows - 1, jj), to_bottom(jj)] };
+                    ce[c] = x[0];
+                    ce[c + 1] = x[1];
+                    ce[c + 2] = x[2];
+                }
+                if let Some(u) = uvs.as_mut() {
+                    if top {
+                        u[c] = [mids[j], 0.0];
+                        u[c + 1] = [us[j], v_ring];
+                        u[c + 2] = [us[j + 1], v_ring];
+                    } else {
+                        u[c] = [mids[j], 1.0];
+                        u[c + 1] = [us[j + 1], v_ring];
+                        u[c + 2] = [us[j], v_ring];
+                    }
+                }
+                c += 3;
+            }
+        } else {
+            let (v0, v1) = if want_uv { (v_at(k), v_at(k + 1)) } else { (0.0, 0.0) };
+            for j in 0..s {
+                let jj = j as i32;
+                offsets[o] = base + 4 * jj;
+                o += 1;
+                corner_verts[c] = at(k - 1, jj);
+                corner_verts[c + 1] = at(k, jj);
+                corner_verts[c + 2] = at(k, nx(jj));
+                corner_verts[c + 3] = at(k - 1, nx(jj));
+                if let Some(ce) = ce.as_mut() {
+                    ce[c] = downward(k, jj);
+                    ce[c + 1] = ring(k, jj);
+                    ce[c + 2] = downward(k, nx(jj));
+                    ce[c + 3] = ring(k - 1, jj);
+                }
+                if let Some(u) = uvs.as_mut() {
+                    u[c] = [us[j], v0];
+                    u[c + 1] = [us[j], v1];
+                    u[c + 2] = [us[j + 1], v1];
+                    u[c + 3] = [us[j + 1], v0];
+                }
+                c += 4;
+            }
+        }
+    }
+    if end_row == r && end_row > first_row {
+        offsets[o] = l.corners as i32;
+    }
+    true
+}

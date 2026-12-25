@@ -7,6 +7,11 @@
  */
 
 #include <cmath>
+#ifdef MELDOR_GEOMETRY_ACCEL
+#include "BLI_task.hh"
+extern "C" int rows190(int,int,int,int,void*,void*,void*,void*,void*);
+extern "C" int layout190(int,int);
+#endif
 
 #include "BLI_math_base.hh"
 
@@ -315,6 +320,34 @@ Mesh *create_uv_sphere_mesh(const float radius,
   MutableSpan<int> corner_edges = mesh->corner_edges_for_write();
   bke::mesh_smooth_set(*mesh, false);
 
+#ifdef MELDOR_GEOMETRY_ACCEL
+  // Parallel row writes amortize scheduling sooner when generating corner UVs.
+  const int64_t faces_for_rows = uv_map_id ? 32768 : 524288;
+  if(int64_t(segments)*rings >= faces_for_rows && layout190(segments,rings)){
+    static_assert(sizeof(int2)==8 && sizeof(float2)==8);
+    auto fill=[&](float2 *uv){
+      threading::parallel_invoke(1024 < segments*rings,
+         [&](){
+           Vector<float3> normals(mesh->verts_num);
+           calculate_sphere_vertex_data(positions,normals,radius,segments,rings);
+           bke::mesh_vert_normals_assign(*mesh,std::move(normals));
+         },
+         [&](){
+           threading::parallel_for(IndexRange(rings),std::max(1,32768/segments),[&](const IndexRange range){
+             const int ok=rows190(segments,rings,int(range.start()),int(range.one_after_last()),
+                edges.data(),face_offsets.data(),corner_verts.data(),corner_edges.data(),uv);
+             BLI_assert(ok);
+             (void)ok;
+           });
+         });
+    };
+    if(uv_map_id){
+      auto attr=mesh->attributes_for_write().lookup_or_add_for_write_only_span<float2>(*uv_map_id,bke::AttrDomain::Corner);
+      fill(attr.span.data());
+      attr.finish();
+    }else{fill(nullptr);}
+  }else{
+#endif
   threading::parallel_invoke(
       1024 < segments * rings,
       [&]() {
@@ -331,6 +364,9 @@ Mesh *create_uv_sphere_mesh(const float radius,
         }
       });
 
+#ifdef MELDOR_GEOMETRY_ACCEL
+  }
+#endif
   mesh->tag_loose_verts_none();
   mesh->tag_loose_edges_none();
   mesh->tag_overlapping_none();
@@ -340,3 +376,6 @@ Mesh *create_uv_sphere_mesh(const float radius,
 }
 
 }  // namespace blender::geometry
+#ifdef MELDOR_GEOMETRY_ACCEL
+
+#endif

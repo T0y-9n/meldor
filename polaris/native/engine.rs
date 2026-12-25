@@ -153,3 +153,5 @@ pub unsafe extern "C" fn polaris_release_reply(handle: *mut String) {
         drop(Box::from_raw(handle));
     }
 }
+
+mod geometry_accel;

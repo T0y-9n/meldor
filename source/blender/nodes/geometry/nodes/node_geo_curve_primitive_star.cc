@@ -1,3 +1,10 @@
+#ifdef MELDOR_GEOMETRY_ACCEL
+#include "BLI_task.hh"
+#include "BLI_task_c.hh"
+#include <atomic>
+extern "C" int workers202();
+extern "C" int curve202(int,float,float,float,int,int,void*);
+#endif
 /* SPDX-FileCopyrightText: 2023 Blender Authors
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -35,6 +42,23 @@ static void node_declare(NodeDeclarationBuilder &b)
       .description("An attribute field with a selection of the outer points");
 }
 
+#ifdef MELDOR_GEOMETRY_ACCEL
+static BLI_NOINLINE bool fill_parallel202(MutableSpan<float3> positions, float inner_radius, float outer_radius, float twist)
+{
+  const int n202 = int(positions.size());
+  if (BLI_task_scheduler_num_threads() >= 8 && n202 >= 131072 && n202 <= 1000000 && workers202() >= 8 && inner_radius>=0 && outer_radius>=0 && inner_radius<=10.0f && outer_radius<=10.0f && twist>=-3.142f && twist<=3.142f) {
+    std::atomic<bool> valid{true};
+    threading::parallel_for(IndexRange(n202), 16384, [&](IndexRange range) {
+      if (!curve202(n202,inner_radius,outer_radius,twist,int(range.start()),int(range.size()),positions.data()+range.start())) {
+        valid.store(false);
+      }
+    });
+    if (valid.load()) { return true; }
+  }
+  return false;
+}
+
+#endif
 static Curves *create_star_curve(const float inner_radius,
                                  const float outer_radius,
                                  const float twist,
@@ -46,6 +70,10 @@ static Curves *create_star_curve(const float inner_radius,
 
   MutableSpan<float3> positions = curves.positions_for_write();
 
+#ifdef MELDOR_GEOMETRY_ACCEL
+
+  if (fill_parallel202(positions, inner_radius, outer_radius, twist)) { return curves_id; }
+#endif
   const float theta_step = (2.0f * M_PI) / float(points);
   for (const int i : IndexRange(points)) {
     const float x = outer_radius * cos(theta_step * i);

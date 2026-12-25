@@ -1,0 +1,883 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Evaluate poly, Bézier, NURBS and Catmull–Rom splines with point attributes.
+use crate::geometry_accel::numeric202::{real, root};
+
+pub const KIND_POLY: usize = 0;
+pub const KIND_BEZIER: usize = 1;
+pub const KIND_NURBS: usize = 2;
+pub const KIND_CATMULL_ROM: usize = 3;
+
+// the standard handle types.
+pub const HANDLE_FREE: usize = 0;
+pub const HANDLE_AUTO: usize = 1;
+pub const HANDLE_VECTOR: usize = 2;
+pub const HANDLE_ALIGN: usize = 3;
+
+// the standard NURBS knot modes.
+pub const KNOTS_NORMAL: usize = 0;
+pub const KNOTS_ENDPOINT: usize = 1;
+pub const KNOTS_BEZIER: usize = 2;
+pub const KNOTS_ENDPOINT_BEZIER: usize = 3;
+pub const KNOTS_CUSTOM: usize = 4;
+
+// the standard normal modes.
+pub const NORMAL_MINIMUM_TWIST: usize = 0;
+pub const NORMAL_Z_UP: usize = 1;
+pub const NORMAL_FREE: usize = 2;
+
+pub const STATUS_DONE: usize = 0;
+pub const STATUS_INVALID: usize = 2;
+
+pub const INVALID_NONE: usize = 0;
+pub const INVALID_EMPTY: usize = 1;       // no points
+pub const INVALID_SIZES: usize = 2;       // a per-point list of the wrong length
+pub const INVALID_KIND: usize = 3;        // unknown kind, handle type, knot or normal mode
+pub const INVALID_NUMBER: usize = 4;      // a coordinate, weight, radius or tilt not finite
+pub const INVALID_TOO_MANY: usize = 5;    // over MAX_EVALUATED points
+
+pub const MAX_POINTS: usize = 1_000_000;
+pub const MAX_EVALUATED: usize = 4_000_000;
+
+#[derive(Clone)]
+pub struct Spline {
+    pub kind: usize,
+    pub positions: Vec<[f64; 3]>,
+    pub cyclic: bool,
+    pub resolution: usize,             // points per segment (Bezier, NURBS span, Catmull-Rom)
+    // Bezier: handles and their types per point (positions of AUTO, VECTOR
+    // and ALIGN handles are recomputed when control points move).
+    pub handles_left: Vec<[f64; 3]>,
+    pub handles_right: Vec<[f64; 3]>,
+    pub types_left: Vec<usize>,
+    pub types_right: Vec<usize>,
+    // NURBS: order (2 or more), knot mode, weights per point (empty: 1),
+    // custom knots (points + order, + order - 1 when cyclic).
+    pub order: usize,
+    pub knots_mode: usize,
+    pub weights: Vec<f64>,
+    pub knots: Vec<f64>,
+    // Per point, or empty for the standard defaults (radius 1, tilt 0).
+    pub radius: Vec<f64>,
+    pub tilt: Vec<f64>,                // radians
+    pub normal_mode: usize,
+    pub custom_normals: Vec<[f64; 3]>, // per point, for NORMAL_FREE
+}
+
+// A spline with the standard defaults for its kind (resolution 12, order 4,
+// knots Normal, auto handles, minimum twist).
+pub fn spline(kind: usize, positions: Vec<[f64; 3]>) -> Spline {
+    let n = positions.len();
+    let mut s = Spline {
+        kind: kind,
+        positions: positions,
+        cyclic: false,
+        resolution: 12,
+        handles_left: Vec::new(),
+        handles_right: Vec::new(),
+        types_left: Vec::new(),
+        types_right: Vec::new(),
+        order: 4,
+        knots_mode: KNOTS_NORMAL,
+        weights: Vec::new(),
+        knots: Vec::new(),
+        radius: Vec::new(),
+        tilt: Vec::new(),
+        normal_mode: NORMAL_MINIMUM_TWIST,
+        custom_normals: Vec::new(),
+    };
+    if kind == KIND_BEZIER {
+        s.handles_left = s.positions.clone();
+        s.handles_right = s.positions.clone();
+        s.types_left = vec![HANDLE_AUTO; n];
+        s.types_right = vec![HANDLE_AUTO; n];
+    }
+    s
+}
+
+pub struct Evaluated {
+    pub status: usize,
+    pub invalid: usize,
+    pub positions: Vec<[f64; 3]>,
+    pub tangents: Vec<[f64; 3]>,
+    pub normals: Vec<[f64; 3]>,
+    pub radius: Vec<f64>,
+    pub tilt: Vec<f64>,
+    // Distance along the curve to each point (and, when cyclic, the total
+    // with the closing segment as the last entry): positions.len() entries
+    // plus one when cyclic.
+    pub lengths: Vec<f64>,
+    // The evaluated point where each control point lands (Bezier and
+    // Catmull-Rom; poly: itself; NURBS: none).
+    pub control: Vec<usize>,
+    // Bezier handles as used (auto, vector and aligned worked out).
+    pub handles_left: Vec<[f64; 3]>,
+    pub handles_right: Vec<[f64; 3]>,
+    // NORMAL_FREE with normals given: them, evaluated and normalized, before
+    // tilt (empty otherwise).
+    pub given_normals: Vec<[f64; 3]>,
+    pub cyclic: bool,
+}
+
+pub(crate) fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+pub(crate) fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+pub(crate) fn scale(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+pub(crate) fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+pub(crate) fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+// 1 / sqrt(x) for x > 0 by Newton's steps that only multiply (no
+// division, so it is quick on long chains of dependent steps): a first
+// guess from the bits within 3.5 %, then four steps, each squaring the
+// error (3.5e-2, 1.8e-3, 4.6e-6, 3e-11, below 1e-16). Far outside the
+// normal range (below 1e-280 or above 1e280) the division root is used.
+pub(crate) fn inv_root(x: f64) -> f64 {
+    if !(x > 1e-280 && x < 1e280) {
+        return if x > 0.0 { 1.0 / root(x) } else { 0.0 };
+    }
+    let mut y = f64::from_bits(0x5FE6EB50C7B537A9u64 - (x.to_bits() >> 1));
+    let h = 0.5 * x;
+    for _ in 0..4 {
+        y = y * (1.5 - h * y * y);
+    }
+    y
+}
+pub(crate) fn length(a: [f64; 3]) -> f64 {
+    let d = dot(a, a);
+    if d > 0.0 {
+        d * inv_root(d)
+    } else {
+        0.0
+    }
+}
+// Unit vector, or zero for a zero vector (the standard normalize).
+pub(crate) fn unit(a: [f64; 3]) -> [f64; 3] {
+    let d = dot(a, a);
+    if d > 0.0 {
+        scale(a, inv_root(d))
+    } else {
+        [0.0; 3]
+    }
+}
+pub(crate) fn is_zero(a: [f64; 3]) -> bool {
+    a[0] == 0.0 && a[1] == 0.0 && a[2] == 0.0
+}
+pub(crate) fn lerp(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
+    [lerp_value(a[0], b[0], t), lerp_value(a[1], b[1], t), lerp_value(a[2], b[2], t)]
+}
+
+pub(crate) fn lerp_value(a: f64, b: f64, t: f64) -> f64 {
+    if t == 0.0 {
+        return a;
+    }
+    if t == 1.0 {
+        return b;
+    }
+    let difference = b - a;
+    if difference.is_finite() {
+        a + difference * t
+    } else {
+        // Opposite signs can overflow the difference even for a finite average.
+        a * (1.0 - t) + b * t
+    }
+}
+
+fn finite3(a: [f64; 3]) -> bool {
+    a[0].is_finite() && a[1].is_finite() && a[2].is_finite()
+}
+
+// Number of segments: points - 1, or points when cyclic (2 or more points).
+pub fn segments(points: usize, cyclic: bool) -> usize {
+    if cyclic && points > 1 {
+        points
+    } else {
+        points.saturating_sub(1)
+    }
+}
+
+fn valid(s: &Spline) -> usize {
+    let n = s.positions.len();
+    if n == 0 {
+        return INVALID_EMPTY;
+    }
+    if n > MAX_POINTS {
+        return INVALID_TOO_MANY;
+    }
+    if s.kind > KIND_CATMULL_ROM || s.normal_mode > NORMAL_FREE {
+        return INVALID_KIND;
+    }
+    for i in 0..n {
+        if !finite3(s.positions[i]) {
+            return INVALID_NUMBER;
+        }
+    }
+    if (!s.radius.is_empty() && s.radius.len() != n) || (!s.tilt.is_empty() && s.tilt.len() != n) {
+        return INVALID_SIZES;
+    }
+    if s.normal_mode == NORMAL_FREE && !s.custom_normals.is_empty() && s.custom_normals.len() != n {
+        return INVALID_SIZES;
+    }
+    for i in 0..s.radius.len() {
+        if !s.radius[i].is_finite() {
+            return INVALID_NUMBER;
+        }
+    }
+    for i in 0..s.tilt.len() {
+        if !s.tilt[i].is_finite() || s.tilt[i].abs() > 1000.0 {
+            return INVALID_NUMBER;
+        }
+    }
+    for i in 0..s.custom_normals.len() {
+        if !finite3(s.custom_normals[i]) {
+            return INVALID_NUMBER;
+        }
+    }
+    if s.kind == KIND_BEZIER {
+        if s.handles_left.len() != n || s.handles_right.len() != n || s.types_left.len() != n || s.types_right.len() != n {
+            return INVALID_SIZES;
+        }
+        for i in 0..n {
+            if s.types_left[i] > HANDLE_ALIGN || s.types_right[i] > HANDLE_ALIGN {
+                return INVALID_KIND;
+            }
+            if !finite3(s.handles_left[i]) || !finite3(s.handles_right[i]) {
+                return INVALID_NUMBER;
+            }
+        }
+    }
+    if s.kind == KIND_NURBS {
+        if s.knots_mode > KNOTS_CUSTOM || s.order > 64 {
+            return INVALID_KIND;
+        }
+        if !s.weights.is_empty() && s.weights.len() != n {
+            return INVALID_SIZES;
+        }
+        for i in 0..s.weights.len() {
+            if !s.weights[i].is_finite() {
+                return INVALID_NUMBER;
+            }
+        }
+        if s.knots_mode == KNOTS_CUSTOM {
+            if s.knots.len() != n + s.order {
+                return INVALID_SIZES;
+            }
+            for i in 0..s.knots.len() {
+                if !s.knots[i].is_finite() || (i > 0 && s.knots[i] < s.knots[i - 1]) {
+                    return INVALID_NUMBER;
+                }
+            }
+        }
+    }
+    INVALID_NONE
+}
+
+fn refuse(why: usize) -> Evaluated {
+    Evaluated {
+        status: STATUS_INVALID,
+        invalid: why,
+        positions: Vec::new(),
+        tangents: Vec::new(),
+        normals: Vec::new(),
+        radius: Vec::new(),
+        tilt: Vec::new(),
+        lengths: Vec::new(),
+        control: Vec::new(),
+        handles_left: Vec::new(),
+        handles_right: Vec::new(),
+        given_normals: Vec::new(),
+        cyclic: false,
+    }
+}
+
+// ---- Bezier ----
+
+fn vector_handle(p: [f64; 3], other: [f64; 3]) -> [f64; 3] {
+    // A third of the way to the neighbour.
+    lerp(p, other, 1.0 / 3.0)
+}
+
+fn aligned_handle(p: [f64; 3], other: [f64; 3], aligned: [f64; 3]) -> [f64; 3] {
+    let len = length(sub(aligned, p));
+    let dir = unit(sub(other, p));
+    if is_zero(dir) {
+        return aligned;
+    }
+    sub(p, scale(dir, len))
+}
+
+fn point_handles(tl: usize, tr: usize, p: [f64; 3], prev: [f64; 3], next: [f64; 3], left: &mut [f64; 3], right: &mut [f64; 3]) {
+    if tl == HANDLE_AUTO || tr == HANDLE_AUTO {
+        let pd = sub(p, prev);
+        let nd = sub(next, p);
+        let mut pl = length(pd);
+        let mut nl = length(nd);
+        if pl == 0.0 {
+            pl = 1.0;
+        }
+        if nl == 0.0 {
+            nl = 1.0;
+        }
+        let dir = add(scale(nd, 1.0 / nl), scale(pd, 1.0 / pl));
+        // the standard factor for a circular arc (kept at its older 2.5614).
+        let len = length(dir) * 2.5614;
+        if len != 0.0 {
+            if tl == HANDLE_AUTO {
+                let c = pl.min(nl * 5.0);
+                *left = add(p, scale(dir, -(c / len)));
+            }
+            if tr == HANDLE_AUTO {
+                let c = nl.min(pl * 5.0);
+                *right = add(p, scale(dir, c / len));
+            }
+        }
+    }
+    if tl == HANDLE_VECTOR {
+        *left = vector_handle(p, prev);
+    }
+    if tr == HANDLE_VECTOR {
+        *right = vector_handle(p, next);
+    }
+    if tl == HANDLE_ALIGN && tr != HANDLE_ALIGN {
+        *left = aligned_handle(p, *right, *left);
+    } else if tl != HANDLE_ALIGN && tr == HANDLE_ALIGN {
+        *right = aligned_handle(p, *left, *right);
+    }
+}
+
+// Works out AUTO, VECTOR and one-sided ALIGN handles from the points.
+pub fn bezier_handles(s: &Spline) -> (Vec<[f64; 3]>, Vec<[f64; 3]>) {
+    let n = s.positions.len();
+    let mut l = s.handles_left.clone();
+    let mut r = s.handles_right.clone();
+    if n == 1 {
+        return (l, r);
+    }
+    let p = &s.positions;
+    for i in 0..n {
+        let prev = if i > 0 { p[i - 1] } else if s.cyclic { p[n - 1] } else { sub(scale(p[0], 2.0), p[1]) };
+        let next = if i + 1 < n { p[i + 1] } else if s.cyclic { p[0] } else { sub(scale(p[n - 1], 2.0), p[n - 2]) };
+        let (mut a, mut b) = (l[i], r[i]);
+        point_handles(s.types_left[i], s.types_right[i], p[i], prev, next, &mut a, &mut b);
+        l[i] = a;
+        r[i] = b;
+    }
+    (l, r)
+}
+
+fn segment_is_vector(s: &Spline, i: usize) -> bool {
+    let j = if i + 1 < s.positions.len() { i + 1 } else { 0 };
+    s.types_right[i] == HANDLE_VECTOR && s.types_left[j] == HANDLE_VECTOR
+}
+
+// Points of segment i: count of them, the first at t = 0, the last before t = 1.
+fn bezier_segment(p0: [f64; 3], p1: [f64; 3], p2: [f64; 3], p3: [f64; 3], count: usize, out: &mut Vec<[f64; 3]>) {
+    for k in 0..count {
+        let t = real(k) / real(count);
+        let u = 1.0 - t;
+        let (a, b, c, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+        out.push([a * p0[0] + b * p1[0] + c * p2[0] + d * p3[0], a * p0[1] + b * p1[1] + c * p2[1] + d * p3[1], a * p0[2] + b * p1[2] + c * p2[2] + d * p3[2]]);
+    }
+}
+
+// Evaluated offsets per segment (Bezier): starts of each control point's
+// run, and the total.
+fn bezier_offsets(s: &Spline) -> Vec<usize> {
+    let n = s.positions.len();
+    let mut off = vec![0usize; n + 1];
+    if n == 1 {
+        off[1] = 1;
+        return off;
+    }
+    let per = s.resolution.max(1);
+    let mut o = 0;
+    for i in 0..n - 1 {
+        off[i] = o;
+        let count = if segment_is_vector(s, i) { 1 } else { per };
+        if count > MAX_EVALUATED - o {
+            return Vec::new();
+        }
+        o += count;
+    }
+    off[n - 1] = o;
+    let last = if s.cyclic && !segment_is_vector(s, n - 1) { per } else { 1 };
+    if last > MAX_EVALUATED - o {
+        return Vec::new();
+    }
+    off[n] = o + last;
+    off
+}
+
+// Values per point spread linearly over each segment's evaluated points
+// (the standard interpolation of point attributes on Bezier curves).
+fn bezier_spread(src: &Vec<f64>, off: &Vec<usize>, cyclic: bool) -> Vec<f64> {
+    let n = src.len();
+    let total = off[n];
+    let mut out = Vec::with_capacity(total);
+    if n == 1 {
+        out.push(src[0]);
+        return out;
+    }
+    for i in 0..n {
+        let count = off[i + 1] - off[i];
+        if i == n - 1 && !cyclic {
+            out.push(src[n - 1]);
+            break;
+        }
+        let a = src[i];
+        let b = if i + 1 < n { src[i + 1] } else { src[0] };
+        out.push(a);
+        for k in 1..count {
+            let t = real(k) * (1.0 / real(count));
+            out.push(a + (b - a) * t);
+        }
+    }
+    out
+}
+
+fn eval_bezier(s: &Spline, e: &mut Evaluated, values: &mut Vec<Vec<f64>>) {
+    let n = s.positions.len();
+    let off = bezier_offsets(s);
+    if off.is_empty() {
+        *e = refuse(INVALID_TOO_MANY);
+        return;
+    }
+    let (l, r) = bezier_handles(s);
+    let p = &s.positions;
+    let mut out = Vec::with_capacity(off[n]);
+    if n == 1 {
+        out.push(p[0]);
+    } else {
+        for i in 0..n {
+            if i == n - 1 && !s.cyclic {
+                out.push(p[n - 1]);
+                break;
+            }
+            let j = if i + 1 < n { i + 1 } else { 0 };
+            let count = off[i + 1] - off[i];
+            if count == 1 {
+                out.push(p[i]);
+            } else {
+                bezier_segment(p[i], r[i], l[j], p[j], count, &mut out);
+            }
+        }
+    }
+    e.positions = out;
+    for i in 0..n {
+        e.control.push(off[i]);
+    }
+    e.handles_left = l;
+    e.handles_right = r;
+    for k in 0..values.len() {
+        values[k] = bezier_spread(&values[k], &off, s.cyclic);
+    }
+}
+
+// ---- NURBS ----
+
+fn knots_count(points: usize, order: usize, cyclic: bool) -> usize {
+    points + order + if cyclic { order - 1 } else { 0 }
+}
+
+fn nurbs_valid(points: usize, order: usize, cyclic: bool, mode: usize, resolution: usize) -> bool {
+    if points < order || order < 2 || resolution < 1 {
+        return false;
+    }
+    if mode == KNOTS_BEZIER || mode == KNOTS_ENDPOINT_BEZIER {
+        if mode == KNOTS_BEZIER && points <= order {
+            return false;
+        }
+        return !cyclic || points % (order - 1) == 0;
+    }
+    true
+}
+
+// the standard knot vectors for each mode (whole numbers, repeated as the
+// mode asks), with the tail wrapped round for cyclic curves.
+pub fn nurbs_knots(points: usize, mode: usize, order: usize, cyclic: bool, custom: &Vec<f64>) -> Vec<f64> {
+    if points > MAX_POINTS || order > 64 || mode > KNOTS_CUSTOM
+        || !nurbs_valid(points, order, cyclic, mode, 1)
+        || (mode == KNOTS_CUSTOM && custom.len() != points + order)
+    {
+        return Vec::new();
+    }
+    let total = knots_count(points, order, cyclic);
+    let mut k = vec![0.0; total];
+    if mode == KNOTS_CUSTOM {
+        for i in 0..custom.len() {
+            k[i] = custom[i];
+        }
+        if cyclic {
+            let last = custom[custom.len() - 1];
+            let shift = last - k[order - 1];
+            for i in 0..order - 1 {
+                k[total - (order - 1) + i] = k[order + i] + shift;
+            }
+        }
+        return k;
+    }
+    let is_bezier = mode == KNOTS_BEZIER || mode == KNOTS_ENDPOINT_BEZIER;
+    let is_end = mode == KNOTS_ENDPOINT || mode == KNOTS_ENDPOINT_BEZIER;
+    let repeat = if is_bezier { order - 1 } else { 1 };
+    let head = if is_end { order - if cyclic { 1 } else { 0 } } else if is_bezier { repeat.min(2) } else { 1 };
+    let tail = if cyclic { 2 * order - 1 } else if is_end { order } else { 0 };
+    let mut r = head;
+    let mut current = 0.0;
+    let offset = if is_end && cyclic { 1 } else { 0 };
+    if offset == 1 {
+        k[0] = current;
+        current += 1.0;
+    }
+    for i in offset..total - tail {
+        k[i] = current;
+        r -= 1;
+        if r == 0 {
+            current += 1.0;
+            r = repeat;
+        }
+    }
+    let ti = total - tail;
+    for i in 0..tail {
+        k[ti + i] = current + (k[i] - k[0]);
+    }
+    k
+}
+
+// Cox-de Boor weights of the order basis functions at t in span `span`.
+fn basis(knots: &Vec<f64>, degree: usize, t: f64, span: usize, w: &mut Vec<f64>) {
+    let order = degree + 1;
+    let mut left = vec![0.0; order];
+    let mut right = vec![0.0; order];
+    for i in 0..order {
+        w[i] = 0.0;
+    }
+    w[0] = 1.0;
+    for j in 1..degree + 1 {
+        left[j] = t - knots[span + 1 - j];
+        right[j] = knots[span + j] - t;
+        let mut saved = 0.0;
+        for r in 0..j {
+            let temp = w[r] / (right[r + 1] + left[j - r]);
+            w[r] = saved + right[r + 1] * temp;
+            saved = left[j - r] * temp;
+        }
+        w[j] = saved;
+    }
+}
+
+fn nurbs_point(s: &Spline, knots: &Vec<f64>, degree: usize, sp: usize, t: f64, w: &mut Vec<f64>, values: &Vec<Vec<f64>>, pos: &mut Vec<[f64; 3]>, vals: &mut Vec<Vec<f64>>) -> bool {
+    let n = s.positions.len();
+    basis(knots, degree, t, sp, w);
+    let start = sp - degree;
+    let mut acc = [0.0; 3];
+    let mut total = 0.0;
+    let mut av = vec![0.0; values.len()];
+    for j in 0..degree + 1 {
+        let pi = (start + j) % n;
+        let wt = w[j] * if s.weights.is_empty() { 1.0 } else { s.weights[pi] };
+        acc = add(acc, scale(s.positions[pi], wt));
+        for v in 0..values.len() {
+            av[v] += values[v][pi] * wt;
+        }
+        total += wt;
+    }
+    // A zero denominator makes the rational point undefined.
+    if total == 0.0 || !total.is_finite() {
+        return false;
+    }
+    pos.push(scale(acc, 1.0 / total));
+    for v in 0..values.len() {
+        vals[v].push(av[v] / total);
+    }
+    true
+}
+
+fn eval_nurbs(s: &Spline, e: &mut Evaluated, values: &mut Vec<Vec<f64>>) {
+    let n = s.positions.len();
+    if !nurbs_valid(n, s.order, s.cyclic, s.knots_mode, s.resolution) {
+        // Keep the control points when the spline cannot be evaluated.
+        e.positions = s.positions.clone();
+        e.control = Vec::new();
+        return;
+    }
+    let order = s.order;
+    let degree = order - 1;
+    let knots = nurbs_knots(n, s.knots_mode, order, s.cyclic, &s.knots);
+    for i in 0..knots.len() {
+        if !knots[i].is_finite() || (i > 0 && knots[i] < knots[i - 1]) {
+            *e = refuse(INVALID_NUMBER);
+            return;
+        }
+    }
+    let wrapped = n + if s.cyclic { order - 1 } else { 0 };
+    let mut spans: Vec<usize> = Vec::new();
+    for sp in degree..wrapped {
+        if knots[sp + 1] - knots[sp] > 0.0 {
+            spans.push(sp);
+        }
+    }
+    if spans.is_empty() {
+        e.positions = s.positions.clone();
+        return;
+    }
+    let res = s.resolution;
+    let last = if s.cyclic { 0 } else { 1 };
+    if res > (MAX_EVALUATED - last) / spans.len() {
+        *e = refuse(INVALID_TOO_MANY);
+        return;
+    }
+    let count = res * spans.len() + last;
+    let mut w = vec![0.0; order];
+    let mut pos = Vec::with_capacity(count);
+    let mut vals: Vec<Vec<f64>> = vec![Vec::with_capacity(count); values.len()];
+    for k in 0..spans.len() {
+        let sp = spans[k];
+        let step = (knots[sp + 1] - knots[sp]) / real(res);
+        for st in 0..res {
+            if !nurbs_point(s, &knots, degree, sp, knots[sp] + real(st) * step, &mut w, values, &mut pos, &mut vals) {
+                *e = refuse(INVALID_NUMBER);
+                return;
+            }
+        }
+    }
+    if !s.cyclic && !nurbs_point(s, &knots, degree, spans[spans.len() - 1], knots[wrapped], &mut w, values, &mut pos, &mut vals) {
+        *e = refuse(INVALID_NUMBER);
+        return;
+    }
+    e.positions = pos;
+    for v in 0..values.len() {
+        values[v] = vals[v].clone();
+    }
+}
+
+// ---- Catmull-Rom ----
+
+fn catmull_weights(t: f64) -> [f64; 4] {
+    let s = 1.0 - t;
+    [0.5 * (-t * s * s), 0.5 * (2.0 + t * t * (3.0 * t - 5.0)), 0.5 * (2.0 + s * s * (3.0 * s - 5.0)), 0.5 * (-s * t * t)]
+}
+
+fn catmull3(w: [f64; 4], a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3]) -> [f64; 3] {
+    let mut o = [0.0; 3];
+    for k in 0..3 {
+        o[k] = w[0] * a[k] + w[1] * b[k] + w[2] * c[k] + w[3] * d[k];
+    }
+    o
+}
+
+// The four neighbours of segment i (ends repeated when not cyclic).
+fn catmull_quad(n: usize, cyclic: bool, i: usize) -> [usize; 4] {
+    if n == 2 {
+        return if i == 0 { [0, 0, 1, 1] } else { [1, 1, 0, 0] };
+    }
+    let a = if i == 0 { if cyclic { n - 1 } else { 0 } } else { i - 1 };
+    let c = (i + 1) % n;
+    let d = if i + 2 < n { i + 2 } else if cyclic { (i + 2) % n } else { n - 1 };
+    [a, i, c, d]
+}
+
+fn catmull_points(src: &Vec<[f64; 3]>, cyclic: bool, per: usize) -> Vec<[f64; 3]> {
+    let n = src.len();
+    let mut out = Vec::new();
+    if n == 1 {
+        out.push(src[0]);
+        return out;
+    }
+    for i in 0..segments(n, cyclic) {
+        let q = catmull_quad(n, cyclic, i);
+        out.push(src[q[1]]);
+        for k in 1..per {
+            let t = real(k) * (1.0 / real(per));
+            out.push(catmull3(catmull_weights(t), src[q[0]], src[q[1]], src[q[2]], src[q[3]]));
+        }
+    }
+    if !cyclic {
+        out.push(src[n - 1]);
+    }
+    out
+}
+
+fn catmull_values(src: &Vec<f64>, cyclic: bool, per: usize) -> Vec<f64> {
+    let n = src.len();
+    let mut out = Vec::new();
+    if n == 1 {
+        out.push(src[0]);
+        return out;
+    }
+    for i in 0..segments(n, cyclic) {
+        let q = catmull_quad(n, cyclic, i);
+        out.push(src[q[1]]);
+        for k in 1..per {
+            let w = catmull_weights(real(k) * (1.0 / real(per)));
+            out.push(w[0] * src[q[0]] + w[1] * src[q[1]] + w[2] * src[q[2]] + w[3] * src[q[3]]);
+        }
+    }
+    if !cyclic {
+        out.push(src[n - 1]);
+    }
+    out
+}
+
+fn eval_catmull(s: &Spline, e: &mut Evaluated, values: &mut Vec<Vec<f64>>) {
+    let n = s.positions.len();
+    let per = s.resolution.max(1);
+    let count = segments(n, s.cyclic);
+    let last = if s.cyclic { 0 } else { 1 };
+    if count > 0 && per > (MAX_EVALUATED - last) / count {
+        *e = refuse(INVALID_TOO_MANY);
+        return;
+    }
+    e.positions = catmull_points(&s.positions, s.cyclic, per);
+    let mut control = Vec::with_capacity(n);
+    for i in 0..n {
+        control.push(if n == 1 { 0 } else { (i * per).min(e.positions.len() - 1) });
+    }
+    e.control = control;
+    for v in 0..values.len() {
+        values[v] = catmull_values(&values[v], s.cyclic, per);
+    }
+}
+
+// Evaluates a spline: points, tangents, normals (tilt applied), radius,
+// tilt and lengths.
+pub fn evaluate(s: &Spline) -> Evaluated {
+    let why = valid(s);
+    if why != INVALID_NONE {
+        return refuse(why);
+    }
+    let n = s.positions.len();
+    let mut e = refuse(INVALID_NONE);
+    e.status = STATUS_DONE;
+    e.cyclic = s.cyclic && n > 1;
+    let mut values: Vec<Vec<f64>> = vec![
+        if s.radius.is_empty() { vec![1.0; n] } else { s.radius.clone() },
+        if s.tilt.is_empty() { vec![0.0; n] } else { s.tilt.clone() },
+    ];
+    let mut normal_parts: Vec<Vec<f64>> = Vec::new();
+    let custom = s.normal_mode == NORMAL_FREE && !s.custom_normals.is_empty();
+    if custom {
+        for k in 0..3 {
+            let mut c = Vec::with_capacity(n);
+            for i in 0..n {
+                c.push(s.custom_normals[i][k]);
+            }
+            normal_parts.push(c);
+        }
+        for k in 0..3 {
+            values.push(normal_parts[k].clone());
+        }
+    }
+    if s.kind == KIND_POLY {
+        e.positions = s.positions.clone();
+        for i in 0..n {
+            e.control.push(i);
+        }
+    } else if s.kind == KIND_BEZIER {
+        eval_bezier(s, &mut e, &mut values);
+    } else if s.kind == KIND_NURBS {
+        eval_nurbs(s, &mut e, &mut values);
+    } else {
+        eval_catmull(s, &mut e, &mut values);
+    }
+    if e.status != STATUS_DONE {
+        return e;
+    }
+    let m = e.positions.len();
+    if m > MAX_EVALUATED {
+        return refuse(INVALID_TOO_MANY);
+    }
+    for point in &e.positions {
+        if !finite3(*point) {
+            return refuse(INVALID_NUMBER);
+        }
+    }
+    for row in &values {
+        for value in row {
+            if !value.is_finite() {
+                return refuse(INVALID_NUMBER);
+            }
+        }
+    }
+    // Signed rational weights can amplify tilt far beyond the input range.
+    // Bound it before the frame code reduces the angle by whole turns.
+    for tilt in &values[1] {
+        if tilt.abs() > 8192.0 {
+            return refuse(INVALID_NUMBER);
+        }
+    }
+    e.radius = values[0].clone();
+    e.tilt = values[1].clone();
+    let mut given: Vec<[f64; 3]> = Vec::new();
+    if custom {
+        for i in 0..m {
+            given.push(unit([values[2][i], values[3][i], values[4][i]]));
+        }
+    }
+    let sg = crate::geometry_accel::curve_frame::segments_of(&e.positions, e.cyclic);
+    let mut acc = 0.0;
+    e.lengths = Vec::with_capacity(m + 1);
+    e.lengths.push(0.0);
+    for len in &sg.length {
+        acc += *len;
+        if !acc.is_finite() {
+            return refuse(INVALID_NUMBER);
+        }
+        e.lengths.push(acc);
+    }
+    e.tangents = crate::geometry_accel::curve_frame::tangents_from(&sg, m, e.cyclic);
+    if s.kind == KIND_BEZIER && !e.cyclic && n > 1 {
+        // The ends follow the inner handles.
+        if !almost_equal_relative(e.handles_right[0], s.positions[0], 1e-6) {
+            e.tangents[0] = unit(sub(e.handles_right[0], s.positions[0]));
+        }
+        if !almost_equal_relative(e.handles_left[n - 1], s.positions[n - 1], 1e-6) {
+            e.tangents[m - 1] = unit(sub(s.positions[n - 1], e.handles_left[n - 1]));
+        }
+    }
+    e.normals = if s.normal_mode == NORMAL_Z_UP || (s.normal_mode == NORMAL_FREE && !custom) {
+        crate::geometry_accel::curve_frame::normals_z_up(&e.tangents)
+    } else if s.normal_mode == NORMAL_FREE {
+        e.given_normals = given.clone();
+        given
+    } else {
+        crate::geometry_accel::curve_frame::normals_minimum_twist(&e.tangents, e.cyclic)
+    };
+    let mut any_tilt = false;
+    for i in 0..e.tilt.len() {
+        if e.tilt[i] != 0.0 {
+            any_tilt = true;
+        }
+    }
+    if any_tilt {
+        for i in 0..m {
+            if !is_zero(e.tangents[i]) {
+                e.normals[i] = crate::geometry_accel::curve_frame::rotate_around_axis(e.normals[i], e.tangents[i], e.tilt[i]);
+            }
+        }
+    }
+    for i in 0..m {
+        if !finite3(e.tangents[i]) || !finite3(e.normals[i]) {
+            return refuse(INVALID_NUMBER);
+        }
+    }
+    e
+}
+
+// the standard almost_equal_relative: every component of b within epsilon x
+// |a's component| of a's.
+fn almost_equal_relative(a: [f64; 3], b: [f64; 3], eps: f64) -> bool {
+    for k in 0..3 {
+        if (a[k] - b[k]).abs() > eps * a[k].abs() {
+            return false;
+        }
+    }
+    true
+}

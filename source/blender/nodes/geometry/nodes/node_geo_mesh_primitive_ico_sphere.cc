@@ -62,6 +62,15 @@ static Bounds<float3> calculate_bounds_ico_sphere(const float radius, const int 
   return {bounds_min, bounds_max};
 }
 
+#ifdef MELDOR_GEOMETRY_ACCEL
+struct IcoView {
+  const void *pos, *edges, *corners, *uv;
+  int nv, ne, nf;
+};
+extern "C" void *meldor_ico(int, float, IcoView *);
+extern "C" void meldor_ico_free(void *);
+
+#endif
 static Mesh *create_ico_sphere_mesh(const int subdivisions,
                                     const float radius,
                                     const std::optional<std::string> &uv_map_id)
@@ -72,6 +81,37 @@ static Mesh *create_ico_sphere_mesh(const int subdivisions,
     lazy_threading::send_hint();
   }
 
+#ifdef MELDOR_GEOMETRY_ACCEL
+  IcoView view{};
+  void *owner = meldor_ico(subdivisions, radius, &view);
+  Mesh *mesh = BKE_mesh_new_nomain(view.nv, view.ne, view.nf, view.nf * 3);
+  BKE_id_material_eval_ensure_default_slot(&mesh->id);
+  static_assert(sizeof(float3)==12 && sizeof(int2)==8 && sizeof(float2)==8);
+  memcpy(mesh->vert_positions_for_write().data(), view.pos, size_t(view.nv)*12);
+  memcpy(mesh->edges_for_write().data(), view.edges, size_t(view.ne)*8);
+  memcpy(mesh->corner_verts_for_write().data(), view.corners, size_t(view.nf)*12);
+  MutableSpan<int> offsets = mesh->face_offsets_for_write();
+  for (int i = 0; i <= view.nf; ++i) { offsets[i] = 3*i; }
+  if (uv_map_id) {
+    MutableAttributeAccessor attributes = mesh->attributes_for_write();
+    SpanAttributeWriter<float2> uv_map = attributes.lookup_or_add_for_write_only_span<float2>(
+        *uv_map_id, AttrDomain::Corner);
+    memcpy(uv_map.span.data(), view.uv, size_t(view.nf)*24);
+    uv_map.finish();
+  }
+  MutableAttributeAccessor meta = mesh->attributes_for_write();
+  for (const auto &entry : {std::pair{"sharp_face", AttrDomain::Face},
+                            std::pair{".uv_select_vert", AttrDomain::Corner},
+                            std::pair{".uv_select_edge", AttrDomain::Corner},
+                            std::pair{".uv_select_face", AttrDomain::Face}}) {
+    SpanAttributeWriter<bool> flag = meta.lookup_or_add_for_write_only_span<bool>(
+        entry.first, entry.second);
+    flag.span.fill(entry.first[0] != '.');
+    flag.finish();
+  }
+  meldor_ico_free(owner);
+  bke::mesh_calc_edges(*mesh, true, false);
+#else
   const float4x4 transform = float4x4::identity();
 
   const bool create_uv_map = bool(uv_map_id);
@@ -113,6 +153,7 @@ static Mesh *create_ico_sphere_mesh(const int subdivisions,
   }
   attributes.remove("UVMap");
 
+#endif
   geometry::debug_randomize_mesh_order(mesh);
 
   mesh->bounds_set_eager(calculate_bounds_ico_sphere(radius, subdivisions));
@@ -148,3 +189,6 @@ static void node_register()
 NOD_REGISTER_NODE(node_register)
 
 }  // namespace blender::nodes::node_geo_mesh_primitive_ico_sphere_cc
+#ifdef MELDOR_GEOMETRY_ACCEL
+
+#endif

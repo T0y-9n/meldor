@@ -1,0 +1,736 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Set Spline Type (Issue #128, group 3): Blender 5.3.1's Set Spline Type
+// node, worked out from the curves it makes (no code copied).
+//
+//   let out = curve_spline_type::set_spline_types(&curves, &selection, curve::KIND_BEZIER);
+//   let out = curve_spline_type::set_spline_types_owned(curves, &selection, curve::KIND_BEZIER);
+//
+// The one-thread entries reach no thread code; the _threads entries split
+// the curves over scoped threads and give the same bits.
+//
+// Measured in Blender (work/curve_spline_type/README.md). Every curve keeps
+// its cyclic flag, resolution and normal mode; radius, tilt and custom
+// normals go with the control point each new point comes from.
+// - To Poly or Catmull-Rom: the control points as they are.
+// - Poly to Bezier: Vector handles a third of the way to each neighbour
+//   (at an open end, mirrored from the other side; a lone point's handles
+//   at 0, 0, 0).
+// - Catmull-Rom to Bezier: Aligned handles at the point minus and plus a
+//   sixth of (next - previous), a missing neighbour being the point itself.
+// - NURBS to Bezier, read as a uniform cubic B-spline whatever its order
+//   and weights, with Aligned handles:
+//   - Normal knots, open: a point for each inner control point Q (between
+//     P and R): handles Q + (P - Q) / 3 and Q + (R - Q) / 3, the point
+//     half way between them; cyclic: one for every control point, from
+//     the second round to the first.
+//   - Endpoint knots, open: the first control point with handles mirrored
+//     from and at the second, the last with handles at and mirrored from
+//     the one before it, and between them the inner points as Normal,
+//     except that a handle facing an end segment sits at that segment's
+//     middle. Cyclic: as Normal, the point values taken as for open.
+//   - Bezier knots (with or without Endpoint): control points 1, 4, 7 ...
+//     ((n + 1) / 3 of them), with handles at the points before and after
+//     (the last mirrored when there is none after).
+//   - Fewer than two Bezier points that way: one point, its position and
+//     both handles at the first control point, its radius and tilt from the
+//     second (from the last with Endpoint knots).
+// - Unless every curve already has the new type, the handles of every
+//   selected curve that was Bezier already are worked out again from their types (Auto,
+//   Vector and one-sided Aligned), as on any edited curve.
+// - To NURBS, order 4, weights 1: Poly keeps its points (knots Endpoint
+//   when open, Normal when cyclic); Bezier becomes three points per point
+//   (left handle, point, right handle) with Bezier knots; Catmull-Rom as
+//   Bezier first.
+
+use crate::geometry_accel::curve::{Spline, HANDLE_ALIGN, HANDLE_VECTOR, KIND_BEZIER, KIND_CATMULL_ROM, KIND_NURBS, KIND_POLY, KNOTS_BEZIER, KNOTS_ENDPOINT, KNOTS_ENDPOINT_BEZIER, KNOTS_NORMAL};
+
+pub const STATUS_DONE: usize = 0;
+pub const STATUS_INVALID: usize = 2;
+
+pub const INVALID_NONE: usize = 0;
+pub const INVALID_KIND: usize = 1;    // an unknown spline type
+pub const INVALID_SIZES: usize = 2;   // a selection or per-point list of the wrong length
+
+pub struct Converted {
+    pub status: usize,
+    pub invalid: usize,
+    pub curve: usize,          // the curve refused
+    pub curves: Vec<Spline>,
+}
+
+fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn scale(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+fn mid(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    scale(add(a, b), 0.5)
+}
+
+// a + (b - a) / 3
+fn third(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    add(a, scale(sub(b, a), 1.0 / 3.0))
+}
+
+fn mirror(p: [f64; 3], h: [f64; 3]) -> [f64; 3] {
+    sub(scale(p, 2.0), h)
+}
+
+// The new curve's per-point values from the control points `from`.
+fn take_points(s: &Spline, from: &Vec<usize>, out: &mut Spline) {
+    let pick = |v: &Vec<f64>| -> Vec<f64> {
+        let mut o = Vec::new();
+        if !v.is_empty() {
+            for &k in from {
+                o.push(v[k]);
+            }
+        }
+        o
+    };
+    out.radius = pick(&s.radius);
+    out.tilt = pick(&s.tilt);
+    out.custom_normals = Vec::new();
+    if !s.custom_normals.is_empty() {
+        for &k in from {
+            out.custom_normals.push(s.custom_normals[k]);
+        }
+    }
+}
+
+// Radius, tilt and custom normals of every point, as they are.
+fn take_all(s: &Spline, out: &mut Spline) {
+    out.radius = s.radius.clone();
+    out.tilt = s.tilt.clone();
+    out.custom_normals = s.custom_normals.clone();
+}
+
+// Handles for a Poly curve (Vector) or a Catmull-Rom curve (Aligned) made
+// Bezier, from its points.
+fn handles_from_points(p: &[[f64; 3]], cyclic: bool, poly: bool) -> (Vec<[f64; 3]>, Vec<[f64; 3]>) {
+    let n = p.len();
+    let (mut left, mut right) = (vec![[0.0; 3]; n], vec![[0.0; 3]; n]);
+    // the inner points, both neighbours there
+    for i in 1..n.saturating_sub(1) {
+        if poly {
+            left[i] = third(p[i], p[i - 1]);
+            right[i] = third(p[i], p[i + 1]);
+        } else {
+            let d = scale(sub(p[i + 1], p[i - 1]), 1.0 / 6.0);
+            left[i] = sub(p[i], d);
+            right[i] = add(p[i], d);
+        }
+    }
+    // the two ends, a neighbour perhaps missing
+    let ends = if n > 1 { [0, n - 1] } else { [0, 0] };
+    for e in 0..(if n > 1 { 2 } else { n }) {
+        let i = ends[e];
+        let prev = if i > 0 { Some(p[i - 1]) } else if cyclic && n > 1 { Some(p[n - 1]) } else { None };
+        let next = if i + 1 < n { Some(p[i + 1]) } else if cyclic && n > 1 { Some(p[0]) } else { None };
+        if poly {
+            left[i] = match (prev, next) {
+                (Some(a), _) => third(p[i], a),
+                (None, Some(b)) => mirror(p[i], third(p[i], b)),
+                (None, None) => [0.0; 3],
+            };
+            right[i] = match (next, prev) {
+                (Some(b), _) => third(p[i], b),
+                (None, Some(a)) => mirror(p[i], third(p[i], a)),
+                (None, None) => [0.0; 3],
+            };
+        } else {
+            let d = scale(sub(next.unwrap_or(p[i]), prev.unwrap_or(p[i])), 1.0 / 6.0);
+            left[i] = sub(p[i], d);
+            right[i] = add(p[i], d);
+        }
+    }
+    (left, right)
+}
+
+// Handles and their types are left empty for the caller.
+fn blank(s: &Spline, kind: usize, positions: Vec<[f64; 3]>) -> Spline {
+    let mut out = crate::geometry_accel::curve::spline(KIND_POLY, positions);
+    out.kind = kind;
+    out.cyclic = s.cyclic;
+    out.resolution = s.resolution;
+    out.normal_mode = s.normal_mode;
+    out
+}
+
+fn sizes_ok(s: &Spline) -> bool {
+    let n = s.positions.len();
+    let fits = |len: usize| len == 0 || len == n;
+    fits(s.radius.len()) && fits(s.tilt.len()) && fits(s.custom_normals.len()) && fits(s.weights.len())
+        && (s.kind != KIND_BEZIER || (s.handles_left.len() == n && s.handles_right.len() == n))
+}
+
+// Bezier handles and the control point each point comes from, from a
+// NURBS curve's control points.
+fn nurbs_to_bezier_points(s: &Spline) -> (Vec<[f64; 3]>, Vec<[f64; 3]>, Vec<[f64; 3]>, Vec<usize>) {
+    let p = &s.positions;
+    let n = p.len();
+    let bezier_knots = s.knots_mode == KNOTS_BEZIER || s.knots_mode == KNOTS_ENDPOINT_BEZIER;
+    let endpoint = s.knots_mode == KNOTS_ENDPOINT;
+    let (mut pos, mut left, mut right, mut from) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let count = if bezier_knots { (n + 1) / 3 } else if s.cyclic { n } else if n >= 2 { n - 2 } else { 0 };
+    if count < 2 {
+        let at = if endpoint { n - 1 } else if n > 1 { 1 } else { 0 };
+        return (vec![p[0]], vec![p[0]], vec![p[0]], vec![at]);
+    }
+    if bezier_knots {
+        for j in 0..count {
+            let q = 3 * j + 1;
+            pos.push(p[q]);
+            left.push(p[q - 1]);
+            right.push(if q + 1 < n { p[q + 1] } else { mirror(p[q], p[q - 1]) });
+            from.push(q);
+        }
+        return (pos, left, right, from);
+    }
+    if s.cyclic {
+        for k in 0..n {
+            let q = (k + 1) % n;
+            let (a, b) = (p[(q + n - 1) % n], p[(q + 1) % n]);
+            let (l, r) = (third(p[q], a), third(p[q], b));
+            pos.push(mid(l, r));
+            left.push(l);
+            right.push(r);
+            from.push(if endpoint { if k == 0 { 0 } else if k + 1 == n { n - 1 } else { k + 1 } } else { q });
+        }
+        return (pos, left, right, from);
+    }
+    for i in 0..count {
+        let q = i + 1;
+        if endpoint && i == 0 {
+            pos.push(p[0]);
+            left.push(mirror(p[0], p[1]));
+            right.push(p[1]);
+            from.push(0);
+            continue;
+        }
+        if endpoint && i + 1 == count {
+            pos.push(p[n - 1]);
+            left.push(p[n - 2]);
+            right.push(mirror(p[n - 1], p[n - 2]));
+            from.push(n - 1);
+            continue;
+        }
+        let l = if endpoint && i == 1 { mid(p[q - 1], p[q]) } else { third(p[q], p[q - 1]) };
+        let r = if endpoint && i + 2 == count { mid(p[q], p[q + 1]) } else { third(p[q], p[q + 1]) };
+        pos.push(mid(l, r));
+        left.push(l);
+        right.push(r);
+        from.push(q);
+    }
+    (pos, left, right, from)
+}
+
+// One curve as the given kind.
+pub fn set_spline_type(s: &Spline, kind: usize) -> Result<Spline, usize> {
+    if kind > KIND_CATMULL_ROM || s.kind > KIND_CATMULL_ROM {
+        return Err(INVALID_KIND);
+    }
+    if !sizes_ok(s) {
+        return Err(INVALID_SIZES);
+    }
+    let n = s.positions.len();
+    if s.kind == kind {
+        return Ok(s.clone());
+    }
+    if n == 0 {
+        return Ok(blank(s, kind, Vec::new()));
+    }
+    if kind == KIND_POLY || kind == KIND_CATMULL_ROM {
+        let mut out = blank(s, kind, s.positions.clone());
+        take_all(s, &mut out);
+        return Ok(out);
+    }
+    if kind == KIND_BEZIER {
+        if s.kind == KIND_NURBS {
+            let (pos, left, right, from) = nurbs_to_bezier_points(s);
+            let m = pos.len();
+            let mut out = blank(s, KIND_BEZIER, pos);
+            out.handles_left = left;
+            out.handles_right = right;
+            out.types_left = vec![HANDLE_ALIGN; m];
+            out.types_right = vec![HANDLE_ALIGN; m];
+            take_points(s, &from, &mut out);
+            return Ok(out);
+        }
+        let mut out = blank(s, KIND_BEZIER, s.positions.clone());
+        let (left, right) = handles_from_points(&s.positions, s.cyclic, s.kind == KIND_POLY);
+        let t = if s.kind == KIND_POLY { HANDLE_VECTOR } else { HANDLE_ALIGN };
+        out.handles_left = left;
+        out.handles_right = right;
+        out.types_left = vec![t; n];
+        out.types_right = vec![t; n];
+        take_all(s, &mut out);
+        return Ok(out);
+    }
+    // to NURBS
+    if s.kind == KIND_POLY {
+        let mut out = blank(s, KIND_NURBS, s.positions.clone());
+        out.order = 4;
+        out.knots_mode = if s.cyclic { KNOTS_NORMAL } else { KNOTS_ENDPOINT };
+        take_all(s, &mut out);
+        return Ok(out);
+    }
+    let b = if s.kind == KIND_CATMULL_ROM {
+        match set_spline_type(s, KIND_BEZIER) {
+            Ok(c) => c,
+            Err(why) => return Err(why),
+        }
+    } else {
+        s.clone()
+    };
+    let mut pos = Vec::with_capacity(3 * n);
+    let mut from = Vec::with_capacity(3 * n);
+    for i in 0..n {
+        pos.push(b.handles_left[i]);
+        pos.push(b.positions[i]);
+        pos.push(b.handles_right[i]);
+        from.extend_from_slice(&[i, i, i]);
+    }
+    let mut out = blank(s, KIND_NURBS, pos);
+    out.order = 4;
+    out.knots_mode = KNOTS_BEZIER;
+    take_points(&b, &from, &mut out);
+    Ok(out)
+}
+
+// The selected curves as the given kind, the others as they are. An empty
+// selection selects every curve. Starts no thread and reaches no code that
+// does.
+pub fn set_spline_types(curves: &Vec<Spline>, selection: &[bool], kind: usize) -> Converted {
+    let (ok, redo) = plan(curves, selection, kind);
+    if !ok {
+        return sizes_refused(Vec::new());
+    }
+    let mut parts = Vec::with_capacity(1);
+    parts.push(convert_range(curves, selection, kind, redo, 0, curves.len()));
+    finish(parts, curves.len())
+}
+
+// The same with the curves split into `threads` runs of curves, each run
+// on a scoped thread of its own (1 or less: set_spline_types, no thread).
+// Every curve is worked out as on one thread, so the results are the same
+// bit for bit.
+pub fn set_spline_types_threads(curves: &Vec<Spline>, selection: &[bool], kind: usize, threads: usize) -> Converted {
+    let n = curves.len();
+    let count = if threads > 1 { threads.min(n.max(1)) } else { 1 };
+    if count <= 1 {
+        return set_spline_types(curves, selection, kind);
+    }
+    let (ok, redo) = plan(curves, selection, kind);
+    if !ok {
+        return sizes_refused(Vec::new());
+    }
+    let mut parts: Vec<Part> = Vec::with_capacity(count);
+    for _ in 0..count {
+        parts.push(Part { curves: Vec::new(), refused: usize::MAX, why: INVALID_NONE });
+    }
+    std::thread::scope(|scope| {
+        let mut rest: &mut [Part] = &mut parts[..];
+        for j in 0..count {
+            let (first, end) = (n * j / count, n * (j + 1) / count);
+            let taken = std::mem::take(&mut rest);
+            let (one, tail) = taken.split_at_mut(1);
+            rest = tail;
+            scope.spawn(move || {
+                one[0] = convert_range(curves, selection, kind, redo, first, end);
+            });
+        }
+    });
+    finish(parts, n)
+}
+
+// As set_spline_types, changing the curves given in place: what a
+// conversion keeps is kept, not copied (the positions, radius, tilt and
+// custom normals of Poly or Catmull-Rom made Bezier, of Poly made NURBS,
+// and of any curve made Poly or Catmull-Rom; Poly to Bezier writes only the
+// handles and their types). Every selected curve is checked first, so a
+// refusal hands the curves back unchanged. Starts no thread.
+pub fn set_spline_types_owned(mut curves: Vec<Spline>, selection: &[bool], kind: usize) -> Converted {
+    let (ok, redo) = plan(&curves, selection, kind);
+    if !ok {
+        return sizes_refused(curves);
+    }
+    let (k, why) = first_refused(&curves, selection, kind);
+    if why != INVALID_NONE {
+        return Converted { status: STATUS_INVALID, invalid: why, curve: k, curves: curves };
+    }
+    convert_in_place(&mut curves[..], selection, 0, kind, redo);
+    Converted { status: STATUS_DONE, invalid: INVALID_NONE, curve: 0, curves: curves }
+}
+
+// The same split over `threads` scoped threads (1 or less:
+// set_spline_types_owned, no thread), the same bit for bit.
+pub fn set_spline_types_owned_threads(mut curves: Vec<Spline>, selection: &[bool], kind: usize, threads: usize) -> Converted {
+    let n = curves.len();
+    let count = if threads > 1 { threads.min(n.max(1)) } else { 1 };
+    if count <= 1 {
+        return set_spline_types_owned(curves, selection, kind);
+    }
+    let (ok, redo) = plan(&curves, selection, kind);
+    if !ok {
+        return sizes_refused(curves);
+    }
+    let (k, why) = first_refused(&curves, selection, kind);
+    if why != INVALID_NONE {
+        return Converted { status: STATUS_INVALID, invalid: why, curve: k, curves: curves };
+    }
+    std::thread::scope(|scope| {
+        let mut rest: &mut [Spline] = &mut curves[..];
+        for j in 0..count {
+            let (first, end) = (n * j / count, n * (j + 1) / count);
+            let taken = std::mem::take(&mut rest);
+            let (mine, tail) = taken.split_at_mut(end - first);
+            rest = tail;
+            scope.spawn(move || convert_in_place(mine, selection, first, kind, redo));
+        }
+    });
+    Converted { status: STATUS_DONE, invalid: INVALID_NONE, curve: 0, curves: curves }
+}
+
+// Curves first..end converted, or the first refused and why (refused:
+// usize::MAX when none).
+struct Part {
+    curves: Vec<Spline>,
+    refused: usize,
+    why: usize,
+}
+
+fn sizes_refused(curves: Vec<Spline>) -> Converted {
+    Converted { status: STATUS_INVALID, invalid: INVALID_SIZES, curve: 0, curves: curves }
+}
+
+// Whether the selection fits the curves, and whether the selected Bezier
+// curves get their handles worked out again: unless every curve already has
+// the type, Blender works the handles of the selected Bezier curves out
+// again from their types (curves made Bezier here already have the handles
+// their types give).
+fn plan(curves: &[Spline], selection: &[bool], kind: usize) -> (bool, bool) {
+    if !selection.is_empty() && selection.len() != curves.len() {
+        return (false, false);
+    }
+    let mut all_of_kind = true;
+    for k in 0..curves.len() {
+        all_of_kind = all_of_kind && curves[k].kind == kind;
+    }
+    (true, kind == KIND_BEZIER && !all_of_kind)
+}
+
+fn convert_range(curves: &[Spline], selection: &[bool], kind: usize, redo: bool, first: usize, end: usize) -> Part {
+    let mut out = Vec::with_capacity(end - first);
+    for k in first..end {
+        let chosen = selection.is_empty() || selection[k];
+        if !chosen {
+            out.push(curves[k].clone());
+            continue;
+        }
+        match set_spline_type(&curves[k], kind) {
+            Ok(mut c) => {
+                if redo && curves[k].kind == KIND_BEZIER {
+                    let (l, r) = crate::geometry_accel::curve::bezier_handles(&c);
+                    c.handles_left = l;
+                    c.handles_right = r;
+                }
+                out.push(c);
+            }
+            Err(why) => return Part { curves: Vec::new(), refused: k, why: why },
+        }
+    }
+    Part { curves: out, refused: usize::MAX, why: INVALID_NONE }
+}
+
+// The parts in order, or the first curve refused.
+fn finish(parts: Vec<Part>, n: usize) -> Converted {
+    for j in 0..parts.len() {
+        if parts[j].refused != usize::MAX {
+            return Converted { status: STATUS_INVALID, invalid: parts[j].why, curve: parts[j].refused, curves: Vec::new() };
+        }
+    }
+    let mut out = Converted { status: STATUS_DONE, invalid: INVALID_NONE, curve: 0, curves: Vec::with_capacity(n) };
+    for part in parts {
+        out.curves.extend(part.curves);
+    }
+    out
+}
+
+// What set_spline_type refuses a selected curve for: the first such curve
+// and why (INVALID_NONE when none).
+fn first_refused(curves: &[Spline], selection: &[bool], kind: usize) -> (usize, usize) {
+    for k in 0..curves.len() {
+        if !(selection.is_empty() || selection[k]) {
+            continue;
+        }
+        if kind > KIND_CATMULL_ROM || curves[k].kind > KIND_CATMULL_ROM {
+            return (k, INVALID_KIND);
+        }
+        if !sizes_ok(&curves[k]) {
+            return (k, INVALID_SIZES);
+        }
+    }
+    (0, INVALID_NONE)
+}
+
+// The selected curves of a run (the run's first curve being curve `first`)
+// changed in place to what set_spline_type and convert_range give.
+fn convert_in_place(part: &mut [Spline], selection: &[bool], first: usize, kind: usize, redo: bool) {
+    for k in 0..part.len() {
+        if !(selection.is_empty() || selection[first + k]) {
+            continue;
+        }
+        let c = &mut part[k];
+        let from = c.kind;
+        if from == kind {
+            if redo && from == KIND_BEZIER {
+                let (l, r) = crate::geometry_accel::curve::bezier_handles(c);
+                c.handles_left = l;
+                c.handles_right = r;
+            }
+            continue;
+        }
+        let n = c.positions.len();
+        let keeps = n == 0 || kind == KIND_POLY || kind == KIND_CATMULL_ROM
+            || (kind == KIND_BEZIER && (from == KIND_POLY || from == KIND_CATMULL_ROM))
+            || (kind == KIND_NURBS && from == KIND_POLY);
+        if !keeps {
+            // a checked curve is never refused
+            if let Ok(x) = set_spline_type(c, kind) {
+                *c = x;
+            }
+            continue;
+        }
+        // as blank(): the standard defaults but for the kept values
+        let d = crate::geometry_accel::curve::spline(KIND_POLY, Vec::new());
+        c.kind = kind;
+        c.order = d.order;
+        c.knots_mode = d.knots_mode;
+        c.weights = Vec::new();
+        c.knots = Vec::new();
+        c.handles_left = Vec::new();
+        c.handles_right = Vec::new();
+        c.types_left = Vec::new();
+        c.types_right = Vec::new();
+        if n == 0 {
+            continue;
+        }
+        if kind == KIND_BEZIER {
+            let (left, right) = handles_from_points(&c.positions, c.cyclic, from == KIND_POLY);
+            let t = if from == KIND_POLY { HANDLE_VECTOR } else { HANDLE_ALIGN };
+            c.handles_left = left;
+            c.handles_right = right;
+            c.types_left = vec![t; n];
+            c.types_right = vec![t; n];
+        } else if kind == KIND_NURBS {
+            c.order = 4;
+            c.knots_mode = if c.cyclic { KNOTS_NORMAL } else { KNOTS_ENDPOINT };
+        }
+    }
+}
+
+// Bezier to NURBS straight between the main program's flat lists (25 Dec
+// 09:24): every curve Bezier, its points' single-precision positions,
+// left and right handles, radius and tilt one after another, cut by
+// curve_offsets (one more than the curves, from 0 to the points). The
+// NURBS points are each Bezier point's left handle, point and right handle
+// in turn, three per point (1,000,000 points give 3,000,000), each with its
+// point's radius and tilt; the offsets are three times the Bezier ones.
+// The curves' other values do not change here: order 4, Bezier knots,
+// weights 1, cyclic as it was. Values are copied, not worked out, so they
+// are set_spline_types' bit for bit in singles.
+pub struct BezierLists<'a> {
+    pub positions: &'a [[f32; 3]],
+    pub handles_left: &'a [[f32; 3]],
+    pub handles_right: &'a [[f32; 3]],
+    pub radius: &'a [f32],       // empty: none
+    pub tilt: &'a [f32],         // empty: none
+    pub curve_offsets: &'a [i32],
+}
+
+// The NURBS lists, resized to fit (a kept NurbsLists needs no new room for
+// curves of the same size).
+pub struct NurbsLists {
+    pub positions: Vec<[f32; 3]>,
+    pub radius: Vec<f32>,
+    pub tilt: Vec<f32>,
+    pub curve_offsets: Vec<i32>,
+}
+
+pub fn nurbs_lists() -> NurbsLists {
+    NurbsLists { positions: Vec::new(), radius: Vec::new(), tilt: Vec::new(), curve_offsets: Vec::new() }
+}
+
+// The largest point count the 32-bit offsets hold three times over.
+const MOST_FLAT_POINTS: usize = 715_827_882;
+
+// Gives INVALID_NONE, or INVALID_SIZES with `out` left as it was: lists of
+// different lengths, radius or tilt neither empty nor one per point,
+// offsets not rising from 0 to the points, or more points than the 32-bit
+// offsets hold three times over. One thread: no thread code reached.
+pub fn bezier_to_nurbs_lists(b: &BezierLists, out: &mut NurbsLists) -> usize {
+    flat_to_nurbs::<FlatOne>(b, out, 1)
+}
+
+// The same split over `threads` scoped threads (1 or less: no thread).
+pub fn bezier_to_nurbs_lists_threads(b: &BezierLists, out: &mut NurbsLists, threads: usize) -> usize {
+    if threads <= 1 {
+        flat_to_nurbs::<FlatOne>(b, out, 1)
+    } else {
+        flat_to_nurbs::<FlatThreads>(b, out, threads)
+    }
+}
+
+fn flat_sizes_ok(b: &BezierLists) -> bool {
+    let n = b.positions.len();
+    if n > MOST_FLAT_POINTS || b.handles_left.len() != n || b.handles_right.len() != n {
+        return false;
+    }
+    if (!b.radius.is_empty() && b.radius.len() != n) || (!b.tilt.is_empty() && b.tilt.len() != n) {
+        return false;
+    }
+    let o = b.curve_offsets;
+    if o.is_empty() || o[0] != 0 || o[o.len() - 1] < 0 {
+        return false;
+    }
+    for k in 1..o.len() {
+        if o[k] < o[k - 1] {
+            return false;
+        }
+    }
+    let last = o[o.len() - 1];
+    last >= 0 && last as usize == n
+}
+
+// Writes points first..first + part / 3 of the Bezier lists into a share
+// of the NURBS lists.
+trait FlatSplit {
+    fn split<F: Fn(usize, &mut [[f32; 3]], &mut [f32], &mut [f32]) + Sync>(f: &F, n: usize, pos: &mut [[f32; 3]], rad: &mut [f32], tilt: &mut [f32], threads: usize);
+}
+
+struct FlatOne;
+struct FlatThreads;
+
+impl FlatSplit for FlatOne {
+    fn split<F: Fn(usize, &mut [[f32; 3]], &mut [f32], &mut [f32]) + Sync>(f: &F, n: usize, pos: &mut [[f32; 3]], rad: &mut [f32], tilt: &mut [f32], _threads: usize) {
+        f(0, &mut pos[..3 * n], rad, tilt);
+    }
+}
+
+fn cut<'a, T>(rest: &mut &'a mut [T], count: usize) -> &'a mut [T] {
+    let all = std::mem::take(rest);
+    if all.is_empty() {
+        return all;
+    }
+    let (here, after) = all.split_at_mut(count);
+    *rest = after;
+    here
+}
+
+impl FlatSplit for FlatThreads {
+    fn split<F: Fn(usize, &mut [[f32; 3]], &mut [f32], &mut [f32]) + Sync>(f: &F, n: usize, pos: &mut [[f32; 3]], rad: &mut [f32], tilt: &mut [f32], threads: usize) {
+        let parts = if n < 65_536 { 1 } else { threads };
+        if parts == 1 {
+            f(0, pos, rad, tilt);
+            return;
+        }
+        std::thread::scope(|scope| {
+            let (mut p, mut r, mut t): (&mut [[f32; 3]], &mut [f32], &mut [f32]) = (pos, rad, tilt);
+            for j in 0..parts {
+                let (i0, i1) = (n * j / parts, n * (j + 1) / parts);
+                let (pp, rr, tt) = (cut(&mut p, 3 * (i1 - i0)), cut(&mut r, 3 * (i1 - i0)), cut(&mut t, 3 * (i1 - i0)));
+                scope.spawn(move || f(i0, pp, rr, tt));
+            }
+        });
+    }
+}
+
+fn fit<T: Copy>(list: &mut Vec<T>, len: usize, zero: T) {
+    if list.len() != len {
+        list.clear();
+        list.resize(len, zero);
+    }
+}
+
+fn flat_to_nurbs<S: FlatSplit>(b: &BezierLists, out: &mut NurbsLists, threads: usize) -> usize {
+    if !flat_sizes_ok(b) {
+        return INVALID_SIZES;
+    }
+    let n = b.positions.len();
+    out.curve_offsets.clear();
+    out.curve_offsets.reserve(b.curve_offsets.len());
+    for k in 0..b.curve_offsets.len() {
+        out.curve_offsets.push(3 * b.curve_offsets[k]);
+    }
+    // lists of the right length already are written over as they are (no
+    // zeros first: kept lists of curves the same size cost one write)
+    fit(&mut out.positions, 3 * n, [0.0; 3]);
+    fit(&mut out.radius, if b.radius.is_empty() { 0 } else { 3 * n }, 0.0);
+    fit(&mut out.tilt, if b.tilt.is_empty() { 0 } else { 3 * n }, 0.0);
+    let write = |first: usize, pos: &mut [[f32; 3]], rad: &mut [f32], tilt: &mut [f32]| {
+        write_nurbs_points(b, first, pos, rad, tilt);
+    };
+    S::split(&write, n, &mut out.positions[..], &mut out.radius[..], &mut out.tilt[..], threads);
+    INVALID_NONE
+}
+
+// The writing loop alone (25 Dec 09:34), for output the main program has
+// already made room for: Bezier points first..first + pos.len() / 3 of `b`
+// into the NURBS slices `pos`, `rad` and `tilt` (three values per Bezier
+// point; `rad` and `tilt` empty to leave that attribute out, as they must
+// be where `b` has none). Nothing is written, and INVALID_SIZES given, when
+// `b`'s point lists differ in length (its offsets are not read), `pos` is not a
+// whole number of points, the range runs past `b`'s points, or `rad` or
+// `tilt` is neither empty nor as long as `pos`. On the calling thread; any
+// split of a whole output into ranges gives the same values as one call.
+pub fn write_nurbs_range(b: &BezierLists, first: usize, pos: &mut [[f32; 3]], rad: &mut [f32], tilt: &mut [f32]) -> usize {
+    // the point lists only (the offsets are not read here)
+    let n = b.positions.len();
+    if b.handles_left.len() != n || b.handles_right.len() != n || (!b.radius.is_empty() && b.radius.len() != n) || (!b.tilt.is_empty() && b.tilt.len() != n) || pos.len() % 3 != 0 {
+        return INVALID_SIZES;
+    }
+    let count = pos.len() / 3;
+    if first > n || count > n - first {
+        return INVALID_SIZES;
+    }
+    if (!rad.is_empty() && (rad.len() != pos.len() || b.radius.is_empty())) || (!tilt.is_empty() && (tilt.len() != pos.len() || b.tilt.is_empty())) {
+        return INVALID_SIZES;
+    }
+    write_nurbs_points(b, first, pos, rad, tilt);
+    INVALID_NONE
+}
+
+fn write_nurbs_points(b: &BezierLists, first: usize, pos: &mut [[f32; 3]], rad: &mut [f32], tilt: &mut [f32]) {
+    let count = pos.len() / 3;
+    for k in 0..count {
+        let i = first + k;
+        pos[3 * k] = b.handles_left[i];
+        pos[3 * k + 1] = b.positions[i];
+        pos[3 * k + 2] = b.handles_right[i];
+    }
+    if !rad.is_empty() {
+        for k in 0..count {
+            let r = b.radius[first + k];
+            rad[3 * k] = r;
+            rad[3 * k + 1] = r;
+            rad[3 * k + 2] = r;
+        }
+    }
+    if !tilt.is_empty() {
+        for k in 0..count {
+            let a = b.tilt[first + k];
+            tilt[3 * k] = a;
+            tilt[3 * k + 1] = a;
+            tilt[3 * k + 2] = a;
+        }
+    }
+}

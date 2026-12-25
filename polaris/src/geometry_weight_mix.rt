@@ -1,0 +1,244 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Vertex Weight Mix (Issue #128, group 2): Blender 5.3.1's Vertex Weight
+// Mix modifier without a mask texture, worked out from the modifier's
+// results (no code copied): see work/weight_mix/README.md.
+//
+//   let r = weight_mix::weight_mix(&a, &b, &mask, &weight_mix::mix_settings());
+//
+// Weights are one per vertex; a negative weight means the vertex is not in
+// that group. `b` empty means no group B (every vertex outside it), `mask`
+// empty means no mask group. The result is group A after the modifier.
+//
+// Measured:
+// - Which vertices change (Vertex Set): all, those in A, those in B, those
+//   in A or B, those in both. The others keep A as it was (or stay out).
+// - For a vertex that changes: a and b are its weights, or the Default
+//   Weights outside the groups; Invert A or B gives 1 - the weight (also a
+//   default). Then the mode: Set b, Add a + b, Subtract a - b, Multiply,
+//   Divide a / b (b exactly 0 divides by 1e-32), Difference |a - b|,
+//   Average, Minimum, Maximum. Nothing is clamped yet.
+// - The mask m (the constant, times the mask group's weight when there is
+//   one: 0 outside it, 1 - that with its Invert; not clamped): the weight
+//   becomes a (1 - m) + mixed m, with a after its Invert.
+// - Normalize stretches the changing vertices only, lowest to 0 and
+//   highest to 1, when they are not all the same; after the mask.
+// - Then the weight is clamped to 0..1 and written to A; a vertex that was
+//   not in A is added.
+// Not covered: a mask texture.
+
+pub const SET: usize = 0;
+pub const ADD: usize = 1;
+pub const SUBTRACT: usize = 2;
+pub const MULTIPLY: usize = 3;
+pub const DIVIDE: usize = 4;
+pub const DIFFERENCE: usize = 5;
+pub const AVERAGE: usize = 6;
+pub const MINIMUM: usize = 7;
+pub const MAXIMUM: usize = 8;
+
+pub const ALL: usize = 0;
+pub const IN_A: usize = 1;
+pub const IN_B: usize = 2;
+pub const IN_A_OR_B: usize = 3;
+pub const IN_A_AND_B: usize = 4;
+
+pub const INVALID_NONE: usize = 0;
+pub const INVALID_SETTINGS: usize = 1; // bad = NONE
+pub const INVALID_A: usize = 2;        // bad = the vertex (NONE: the count)
+pub const INVALID_B: usize = 3;
+pub const INVALID_MASK: usize = 4;
+
+pub const NONE: usize = usize::MAX;
+pub const MAX_VERTICES: usize = 50_000_000;
+pub const ZERO_DIVISOR: f64 = 1e-32;
+
+pub struct MixSettings {
+    pub mode: usize,
+    pub set: usize,          // Vertex Set
+    pub default_a: f64,      // 0 to 1
+    pub default_b: f64,
+    pub invert_a: bool,
+    pub invert_b: bool,
+    pub normalize: bool,
+    pub mask_constant: f64,  // Global Influence
+    pub invert_mask: bool,   // the mask group's Invert
+}
+
+pub fn mix_settings() -> MixSettings {
+    MixSettings { mode: SET, set: IN_A_AND_B, default_a: 0.0, default_b: 0.0, invert_a: false, invert_b: false, normalize: false, mask_constant: 1.0, invert_mask: false }
+}
+
+pub struct MixReport {
+    pub invalid: usize,
+    pub bad: usize,
+    pub weights: Vec<f64>,  // group A after (negative: not in it)
+    pub changed: usize,     // vertices the Vertex Set chose
+    pub added: usize,       // of those, not in A before
+    pub clamped: usize,
+    pub zero_divisors: usize, // Divide with b exactly 0
+    pub stretched: bool,
+    pub range: [f64; 2],    // Normalize: the lowest and highest before stretching
+}
+
+fn refuse(why: usize, bad: usize) -> MixReport {
+    MixReport { invalid: why, bad: bad, weights: Vec::new(), changed: 0, added: 0, clamped: 0, zero_divisors: 0, stretched: false, range: [0.0; 2] }
+}
+
+fn finite(x: f64) -> bool {
+    x == x && x.abs() < f64::MAX
+}
+
+fn list_fault(w: &[f64], n: usize) -> usize {
+    if w.len() != n {
+        return NONE - 1;
+    }
+    for i in 0..n {
+        if !finite(w[i]) || w[i] > 1.0 {
+            return i;
+        }
+    }
+    NONE
+}
+
+fn mixed(a: f64, b: f64, mode: usize) -> f64 {
+    if mode == ADD {
+        a + b
+    } else if mode == SUBTRACT {
+        a - b
+    } else if mode == MULTIPLY {
+        a * b
+    } else if mode == DIVIDE {
+        if b == 0.0 {
+            a / ZERO_DIVISOR
+        } else {
+            a / b
+        }
+    } else if mode == DIFFERENCE {
+        if a > b {
+            a - b
+        } else {
+            b - a
+        }
+    } else if mode == AVERAGE {
+        (a + b) * 0.5
+    } else if mode == MINIMUM {
+        if a < b {
+            a
+        } else {
+            b
+        }
+    } else if mode == MAXIMUM {
+        if a > b {
+            a
+        } else {
+            b
+        }
+    } else {
+        b
+    }
+}
+
+pub fn weight_mix(a: &[f64], b: &[f64], mask: &[f64], s: &MixSettings) -> MixReport {
+    let n = a.len();
+    if n > MAX_VERTICES {
+        return refuse(INVALID_A, NONE);
+    }
+    if s.mode > MAXIMUM || s.set > IN_A_AND_B || !(s.default_a >= 0.0 && s.default_a <= 1.0) || !(s.default_b >= 0.0 && s.default_b <= 1.0) || !finite(s.mask_constant) {
+        return refuse(INVALID_SETTINGS, NONE);
+    }
+    let bad = list_fault(a, n);
+    if bad != NONE {
+        return refuse(INVALID_A, if bad == NONE - 1 { NONE } else { bad });
+    }
+    if !b.is_empty() {
+        let bad = list_fault(b, n);
+        if bad != NONE {
+            return refuse(INVALID_B, if bad == NONE - 1 { NONE } else { bad });
+        }
+    }
+    if !mask.is_empty() {
+        let bad = list_fault(mask, n);
+        if bad != NONE {
+            return refuse(INVALID_MASK, if bad == NONE - 1 { NONE } else { bad });
+        }
+    }
+    let mut r = refuse(INVALID_NONE, NONE);
+    r.weights = a.to_vec();
+    let mut chosen: Vec<usize> = Vec::new();
+    let mut w: Vec<f64> = Vec::new();
+    for v in 0..n {
+        let in_a = a[v] >= 0.0;
+        let in_b = !b.is_empty() && b[v] >= 0.0;
+        let pick = if s.set == IN_A {
+            in_a
+        } else if s.set == IN_B {
+            in_b
+        } else if s.set == IN_A_OR_B {
+            in_a || in_b
+        } else if s.set == IN_A_AND_B {
+            in_a && in_b
+        } else {
+            true
+        };
+        if !pick {
+            continue;
+        }
+        let mut x = if in_a { a[v] } else { s.default_a };
+        let mut y = if in_b { b[v] } else { s.default_b };
+        if s.invert_a {
+            x = 1.0 - x;
+        }
+        if s.invert_b {
+            y = 1.0 - y;
+        }
+        if s.mode == DIVIDE && y == 0.0 {
+            r.zero_divisors += 1;
+        }
+        let new = mixed(x, y, s.mode);
+        let mut m = s.mask_constant;
+        if !mask.is_empty() {
+            let mut g = if mask[v] >= 0.0 { mask[v] } else { 0.0 };
+            if s.invert_mask {
+                g = 1.0 - g;
+            }
+            m *= g;
+        }
+        chosen.push(v);
+        w.push(x * (1.0 - m) + new * m);
+        if !in_a {
+            r.added += 1;
+        }
+    }
+    r.changed = chosen.len();
+    if s.normalize && !w.is_empty() {
+        let mut lo = w[0];
+        let mut hi = w[0];
+        for k in 1..w.len() {
+            if w[k] < lo {
+                lo = w[k];
+            }
+            if w[k] > hi {
+                hi = w[k];
+            }
+        }
+        r.range = [lo, hi];
+        if hi > lo {
+            r.stretched = true;
+            let span = hi - lo;
+            for k in 0..w.len() {
+                w[k] = (w[k] - lo) / span;
+            }
+        }
+    }
+    for k in 0..chosen.len() {
+        let mut x = w[k];
+        if !(x >= 0.0 && x <= 1.0) {
+            r.clamped += 1;
+            x = if x > 1.0 { 1.0 } else { 0.0 };
+        }
+        r.weights[chosen[k]] = x;
+    }
+    r
+}

@@ -1,23 +1,34 @@
-# Meldor 0.26.0
+# Meldor 0.27.0
 
-[日本語の使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.26.0/meldor/GUIDE.ja.md) · [AI向けの実行例](https://github.com/T0y-9n/meldor/blob/meldor-v0.26.0/meldor/AI.ja.md)
+Meldor is a Blender 5.3.1 fork for modeling game assets. Build a part from a script, check how it fits, and edit the mesh in the 3D Viewport.
 
-[English guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.26.0/meldor/GUIDE.en.md) · [Examples for AI agents](https://github.com/T0y-9n/meldor/blob/meldor-v0.26.0/meldor/AI.en.md)
+[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.27.0)  
+[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.27.0/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.27.0/meldor/AI.en.md)
 
-Meldorはゲーム用の3D素材を作り、形を検査できる造形ソフトです。形状の計算にはRattleを使います。
+## What's new in 0.27.0
 
-材質やディスプレイスで付けた凹凸を、編集できるメッシュに移せます。オブジェクトモードで「オブジェクト」の「モディファイアー」から「複製に変位を適用」を選びます。元の形と設定が残るので、深さを変えて比べられます。
+Select your Bézier splines and set the spline type to **NURBS**. When you convert all splines at once, Meldor writes positions, radii and tilt directly into the new curves if there are at least 4,096 control points in total and no other point attributes to transfer.
 
-材質から作るときは、辺の途中のずれを測り、指定した上限まで必要に応じて細分割します。面がつぶれたり部品が裏返ったりしたときは「反転時に強さを調整」を選ぶと、強さを下げて調べ直します。
+For smaller sets, partial selections or custom point attributes, Meldor uses the standard conversion. There’s no new setting to turn on.
 
-Meldor is a 3D modeling application for making and inspecting game assets. It uses Rattle for geometry calculations.
+The Windows build compiles Meldor’s Rattle geometry modules in Rust compatibility mode.
 
-Turn relief from a material or a Displace modifier into an editable mesh. In Object Mode, open **Object**, then **Modifiers**, and choose **Displace a Copy**. The original keeps its shape and settings so you can compare different depths.
+---
 
-For material displacement, Meldor measures how far the surface bends along edges and adds subdivision levels as needed, up to the limit you set. If faces collapse or a component turns inside out, enable **Reduce Strength if Needed** to try a lower strength and check the result again.
+## 日本語
 
-Blender 5.3.1から派生したWindows x64向けのソース版です。  
-This is a Windows x64 source release based on Blender 5.3.1.
+MeldorはBlender 5.3.1を基にしたゲーム素材向けの3D造形ソフトです。台本から部品を作り、組み合わせたときの収まりを調べ、3Dビューで形を調整できます。
+
+[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.27.0)  
+[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.27.0/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.27.0/meldor/AI.ja.md)
+
+### 0.27.0 の変更点
+
+ベジェ曲線を選び、スプラインのタイプを **NURBS** に変更します。すべてのスプラインをまとめて変換し、制御点が合計4,096点以上で、座標のほかに引き継ぐ点属性が半径と傾きだけなら、変換先に直接書き込みます。
+
+制御点が少ない場合、一部だけを選んだ場合、独自の点属性がある場合は標準の処理を使います。設定を切り替える必要はありません。
+
+WindowsではRattleの形状計算モジュールをRust互換モードでビルドします。
 
 ---
 

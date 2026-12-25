@@ -1,0 +1,203 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Tangents and normals along evaluated curve points,
+// by Blender 5.3.1's rules for curves:
+// - tangent: the direction to the next point at the start, the bisector
+//   of the two neighbouring directions inside (for corners sharper than
+//   about 45 degrees, the direction in the corner's plane that is square
+//   to the turn), the direction from the previous point at the end;
+//   repeated points take the last good direction;
+// - normal "Z up": square to the tangent and level, (t.y, -t.x, 0)
+//   normalized, or +X when the tangent is nearly vertical;
+// - normal "minimum twist": the first like Z up, each next one turned by
+//   the turn between neighbouring tangents (parallel transport); on a
+//   closed curve the mismatch when coming back round is spread evenly.
+
+use crate::geometry_accel::curve::{add, cross, dot, is_zero, length, scale, sub, unit};
+use crate::geometry_accel::numeric202::{angle, cosine, sine, TAU};
+
+const EPSILON_DIR: f64 = 1.0e-9;
+
+// Each segment's length and direction (from point i to the next; the
+// closing one last when cyclic), worked out once for tangents and lengths.
+pub struct Segments {
+    pub length: Vec<f64>,
+    pub dir: Vec<[f64; 3]>,
+}
+
+pub fn segments_of(p: &Vec<[f64; 3]>, cyclic: bool) -> Segments {
+    let n = p.len();
+    let count = if n < 2 { 0 } else if cyclic { n } else { n - 1 };
+    let mut s = Segments { length: Vec::with_capacity(count), dir: Vec::with_capacity(count) };
+    for i in 0..count {
+        let d = sub(p[(i + 1) % n], p[i]);
+        let l = length(d);
+        s.length.push(l);
+        s.dir.push(if l > 0.0 { scale(d, 1.0 / l) } else { [0.0; 3] });
+    }
+    s
+}
+
+// Bisector between the incoming direction `other` and segment k's
+// direction; updates `other` and `equal` (the segment has no length).
+fn direction_bisect(sg: &Segments, k: usize, other: &mut [f64; 3], equal: &mut bool) -> [f64; 3] {
+    let prev_equal = *equal;
+    *equal = sg.length[k] < EPSILON_DIR;
+    if *equal {
+        return *other;
+    }
+    let prev_dir = *other;
+    *other = sg.dir[k];
+    if prev_equal {
+        return *other;
+    }
+    let t = add(prev_dir, *other);
+    let norm = length(t);
+    if norm < 0.6627619 {
+        // Turn sharper than about 45 degrees between segments.
+        if norm < 2e-7 {
+            return *other;
+        }
+        let binormal = cross(*other, prev_dir);
+        let normal = sub(*other, prev_dir);
+        return unit(cross(binormal, normal));
+    }
+    scale(t, 1.0 / norm)
+}
+
+pub fn tangents(p: &Vec<[f64; 3]>, cyclic: bool) -> Vec<[f64; 3]> {
+    tangents_from(&segments_of(p, cyclic), p.len(), cyclic)
+}
+
+pub fn tangents_from(sg: &Segments, n: usize, cyclic: bool) -> Vec<[f64; 3]> {
+    let mut t = vec![[0.0, 0.0, 1.0]; n];
+    if n <= 1 {
+        return t;
+    }
+    let mut first = n;
+    for i in 0..n - 1 {
+        if sg.length[i] >= EPSILON_DIR {
+            t[i] = sg.dir[i];
+            first = i;
+            break;
+        }
+    }
+    if first == n {
+        return t; // all points the same: +Z
+    }
+    for i in 0..first {
+        t[i] = t[first];
+    }
+    let mut prev = t[first];
+    let mut prev_equal = false;
+    for i in first + 1..n - 1 {
+        t[i] = direction_bisect(sg, i, &mut prev, &mut prev_equal);
+    }
+    if cyclic {
+        t[n - 1] = direction_bisect(sg, n - 1, &mut prev, &mut prev_equal);
+        t[0] = direction_bisect(sg, 0, &mut prev, &mut prev_equal);
+    } else {
+        t[n - 1] = if sg.length[n - 2] >= EPSILON_DIR { sg.dir[n - 2] } else { prev };
+    }
+    t
+}
+
+fn level_normal(t: [f64; 3]) -> [f64; 3] {
+    if t[0].abs() + t[1].abs() < 1e-4 {
+        [1.0, 0.0, 0.0]
+    } else {
+        unit([t[1], -t[0], 0.0])
+    }
+}
+
+pub fn normals_z_up(t: &Vec<[f64; 3]>) -> Vec<[f64; 3]> {
+    let mut out = Vec::with_capacity(t.len());
+    for i in 0..t.len() {
+        out.push(level_normal(t[i]));
+    }
+    out
+}
+
+// d rotated about the unit axis by angle a (Rodrigues).
+pub fn rotate_around_axis(d: [f64; 3], axis: [f64; 3], a: f64) -> [f64; 3] {
+    if a == 0.0 || (d[0].abs() <= 1.2e-7 && d[1].abs() <= 1.2e-7 && d[2].abs() <= 1.2e-7) {
+        return d;
+    }
+    let mut a = a;
+    while a > TAU * 0.5 {
+        a -= TAU;
+    }
+    while a < -TAU * 0.5 {
+        a += TAU;
+    }
+    let along = scale(axis, dot(d, axis));
+    let diff = sub(d, along);
+    let c = cross(axis, diff);
+    add(along, add(scale(diff, cosine(a)), scale(c, sine(a))))
+}
+
+// Angle between unit vectors (0..pi).
+fn angle_between(a: [f64; 3], b: [f64; 3]) -> f64 {
+    angle(length(cross(a, b)), dot(a, b))
+}
+
+// Turns `last` by the turn from unit tangent t0 to t1, about their cross
+// product a = t0 x t1 by their angle. With c = t0 . t1 and |a|^2 = 1 - c^2,
+// Rodrigues' formula needs no angle and no root:
+// last c + a x last + a (a . last) / (1 + c).
+fn next_normal(last: [f64; 3], t0: [f64; 3], t1: [f64; 3]) -> [f64; 3] {
+    if is_zero(t0) || is_zero(t1) {
+        return last;
+    }
+    let ax = cross(t0, t1);
+    if is_zero(ax) {
+        return last;
+    }
+    let c = dot(t0, t1);
+    if 1.0 + c < 1e-12 {
+        return last; // turned back on itself: no defined axis
+    }
+    let r = add(add(scale(last, c), cross(ax, last)), scale(ax, dot(ax, last) / (1.0 + c)));
+    unit(r)
+}
+
+fn project_plane(v: [f64; 3], axis: [f64; 3]) -> [f64; 3] {
+    sub(v, scale(axis, dot(v, axis) / dot(axis, axis)))
+}
+
+pub fn normals_minimum_twist(t: &Vec<[f64; 3]>, cyclic: bool) -> Vec<[f64; 3]> {
+    let n = t.len();
+    let mut out = Vec::with_capacity(n);
+    if n == 0 {
+        return out;
+    }
+    out.push(level_normal(t[0]));
+    for i in 1..n {
+        let nx = next_normal(out[i - 1], t[i - 1], t[i]);
+        out.push(nx);
+    }
+    if !cyclic {
+        return out;
+    }
+    let back = next_normal(out[n - 1], t[n - 1], t[0]);
+    // Signed angle from the first normal to the one that came back round,
+    // about the first tangent, in 0..2 pi, then taken to -pi..pi.
+    let a = unit(project_plane(out[0], t[0]));
+    let b = unit(project_plane(back, t[0]));
+    let mut corr = angle_between(a, b);
+    if dot(cross(b, a), t[0]) < 0.0 {
+        corr = TAU - corr;
+    }
+    if corr > TAU * 0.5 {
+        corr -= TAU;
+    }
+    let step = corr / crate::geometry_accel::numeric202::real(n);
+    for i in 0..n {
+        if is_zero(t[i]) {
+            continue;
+        }
+        out[i] = rotate_around_axis(out[i], t[i], step * crate::geometry_accel::numeric202::real(i));
+    }
+    out
+}

@@ -1,5 +1,9 @@
 # Meldor
 
+## Convert Bézier curves to NURBS
+
+Select Bézier curves and change the spline type to NURBS. When converting all splines with at least 4,096 control points in total, Meldor can write positions and attributes directly to the destination if the only extra point attributes to transfer are radius and tilt. Partial selections and custom point attributes use the standard conversion. No extra controls are required.
+
 ## Turn surface relief into editable geometry
 
 Use displacement to cut a pattern into a panel or give a landscape real contours. Keep the source object so you can change the pattern or depth and try again.

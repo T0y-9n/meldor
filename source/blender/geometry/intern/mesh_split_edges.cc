@@ -7,6 +7,9 @@
  */
 
 #include "BLI_array_utils.hh"
+#ifdef MELDOR_GEOMETRY_ACCEL
+#include "BLI_task_c.hh"
+#endif
 #include "BLI_index_mask.hh"
 #include "BLI_listbase_iterator.hh"
 #include "BLI_ordered_edge.hh"
@@ -537,10 +540,49 @@ static Array<int> offsets_to_map(const IndexMask &mask, const OffsetIndices<int>
   return map;
 }
 
+#ifdef MELDOR_GEOMETRY_ACCEL
+
+struct SplitView201 {
+ const int2 *edges; const int *cv,*ce,*vo,*eo; int nv,ne;
+};
+extern "C" void *split_plan201(int,int,int,int,const int2*,const int*,const int*,const int*,const bool*,int,SplitView201*);
+extern "C" void split_release201(void*);
+static bool sparse201(Mesh &mesh,const IndexMask &selected)
+{
+ if (selected.is_empty() || !mesh.faces_num) return false;
+ const int workers=BLI_task_scheduler_num_threads();
+ if (workers!=1 && workers!=4) return false;
+ const int64_t interval=workers==1 ? 250 : 1000;
+ if (selected.size() > (int64_t(mesh.edges_num)+interval-1)/interval) return false;
+ if (mesh.verts_num < (workers==1 ? 360000 : 640000) || mesh.edges_num < mesh.verts_num) return false;
+ Array<bool> mask(mesh.edges_num, false);
+ selected.to_bools(mask);
+ SplitView201 r{};
+ void *plan=split_plan201(mesh.verts_num,mesh.edges_num,mesh.faces_num,mesh.corners_num,
+ mesh.edges().data(),mesh.face_offsets().data(),mesh.corner_verts().data(),mesh.corner_edges().data(),mask.data(),workers,&r);
+ if (!plan) return false;
+ mesh.corner_verts_for_write().copy_from(Span<int>(r.cv,mesh.corners_num));
+ mesh.corner_edges_for_write().copy_from(Span<int>(r.ce,mesh.corners_num));
+ propagate_edge_attributes(mesh,Span<int>(r.eo,r.ne));
+ mesh.edges_for_write().copy_from(Span<int2>(r.edges,mesh.edges_num));
+ propagate_vert_attributes(mesh,Span<int>(r.vo,r.nv));
+ split_release201(plan);
+ mesh.tag_edges_split();
+ debug_randomize_vert_order(&mesh);
+ debug_randomize_edge_order(&mesh);
+ return true;
+}
 void split_edges(Mesh &mesh,
                  const IndexMask &selected_edges,
                  const bke::AttributeFilter & /*attribute_filter*/)
 {
+  if (sparse201(mesh, selected_edges)) return;
+#else
+void split_edges(Mesh &mesh,
+                 const IndexMask &selected_edges,
+                 const bke::AttributeFilter & /*attribute_filter*/)
+{
+#endif
   const int orig_verts_num = mesh.verts_num;
   const Span<int2> orig_edges = mesh.edges();
   const OffsetIndices faces = mesh.faces();

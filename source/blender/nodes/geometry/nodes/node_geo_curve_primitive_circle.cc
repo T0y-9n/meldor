@@ -1,3 +1,10 @@
+#ifdef MELDOR_GEOMETRY_ACCEL
+#include "BLI_task.hh"
+#include "BLI_task_c.hh"
+#include <atomic>
+extern "C" int workers202();
+extern "C" int curve202(int,float,float,float,int,int,void*);
+#endif
 /* SPDX-FileCopyrightText: 2023 Blender Authors
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -155,6 +162,22 @@ static Curves *create_point_circle_curve(
   return curves_id;
 }
 
+#ifdef MELDOR_GEOMETRY_ACCEL
+static BLI_NOINLINE bool fill_parallel202(MutableSpan<float3> positions, float radius)
+{
+  const int n202 = int(positions.size());
+  if (BLI_task_scheduler_num_threads() >= 8 && n202 >= 131072 && n202 <= 1000000 && workers202() >= 8 && radius>=0 && radius<=10.0f) {
+    std::atomic<bool> valid{true};
+    threading::parallel_for(IndexRange(n202), 16384, [&](IndexRange range) {
+      if (!curve202(n202,-1.0f,radius,0.0f,int(range.start()),int(range.size()),positions.data()+range.start())) {
+        valid.store(false);
+      }
+    });
+    if (valid.load()) { return true; }
+  }
+  return false;
+}
+
 static Curves *create_radius_circle_curve(const int resolution, const float radius)
 {
   Curves *curves_id = bke::curves_new_nomain_single(resolution, CURVE_TYPE_POLY);
@@ -163,6 +186,18 @@ static Curves *create_radius_circle_curve(const int resolution, const float radi
 
   MutableSpan<float3> positions = curves.positions_for_write();
 
+
+  if (fill_parallel202(positions, radius)) { return curves_id; }
+#else
+static Curves *create_radius_circle_curve(const int resolution, const float radius)
+{
+  Curves *curves_id = bke::curves_new_nomain_single(resolution, CURVE_TYPE_POLY);
+  bke::CurvesGeometry &curves = curves_id->geometry.wrap();
+  curves.cyclic_for_write().first() = true;
+
+  MutableSpan<float3> positions = curves.positions_for_write();
+
+#endif
   const float theta_step = (2.0f * M_PI) / float(resolution);
   for (int i : IndexRange(resolution)) {
     const float theta = theta_step * i;

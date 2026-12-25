@@ -1,0 +1,809 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Curve primitives (Issue #128, group 3): Blender 5.3.1's curve primitive
+// nodes of Geometry Nodes, worked out from the curves they make (no code
+// copied): see work/curve_primitive/README.md. Each function makes one
+// curve::Spline with the node's inputs and returns it with the node's extra
+// outputs.
+//
+//   let s = curve_primitive::arc_points(8, a, b, c, 0.0, false, false);
+//   if s.status == curve_primitive::STATUS_DONE { ... s.spline ... }
+//
+// Measured:
+// - Line: Points goes from Start to End; Direction goes from Start to
+//   Start + Length x the unit Direction (a zero Direction ends at Start).
+// - Circle (Radius): Resolution points (3 or more) at angle 2 pi i / n,
+//   counter-clockwise from +X, cyclic. A negative radius puts them opposite.
+// - Circle (Points): the circle through Point 1, 2 and 3, about
+//   n = (P2 - P1) x (P3 - P1). It starts where n x (P2 - P1) points from the
+//   center and goes clockwise about n. Three points on one line give no
+//   curve. Center is an output.
+// - Arc (Radius): Resolution points (2 or more) at Start Angle + Sweep x
+//   i / (n - 1); Invert Arc sweeps Sweep - 2 pi instead. Connect Center adds
+//   the origin as the last point and makes the curve cyclic.
+// - Arc (Points): with m = (Start - End) x (End - Middle), the points go
+//   about -m from Start through Middle to End: the sweep is End's angle in
+//   [0, 2 pi), Sweep - 2 pi with Invert Arc, and Offset Angle turns every
+//   point. With a resolution of 2 (or less), a pair of equal points or three
+//   points on one line, the arc is a straight line between the two points
+//   furthest apart (Start and End on a tie), Center is the middle of Start
+//   and End and Radius 0. Normal is m made unit and turned to +Z (0 for a
+//   line). Connect Center adds Center.
+// - Bezier Segment: two points with Align handles. Position: the handles
+//   given at Start's right and End's left, mirrored on the other side.
+//   Offset: the handles are the point plus (right of Start, left of End)
+//   and minus the offset. Resolution 1 or more.
+// - Quadratic Bezier: Resolution + 1 points (Resolution 3 or more) at
+//   t = i / Resolution.
+// - Spiral: with n = Resolution (1 or more), k = the whole part of n x
+//   Rotations, at least 1, k + 1 points; point i turns by 2 pi Rotations i / k
+//   (clockwise, counter-clockwise with Reverse), its radius goes from Start
+//   to End Radius and its height from 0 to Height. Rotations 0 or less: no
+//   curve.
+// - Star: 2 x Points points (Points 3 or more), outer at 2 pi k / Points,
+//   inner at 2 pi (k + 1/2) / Points + Twist; Outer Points marks the outer.
+//   A radius below 0 counts as 0.
+// - Quadrilateral: four points, cyclic (see the function); widths,
+//   heights and the kite's bottom height below 0 count as 0.
+
+use crate::geometry_accel::curve;
+use crate::geometry_accel::numeric202::{angle, cosine, real, root, sine, TAU};
+
+pub const STATUS_DONE: usize = 0;   // a curve
+pub const STATUS_EMPTY: usize = 1;  // Blender makes no curve
+pub const STATUS_INVALID: usize = 2;
+
+pub const INVALID_NONE: usize = 0;
+pub const INVALID_NUMBER: usize = 1;     // an input not finite or too large
+pub const INVALID_TOO_MANY: usize = 2;   // a resolution, count or spiral segments over MAX_POINTS
+pub const INVALID_MODE: usize = 3;       // unknown quadrilateral mode
+
+pub const MAX_POINTS: usize = 1_000_000;
+pub const MAX_COORD: f64 = 1.0e6;
+pub const MAX_ANGLE: f64 = 60.0;        // radians, for every angle input
+
+pub const QUAD_RECTANGLE: usize = 0;
+pub const QUAD_PARALLELOGRAM: usize = 1;
+pub const QUAD_TRAPEZOID: usize = 2;
+pub const QUAD_KITE: usize = 3;
+pub const QUAD_POINTS: usize = 4;
+
+pub struct Shape {
+    pub status: usize,
+    pub invalid: usize,
+    pub spline: curve::Spline,   // no points unless STATUS_DONE
+    // Circle (Points) and Arc (Points): Center; Arc (Points): Normal, Radius.
+    pub center: [f64; 3],
+    pub normal: [f64; 3],
+    pub radius: f64,
+    // Star: true on the outer points.
+    pub outer: Vec<bool>,
+}
+
+fn shape(kind: usize, positions: Vec<[f64; 3]>, cyclic: bool) -> Shape {
+    let mut s = curve::spline(kind, positions);
+    s.cyclic = cyclic;
+    Shape {
+        status: STATUS_DONE,
+        invalid: INVALID_NONE,
+        spline: s,
+        center: [0.0; 3],
+        normal: [0.0; 3],
+        radius: 0.0,
+        outer: Vec::new(),
+    }
+}
+
+fn stop(status: usize, invalid: usize) -> Shape {
+    let mut s = shape(curve::KIND_POLY, Vec::new(), false);
+    s.status = status;
+    s.invalid = invalid;
+    s
+}
+
+fn ok_number(x: f64) -> bool {
+    x.is_finite() && x.abs() <= MAX_COORD
+}
+fn ok_point(p: [f64; 3]) -> bool {
+    ok_number(p[0]) && ok_number(p[1]) && ok_number(p[2])
+}
+fn ok_angle(a: f64) -> bool {
+    a.is_finite() && a.abs() <= MAX_ANGLE
+}
+
+fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn mul(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+// The unit vector, or zero for a zero vector.
+fn unit(a: [f64; 3]) -> [f64; 3] {
+    let l = root(dot(a, a));
+    if l == 0.0 {
+        [0.0; 3]
+    } else {
+        mul(a, 1.0 / l)
+    }
+}
+fn at_least_zero(x: f64) -> f64 {
+    if x < 0.0 {
+        0.0
+    } else {
+        x
+    }
+}
+fn lerp(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
+    add(a, mul(sub(b, a), t))
+}
+
+// A resolution input clamped below at `least`; None over MAX_POINTS.
+fn count(n: i64, least: usize) -> Option<usize> {
+    if n > MAX_POINTS as i64 {
+        return None;
+    }
+    if n < least as i64 {
+        Some(least)
+    } else {
+        Some(n as usize)
+    }
+}
+
+// The whole part of x (0 <= x <= MAX_POINTS), by halving steps.
+fn whole(x: f64) -> usize {
+    let mut steps: usize = 0;
+    let mut part = 0.0;
+    let mut bit = 1.0;
+    let mut bits: usize = 1;
+    while bit * 2.0 <= x {
+        bit *= 2.0;
+        bits *= 2;
+    }
+    while bits >= 1 {
+        if part + bit <= x {
+            part += bit;
+            steps += bits;
+        }
+        bit *= 0.5;
+        bits /= 2;
+    }
+    steps
+}
+
+// Three points on one line (or two of them equal): the cross product of
+// the two sides is tiny next to the sides themselves.
+fn on_one_line(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> bool {
+    let u = sub(b, a);
+    let v = sub(c, a);
+    let w = cross(u, v);
+    dot(w, w) <= 1.0e-12 * dot(u, u) * dot(v, v)
+}
+
+// The center of the circle through a, b and c (not on one line), in their
+// plane.
+fn circumcenter(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> [f64; 3] {
+    let u = sub(b, a);
+    let v = sub(c, a);
+    let w = cross(u, v);
+    let d = 2.0 * dot(w, w);
+    let t = add(mul(cross(w, u), dot(v, v)), mul(cross(v, w), dot(u, u)));
+    add(a, mul(t, 1.0 / d))
+}
+
+pub fn line_points(start: [f64; 3], end: [f64; 3]) -> Shape {
+    if !ok_point(start) || !ok_point(end) {
+        return stop(STATUS_INVALID, INVALID_NUMBER);
+    }
+    shape(curve::KIND_POLY, vec![start, end], false)
+}
+
+pub fn line_direction(start: [f64; 3], direction: [f64; 3], length: f64) -> Shape {
+    if !ok_point(start) || !ok_point(direction) || !ok_number(length) {
+        return stop(STATUS_INVALID, INVALID_NUMBER);
+    }
+    shape(curve::KIND_POLY, vec![start, add(start, mul(unit(direction), length))], false)
+}
+
+pub fn circle_radius(resolution: i64, radius: f64) -> Shape {
+    if !ok_number(radius) {
+        return stop(STATUS_INVALID, INVALID_NUMBER);
+    }
+    let n = match count(resolution, 3) {
+        Some(n) => n,
+        None => return stop(STATUS_INVALID, INVALID_TOO_MANY),
+    };
+    let mut pts = Vec::with_capacity(n);
+    for i in 0..n {
+        let a = TAU * real(i) / real(n);
+        pts.push([radius * cosine(a), radius * sine(a), 0.0]);
+    }
+    shape(curve::KIND_POLY, pts, true)
+}
+
+pub fn circle_points(resolution: i64, p1: [f64; 3], p2: [f64; 3], p3: [f64; 3]) -> Shape {
+    if !ok_point(p1) || !ok_point(p2) || !ok_point(p3) {
+        return stop(STATUS_INVALID, INVALID_NUMBER);
+    }
+    let n = match count(resolution, 3) {
+        Some(n) => n,
+        None => return stop(STATUS_INVALID, INVALID_TOO_MANY),
+    };
+    if on_one_line(p1, p2, p3) {
+        return stop(STATUS_EMPTY, INVALID_NONE);
+    }
+    let c = circumcenter(p1, p2, p3);
+    let r = root(dot(sub(p1, c), sub(p1, c)));
+    let side = unit(sub(p2, p1));
+    let normal = unit(cross(sub(p2, p1), sub(p3, p1)));
+    let first = unit(cross(normal, side));
+    let mut pts = Vec::with_capacity(n);
+    for i in 0..n {
+        let a = TAU * real(i) / real(n);
+        pts.push(add(c, add(mul(first, r * cosine(a)), mul(side, r * sine(a)))));
+    }
+    let mut s = shape(curve::KIND_POLY, pts, true);
+    s.center = c;
+    s
+}
+
+pub fn arc_radius(resolution: i64, radius: f64, start_angle: f64, sweep: f64, connect_center: bool, invert: bool) -> Shape {
+    if !ok_number(radius) || !ok_angle(start_angle) || !ok_angle(sweep) {
+        return stop(STATUS_INVALID, INVALID_NUMBER);
+    }
+    let n = match count(resolution, 2) {
+        Some(n) => n,
+        None => return stop(STATUS_INVALID, INVALID_TOO_MANY),
+    };
+    let span = if invert { sweep - TAU } else { sweep };
+    let mut pts = Vec::with_capacity(n + 1);
+    for i in 0..n {
+        let a = start_angle + span * real(i) / real(n - 1);
+        pts.push([radius * cosine(a), radius * sine(a), 0.0]);
+    }
+    if connect_center {
+        pts.push([0.0; 3]);
+    }
+    shape(curve::KIND_POLY, pts, connect_center)
+}
+
+pub fn arc_points(resolution: i64, start: [f64; 3], middle: [f64; 3], end: [f64; 3], offset: f64, connect_center: bool, invert: bool) -> Shape {
+    if !ok_point(start) || !ok_point(middle) || !ok_point(end) || !ok_angle(offset) {
+        return stop(STATUS_INVALID, INVALID_NUMBER);
+    }
+    let n = match count(resolution, 2) {
+        Some(n) => n,
+        None => return stop(STATUS_INVALID, INVALID_TOO_MANY),
+    };
+    let m = cross(sub(start, end), sub(end, middle));
+    let mut normal = unit(m);
+    if normal[2] < 0.0 {
+        normal = mul(normal, -1.0);
+    }
+    let mut pts = Vec::with_capacity(n + 1);
+    let center;
+    let radius;
+    if n == 2 || on_one_line(start, middle, end) {
+        // The two points furthest apart, Start and End on a tie.
+        let ab = dot(sub(middle, start), sub(middle, start));
+        let ac = dot(sub(end, start), sub(end, start));
+        let bc = dot(sub(end, middle), sub(end, middle));
+        let (a, b) = if ab > ac && ab > bc {
+            (start, middle)
+        } else if bc > ab && bc > ac {
+            (middle, end)
+        } else {
+            (start, end)
+        };
+        for i in 0..n {
+            pts.push(lerp(a, b, real(i) / real(n - 1)));
+        }
+        center = lerp(start, end, 0.5);
+        radius = 0.0;
+        if on_one_line(start, middle, end) {
+            normal = [0.0; 3];
+        }
+    } else {
+        center = circumcenter(start, middle, end);
+        radius = root(dot(sub(middle, center), sub(middle, center)));
+        let axis = unit(mul(m, -1.0));
+        let u = unit(sub(start, center));
+        let v = cross(axis, u);
+        let e = sub(end, center);
+        let mut sweep = angle(dot(e, v), dot(e, u));
+        if sweep < 0.0 {
+            sweep += TAU;
+        }
+        if invert {
+            sweep -= TAU;
+        }
+        for i in 0..n {
+            let a = offset + sweep * real(i) / real(n - 1);
+            pts.push(add(center, add(mul(u, radius * cosine(a)), mul(v, radius * sine(a)))));
+        }
+    }
+    if connect_center {
+        pts.push(center);
+    }
+    let mut s = shape(curve::KIND_POLY, pts, connect_center);
+    s.center = center;
+    s.normal = normal;
+    s.radius = radius;
+    s
+}
+
+// offset_mode false: Position (the handles are points); true: Offset.
+pub fn bezier_segment(resolution: i64, start: [f64; 3], start_handle: [f64; 3], end_handle: [f64; 3], end: [f64; 3], offset_mode: bool) -> Shape {
+    if !ok_point(start) || !ok_point(start_handle) || !ok_point(end_handle) || !ok_point(end) {
+        return stop(STATUS_INVALID, INVALID_NUMBER);
+    }
+    let n = match count(resolution, 1) {
+        Some(n) => n,
+        None => return stop(STATUS_INVALID, INVALID_TOO_MANY),
+    };
+    let (start_right, end_left) = if offset_mode {
+        (add(start, start_handle), add(end, end_handle))
+    } else {
+        (start_handle, end_handle)
+    };
+    let mut s = shape(curve::KIND_BEZIER, vec![start, end], false);
+    s.spline.resolution = n;
+    s.spline.handles_right = vec![start_right, sub(mul(end, 2.0), end_left)];
+    s.spline.handles_left = vec![sub(mul(start, 2.0), start_right), end_left];
+    s.spline.types_left = vec![curve::HANDLE_ALIGN; 2];
+    s.spline.types_right = vec![curve::HANDLE_ALIGN; 2];
+    s
+}
+
+pub fn quadratic_bezier(resolution: i64, start: [f64; 3], middle: [f64; 3], end: [f64; 3]) -> Shape {
+    if !ok_point(start) || !ok_point(middle) || !ok_point(end) {
+        return stop(STATUS_INVALID, INVALID_NUMBER);
+    }
+    let n = match count(resolution, 3) {
+        Some(n) => n,
+        None => return stop(STATUS_INVALID, INVALID_TOO_MANY),
+    };
+    let mut pts = Vec::with_capacity(n + 1);
+    for i in 0..n + 1 {
+        let t = real(i) / real(n);
+        pts.push(lerp(lerp(start, middle, t), lerp(middle, end, t), t));
+    }
+    shape(curve::KIND_POLY, pts, false)
+}
+
+pub fn spiral(resolution: i64, rotations: f64, start_radius: f64, end_radius: f64, height: f64, reverse: bool) -> Shape {
+    if !ok_number(rotations) || !ok_number(start_radius) || !ok_number(end_radius) || !ok_number(height) {
+        return stop(STATUS_INVALID, INVALID_NUMBER);
+    }
+    let n = match count(resolution, 1) {
+        Some(n) => n,
+        None => return stop(STATUS_INVALID, INVALID_TOO_MANY),
+    };
+    if rotations <= 0.0 {
+        return stop(STATUS_EMPTY, INVALID_NONE);
+    }
+    let turn = rotations * real(n);
+    if turn > real(MAX_POINTS) || rotations > real(MAX_POINTS) {
+        return stop(STATUS_INVALID, INVALID_TOO_MANY);
+    }
+    let mut k = whole(turn);
+    if k < 1 {
+        k = 1;
+    }
+    let way = if reverse { 1.0 } else { -1.0 };
+    let mut pts = Vec::with_capacity(k + 1);
+    for i in 0..k + 1 {
+        let t = real(i) / real(k);
+        // Whole turns taken off before the sine, which wants a few turns.
+        let turns = rotations * t;
+        let a = way * TAU * (turns - real(whole(turns)));
+        let r = start_radius + (end_radius - start_radius) * t;
+        pts.push([r * cosine(a), r * sine(a), height * t]);
+    }
+    shape(curve::KIND_POLY, pts, false)
+}
+
+pub fn star(points: i64, inner_radius: f64, outer_radius: f64, twist: f64) -> Shape {
+    if !ok_number(inner_radius) || !ok_number(outer_radius) || !ok_angle(twist) {
+        return stop(STATUS_INVALID, INVALID_NUMBER);
+    }
+    let n = match count(points, 3) {
+        Some(n) => n,
+        None => return stop(STATUS_INVALID, INVALID_TOO_MANY),
+    };
+    if 2 * n > MAX_POINTS {
+        return stop(STATUS_INVALID, INVALID_TOO_MANY);
+    }
+    // Blender takes a radius below 0 as 0.
+    let inner_radius = at_least_zero(inner_radius);
+    let outer_radius = at_least_zero(outer_radius);
+    let mut pts = Vec::with_capacity(2 * n);
+    let mut outer = Vec::with_capacity(2 * n);
+    for k in 0..n {
+        let a = TAU * real(k) / real(n);
+        pts.push([outer_radius * cosine(a), outer_radius * sine(a), 0.0]);
+        outer.push(true);
+        let b = TAU * (real(2 * k + 1) / real(2 * n)) + twist;
+        pts.push([inner_radius * cosine(b), inner_radius * sine(b), 0.0]);
+        outer.push(false);
+    }
+    let mut s = shape(curve::KIND_POLY, pts, true);
+    s.outer = outer;
+    s
+}
+
+pub struct QuadSettings {
+    pub mode: usize,
+    pub width: f64,          // Rectangle, Parallelogram, Kite
+    pub height: f64,         // Rectangle, Parallelogram, Trapezoid
+    pub offset: f64,         // Parallelogram, Trapezoid
+    pub bottom_width: f64,   // Trapezoid
+    pub top_width: f64,      // Trapezoid
+    pub bottom_height: f64,  // Kite
+    pub top_height: f64,     // Kite
+    pub points: [[f64; 3]; 4], // Points
+}
+
+// Blender's defaults: a 2 x 2 rectangle.
+pub fn quad_settings(mode: usize) -> QuadSettings {
+    QuadSettings {
+        mode: mode,
+        width: 2.0,
+        height: 2.0,
+        offset: 1.0,
+        bottom_width: 4.0,
+        top_width: 2.0,
+        bottom_height: 3.0,
+        top_height: 1.0,
+        points: [[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0]],
+    }
+}
+
+// Rectangle: (w/2, h/2), (-w/2, h/2), (-w/2, -h/2), (w/2, -h/2).
+// Parallelogram: the top row moved by offset/2 and the bottom by -offset/2.
+// Trapezoid: top (+-top/2 + offset, h/2), bottom (-+bottom/2, -h/2).
+// Kite: (0, -bottom height), (w/2, 0), (0, top height), (-w/2, 0).
+// Points: the four points as given.
+pub fn quadrilateral(q: &QuadSettings) -> Shape {
+    let numbers = [q.width, q.height, q.offset, q.bottom_width, q.top_width, q.bottom_height, q.top_height];
+    for i in 0..7 {
+        if !ok_number(numbers[i]) {
+            return stop(STATUS_INVALID, INVALID_NUMBER);
+        }
+    }
+    for i in 0..4 {
+        if !ok_point(q.points[i]) {
+            return stop(STATUS_INVALID, INVALID_NUMBER);
+        }
+    }
+    // Blender takes widths, heights and the kite's bottom height below 0 as
+    // 0; the offsets and the kite's top height may be negative.
+    let w = at_least_zero(q.width) * 0.5;
+    let h = at_least_zero(q.height) * 0.5;
+    let o = q.offset;
+    let pts = if q.mode == QUAD_RECTANGLE {
+        vec![[w, h, 0.0], [-w, h, 0.0], [-w, -h, 0.0], [w, -h, 0.0]]
+    } else if q.mode == QUAD_PARALLELOGRAM {
+        vec![[w + o * 0.5, h, 0.0], [-w + o * 0.5, h, 0.0], [-w - o * 0.5, -h, 0.0], [w - o * 0.5, -h, 0.0]]
+    } else if q.mode == QUAD_TRAPEZOID {
+        let t = at_least_zero(q.top_width) * 0.5;
+        let b = at_least_zero(q.bottom_width) * 0.5;
+        vec![[t + o, h, 0.0], [-t + o, h, 0.0], [-b, -h, 0.0], [b, -h, 0.0]]
+    } else if q.mode == QUAD_KITE {
+        vec![[0.0, -at_least_zero(q.bottom_height), 0.0], [w, 0.0, 0.0], [0.0, q.top_height, 0.0], [-w, 0.0, 0.0]]
+    } else if q.mode == QUAD_POINTS {
+        vec![q.points[0], q.points[1], q.points[2], q.points[3]]
+    } else {
+        return stop(STATUS_INVALID, INVALID_MODE);
+    };
+    shape(curve::KIND_POLY, pts, true)
+}
+
+// ---------------------------------------------------------------------------
+// Straight into the main program's position list (asked on 25 Dec at 02:40):
+// Circle (Radius and Points), Spiral and Star write points first ..
+// first + out.len() of the curve, in singles, into the caller's list and
+// nothing else, so that a curve can be written by ranges (on threads, say)
+// with no Spline made. Each point is worked out on its own, as the
+// functions above do it (the spiral's whole turns are still taken off
+// before the sine), then rounded to the nearest single; so any split of
+// the ranges writes the same values as one range, and the same as the
+// Shape's points rounded to singles. The *_count functions give the
+// point count, or Err with the status the function above would give
+// (STATUS_EMPTY: Blender makes no curve; STATUS_INVALID). A write returns
+// false, writing nothing, when there is no curve or the range runs past
+// the last point.
+
+// x rounded to the nearest single, ties to even (0 and values below the
+// smallest normal single to a signed 0; past the largest to infinity).
+fn single(x: f64) -> f32 {
+    let b = x.to_bits();
+    let e = (b >> 52) & 0x7ff;
+    let sign = ((b >> 32) as u32) & 0x8000_0000;
+    if e.wrapping_sub(897) < 254 {
+        let r = (b & 0x7fff_ffff_ffff_ffff) + 0x0fff_ffff + ((b >> 29) & 1);
+        let m = (r >> 29) - ((1023 - 127) << 23);
+        if m >= 0x7f80_0000 {
+            return f32::from_bits(sign | 0x7f80_0000);
+        }
+        return f32::from_bits(sign | (m as u32));
+    }
+    if x != x {
+        return f32::NAN;
+    }
+    if e > 1150 {
+        return f32::from_bits(sign | 0x7f80_0000);
+    }
+    f32::from_bits(sign)
+}
+
+fn put(out: &mut [[f32; 3]], k: usize, p: [f64; 3]) {
+    out[k] = [single(p[0]), single(p[1]), single(p[2])];
+}
+
+fn fits(count: usize, first: usize, len: usize) -> bool {
+    first <= count && len <= count - first
+}
+
+pub fn circle_radius_count(resolution: i64, radius: f64) -> Result<usize, usize> {
+    if !ok_number(radius) {
+        return Err(STATUS_INVALID);
+    }
+    match count(resolution, 3) {
+        Some(n) => Ok(n),
+        None => Err(STATUS_INVALID),
+    }
+}
+
+pub fn circle_radius_write(resolution: i64, radius: f64, first: usize, out: &mut [[f32; 3]]) -> bool {
+    let n = match circle_radius_count(resolution, radius) {
+        Ok(n) => n,
+        Err(_) => return false,
+    };
+    if !fits(n, first, out.len()) {
+        return false;
+    }
+    let mut turn = Turns::new(n, first, out.len());
+    for k in 0..out.len() {
+        let (c, s) = turn.at(first + k);
+        put(out, k, [radius * c, radius * s, 0.0]);
+    }
+    true
+}
+
+// The circle's points with Blender's single-precision angles (asked on 25 Dec
+// at 03:58): the angle 2 pi i / n worked out in singles as Blender does, its
+// cosine and sine rounded to singles, times the radius in singles. Blender's
+// own cosine and sine can stand a last bit apart (measured: 95.7% of points
+// the same bit for bit); circle_radius_write stays the precise way.
+pub fn circle_radius_write_single(resolution: i64, radius: f64, first: usize, out: &mut [[f32; 3]]) -> bool {
+    let n = match circle_radius_count(resolution, radius) {
+        Ok(n) => n,
+        Err(_) => return false,
+    };
+    if !fits(n, first, out.len()) {
+        return false;
+    }
+    let r = single(radius);
+    let tau = single(TAU);
+    let count = single(real(n));
+    for k in 0..out.len() {
+        let a = tau * single(real(first + k)) / count;
+        out[k] = [r * single(cosine(f64::from(a))), r * single(sine(f64::from(a))), 0.0];
+    }
+    true
+}
+
+// Cosine and sine of 2 pi i / n for the points of a range, with few calls to
+// cosine and sine (asked on 25 Dec at 03:26): i's angle is the angle of the
+// 64th point below it, worked out in full, turned by the angle of the rest
+// (i mod 64), from a table filled as the range needs it. Each point
+// depends on i alone, whatever the range's length or start, so
+// ranges agree with each other; the turn adds about one rounding step of
+// doubles, far below the singles written.
+struct Turns {
+    n: usize,
+    table: Vec<(f64, f64)>,
+    filled: Vec<bool>,
+    block: usize,
+    base: (f64, f64),
+}
+
+const TURN_BLOCK: usize = 64;
+
+impl Turns {
+    // The table of turns 2 pi d / n is filled as the range needs each d, so a
+    // short range works out no more turns than it has points, and every
+    // point is made the same way whatever range holds it (25 Dec 07:06).
+    fn new(n: usize, _first: usize, _len: usize) -> Turns {
+        Turns { n: n, table: vec![(1.0, 0.0); TURN_BLOCK], filled: vec![false; TURN_BLOCK], block: usize::MAX, base: (1.0, 0.0) }
+    }
+    fn turn(&mut self, d: usize) -> (f64, f64) {
+        if !self.filled[d] {
+            let a = TAU * real(d) / real(self.n);
+            self.table[d] = (cosine(a), sine(a));
+            self.filled[d] = true;
+        }
+        self.table[d]
+    }
+    fn at(&mut self, i: usize) -> (f64, f64) {
+        let d = i % TURN_BLOCK;
+        let start = i - d;
+        if self.block != start {
+            let a = TAU * real(start) / real(self.n);
+            self.block = start;
+            self.base = (cosine(a), sine(a));
+        }
+        if d == 0 {
+            return self.base;
+        }
+        let (c0, s0) = self.base;
+        let (cd, sd) = self.turn(d);
+        (c0 * cd - s0 * sd, s0 * cd + c0 * sd)
+    }
+}
+
+// The circle through three points: its points, and its center as a
+// return value when written (the node's Center output).
+pub fn circle_points_count(resolution: i64, p1: [f64; 3], p2: [f64; 3], p3: [f64; 3]) -> Result<usize, usize> {
+    if !ok_point(p1) || !ok_point(p2) || !ok_point(p3) {
+        return Err(STATUS_INVALID);
+    }
+    let n = match count(resolution, 3) {
+        Some(n) => n,
+        None => return Err(STATUS_INVALID),
+    };
+    if on_one_line(p1, p2, p3) {
+        return Err(STATUS_EMPTY);
+    }
+    Ok(n)
+}
+
+pub fn circle_points_write(resolution: i64, p1: [f64; 3], p2: [f64; 3], p3: [f64; 3], first: usize, out: &mut [[f32; 3]]) -> Option<[f64; 3]> {
+    let n = match circle_points_count(resolution, p1, p2, p3) {
+        Ok(n) => n,
+        Err(_) => return None,
+    };
+    if !fits(n, first, out.len()) {
+        return None;
+    }
+    let c = circumcenter(p1, p2, p3);
+    let r = root(dot(sub(p1, c), sub(p1, c)));
+    let side = unit(sub(p2, p1));
+    let normal = unit(cross(sub(p2, p1), sub(p3, p1)));
+    let start = unit(cross(normal, side));
+    for k in 0..out.len() {
+        let a = TAU * real(first + k) / real(n);
+        put(out, k, add(c, add(mul(start, r * cosine(a)), mul(side, r * sine(a)))));
+    }
+    Some(c)
+}
+
+pub fn spiral_count(resolution: i64, rotations: f64, start_radius: f64, end_radius: f64, height: f64) -> Result<usize, usize> {
+    if !ok_number(rotations) || !ok_number(start_radius) || !ok_number(end_radius) || !ok_number(height) {
+        return Err(STATUS_INVALID);
+    }
+    let n = match count(resolution, 1) {
+        Some(n) => n,
+        None => return Err(STATUS_INVALID),
+    };
+    if rotations <= 0.0 {
+        return Err(STATUS_EMPTY);
+    }
+    let turn = rotations * real(n);
+    if turn > real(MAX_POINTS) || rotations > real(MAX_POINTS) {
+        return Err(STATUS_INVALID);
+    }
+    let mut k = whole(turn);
+    if k < 1 {
+        k = 1;
+    }
+    Ok(k + 1)
+}
+
+pub fn spiral_write(resolution: i64, rotations: f64, start_radius: f64, end_radius: f64, height: f64, reverse: bool, first: usize, out: &mut [[f32; 3]]) -> bool {
+    let count = match spiral_count(resolution, rotations, start_radius, end_radius, height) {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    if !fits(count, first, out.len()) {
+        return false;
+    }
+    let k = count - 1;
+    let way = if reverse { 1.0 } else { -1.0 };
+    for j in 0..out.len() {
+        let t = real(first + j) / real(k);
+        let turns = rotations * t;
+        let a = way * TAU * (turns - real(whole(turns)));
+        let r = start_radius + (end_radius - start_radius) * t;
+        put(out, j, [r * cosine(a), r * sine(a), height * t]);
+    }
+    true
+}
+
+pub fn star_count(points: i64, inner_radius: f64, outer_radius: f64, twist: f64) -> Result<usize, usize> {
+    if !ok_number(inner_radius) || !ok_number(outer_radius) || !ok_angle(twist) {
+        return Err(STATUS_INVALID);
+    }
+    let n = match count(points, 3) {
+        Some(n) => n,
+        None => return Err(STATUS_INVALID),
+    };
+    if 2 * n > MAX_POINTS {
+        return Err(STATUS_INVALID);
+    }
+    Ok(2 * n)
+}
+
+// Points first .. first + out.len() of the star (outer points at even
+// indices, inner at odd, as Outer Points marks them).
+pub fn star_write(points: i64, inner_radius: f64, outer_radius: f64, twist: f64, first: usize, out: &mut [[f32; 3]]) -> bool {
+    let total = match star_count(points, inner_radius, outer_radius, twist) {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    if !fits(total, first, out.len()) {
+        return false;
+    }
+    let n = total / 2;
+    let inner_radius = at_least_zero(inner_radius);
+    let outer_radius = at_least_zero(outer_radius);
+    // the outer points' angles as the circle's; each inner point is its
+    // outer point turned by half a step and the twist (25 Dec 03:26)
+    let mut turn = Turns::new(n, first / 2, out.len() / 2 + 1);
+    let half = TAU / real(2 * n) + twist;
+    let (ch, sh) = (cosine(half), sine(half));
+    for j in 0..out.len() {
+        let i = first + j;
+        let k = i / 2;
+        let (c, s) = turn.at(k);
+        if i % 2 == 0 {
+            put(out, j, [outer_radius * c, outer_radius * s, 0.0]);
+        } else {
+            put(out, j, [inner_radius * (c * ch - s * sh), inner_radius * (s * ch + c * sh), 0.0]);
+        }
+    }
+    true
+}
+
+// The star's points with Blender's single-precision angles (asked on 25 Dec
+// at 03:58): outer 2 pi k / n in singles, inner that plus pi / n plus the
+// twist in singles, cosine and sine rounded to singles, times the radius in
+// singles. star_write stays the precise way.
+pub fn star_write_single(points: i64, inner_radius: f64, outer_radius: f64, twist: f64, first: usize, out: &mut [[f32; 3]]) -> bool {
+    let total = match star_count(points, inner_radius, outer_radius, twist) {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    if !fits(total, first, out.len()) {
+        return false;
+    }
+    let n = total / 2;
+    let ri = single(at_least_zero(inner_radius));
+    let ro = single(at_least_zero(outer_radius));
+    let tau = single(TAU);
+    let pi = single(TAU / 2.0);
+    let count = single(real(n));
+    let tw = single(twist);
+    for j in 0..out.len() {
+        let i = first + j;
+        let k = i / 2;
+        let a = tau * single(real(k)) / count;
+        if i % 2 == 0 {
+            out[j] = [ro * single(cosine(f64::from(a))), ro * single(sine(f64::from(a))), 0.0];
+        } else {
+            let b = a + pi / count + tw;
+            out[j] = [ri * single(cosine(f64::from(b))), ri * single(sine(f64::from(b))), 0.0];
+        }
+    }
+    true
+}

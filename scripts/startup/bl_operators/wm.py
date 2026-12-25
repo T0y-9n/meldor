@@ -3556,6 +3556,17 @@ class WM_MT_splash_project(Menu):
             layout.operator("project.close", text="Close")
 
 
+# Keep this unset until the project's GitHub Sponsors application is approved.
+_MELDOR_SPONSOR_URL = None
+
+
+def _draw_meldor_sponsor(layout):
+    if _MELDOR_SPONSOR_URL:
+        label = "Meldor を支援" if bpy.app.translations.locale.startswith("ja") else "Support Meldor"
+        button = layout.operator("wm.url_open", text=label, translate=False, icon='URL')
+        button.url = _MELDOR_SPONSOR_URL
+
+
 class WM_MT_splash(Menu):
     bl_label = "Splash"
 
@@ -3621,7 +3632,7 @@ class WM_MT_splash(Menu):
         col2 = split.column()
 
         col2.operator("wm.url_open_preset", text="What's New", icon='URL').type = 'RELEASE_NOTES'
-        col2.operator("wm.url_open_preset", text="Donate to Blender", icon='FUND').type = 'FUND'
+        _draw_meldor_sponsor(col2)
 
         layout.separator()
 
@@ -3667,7 +3678,7 @@ class WM_MT_splash_about(Menu):
 
         col = split.column(align=True)
         col.emboss = 'PULLDOWN_MENU'
-        col.operator("wm.url_open_preset", text="Donate", icon='FUND').type = 'FUND'
+        _draw_meldor_sponsor(col)
         col.operator("wm.url_open_preset", text="What's New", icon='URL').type = 'RELEASE_NOTES'
         col.separator(factor=2.0)
         col.operator("wm.url_open_preset", text="Credits", icon='URL').type = 'CREDITS'

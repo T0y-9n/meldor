@@ -44,6 +44,12 @@
 #include "MOD_weightvg_util.hh"
 
 namespace blender {
+#ifdef MELDOR_GEOMETRY_ACCEL
+static_assert(sizeof(MDeformWeight)==8 && offsetof(MDeformWeight, weight)==4);
+extern "C" void meldor_mix_weights(size_t, MDeformWeight *const *, MDeformWeight *const *,
+                                   float *, float *, float, float, unsigned, unsigned);
+
+#endif
 
 /**
  * This mixes the old weight with the new weight factor.
@@ -342,7 +348,31 @@ static Mesh *modify_mesh(ModifierData *md, const ModifierEvalContext *ctx, Mesh 
     MEM_delete(tidx);
     return mesh;
   }
+#ifdef MELDOR_GEOMETRY_ACCEL
+  static_assert(MOD_WVG_MIX_SET == 1);
+  static_assert(MOD_WVG_MIX_ADD == 2);
+  static_assert(MOD_WVG_MIX_SUB == 3);
+  static_assert(MOD_WVG_MIX_MUL == 4);
+  static_assert(MOD_WVG_MIX_DIV == 5);
+  static_assert(MOD_WVG_MIX_DIF == 6);
+  static_assert(MOD_WVG_MIX_AVG == 7);
+  static_assert(MOD_WVG_MIX_MIN == 8);
+  static_assert(MOD_WVG_MIX_MAX == 9);
+  const bool batch_mix = wmd->mix_mode >= MOD_WVG_MIX_ADD &&
+                         wmd->mix_mode <= MOD_WVG_MIX_MAX &&
+                         wmd->mix_mode != MOD_WVG_MIX_DIV;
+  // Keep the filled prefixes for dense batches. The common cleanup owns all
+  // three buffers; sparse selections still release excess space early.
+  if (batch_mix && index_num > verts_num / 2) {
+    indices = tidx;
+    tidx = nullptr;
+    dw1 = tdw1;
+    dw2 = tdw2;
+  }
+  else if (index_num != -1) {
+#else
   if (index_num != -1) {
+#endif
     indices = MEM_new_array_uninitialized<int>(size_t(index_num), __func__);
     memcpy(indices, tidx, sizeof(int) * index_num);
     dw1 = MEM_new_array_uninitialized<MDeformWeight *>(size_t(index_num), __func__);
@@ -359,6 +389,38 @@ static Mesh *modify_mesh(ModifierData *md, const ModifierEvalContext *ctx, Mesh 
     dw1 = tdw1;
     dw2 = tdw2;
   }
+#ifdef MELDOR_GEOMETRY_ACCEL
+  MEM_SAFE_DELETE(tidx);
+
+  org_w = MEM_new_array_uninitialized<float>(size_t(index_num), __func__);
+  new_w = MEM_new_array_uninitialized<float>(size_t(index_num), __func__);
+
+
+  if (batch_mix) {
+    meldor_mix_weights(size_t(index_num), dw1, dw2, org_w, new_w,
+                       wmd->default_weight_a, wmd->default_weight_b,
+                       unsigned(invert_vgroup_a != 0) | (unsigned(invert_vgroup_b != 0) << 1),
+                       unsigned(wmd->mix_mode - 1));
+  }
+  else {
+    for (i = 0; i < index_num; i++) {
+      float weight2;
+      if (invert_vgroup_a) {
+        org_w[i] = 1.0f - (dw1[i] ? dw1[i]->weight : wmd->default_weight_a);
+      }
+      else {
+        org_w[i] = dw1[i] ? dw1[i]->weight : wmd->default_weight_a;
+      }
+      if (invert_vgroup_b) {
+        weight2 = 1.0f - (dw2[i] ? dw2[i]->weight : wmd->default_weight_b);
+      }
+      else {
+        weight2 = dw2[i] ? dw2[i]->weight : wmd->default_weight_b;
+      }
+      new_w[i] = mix_weight(org_w[i], weight2, wmd->mix_mode);
+    }
+  }
+#else
   MEM_delete(tidx);
 
   org_w = MEM_new_array_uninitialized<float>(size_t(index_num), __func__);
@@ -383,6 +445,7 @@ static Mesh *modify_mesh(ModifierData *md, const ModifierEvalContext *ctx, Mesh 
     new_w[i] = mix_weight(org_w[i], weight2, wmd->mix_mode);
   }
 
+#endif
   /* Do masking. */
   Scene *scene = DEG_get_evaluated_scene(ctx->depsgraph);
   weightvg_do_mask(ctx,

@@ -2,6 +2,12 @@
 
 [日本語](AI.ja.md) · [User guide](GUIDE.en.md)
 
+## Convert Bézier curves to NURBS
+
+Select Bézier curves and change the spline type to NURBS. When converting all splines with at least 4,096 control points in total, Meldor can write positions and attributes directly to the destination if the only extra point attributes to transfer are radius and tilt. Partial selections and custom point attributes use the standard conversion. No extra controls are required.
+
+Keep a copy before conversion. Compare point counts, positions, radius, tilt and the resampled shape. Ignore Bézier handle types on converted NURBS splines. Check both handle types on Bézier splines that remain unchanged.
+
 ## Check a displacement before making a copy
 
 Select a static mesh in Object Mode. Meldor reads a single Displace modifier. On a mesh without modifiers, it reads the displacement connected to the material output on each face. This example inspects the source and allows subdivision only if the material needs more detail. It leaves the scene unchanged.

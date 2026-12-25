@@ -1,0 +1,756 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Cone and Cylinder (Issue #128, group 3): Blender 5.3.1's Cone and Cylinder
+// nodes, worked out from the meshes they make (no code copied): see
+// work/mesh_primitive_cone/README.md. The mesh is the Primitive of
+// mesh_primitive.rt (lab PR #173); the Top, Side and Bottom outputs are
+// face masks.
+//
+//   let c = mesh_primitive_cone::cone(32, 1, 1, 0.0, 1.0, 2.0, FILL_NGON);
+//   let c = mesh_primitive_cone::cylinder(32, 1, 1, 1.0, 2.0, FILL_NGON);
+//
+// Measured:
+// - Rings of Vertices points, vertex i at angle 2 pi i / n. From the top:
+//   the top cap's centre (Triangle Fan only), the top cap's inner rings
+//   (radius Radius Top x k / Fill Segments, k = 1 .. Fill Segments - 1),
+//   the side's rings (Side Segments + 1, radius and height going evenly
+//   from top to bottom), the bottom cap's inner rings (outer first), the
+//   bottom centre. A radius of 0 makes that end one point (no cap). The
+//   Cone runs from height Depth (top) to 0; the Cylinder is the Cone with
+//   both radii Radius, from Depth / 2 to -Depth / 2. Both radii 0: a line
+//   of Side Segments + 1 points (one point when Depth is 0). Fewer than 3
+//   vertices, Side Segments below 1, or Fill Segments below 1 with a fill:
+//   nothing.
+// - Faces: top cap (N-Gon on its inner ring, or a fan (i, i + 1, centre)),
+//   the top cap's rings, the side, the bottom cap's rings, the bottom cap
+//   (fan (i, centre, i + 1), or the N-Gon backwards). Between two rings A
+//   (above or outside) and B: (A i, B i, B i+1, A i+1); to a top point
+//   (i, i + 1, point), to a bottom point (i, point, i + 1).
+// - Edges: the first ring's edges (after the edges from a top centre or
+//   point to it), then for every next ring the edges down to it and its
+//   own ring edges, then the edges to a bottom centre or point. Ring edges
+//   are (i, i + 1) with (n - 1, 0) last.
+// - UV Map: the top cap in a circle round (0.25, 0.25), the bottom cap round
+//   (0.75, 0.25), radius 0.225 for the outer ring (inner rings and centres
+//   in proportion; (cos, sin) of the vertex's angle). The side: a band with
+//   u = i / n (1 for the closing column) and v from the top ring to the
+//   bottom ring 0.5 .. 1 (0 .. 1 with no caps); when an end is one point,
+//   the side goes instead into that end's circle, the point at its centre.
+// - More than mesh_primitive's STEPS vertices, side segments or fill
+//   segments (numeric::real takes no more), or more than its MOST face
+//   corners, is refused before any count is converted or anything set
+//   aside (`mesh.refused`).
+
+use crate::geometry_accel::mesh_primitive::{single, Primitive, MOST, STEPS};
+use crate::geometry_accel::numeric::{cosine, real, sine, TAU};
+
+pub const FILL_NONE: usize = 0;
+pub const FILL_NGON: usize = 1;
+pub const FILL_TRIANGLE_FAN: usize = 2;
+
+pub struct Cone {
+    pub mesh: Primitive,
+    pub top: Vec<bool>,
+    pub side: Vec<bool>,
+    pub bottom: Vec<bool>,
+}
+
+fn nothing(refused: bool) -> Cone {
+    Cone {
+        mesh: Primitive { refused: refused, positions: Vec::new(), edges: Vec::new(), face_starts: vec![0], corner_vertex: Vec::new(), uv: Vec::new() },
+        top: Vec::new(),
+        side: Vec::new(),
+        bottom: Vec::new(),
+    }
+}
+
+pub fn cylinder(vertices: i64, side_segments: i64, fill_segments: i64, radius: f64, depth: f64, fill: usize) -> Cone {
+    build(vertices, side_segments, fill_segments, radius, radius, depth / 2.0, -depth / 2.0, fill)
+}
+
+pub fn cone(vertices: i64, side_segments: i64, fill_segments: i64, radius_top: f64, radius_bottom: f64, depth: f64, fill: usize) -> Cone {
+    build(vertices, side_segments, fill_segments, radius_top, radius_bottom, depth, 0.0, fill)
+}
+
+// The ring's (cos, sin) for vertex i, as Blender makes them: the angle
+// stepped in single precision (2 pi / n rounded to a single, added i times,
+// each sum rounded to a single), then its cosine and sine rounded to
+// singles (25 Dec: on a ring of 1,000 the angle i 2 pi / n worked out once
+// in doubles was up to 6.2e-5 off Blender's points, this at most one last
+// bit, 978 of 1,000 exactly). Sums of two singles are exact in doubles, so
+// rounding them is the single sum.
+fn circle(n: usize) -> Vec<(f64, f64)> {
+    let step = f64::from(single(f64::from(single(TAU)) / real(n)));
+    let mut a = 0.0f64;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        out.push((f64::from(single(cosine(a))), f64::from(single(sine(a)))));
+        a = f64::from(single(a + step));
+    }
+    out
+}
+
+// One ring or point of the mesh, top to bottom.
+struct Ring {
+    start: usize,  // first vertex
+    point: bool,   // one vertex (a centre or an end point)
+}
+
+fn build(vertices: i64, side_segments: i64, fill_segments: i64, rt: f64, rb: f64, zt: f64, zb: f64, fill: usize) -> Cone {
+    if vertices < 3 || side_segments < 1 || (fill != FILL_NONE && fill_segments < 1) {
+        return nothing(false);
+    }
+    let caps = fill != FILL_NONE;
+    // Fill Segments only counts with a fill
+    let fill_segments = if caps { fill_segments } else { 1 };
+    let (top_point, bottom_point) = (rt == 0.0, rb == 0.0);
+    if top_point && bottom_point {
+        // both ends points: a line of Side Segments + 1 points (one with
+        // no depth), whatever the Vertices and Fill Segments; only the
+        // line's own size is checked, before anything is converted or set
+        // aside
+        let mut out = nothing(false);
+        if zt == zb {
+            out.mesh.positions.push([0.0, 0.0, zt]);
+            return out;
+        }
+        if side_segments as u64 > STEPS as u64 {
+            return nothing(true);
+        }
+        let ss = side_segments as usize;
+        out.mesh.positions.reserve(ss + 1);
+        out.mesh.edges.reserve(ss);
+        for r in 0..ss + 1 {
+            out.mesh.positions.push([0.0, 0.0, zt + (zb - zt) * real(r) / real(ss)]);
+            if r > 0 {
+                out.mesh.edges.push([r - 1, r]);
+            }
+        }
+        return out;
+    }
+    // refuse, before any count is converted or anything set aside, more
+    // than STEPS round a ring or along the side or a cap (numeric::real
+    // takes no more), and more than MOST corners: up to 4 for each vertex
+    // of a ring, so the vertices times the rings are compared with MOST / 4
+    if vertices as u64 > STEPS as u64 || side_segments as u64 > STEPS as u64 || fill_segments as u64 > STEPS as u64 {
+        return nothing(true);
+    }
+    let (n, ss, fs) = (vertices as usize, side_segments as usize, fill_segments as usize);
+    let rings = (ss as u128 + 1) + 2 * fs as u128 + 2;
+    if (n as u128) * rings > MOST as u128 / 4 {
+        return nothing(true);
+    }
+    let mut out = nothing(false);
+    let ang = circle(n);
+    let mut list: Vec<Ring> = Vec::new();
+    out.mesh.positions.reserve(n * (ss + 1 + 2 * fs));
+    out.mesh.edges.reserve(2 * n * (ss + 1 + 2 * fs));
+    // per ring: radius, height, and its UV circle place (centre u, scale)
+    // or its band row v
+    let mut radius: Vec<f64> = Vec::new();
+    let mut height: Vec<f64> = Vec::new();
+    let push_ring = |out: &mut Cone, list: &mut Vec<Ring>, radius: &mut Vec<f64>, height: &mut Vec<f64>, r: f64, z: f64, point: bool| {
+        list.push(Ring { start: out.mesh.positions.len(), point: point });
+        radius.push(r);
+        height.push(z);
+        if point {
+            out.mesh.positions.push([0.0, 0.0, z]);
+        } else {
+            for i in 0..n {
+                out.mesh.positions.push([r * ang[i].0, r * ang[i].1, z]);
+            }
+        }
+    };
+    let top_cap = caps && !top_point;
+    let bottom_cap = caps && !bottom_point;
+    if top_cap && fill == FILL_TRIANGLE_FAN {
+        push_ring(&mut out, &mut list, &mut radius, &mut height, 0.0, zt, true);
+    }
+    if top_cap {
+        for k in 1..fs {
+            push_ring(&mut out, &mut list, &mut radius, &mut height, rt * real(k) / real(fs), zt, false);
+        }
+    }
+    let side_first = list.len();
+    for r in 0..ss + 1 {
+        let t = real(r) / real(ss);
+        let point = (r == 0 && top_point) || (r == ss && bottom_point);
+        push_ring(&mut out, &mut list, &mut radius, &mut height, rt + (rb - rt) * t, zt + (zb - zt) * t, point);
+    }
+    let side_last = list.len() - 1;
+    if bottom_cap {
+        for k in (1..fs).rev() {
+            push_ring(&mut out, &mut list, &mut radius, &mut height, rb * real(k) / real(fs), zb, false);
+        }
+        if fill == FILL_TRIANGLE_FAN {
+            push_ring(&mut out, &mut list, &mut radius, &mut height, 0.0, zb, true);
+        }
+    }
+    // edges: ring by ring
+    let ring_edges = |out: &mut Cone, s: usize| {
+        for i in 0..n {
+            out.mesh.edges.push([s + i, s + if i + 1 == n { 0 } else { i + 1 }]);
+        }
+    };
+    for k in 0..list.len() {
+        let here = &list[k];
+        if k == 0 {
+            if !here.point {
+                ring_edges(&mut out, here.start);
+            }
+            continue;
+        }
+        let above = &list[k - 1];
+        if above.point {
+            for i in 0..n {
+                out.mesh.edges.push([above.start, here.start + i]);
+            }
+            ring_edges(&mut out, here.start);
+        } else if here.point {
+            for i in 0..n {
+                out.mesh.edges.push([above.start + i, here.start]);
+            }
+        } else {
+            for i in 0..n {
+                out.mesh.edges.push([above.start + i, here.start + i]);
+            }
+            ring_edges(&mut out, here.start);
+        }
+    }
+    // UV: by the face's part. Caps lie in their circle at the ring's
+    // radius over the cap's; a side that ends in one point lies in that
+    // end's circle, ring r of the side at r / Side Segments of the way out
+    // from the point; any other side is the band.
+    let top_round = top_point;
+    let bottom_round = bottom_point && !top_point;
+    let in_circle = |cu: f64, f: f64, k: usize, i: usize| -> [f64; 2] {
+        if list[k].point { [cu, 0.25] } else { [cu + 0.225 * f * ang[i].0, 0.25 + 0.225 * f * ang[i].1] }
+    };
+    let uv_of = |part: usize, k: usize, i: usize, closing: bool| -> [f64; 2] {
+        if part == 0 {
+            in_circle(0.25, radius[k] / rt, k, i)
+        } else if part == 2 {
+            in_circle(0.75, radius[k] / rb, k, i)
+        } else if top_round {
+            in_circle(0.25, real(k - side_first) / real(ss), k, i)
+        } else if bottom_round {
+            in_circle(0.75, real(side_last - k) / real(ss), k, i)
+        } else {
+            let t = real(k - side_first) / real(ss);
+            [if closing { 1.0 } else { real(i) / real(n) }, if caps { 0.5 + 0.5 * t } else { t }]
+        }
+    };
+    let vtx = |k: usize, i: usize| -> usize { if list[k].point { list[k].start } else { list[k].start + i } };
+    let face_count = (if top_cap && fill == FILL_NGON { 1 } else { 0 }) + (list.len() - 1) * n + (if bottom_cap && fill == FILL_NGON { 1 } else { 0 });
+    // corners: up to 4 a ring's face, and an N-Gon cap's n
+    let corner_count = (list.len() - 1) * n * 4 + (if caps { 2 * n } else { 0 });
+    out.mesh.face_starts.reserve(face_count);
+    out.mesh.corner_vertex.reserve(corner_count);
+    out.mesh.uv.reserve(corner_count);
+    out.top.reserve(face_count);
+    out.side.reserve(face_count);
+    out.bottom.reserve(face_count);
+    if top_cap && fill == FILL_NGON {
+        for i in 0..n {
+            out.mesh.corner_vertex.push(vtx(0, i));
+            out.mesh.uv.push(uv_of(0, 0, i, false));
+        }
+        out.mesh.face_starts.push(out.mesh.corner_vertex.len());
+        out.top.push(true);
+        out.side.push(false);
+        out.bottom.push(false);
+    }
+    // the band's columns, and the circle's offsets per vertex
+    let column: Vec<f64> = (0..n + 1).map(|i| if i == n { 1.0 } else { real(i) / real(n) }).collect();
+    let dx: Vec<f64> = (0..n).map(|i| 0.225 * ang[i].0).collect();
+    let dy: Vec<f64> = (0..n).map(|i| 0.225 * ang[i].1).collect();
+    for b in 1..list.len() {
+        let a = b - 1;
+        let part = if b <= side_first { 0 } else if b <= side_last { 1 } else { 2 };
+        let (sa, sb) = (list[a].start, list[b].start);
+        // each ring's place: band row v, or circle centre u and fraction
+        let band = part == 1 && !top_round && !bottom_round;
+        let place = |k: usize| -> (f64, f64) {
+            if part == 0 {
+                (0.25, radius[k] / rt)
+            } else if part == 2 {
+                (0.75, radius[k] / rb)
+            } else if top_round {
+                (0.25, real(k - side_first) / real(ss))
+            } else if bottom_round {
+                (0.75, real(side_last - k) / real(ss))
+            } else {
+                let t = real(k - side_first) / real(ss);
+                (0.0, if caps { 0.5 + 0.5 * t } else { t })
+            }
+        };
+        let ((ca, fa), (cb, fb)) = (place(a), place(b));
+        let (top_flag, side_flag, bottom_flag) = (part == 0, part == 1, part == 2);
+        let cv = &mut out.mesh.corner_vertex;
+        let uv = &mut out.mesh.uv;
+        let starts = &mut out.mesh.face_starts;
+        for i in 0..n {
+            let j = if i + 1 == n { 0 } else { i + 1 };
+            if list[a].point {
+                cv.push(sb + i);
+                cv.push(sb + j);
+                cv.push(sa);
+                uv.push([cb + fb * dx[i], 0.25 + fb * dy[i]]);
+                uv.push([cb + fb * dx[j], 0.25 + fb * dy[j]]);
+                uv.push([ca, 0.25]);
+            } else if list[b].point {
+                cv.push(sa + i);
+                cv.push(sb);
+                cv.push(sa + j);
+                uv.push([ca + fa * dx[i], 0.25 + fa * dy[i]]);
+                uv.push([cb, 0.25]);
+                uv.push([ca + fa * dx[j], 0.25 + fa * dy[j]]);
+            } else {
+                cv.push(sa + i);
+                cv.push(sb + i);
+                cv.push(sb + j);
+                cv.push(sa + j);
+                if band {
+                    uv.push([column[i], fa]);
+                    uv.push([column[i], fb]);
+                    uv.push([column[i + 1], fb]);
+                    uv.push([column[i + 1], fa]);
+                } else {
+                    uv.push([ca + fa * dx[i], 0.25 + fa * dy[i]]);
+                    uv.push([cb + fb * dx[i], 0.25 + fb * dy[i]]);
+                    uv.push([cb + fb * dx[j], 0.25 + fb * dy[j]]);
+                    uv.push([ca + fa * dx[j], 0.25 + fa * dy[j]]);
+                }
+            }
+            starts.push(cv.len());
+        }
+        for _ in 0..n {
+            out.top.push(top_flag);
+            out.side.push(side_flag);
+            out.bottom.push(bottom_flag);
+        }
+    }
+    if bottom_cap && fill == FILL_NGON {
+        let k = list.len() - 1;
+        for i in (0..n).rev() {
+            out.mesh.corner_vertex.push(vtx(k, i));
+            out.mesh.uv.push(uv_of(2, k, i, false));
+        }
+        out.mesh.face_starts.push(out.mesh.corner_vertex.len());
+        out.top.push(false);
+        out.side.push(false);
+        out.bottom.push(true);
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Written by rows into the caller's lists (asked on 25 Dec at 00:46): the
+// same mesh as cone or cylinder, in single precision and 32-bit indices,
+// with positions, UVs and each corner's edge each left out when not asked
+// for. Row k is ring k from the top (a centre, a cap's inner ring, a side
+// ring or an end point) and owns: its vertices; its edges (ring 0 its own
+// round; any later ring the edges down to it and then its own round, or
+// the edges to it when it is a point); its faces (row 0 the top N-Gon when
+// there is one; row k > 0 the faces between ring k - 1 and ring k; the last
+// row also the bottom N-Gon). Calls on separate rows can go to separate
+// threads with the lists split at their spans. The values are cone's and
+// cylinder's rounded to single precision, bit for bit.
+
+pub struct ConeLayout {
+    pub vertices: usize,
+    pub edges: usize,
+    pub faces: usize,
+    pub corners: usize,
+    pub rows: usize,
+    n: usize,
+    ss: usize,
+    fill: usize,
+    caps: bool,
+    line: bool,                 // both ends points: a line of rows points
+    rt: f64,
+    rb: f64,
+    point: Vec<bool>,           // per ring
+    radius: Vec<f64>,
+    height: Vec<f64>,
+    side_first: usize,
+    side_last: usize,
+    top_ngon: bool,
+    bottom_ngon: bool,
+    top_round: bool,
+    bottom_round: bool,
+    vstart: Vec<usize>,         // per row and one past the last
+    estart: Vec<usize>,
+    fstart: Vec<usize>,
+    cstart: Vec<usize>,
+    ang: Vec<(f64, f64)>,
+}
+
+pub fn cylinder_layout(vertices: i64, side_segments: i64, fill_segments: i64, radius: f64, depth: f64, fill: usize) -> std::result::Result<ConeLayout, bool> {
+    layout(vertices, side_segments, fill_segments, radius, radius, depth / 2.0, -depth / 2.0, fill)
+}
+
+pub fn cone_layout(vertices: i64, side_segments: i64, fill_segments: i64, radius_top: f64, radius_bottom: f64, depth: f64, fill: usize) -> std::result::Result<ConeLayout, bool> {
+    layout(vertices, side_segments, fill_segments, radius_top, radius_bottom, depth, 0.0, fill)
+}
+
+// The same checks and rings as build; Err(true) refused, Err(false) nothing.
+fn layout(vertices: i64, side_segments: i64, fill_segments: i64, rt: f64, rb: f64, zt: f64, zb: f64, fill: usize) -> std::result::Result<ConeLayout, bool> {
+    if vertices < 3 || side_segments < 1 || (fill != FILL_NONE && fill_segments < 1) {
+        return Err(false);
+    }
+    let caps = fill != FILL_NONE;
+    let fill_segments = if caps { fill_segments } else { 1 };
+    let (top_point, bottom_point) = (rt == 0.0, rb == 0.0);
+    let mut l = ConeLayout { vertices: 0, edges: 0, faces: 0, corners: 0, rows: 0, n: 0, ss: 0, fill: fill, caps: caps, line: false, rt: rt, rb: rb, point: Vec::new(), radius: Vec::new(), height: Vec::new(), side_first: 0, side_last: 0, top_ngon: false, bottom_ngon: false, top_round: false, bottom_round: false, vstart: vec![0], estart: vec![0], fstart: vec![0], cstart: vec![0], ang: Vec::new() };
+    if top_point && bottom_point {
+        if zt == zb {
+            l.line = true;
+            l.rows = 1;
+            l.height.push(zt);
+            l.vertices = 1;
+            l.vstart.push(1);
+            l.estart.push(0);
+            l.fstart.push(0);
+            l.cstart.push(0);
+            return Ok(l);
+        }
+        if side_segments as u64 > STEPS as u64 {
+            return Err(true);
+        }
+        let ss = side_segments as usize;
+        l.line = true;
+        l.ss = ss;
+        l.rows = ss + 1;
+        for r in 0..ss + 1 {
+            l.height.push(zt + (zb - zt) * real(r) / real(ss));
+            l.vstart.push(r + 1);
+            l.estart.push(r);
+            l.fstart.push(0);
+            l.cstart.push(0);
+        }
+        l.vertices = ss + 1;
+        l.edges = ss;
+        return Ok(l);
+    }
+    if vertices as u64 > STEPS as u64 || side_segments as u64 > STEPS as u64 || fill_segments as u64 > STEPS as u64 {
+        return Err(true);
+    }
+    let (n, ss, fs) = (vertices as usize, side_segments as usize, fill_segments as usize);
+    let rings = (ss as u128 + 1) + 2 * fs as u128 + 2;
+    if (n as u128) * rings > MOST as u128 / 4 {
+        return Err(true);
+    }
+    l.n = n;
+    l.ss = ss;
+    l.ang = circle(n);
+    let top_cap = caps && !top_point;
+    let bottom_cap = caps && !bottom_point;
+    let add = |l: &mut ConeLayout, r: f64, z: f64, point: bool| {
+        l.point.push(point);
+        l.radius.push(r);
+        l.height.push(z);
+    };
+    if top_cap && fill == FILL_TRIANGLE_FAN {
+        add(&mut l, 0.0, zt, true);
+    }
+    if top_cap {
+        for k in 1..fs {
+            add(&mut l, rt * real(k) / real(fs), zt, false);
+        }
+    }
+    l.side_first = l.point.len();
+    for r in 0..ss + 1 {
+        let t = real(r) / real(ss);
+        let point = (r == 0 && top_point) || (r == ss && bottom_point);
+        add(&mut l, rt + (rb - rt) * t, zt + (zb - zt) * t, point);
+    }
+    l.side_last = l.point.len() - 1;
+    if bottom_cap {
+        for k in (1..fs).rev() {
+            add(&mut l, rb * real(k) / real(fs), zb, false);
+        }
+        if fill == FILL_TRIANGLE_FAN {
+            add(&mut l, 0.0, zb, true);
+        }
+    }
+    l.top_ngon = top_cap && fill == FILL_NGON;
+    l.bottom_ngon = bottom_cap && fill == FILL_NGON;
+    l.top_round = top_point;
+    l.bottom_round = bottom_point && !top_point;
+    let rows = l.point.len();
+    l.rows = rows;
+    for k in 0..rows {
+        let size = if l.point[k] { 1 } else { n };
+        let edges = if k == 0 { if l.point[0] { 0 } else { n } } else if l.point[k - 1] { 2 * n } else if l.point[k] { n } else { 2 * n };
+        let mut faces = if k > 0 { n } else { 0 };
+        let mut corners = if k > 0 { if l.point[k - 1] || l.point[k] { 3 * n } else { 4 * n } } else { 0 };
+        if k == 0 && l.top_ngon {
+            faces += 1;
+            corners += n;
+        }
+        if k + 1 == rows && l.bottom_ngon {
+            faces += 1;
+            corners += n;
+        }
+        let (v, e, f, c) = (l.vstart[k] + size, l.estart[k] + edges, l.fstart[k] + faces, l.cstart[k] + corners);
+        l.vstart.push(v);
+        l.estart.push(e);
+        l.fstart.push(f);
+        l.cstart.push(c);
+    }
+    l.vertices = l.vstart[rows];
+    l.edges = l.estart[rows];
+    l.faces = l.fstart[rows];
+    l.corners = l.cstart[rows];
+    Ok(l)
+}
+
+// Where rows first_row .. end_row fall in each list, as (start, end);
+// `offsets` is the face offsets' part, the closing entry going with the
+// last row.
+pub struct ConeSpan {
+    pub vertices: (usize, usize),
+    pub edges: (usize, usize),
+    pub faces: (usize, usize),
+    pub offsets: (usize, usize),
+    pub corners: (usize, usize),
+}
+
+pub fn cone_span(l: &ConeLayout, first_row: usize, end_row: usize) -> ConeSpan {
+    let a = first_row.min(l.rows);
+    let b = end_row.min(l.rows).max(a);
+    ConeSpan {
+        vertices: (l.vstart[a], l.vstart[b]),
+        edges: (l.estart[a], l.estart[b]),
+        faces: (l.fstart[a], l.fstart[b]),
+        offsets: (l.fstart[a], l.fstart[b] + if b == l.rows && b > a { 1 } else { 0 }),
+        corners: (l.cstart[a], l.cstart[b]),
+    }
+}
+
+// Rows first_row .. end_row into the caller's lists: `edges`, `offsets`
+// and `corner_verts` exactly the span's parts; `positions` the vertices'
+// part, and `uv` and `corner_edges` the corners' part, or None to leave
+// them out. False (nothing written) when the rows are out of range or a
+// part has the wrong length.
+pub fn cone_write_rows(l: &ConeLayout, first_row: usize, end_row: usize, positions: Option<&mut [[f32; 3]]>, edges: &mut [[i32; 2]], offsets: &mut [i32], corner_verts: &mut [i32], corner_edges: Option<&mut [i32]>, uv: Option<&mut [[f32; 2]]>) -> bool {
+    if first_row > end_row || end_row > l.rows {
+        return false;
+    }
+    let sp = cone_span(l, first_row, end_row);
+    let nc = sp.corners.1 - sp.corners.0;
+    if edges.len() != sp.edges.1 - sp.edges.0 || offsets.len() != sp.offsets.1 - sp.offsets.0 || corner_verts.len() != nc {
+        return false;
+    }
+    let mut pos = positions;
+    let mut ce = corner_edges;
+    let mut uvs = uv;
+    if pos.as_ref().map_or(false, |p| p.len() != sp.vertices.1 - sp.vertices.0) || ce.as_ref().map_or(false, |c| c.len() != nc) || uvs.as_ref().map_or(false, |u| u.len() != nc) {
+        return false;
+    }
+    let (v0, e0, c0) = (sp.vertices.0, sp.edges.0, sp.corners.0);
+    if l.line {
+        for k in first_row..end_row {
+            if let Some(p) = pos.as_mut() {
+                p[k - v0] = [0.0, 0.0, single(l.height[k])];
+            }
+            if k > 0 {
+                edges[l.estart[k] - e0] = [(k - 1) as i32, k as i32];
+            }
+        }
+        if end_row == l.rows && end_row > first_row {
+            offsets[offsets.len() - 1] = 0;
+        }
+        return true;
+    }
+    let n = l.n;
+    let nx = |i: usize| -> usize { if i + 1 == n { 0 } else { i + 1 } };
+    let start = |k: usize| -> usize { l.vstart[k] };
+    // ring k's own round edge from i, and the edge down to (or from) ring k at i
+    let round = |k: usize, i: usize| -> i32 { (l.estart[k] + if k == 0 { 0 } else { n } + i) as i32 };
+    let down = |k: usize, i: usize| -> i32 { (l.estart[k] + i) as i32 };
+    let want_uv = uvs.is_some();
+    let (column, dx, dy): (Vec<f64>, Vec<f64>, Vec<f64>) = if want_uv {
+        ((0..n + 1).map(|i| if i == n { 1.0 } else { real(i) / real(n) }).collect(), (0..n).map(|i| 0.225 * l.ang[i].0).collect(), (0..n).map(|i| 0.225 * l.ang[i].1).collect())
+    } else {
+        (Vec::new(), Vec::new(), Vec::new())
+    };
+    let ss = l.ss;
+    let place = |part: usize, k: usize| -> (f64, f64) {
+        if part == 0 {
+            (0.25, l.radius[k] / l.rt)
+        } else if part == 2 {
+            (0.75, l.radius[k] / l.rb)
+        } else if l.top_round {
+            (0.25, real(k - l.side_first) / real(ss))
+        } else if l.bottom_round {
+            (0.75, real(l.side_last - k) / real(ss))
+        } else {
+            let t = real(k - l.side_first) / real(ss);
+            (0.0, if l.caps { 0.5 + 0.5 * t } else { t })
+        }
+    };
+    // a cap N-Gon's UV (as cone's in_circle: 0.225 times the fraction, then
+    // the angle)
+    let circle = |cu: f64, f: f64, i: usize| -> [f32; 2] { [single(cu + 0.225 * f * l.ang[i].0), single(0.25 + 0.225 * f * l.ang[i].1)] };
+    let mut c = 0usize; // corners written
+    let mut o = 0usize; // offsets written
+    for k in first_row..end_row {
+        // vertices
+        if let Some(p) = pos.as_mut() {
+            let s = start(k) - v0;
+            let z = single(l.height[k]);
+            if l.point[k] {
+                p[s] = [0.0, 0.0, z];
+            } else {
+                let r = l.radius[k];
+                for i in 0..n {
+                    p[s + i] = [single(r * l.ang[i].0), single(r * l.ang[i].1), z];
+                }
+            }
+        }
+        // edges
+        let mut e = l.estart[k] - e0;
+        let sk = start(k) as i32;
+        if k == 0 {
+            if !l.point[0] {
+                for i in 0..n {
+                    edges[e] = [sk + i as i32, sk + nx(i) as i32];
+                    e += 1;
+                }
+            }
+        } else {
+            let sa = start(k - 1) as i32;
+            if l.point[k - 1] {
+                for i in 0..n {
+                    edges[e] = [sa, sk + i as i32];
+                    e += 1;
+                }
+                for i in 0..n {
+                    edges[e] = [sk + i as i32, sk + nx(i) as i32];
+                    e += 1;
+                }
+            } else if l.point[k] {
+                for i in 0..n {
+                    edges[e] = [sa + i as i32, sk];
+                    e += 1;
+                }
+            } else {
+                for i in 0..n {
+                    edges[e] = [sa + i as i32, sk + i as i32];
+                    e += 1;
+                }
+                for i in 0..n {
+                    edges[e] = [sk + i as i32, sk + nx(i) as i32];
+                    e += 1;
+                }
+            }
+        }
+        // faces
+        if k == 0 && l.top_ngon {
+            offsets[o] = (c0 + c) as i32;
+            o += 1;
+            for i in 0..n {
+                corner_verts[c + i] = sk + i as i32;
+                if let Some(x) = ce.as_mut() {
+                    x[c + i] = round(0, i);
+                }
+                if let Some(u) = uvs.as_mut() {
+                    u[c + i] = circle(0.25, l.radius[0] / l.rt, i);
+                }
+            }
+            c += n;
+        }
+        if k > 0 {
+            let (a, b) = (k - 1, k);
+            let part = if b <= l.side_first { 0 } else if b <= l.side_last { 1 } else { 2 };
+            let band = part == 1 && !l.top_round && !l.bottom_round;
+            let ((ca, fa), (cb, fb)) = if want_uv { (place(part, a), place(part, b)) } else { ((0.0, 0.0), (0.0, 0.0)) };
+            let (sa, sb) = (start(a) as i32, sk);
+            for i in 0..n {
+                let j = nx(i);
+                offsets[o] = (c0 + c) as i32;
+                o += 1;
+                let (ii, jj) = (i as i32, j as i32);
+                if l.point[a] {
+                    corner_verts[c] = sb + ii;
+                    corner_verts[c + 1] = sb + jj;
+                    corner_verts[c + 2] = sa;
+                    if let Some(x) = ce.as_mut() {
+                        x[c] = round(b, i);
+                        x[c + 1] = down(b, j);
+                        x[c + 2] = down(b, i);
+                    }
+                    if let Some(u) = uvs.as_mut() {
+                        u[c] = [single(cb + fb * dx[i]), single(0.25 + fb * dy[i])];
+                        u[c + 1] = [single(cb + fb * dx[j]), single(0.25 + fb * dy[j])];
+                        u[c + 2] = [single(ca), 0.25];
+                    }
+                    c += 3;
+                } else if l.point[b] {
+                    corner_verts[c] = sa + ii;
+                    corner_verts[c + 1] = sb;
+                    corner_verts[c + 2] = sa + jj;
+                    if let Some(x) = ce.as_mut() {
+                        x[c] = down(b, i);
+                        x[c + 1] = down(b, j);
+                        x[c + 2] = round(a, i);
+                    }
+                    if let Some(u) = uvs.as_mut() {
+                        u[c] = [single(ca + fa * dx[i]), single(0.25 + fa * dy[i])];
+                        u[c + 1] = [single(cb), 0.25];
+                        u[c + 2] = [single(ca + fa * dx[j]), single(0.25 + fa * dy[j])];
+                    }
+                    c += 3;
+                } else {
+                    corner_verts[c] = sa + ii;
+                    corner_verts[c + 1] = sb + ii;
+                    corner_verts[c + 2] = sb + jj;
+                    corner_verts[c + 3] = sa + jj;
+                    if let Some(x) = ce.as_mut() {
+                        x[c] = down(b, i);
+                        x[c + 1] = round(b, i);
+                        x[c + 2] = down(b, j);
+                        x[c + 3] = round(a, i);
+                    }
+                    if let Some(u) = uvs.as_mut() {
+                        if band {
+                            u[c] = [single(column[i]), single(fa)];
+                            u[c + 1] = [single(column[i]), single(fb)];
+                            u[c + 2] = [single(column[i + 1]), single(fb)];
+                            u[c + 3] = [single(column[i + 1]), single(fa)];
+                        } else {
+                            u[c] = [single(ca + fa * dx[i]), single(0.25 + fa * dy[i])];
+                            u[c + 1] = [single(cb + fb * dx[i]), single(0.25 + fb * dy[i])];
+                            u[c + 2] = [single(cb + fb * dx[j]), single(0.25 + fb * dy[j])];
+                            u[c + 3] = [single(ca + fa * dx[j]), single(0.25 + fa * dy[j])];
+                        }
+                    }
+                    c += 4;
+                }
+            }
+        }
+        if k + 1 == l.rows && l.bottom_ngon {
+            offsets[o] = (c0 + c) as i32;
+            o += 1;
+            for t in 0..n {
+                let i = n - 1 - t;
+                corner_verts[c + t] = sk + i as i32;
+                if let Some(x) = ce.as_mut() {
+                    x[c + t] = round(k, if i == 0 { n - 1 } else { i - 1 });
+                }
+                if let Some(u) = uvs.as_mut() {
+                    u[c + t] = circle(0.75, l.radius[k] / l.rb, i);
+                }
+            }
+            c += n;
+        }
+    }
+    if end_row == l.rows && end_row > first_row {
+        offsets[o] = l.corners as i32;
+    }
+    let _ = l.fill;
+    true
+}

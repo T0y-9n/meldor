@@ -1,3 +1,8 @@
+#ifdef MELDOR_GEOMETRY_ACCEL
+#include <atomic>
+#include "BLI_task.hh"
+extern "C" int bez207(size_t,const void*,const void*,const void*,const float*,const float*,void*,float*,float*);
+#endif
 /* SPDX-FileCopyrightText: 2023 Blender Authors
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -572,6 +577,37 @@ static bke::CurvesGeometry convert_curves_to_nurbs(const bke::CurvesGeometry &sr
         dst_curves.nurbs_knots_modes_for_write(), NURBS_KNOT_MODE_BEZIER, selection);
     fill_weights_if_necessary(selection);
 
+#ifdef MELDOR_GEOMETRY_ACCEL
+
+    if (selection.size()==src_curves.curves_num() &&
+        src_positions.size()>=4096 && dst_positions.size()==3*src_positions.size() &&
+        src_handles_l.size()==src_positions.size() && src_handles_r.size()==src_positions.size()) {
+      const float *a=nullptr,*t=nullptr;
+      float *ra=nullptr,*ti=nullptr;
+      bool eligible=true;
+      for (bke::AttributeTransferData &attr : generic_attributes) {
+        if (attributes_to_skip.contains(attr.name)) continue;
+        if ((attr.name!="radius" && attr.name!="tilt") || !attr.src.type().is<float>() ||
+            attr.src.size()!=src_positions.size() || attr.dst.span.size()!=dst_positions.size()) {
+          eligible=false;
+          break;
+        }
+        if (attr.name=="radius"){a=attr.src.typed<float>().data();ra=attr.dst.span.typed<float>().data();}
+        else {t=attr.src.typed<float>().data();ti=attr.dst.span.typed<float>().data();}
+      }
+      if (eligible) {
+        std::atomic<bool> success{true};
+        threading::parallel_for(src_positions.index_range(),16384,[&](IndexRange range){
+          const int j=range.start();
+          if (bez207(range.size(),src_positions.data()+j,src_handles_l.data()+j,src_handles_r.data()+j,
+             a?a+j:nullptr,t?t+j:nullptr,dst_positions.data()+3*j,ra?ra+3*j:nullptr,ti?ti+3*j:nullptr)!=0) success.store(false);
+        });
+        if (success.load()) {
+        return;
+        }
+      }
+    }
+#endif
     selection.foreach_index(
         [&](const int i) {
           const IndexRange src_points = src_points_by_curve[i];
@@ -616,6 +652,16 @@ static bke::CurvesGeometry convert_curves_to_nurbs(const bke::CurvesGeometry &sr
                                      nurbs_to_nurbs);
 
   for (bke::AttributeTransferData &attribute : generic_attributes) {
+    /* NURBS points keep no Bezier handles. Initialize only the converted points;
+     * the original attributes of unselected curves are copied below. */
+    if (attribute.name == "handle_type_left" || attribute.name == "handle_type_right") {
+      bke::curves::fill_points<int8_t>(
+          dst_points_by_curve, selection, BEZIER_HANDLE_FREE, attribute.dst.span.typed<int8_t>());
+    }
+    else if (attribute.name == "handle_left" || attribute.name == "handle_right") {
+      bke::curves::fill_points(
+          dst_points_by_curve, selection, float3(0.0f), attribute.dst.span.typed<float3>());
+    }
     array_utils::copy_group_to_group(
         src_points_by_curve, dst_points_by_curve, unselected, attribute.src, attribute.dst.span);
 

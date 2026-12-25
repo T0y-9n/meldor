@@ -1,0 +1,127 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Space station profiles and inspection probes use the same rounding on both build paths.
+// The reference backend implements IEEE arithmetic and bit conversions, but
+// not int-to-float, sqrt, fused multiply-add, or the full f64 parser.
+// Use the same numerical path on both backends. Geometry units are metres.
+pub const TAU: f64 = 6.283185307179586;
+pub fn real(n: usize) -> f64 {
+    assert!(n <= 10000000);
+    f64::from_bits(0x4330000000000000u64 + n as u64) - 4503599627370496.0
+}
+
+// Non-negative counts are capped at the largest input accepted by real.
+pub fn floor_count(x: f64) -> usize {
+    // Whole part of a non-negative number.
+    if !(x >= 0.0) {
+        return 0;
+    }
+    let x = x.min(1.0e7);
+    let shifted = x + 4503599627370496.0; // 2^52: rounds to a whole number
+    let mut n = (shifted.to_bits() - 4503599627370496.0f64.to_bits()) as usize;
+    if real(n) > x {
+        n -= 1;
+    }
+    n
+}
+
+// Truncating remainder, with the sign of x. Scale by powers of two to
+// avoid rounding the quotient to a whole number or overflowing it.
+pub fn fmod(x: f64, m: f64) -> f64 {
+    if !x.is_finite() || m == 0.0 || m.is_nan() {
+        return f64::NAN;
+    }
+    let mut r = x.abs();
+    let m = m.abs();
+    if r < m {
+        return x;
+    }
+    let mut d = m;
+    while d <= r * 0.5 {
+        d *= 2.0;
+    }
+    loop {
+        if r >= d {
+            r -= d;
+        }
+        if d == m || r == 0.0 {
+            break;
+        }
+        d *= 0.5;
+    }
+    if x < 0.0 { -r } else { r }
+}
+
+pub fn root(a: f64) -> f64 {
+    if a == 0.0 {
+        return 0.0;
+    }
+    assert!(a > 0.0);
+    let mut x = f64::from_bits((a.to_bits() >> 1) + 0x1ff8000000000000u64);
+    for _ in 0..6 {
+        x = 0.5 * (x + a / x);
+    }
+    x
+}
+// Geometry always works in a few turns. Normalize external phase angles first.
+pub fn sine(a: f64) -> f64 {
+    assert!(a.abs() < 100.0);
+    let mut x = a;
+    while x > TAU * 0.5 {
+        x -= TAU;
+    }
+    while x < -TAU * 0.5 {
+        x += TAU;
+    }
+    if x > TAU * 0.25 {
+        x = TAU * 0.5 - x;
+    }
+    if x < -TAU * 0.25 {
+        x = -TAU * 0.5 - x;
+    }
+    // Through degree 23. On [-pi/2,pi/2], the first omitted term is < 6e-21.
+    let mut t = x;
+    let mut sum = x;
+    let mut k = 2.0;
+    for _ in 0..11 {
+        t *= -x * x / (k * (k + 1.0));
+        sum += t;
+        k += 2.0;
+    }
+    sum
+}
+pub fn cosine(a: f64) -> f64 {
+    sine(a + TAU * 0.25)
+}
+pub fn angle(y: f64, x: f64) -> f64 {
+    let a = x.abs();
+    let b = y.abs();
+    if a + b == 0.0 {
+        return 0.0;
+    }
+    let mut t = if a >= b { b / a } else { a / b };
+    // Reduce atan to at most pi/16, then use its alternating series.
+    for _ in 0..2 {
+        t = t / (1.0 + root(1.0 + t * t));
+    }
+    let mut z = t;
+    let mut k = 3.0;
+    let mut sum = t;
+    for _ in 0..12 {
+        z *= -t * t;
+        sum += z / k;
+        k += 2.0;
+    }
+    sum *= 4.0;
+    if b > a {
+        sum = TAU * 0.25 - sum;
+    }
+    if x < 0.0 {
+        sum = TAU * 0.5 - sum;
+    }
+    if y < 0.0 {
+        -sum
+    } else {
+        sum
+    }
+}

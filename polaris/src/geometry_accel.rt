@@ -1,0 +1,161 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+mod numeric { include!("geometry_numeric.rs"); }
+mod mixer {
+    include!("geometry_weight_mix.rs");
+
+    #[repr(C)]
+    pub struct Weight { group:u32, value:f32 }
+    #[no_mangle]
+    pub unsafe extern "C" fn meldor_mix_weights(n:usize,a:*const *const Weight,b:*const *const Weight,
+      org:*mut f32,out:*mut f32,da:f32,db:f32,flags:u32,op:u32){
+        if n==0{return}
+        // The caller owns n pointers per group and n writable floats per output.
+        // No output is read until the complete array has been initialized.
+        macro_rules! apply { ($mode:expr)=>{{
+            for i in 0..n {
+                let pa=*a.add(i);let pb=*b.add(i);
+                let x=if pa.is_null(){da}else{(*pa).value};
+                let y=if pb.is_null(){db}else{(*pb).value};
+                let x=if flags&1!=0{1.0-x}else{x};
+                let y=if flags&2!=0{1.0-y}else{y};
+                org.add(i).write(x);
+                out.add(i).write(mixed(x as f64,y as f64,$mode) as f32);
+            }
+        }}}
+        match op as usize {
+            ADD=>apply!(ADD), SUBTRACT=>apply!(SUBTRACT), MULTIPLY=>apply!(MULTIPLY),
+            DIFFERENCE=>apply!(DIFFERENCE),AVERAGE=>apply!(AVERAGE),
+            MINIMUM=>apply!(MINIMUM), MAXIMUM=>apply!(MAXIMUM),_=>unreachable!()
+        }
+    }
+}
+
+mod material_hash { include!("geometry_material_hash.rs"); }
+mod mesh_primitive { include!("geometry_mesh_primitive.rs"); }
+mod mesh_primitive_ico_sphere { include!("geometry_mesh_primitive_ico_sphere.rs"); }
+#[repr(C)]
+pub struct View {
+    pos:*const [f32;3],edges:*const [i32;2],corners:*const i32,uv:*const [f32;2],
+    nv:i32,ne:i32,nf:i32
+}
+#[no_mangle]
+pub unsafe extern "C" fn meldor_ico(n:i32,r:f32,view:*mut View)->*mut mesh_primitive::Mesh32 {
+    let mut m=Box::new(mesh_primitive::mesh32());
+    mesh_primitive_ico_sphere::ico_sphere_into(r as f64,n as i64,&mut m);
+    view.write(View{pos:m.positions.as_ptr(),edges:m.edges.as_ptr(),corners:m.corner_verts.as_ptr(),uv:m.uv.as_ptr(),
+      nv:m.positions.len() as i32,ne:m.edges.len() as i32,nf:(m.face_offsets.len()-1) as i32});
+    Box::into_raw(m)
+}
+#[no_mangle]
+pub unsafe extern "C" fn meldor_ico_free(m:*mut mesh_primitive::Mesh32){drop(Box::from_raw(m))}
+
+
+mod uv190 { include!("geometry_uv190.rs"); }
+
+#[no_mangle]
+pub extern "C" fn layout190(s:i32,r:i32)->i32{uv190::layout(s as i64,r as i64).is_ok() as i32}
+// The caller gives disjoint row ranges, with the final offset owned by the last row.
+unsafe fn region<'a,T>(p:*mut T,span:(usize,usize))->&'a mut [T] {
+ let n=span.1-span.0;let a=p.add(span.0);
+ a.write_bytes(0,n);
+ std::slice::from_raw_parts_mut(a,n)
+}
+#[no_mangle]
+pub unsafe extern "C" fn rows190(s:i32,r:i32,a:i32,b:i32,e:*mut [i32;2],f:*mut i32,v:*mut i32,c:*mut i32,u:*mut [f32;2])->i32{
+ let Ok(l)=uv190::layout(s as i64,r as i64) else{return 0};
+ if a<0||a>=b||b>r{return 0}
+ let (a,b)=(a as usize,b as usize);
+ let z=uv190::span(&l,a,b);
+ uv190::write_rows(&l,a,b,region(e,z.edges),region(f,z.offsets),region(v,z.corners),Some(region(c,z.corners)),if u.is_null(){None}else{Some(region(u,z.corners))}) as i32
+}
+
+mod cone192 { include!("geometry_cone192.rs"); }
+
+use cone192::ConeLayout;
+#[no_mangle]
+pub unsafe extern "C" fn plan192(n:i32,s:i32,f:i32,t:f32,b:f32,d:f32,k:i32,v:i32,e:i32,m:i32,c:i32,out:*mut i32)->*mut ConeLayout {
+ let null=std::ptr::null_mut();
+ if ![t,b,d].iter().all(|x|x.is_finite() && *x>=0.0){return null}
+ let Ok(l)=cone192::cone_layout(n.into(),s.into(),f.into(),t.into(),b.into(),d.into(),k as usize) else{return null};
+ if [l.vertices,l.edges,l.faces,l.corners]!=[v as usize,e as usize,m as usize,c as usize]||l.rows==0||l.rows>i32::MAX as usize{return null}
+ *out=l.rows as i32;
+ Box::into_raw(Box::new(l))
+}
+#[no_mangle]
+pub unsafe extern "C" fn release192(p:*mut ConeLayout){drop(Box::from_raw(p))}
+#[no_mangle]
+pub unsafe extern "C" fn rows192(p:*const ConeLayout,a:i32,b:i32,e:*mut [i32;2],f:*mut i32,v:*mut i32,c:*mut i32,u:*mut [f32;2])->i32{
+ let l=&*p;
+ if a<0||a>=b||b as usize>l.rows{return 0}
+ let (a,b)=(a as usize,b as usize);
+ let z=cone192::cone_span(l,a,b);
+ if z.edges.1>l.edges||z.offsets.1>l.faces+1||z.corners.1>l.corners{return 0}
+ cone192::cone_write_rows(l,a,b,None,region(e,z.edges),region(f,z.offsets),region(v,z.corners),Some(region(c,z.corners)),if u.is_null(){None}else{Some(region(u,z.corners))}) as i32
+}
+
+mod split201 { include!("geometry_split201.rs"); }
+
+#[repr(C)]
+pub struct SplitView201{
+ edges:*const [i32;2],cv:*const i32,ce:*const i32,vo:*const i32,eo:*const i32,nv:i32,ne:i32,
+}
+#[no_mangle]
+pub unsafe extern "C" fn split_plan201(nv:i32,ne:i32,nf:i32,nc:i32,e:*const [i32;2],f:*const i32,v:*const i32,c:*const i32,sel:*const bool,threads:i32,out:*mut SplitView201)->*mut split201::Split32{
+ use std::{ptr::null_mut,slice::from_raw_parts as span};
+ if nv<=0||ne<=0||nf<=0||nc<=0||e.is_null()||f.is_null()||v.is_null()||c.is_null()||sel.is_null()||out.is_null(){return null_mut()}
+ let m=split201::Lists32{vertex_count:nv as usize,edges:span(e,ne as usize),face_offsets:span(f,nf as usize+1),corner_verts:span(v,nc as usize),corner_edges:span(c,nc as usize)};
+ let split201::Outcome32::Split(s)=split201::split_edges32_outcome(&m,span(sel,ne as usize),threads.clamp(1,4) as usize) else{return null_mut()};
+ if !s.done||s.vertex_count!=m.vertex_count+s.vertex_origin.len()||s.edges.len()!=m.edges.len()+s.edge_origin.len()||s.corner_verts.len()!=nc as usize||s.corner_edges.len()!=nc as usize||s.edges.len()>i32::MAX as usize||s.vertex_count>i32::MAX as usize{return null_mut()}
+ *out=SplitView201{edges:s.edges.as_ptr(),cv:s.corner_verts.as_ptr(),ce:s.corner_edges.as_ptr(),vo:s.vertex_origin.as_ptr(),eo:s.edge_origin.as_ptr(),nv:s.vertex_origin.len() as i32,ne:s.edge_origin.len() as i32};
+ Box::into_raw(Box::new(s))
+}
+#[no_mangle]
+pub unsafe extern "C" fn split_release201(p:*mut split201::Split32){drop(Box::from_raw(p))}
+
+mod numeric202 { include!("geometry_numeric202.rs"); }
+
+mod curve { include!("geometry_curve.rs"); }
+
+mod curve_frame { include!("geometry_curve_frame.rs"); }
+
+mod curve_primitive { include!("geometry_curve_primitive.rs"); }
+
+#[no_mangle]
+pub extern "C" fn workers202()->i32{
+ #[cfg(windows)]
+ unsafe {
+  #[link(name="kernel32")]
+  extern "system" {
+   fn GetCurrentProcess()->*mut std::ffi::c_void;
+   fn GetProcessAffinityMask(process:*mut std::ffi::c_void, available:*mut usize, system:*mut usize)->i32;
+  }
+  let (mut available,mut system)=(0usize,0usize);
+  if GetProcessAffinityMask(GetCurrentProcess(),&mut available,&mut system)==0 {return 0;}
+  return available.count_ones() as i32;
+ }
+ #[cfg(not(windows))]
+ {std::thread::available_parallelism().map_or(0,|n|n.get() as i32)}
+}
+#[no_mangle]
+pub unsafe extern "C" fn curve202(n:i32,inner:f32,outer:f32,twist:f32,first:i32,len:i32,p:*mut [f32;3])->i32{
+ let out=std::slice::from_raw_parts_mut(p,len as usize);
+ if inner<0.0 {curve_primitive::circle_radius_write(n.into(),outer.into(),first as usize,out) as i32}
+ else {curve_primitive::star_write((n/2).into(),inner.into(),outer.into(),twist.into(),first as usize,out) as i32}
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bez207(n:usize,p:*const [f32;3],l:*const [f32;3],r:*const [f32;3],a:*const f32,t:*const f32,d:*mut [f32;3],ra:*mut f32,ti:*mut f32)->i32{
+ use std::slice::{from_raw_parts as read,from_raw_parts_mut as write};
+ let first=0usize;
+ let (left,right,points)=(read(l,n),read(r,n),read(p,n));
+ let radius=if a.is_null(){&[][..]}else{read(a,n)};
+ let angles=if t.is_null(){&[][..]}else{read(t,n)};
+ let pos=write(d,3*n);
+ let rad=if ra.is_null(){&mut [][..]}else{write(ra,3*n)};
+ let tilt=if ti.is_null(){&mut [][..]}else{write(ti,3*n)};
+
+ let b=curve_spline_type::BezierLists{positions:points,handles_left:left,handles_right:right,radius,tilt:angles,curve_offsets:&[]};
+ curve_spline_type::write_nurbs_range(&b,first,pos,rad,tilt) as i32
+}
+mod curve_spline_type { include!("geometry_curve_spline_type.rs"); }

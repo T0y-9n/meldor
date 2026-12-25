@@ -1,0 +1,1463 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Split Edges (Issue #128, group 3): Blender 5.3.1's Split Edges node,
+// worked out from the meshes it makes (no code copied): see
+// work/mesh_split_edges/README.md. The mesh is the Primitive of
+// mesh_primitive.rt.
+//
+//   let s = mesh_split_edges::split_edges(&mesh, &selected_edges);
+//   // s.mesh, s.vertex_origin (the vertex each new vertex copies),
+//   // s.edge_origin (the edge each appended edge copies), s.corner_edges
+//
+// Measured (120 random meshes: grids with holes, triangles, longer faces,
+// faces turned round, fins with three faces on an edge, loose edges and
+// vertices, edges with their ends either way round):
+// - Only vertices at the end of a selected edge (any selected edge: on
+//   faces, on a border, or loose) change; every other vertex keeps its
+//   faces together, even faces that meet only at it.
+// - At such a vertex the faces round it fall into groups: two faces are in
+//   one group when they share an edge at the vertex that is not split (a
+//   split edge is a selected edge with two or more faces). The groups go
+//   in order of their lowest face, and each selected loose edge at the
+//   vertex is a group of its own after them, in edge order. The last face
+//   group keeps the vertex (with no face group, the last loose edge); every
+//   other group gets a new vertex at the same place. New vertices come
+//   after the old ones, by the vertex they copy, then by group.
+// - Edges on faces: each face of the edge, in face order, sees it between
+//   its own corners' vertices; the first such pair stays at the edge's
+//   index, each other different pair is a new edge after all the old ones,
+//   in the order of the edges they copy. Every edge on a face is written low
+//   vertex first, whether or not it changed. Loose edges keep their ends'
+//   order, an end taking its new vertex.
+// - Each corner's edge follows: the edge its face sees from that corner to
+//   the next.
+
+use crate::geometry_accel::mesh_primitive::Primitive;
+
+pub struct Split {
+    pub mesh: Primitive,
+    // for each vertex after the old ones, the vertex it copies
+    pub vertex_origin: Vec<usize>,
+    // for each edge after the old ones, the edge it copies
+    pub edge_origin: Vec<usize>,
+    // each corner's edge in the new mesh
+    pub corner_edges: Vec<usize>,
+    // false (the mesh given back as it was, nothing else) when an edge's
+    // end is not a vertex, a selection is not one per edge, or a face's
+    // side has no edge
+    pub done: bool,
+}
+
+const NONE: usize = usize::MAX;
+
+fn unchanged(m: &Primitive) -> Split {
+    Split { mesh: copy(m), vertex_origin: Vec::new(), edge_origin: Vec::new(), corner_edges: Vec::new(), done: false }
+}
+
+fn copy(m: &Primitive) -> Primitive {
+    Primitive { refused: m.refused, positions: m.positions.clone(), edges: m.edges.clone(), face_starts: m.face_starts.clone(), corner_vertex: m.corner_vertex.clone(), uv: m.uv.clone() }
+}
+
+// Each corner's edge (from its vertex to the next corner's), looked up
+// among the edges by their low vertex; NONE where the mesh has no edge.
+pub fn corner_edges_of(m: &Primitive) -> Vec<usize> {
+    let nv = m.positions.len();
+    let mut start = vec![0usize; nv + 1];
+    for e in &m.edges {
+        let lo = if e[0] < e[1] { e[0] } else { e[1] };
+        start[lo + 1] += 1;
+    }
+    for v in 0..nv {
+        start[v + 1] += start[v];
+    }
+    let mut fill = start.clone();
+    let mut by_low = vec![0usize; m.edges.len()];
+    for k in 0..m.edges.len() {
+        let e = m.edges[k];
+        let lo = if e[0] < e[1] { e[0] } else { e[1] };
+        by_low[fill[lo]] = k;
+        fill[lo] += 1;
+    }
+    let corners = m.corner_vertex.len();
+    let mut out = vec![NONE; corners];
+    let faces = m.face_starts.len().saturating_sub(1);
+    for f in 0..faces {
+        let (a, b) = (m.face_starts[f], m.face_starts[f + 1]);
+        for c in a..b {
+            let v = m.corner_vertex[c];
+            let w = m.corner_vertex[if c + 1 == b { a } else { c + 1 }];
+            let (lo, hi) = if v < w { (v, w) } else { (w, v) };
+            for j in start[lo]..start[lo + 1] {
+                let e = m.edges[by_low[j]];
+                if (e[0] == lo && e[1] == hi) || (e[0] == hi && e[1] == lo) {
+                    out[c] = by_low[j];
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn find(parent: &mut Vec<u32>, x: usize) -> usize {
+    let mut r = x;
+    while parent[r] as usize != r {
+        r = parent[r] as usize;
+    }
+    let mut y = x;
+    while parent[y] as usize != r {
+        let up = parent[y] as usize;
+        parent[y] = r as u32;
+        y = up;
+    }
+    r
+}
+
+// Joins two corners' groups under the lower root.
+fn union(parent: &mut Vec<u32>, a: usize, b: usize) {
+    let (ra, rb) = (find(parent, a), find(parent, b));
+    if ra < rb {
+        parent[rb] = ra as u32;
+    } else if rb < ra {
+        parent[ra] = rb as u32;
+    }
+}
+
+pub fn split_edges(m: &Primitive, selected: &Vec<bool>) -> Split {
+    if m.corner_vertex.len() != m.face_starts.last().cloned().unwrap_or(0) {
+        return unchanged(m);
+    }
+    let ce = corner_edges_of(m);
+    split_edges_with(m, selected, &ce)
+}
+
+// split_edges with each corner's edge given (Blender's mesh keeps them),
+// which saves looking them up. False in `done` (nothing changed) when they
+// are not one per corner or one does not join its corner to the next.
+pub fn split_edges_with(m: &Primitive, selected: &Vec<bool>, ce: &Vec<usize>) -> Split {
+    let nv = m.positions.len();
+    let ne = m.edges.len();
+    let faces = m.face_starts.len().saturating_sub(1);
+    let corners = m.corner_vertex.len();
+    if selected.len() != ne || ce.len() != corners || corners >= u32::MAX as usize || nv >= u32::MAX as usize || ne >= u32::MAX as usize {
+        return unchanged(m);
+    }
+    for e in &m.edges {
+        if e[0] >= nv || e[1] >= nv {
+            return unchanged(m);
+        }
+    }
+    // nothing selected: Blender gives the mesh back as it was, no edge
+    // turned round (25 Dec)
+    let mut any = false;
+    for e in 0..ne {
+        any = any || selected[e];
+    }
+    if !any && ce.len() == corners {
+        let mut s = unchanged(m);
+        s.corner_edges = ce.clone();
+        s.done = true;
+        return s;
+    }
+    // each corner's face; each corner's edge joins it to the next corner
+    let mut face_of = vec![0u32; corners];
+    for f in 0..faces {
+        let (a, b) = (m.face_starts[f], m.face_starts[f + 1]);
+        if a > b || b > corners {
+            return unchanged(m);
+        }
+        for c in a..b {
+            face_of[c] = f as u32;
+            let v = m.corner_vertex[c];
+            let w = m.corner_vertex[if c + 1 == b { a } else { c + 1 }];
+            if v >= nv || ce[c] >= ne {
+                return unchanged(m);
+            }
+            let e = m.edges[ce[c]];
+            if !((e[0] == v && e[1] == w) || (e[0] == w && e[1] == v)) {
+                return unchanged(m);
+            }
+        }
+    }
+    let next_of = |c: usize| -> usize {
+        let f = face_of[c] as usize;
+        if c + 1 == m.face_starts[f + 1] { m.face_starts[f] } else { c + 1 }
+    };
+    // faces on each edge (one per side), the vertices at a selected edge
+    let mut sides = vec![0u32; ne];
+    for c in 0..corners {
+        sides[ce[c]] += 1;
+    }
+    let mut touched = vec![false; nv];
+    let mut loose_count = vec![0u32; nv];
+    for e in 0..ne {
+        if selected[e] {
+            touched[m.edges[e][0]] = true;
+            touched[m.edges[e][1]] = true;
+            if sides[e] == 0 {
+                loose_count[m.edges[e][0]] += 1;
+                if m.edges[e][1] != m.edges[e][0] {
+                    loose_count[m.edges[e][1]] += 1;
+                }
+            }
+        }
+    }
+    let split = |e: usize| -> bool { selected[e] && sides[e] >= 2 };
+    // corners at one vertex are in one group when their faces share an
+    // edge at that vertex that is not split: a union of corners, each side
+    // of an unsplit edge joined to the edge's first side, end to end (only
+    // where an end changes)
+    let mut parent: Vec<u32> = (0..corners as u32).collect();
+    let mut first_side = vec![u32::MAX; ne];
+    for c in 0..corners {
+        let e = ce[c];
+        if sides[e] < 2 || split(e) || !(touched[m.edges[e][0]] || touched[m.edges[e][1]]) {
+            continue;
+        }
+        if first_side[e] == u32::MAX {
+            first_side[e] = c as u32;
+            continue;
+        }
+        let c1 = first_side[e] as usize;
+        let (n1, n2) = (next_of(c1), next_of(c));
+        if m.corner_vertex[c1] == m.corner_vertex[c] {
+            union(&mut parent, c1, c);
+            union(&mut parent, n1, n2);
+        } else {
+            union(&mut parent, c1, n2);
+            union(&mut parent, n1, c);
+        }
+    }
+    // each vertex's face groups, numbered in the order their first corner
+    // comes (so by lowest face); a root's number kept at the root
+    let mut groups = vec![0u32; nv];
+    let mut group_at = vec![u32::MAX; corners];
+    for c in 0..corners {
+        let v = m.corner_vertex[c];
+        if !touched[v] {
+            continue;
+        }
+        let r = find(&mut parent, c);
+        if group_at[r] == u32::MAX {
+            group_at[r] = groups[v];
+            groups[v] += 1;
+        }
+    }
+    // new vertices: by the vertex they copy, then by group (the last face
+    // group, or with none the last loose edge, keeps the vertex)
+    let mut base = vec![0u32; nv];
+    let mut vertex_origin: Vec<usize> = Vec::new();
+    for v in 0..nv {
+        let total = (groups[v] + loose_count[v]) as usize;
+        if touched[v] && total > 1 {
+            base[v] = (nv + vertex_origin.len()) as u32;
+            for _ in 0..total - 1 {
+                vertex_origin.push(v);
+            }
+        }
+    }
+    if nv + vertex_origin.len() >= u32::MAX as usize {
+        return unchanged(m);
+    }
+    let mut corner_vertex = m.corner_vertex.clone();
+    for c in 0..corners {
+        let v = m.corner_vertex[c];
+        if !touched[v] || groups[v] + loose_count[v] < 2 {
+            continue;
+        }
+        let g = group_at[find(&mut parent, c)];
+        let keep = groups[v] - 1;
+        corner_vertex[c] = if g == keep { v } else { base[v] as usize + g as usize };
+    }
+    // loose edges: an end at a split vertex takes its own new vertex (the
+    // vertex's loose edges after its face groups, in edge order)
+    let mut edges = m.edges.clone();
+    let mut loose_seen = vec![0u32; nv];
+    for e in 0..ne {
+        if !(selected[e] && sides[e] == 0) {
+            continue;
+        }
+        let ends = m.edges[e];
+        for k in 0..2 {
+            let v = ends[k];
+            if k == 1 && ends[1] == ends[0] {
+                break;
+            }
+            let (g, l) = (groups[v], loose_count[v]);
+            let i = loose_seen[v];
+            loose_seen[v] += 1;
+            if g + l < 2 {
+                continue;
+            }
+            let at = if g > 0 { base[v] + (g - 1) + i } else if i == l - 1 { v as u32 } else { base[v] + i };
+            edges[e][k] = at as usize;
+        }
+    }
+    // edges on faces: each side, in face order, sees its edge between its
+    // corners' new vertices, low vertex first; the first pair stays, every
+    // other different pair is a new edge, numbered afterwards in the order
+    // of the edges they copy (same edge: in face order)
+    let mut corner_edges = ce.clone();
+    let mut seen = vec![false; ne];
+    // new pairs: (edge, pair), first found in corner order; per edge the
+    // last one made (and each one the one made before it on the same edge)
+    let mut extra: Vec<(u32, [usize; 2])> = Vec::new();
+    let mut extra_before: Vec<u32> = Vec::new();
+    let mut last_extra = vec![u32::MAX; ne];
+    let mut extra_count = vec![0u32; ne + 1];
+    for c in 0..corners {
+        let e = ce[c];
+        let (a, b) = (corner_vertex[c], corner_vertex[next_of(c)]);
+        let key = if a < b { [a, b] } else { [b, a] };
+        if !seen[e] {
+            seen[e] = true;
+            edges[e] = key;
+            continue;
+        }
+        if edges[e] == key {
+            continue;
+        }
+        let mut x = last_extra[e];
+        while x != u32::MAX && extra[x as usize].1 != key {
+            x = extra_before[x as usize];
+        }
+        if x == u32::MAX {
+            x = extra.len() as u32;
+            extra.push((e as u32, key));
+            extra_before.push(last_extra[e]);
+            last_extra[e] = x;
+            extra_count[e + 1] += 1;
+        }
+        // for now the slot of the new pair (numbered below)
+        corner_edges[c] = ne + x as usize;
+    }
+    // number the new edges by the edge they copy (a stable counting sort)
+    for e in 0..ne {
+        extra_count[e + 1] += extra_count[e];
+    }
+    let mut number = vec![0u32; extra.len()];
+    let mut edge_origin = vec![0usize; extra.len()];
+    let mut placed: Vec<[usize; 2]> = vec![[0, 0]; extra.len()];
+    for x in 0..extra.len() {
+        let e = extra[x].0 as usize;
+        let at = extra_count[e] as usize;
+        extra_count[e] += 1;
+        number[x] = at as u32;
+        edge_origin[at] = e;
+        placed[at] = extra[x].1;
+    }
+    for c in 0..corners {
+        if corner_edges[c] >= ne {
+            corner_edges[c] = ne + number[corner_edges[c] - ne] as usize;
+        }
+    }
+    edges.extend_from_slice(&placed);
+    let mut positions = Vec::with_capacity(nv + vertex_origin.len());
+    positions.extend_from_slice(&m.positions);
+    for k in 0..vertex_origin.len() {
+        positions.push(m.positions[vertex_origin[k]]);
+    }
+    let mesh = Primitive { refused: false, positions: positions, edges: edges, face_starts: m.face_starts.clone(), corner_vertex: corner_vertex, uv: m.uv.clone() };
+    Split { mesh: mesh, vertex_origin: vertex_origin, edge_origin: edge_origin, corner_edges: corner_edges, done: true }
+}
+
+// ---------------------------------------------------------------------------
+// Blender's own lists (asked on 25 Dec at 02:15): the same split on 32-bit
+// lists with each corner's edge given, as a Blender mesh keeps them, on up
+// to `threads` threads. The lists, their order and the origins are the
+// same as split_edges_with on the same mesh, whatever the thread count
+// (the passes on threads each write their own range of faces or edges; the
+// passes whose order matters run on one thread).
+
+// A mesh as Blender keeps it: the vertex count, edges, face offsets (faces
+// + 1, from 0), each corner's vertex and each corner's edge.
+pub struct Lists32<'a> {
+    pub vertex_count: usize,
+    pub edges: &'a [[i32; 2]],
+    pub face_offsets: &'a [i32],
+    pub corner_verts: &'a [i32],
+    pub corner_edges: &'a [i32],
+}
+
+// The split mesh: the vertex count, the edges, each corner's vertex and
+// edge (the face offsets do not change), and for each vertex and edge
+// after the old ones the one it copies. A vertex attribute (positions
+// too) or an edge attribute is carried with carry_vertices and
+// carry_edges; face and corner attributes (UV maps among them) stay as
+// they are, since the faces and corners keep their order.
+pub struct Split32 {
+    pub vertex_count: usize,
+    pub edges: Vec<[i32; 2]>,
+    pub corner_verts: Vec<i32>,
+    pub corner_edges: Vec<i32>,
+    pub vertex_origin: Vec<i32>,
+    pub edge_origin: Vec<i32>,
+    // false (every list empty) when the lists do not fit together
+    pub done: bool,
+}
+
+fn refused32() -> Split32 {
+    Split32 { vertex_count: 0, edges: Vec::new(), corner_verts: Vec::new(), corner_edges: Vec::new(), vertex_origin: Vec::new(), edge_origin: Vec::new(), done: false }
+}
+
+// A vertex attribute after the split: the old values, then each new
+// vertex's copy of its origin's. None, before anything is read, when the
+// values are not one per old vertex (asked on 25 Dec at 02:26), or the
+// split was refused.
+pub fn carry_vertices<T: Copy>(values: &[T], s: &Split32) -> Option<Vec<T>> {
+    if !s.done || s.vertex_count < s.vertex_origin.len() {
+        return None;
+    }
+    carry(values, s.vertex_count - s.vertex_origin.len(), &s.vertex_origin)
+}
+
+// An edge attribute after the split, as carry_vertices (one per old edge).
+pub fn carry_edges<T: Copy>(values: &[T], s: &Split32) -> Option<Vec<T>> {
+    if !s.done || s.edges.len() < s.edge_origin.len() {
+        return None;
+    }
+    carry(values, s.edges.len() - s.edge_origin.len(), &s.edge_origin)
+}
+
+fn carry<T: Copy>(values: &[T], old: usize, origin: &[i32]) -> Option<Vec<T>> {
+    if values.len() != old {
+        return None;
+    }
+    for k in 0..origin.len() {
+        if origin[k] < 0 || origin[k] as usize >= old {
+            return None;
+        }
+    }
+    let mut out = Vec::with_capacity(old + origin.len());
+    out.extend_from_slice(values);
+    for k in 0..origin.len() {
+        out.push(values[origin[k] as usize]);
+    }
+    Some(out)
+}
+
+// How split_edges32's passes over ranges run (asked on 25 Dec at 03:01):
+// OneThread on the calling thread, one range after another, with no thread
+// started anywhere in it; Threads with a scoped thread for each range. The
+// passes write separate ranges, so the lists are the same either way.
+trait Run {
+    // the ranges to cut a pass into
+    fn threads(asked: usize) -> usize;
+    // f(a, b) for each range; true when every one gives true
+    fn check<F: Fn(usize, usize) -> bool + Sync>(parts: &[(usize, usize)], f: &F) -> bool;
+    // f(slice, a, b) for each range's slice; true when every one gives true
+    fn each<T: Send, F: Fn(&mut [T], usize, usize) -> bool + Sync>(slices: Vec<&mut [T]>, parts: &[(usize, usize)], f: &F) -> bool;
+    // f(a slice, b slice, a, b) for each range, its answers in order
+    fn each2<A: Send, B: Send, Q: Send, F: Fn(&mut [A], &mut [B], usize, usize) -> Q + Sync>(a: Vec<&mut [A]>, b: Vec<&mut [B]>, parts: &[(usize, usize)], f: &F) -> Vec<Q>;
+}
+
+struct OneThread;
+struct Threads;
+
+impl Run for OneThread {
+    fn threads(_asked: usize) -> usize {
+        1
+    }
+    fn check<F: Fn(usize, usize) -> bool + Sync>(parts: &[(usize, usize)], f: &F) -> bool {
+        let mut all = true;
+        for p in 0..parts.len() {
+            all = f(parts[p].0, parts[p].1) && all;
+        }
+        all
+    }
+    fn each<T: Send, F: Fn(&mut [T], usize, usize) -> bool + Sync>(slices: Vec<&mut [T]>, parts: &[(usize, usize)], f: &F) -> bool {
+        let mut all = true;
+        let mut p = 0;
+        for s in slices {
+            all = f(s, parts[p].0, parts[p].1) && all;
+            p += 1;
+        }
+        all
+    }
+    fn each2<A: Send, B: Send, Q: Send, F: Fn(&mut [A], &mut [B], usize, usize) -> Q + Sync>(a: Vec<&mut [A]>, b: Vec<&mut [B]>, parts: &[(usize, usize)], f: &F) -> Vec<Q> {
+        let mut out = Vec::new();
+        let mut bs = b.into_iter();
+        let mut p = 0;
+        for x in a {
+            match bs.next() {
+                Some(y) => out.push(f(x, y, parts[p].0, parts[p].1)),
+                None => break,
+            }
+            p += 1;
+        }
+        out
+    }
+}
+
+impl Run for Threads {
+    fn threads(asked: usize) -> usize {
+        if asked < 1 { 1 } else { asked }
+    }
+    fn check<F: Fn(usize, usize) -> bool + Sync>(parts: &[(usize, usize)], f: &F) -> bool {
+        if parts.len() < 2 {
+            return OneThread::check(parts, f);
+        }
+        let mut all = true;
+        std::thread::scope(|sc| {
+            let mut handles = Vec::new();
+            for p in 0..parts.len() {
+                let (a, b) = parts[p];
+                handles.push(sc.spawn(move || f(a, b)));
+            }
+            for h in handles {
+                match h.join() {
+                    Ok(true) => {}
+                    _ => all = false,
+                }
+            }
+        });
+        all
+    }
+    fn each<T: Send, F: Fn(&mut [T], usize, usize) -> bool + Sync>(slices: Vec<&mut [T]>, parts: &[(usize, usize)], f: &F) -> bool {
+        if parts.len() < 2 {
+            return OneThread::each(slices, parts, f);
+        }
+        let mut all = true;
+        std::thread::scope(|sc| {
+            let mut handles = Vec::new();
+            let mut p = 0;
+            for s in slices {
+                let (a, b) = parts[p];
+                handles.push(sc.spawn(move || f(s, a, b)));
+                p += 1;
+            }
+            for h in handles {
+                match h.join() {
+                    Ok(true) => {}
+                    _ => all = false,
+                }
+            }
+        });
+        all
+    }
+    fn each2<A: Send, B: Send, Q: Send, F: Fn(&mut [A], &mut [B], usize, usize) -> Q + Sync>(a: Vec<&mut [A]>, b: Vec<&mut [B]>, parts: &[(usize, usize)], f: &F) -> Vec<Q> {
+        if parts.len() < 2 {
+            return OneThread::each2(a, b, parts, f);
+        }
+        let mut out = Vec::new();
+        std::thread::scope(|sc| {
+            let mut handles = Vec::new();
+            let mut bs = b.into_iter();
+            let mut p = 0;
+            for x in a {
+                let y = match bs.next() {
+                    Some(y) => y,
+                    None => break,
+                };
+                let (s, e) = parts[p];
+                handles.push(sc.spawn(move || f(x, y, s, e)));
+                p += 1;
+            }
+            for h in handles {
+                if let Ok(q) = h.join() {
+                    out.push(q);
+                }
+            }
+        });
+        out
+    }
+}
+
+// `list` cut at the given ranges (rising, joined end to start, from 0).
+fn split_ranges<'a, T>(list: &'a mut [T], ranges: &[(usize, usize)]) -> Vec<&'a mut [T]> {
+    let mut out = Vec::new();
+    let mut rest = list;
+    let mut at = 0;
+    for r in 0..ranges.len() {
+        let (here, after) = rest.split_at_mut(ranges[r].1 - at);
+        out.push(here);
+        rest = after;
+        at = ranges[r].1;
+    }
+    out
+}
+
+// Up to `parts` ranges of faces with about the same number of corners.
+fn face_parts(offsets: &[i32], parts: usize) -> Vec<(usize, usize)> {
+    let faces = offsets.len() - 1;
+    let corners = offsets[faces] as usize;
+    let mut out = Vec::new();
+    let mut a = 0;
+    for p in 1..parts + 1 {
+        let want = corners * p / parts;
+        let mut b = a;
+        while b < faces && (offsets[b] as usize) < want {
+            b += 1;
+        }
+        if p == parts {
+            b = faces;
+        }
+        if b > a {
+            out.push((a, b));
+        }
+        a = b;
+    }
+    out
+}
+
+// Splits `list` into the corner ranges of `parts` (faces a..b).
+fn corner_slices<'a, T>(list: &'a mut [T], offsets: &[i32], parts: &[(usize, usize)]) -> Vec<&'a mut [T]> {
+    let mut out = Vec::new();
+    let mut rest = list;
+    let mut at = 0;
+    for p in 0..parts.len() {
+        let end = offsets[parts[p].1] as usize;
+        let (here, after) = rest.split_at_mut(end - at);
+        out.push(here);
+        rest = after;
+        at = end;
+    }
+    out
+}
+
+// Each corner's faces checked: offsets rising from 0 to the corner count,
+// vertices and edges in range, each corner's edge joining it to the next.
+fn faces_fit(m: &Lists32, a: usize, b: usize) -> bool {
+    let nv = m.vertex_count;
+    let ne = m.edges.len();
+    for f in a..b {
+        let (s, t) = (m.face_offsets[f], m.face_offsets[f + 1]);
+        if s < 0 || t <= s {
+            return false;
+        }
+        let (s, t) = (s as usize, t as usize);
+        if t > m.corner_verts.len() {
+            return false;
+        }
+        for c in s..t {
+            let v = m.corner_verts[c];
+            let w = m.corner_verts[if c + 1 == t { s } else { c + 1 }];
+            let e = m.corner_edges[c];
+            if v < 0 || v as usize >= nv || e < 0 || e as usize >= ne {
+                return false;
+            }
+            let ends = m.edges[e as usize];
+            if !((ends[0] == v && ends[1] == w) || (ends[0] == w && ends[1] == v)) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// With one edge in SPARSE_BELOW selected or fewer, split_edges32 works
+// only round the vertices that change (25 Dec 02:26). On a 1,000 x 1,000
+// grid the sparse way was the faster up to about one edge in 30 (1 in 100:
+// 45 to 56 ms against 113 to 117; 1 in 30: about even; 1 in 10: 291 to
+// 308 against 140 to 149).
+pub const SPARSE_BELOW: usize = 32;
+
+// What split_edges32_outcome gives (asked on 25 Dec at 02:46): with
+// nothing selected, Unchanged, so that the caller keeps its own lists and
+// nothing is copied; otherwise the split, or Refused (lists that do not
+// fit together).
+pub enum Outcome32 {
+    Unchanged,
+    Split(Split32),
+    Refused,
+}
+
+// split_edges32 that copies nothing when nothing is selected: the selection
+// is read first (one pass over it, nothing else), and with no edge selected
+// the answer is Unchanged, the mesh to be kept as it is (Blender gives it
+// back with not even an edge turned round).
+pub fn split_edges32_outcome(m: &Lists32, selected: &[bool], threads: usize) -> Outcome32 {
+    if selected.len() != m.edges.len() {
+        return Outcome32::Refused;
+    }
+    let mut any = false;
+    for e in 0..selected.len() {
+        if selected[e] {
+            any = true;
+            break;
+        }
+    }
+    if !any {
+        return Outcome32::Unchanged;
+    }
+    let s = split_edges32(m, selected, threads);
+    if s.done { Outcome32::Split(s) } else { Outcome32::Refused }
+}
+
+// split_edges32_outcome on the calling thread only (asked on 25 Dec at
+// 03:01): nothing it reaches starts a thread, for builds that run without
+// them (the Rattle reference build). The same answers as with threads.
+pub fn split_edges32_outcome_one_thread(m: &Lists32, selected: &[bool]) -> Outcome32 {
+    if selected.len() != m.edges.len() {
+        return Outcome32::Refused;
+    }
+    let mut any = false;
+    for e in 0..selected.len() {
+        if selected[e] {
+            any = true;
+            break;
+        }
+    }
+    if !any {
+        return Outcome32::Unchanged;
+    }
+    let s = way32::<OneThread>(m, selected, 1, None);
+    if s.done { Outcome32::Split(s) } else { Outcome32::Refused }
+}
+
+// split_edges32 on the calling thread only: no thread is started anywhere
+// it reaches (25 Dec 03:01).
+pub fn split_edges32_one_thread(m: &Lists32, selected: &[bool]) -> Split32 {
+    way32::<OneThread>(m, selected, 1, None)
+}
+
+// split_edges32 decides by the selection: nothing selected gives the lists
+// back as they are (Blender turns no edge round then); one edge in
+// SPARSE_BELOW or fewer, the sparse way; more, the dense way. Both give the
+// same lists.
+pub fn split_edges32(m: &Lists32, selected: &[bool], threads: usize) -> Split32 {
+    split_edges32_way(m, selected, threads, None)
+}
+
+// split_edges32 with the way named: Some(true) sparse, Some(false) dense,
+// None by the selection (for the tests and timings that hold the two
+// together).
+pub fn split_edges32_way(m: &Lists32, selected: &[bool], threads: usize, sparse: Option<bool>) -> Split32 {
+    if threads <= 1 {
+        way32::<OneThread>(m, selected, 1, sparse)
+    } else {
+        way32::<Threads>(m, selected, threads, sparse)
+    }
+}
+
+fn way32<R: Run>(m: &Lists32, selected: &[bool], threads: usize, sparse: Option<bool>) -> Split32 {
+    let nv = m.vertex_count;
+    let ne = m.edges.len();
+    let corners = m.corner_verts.len();
+    if m.face_offsets.is_empty() || m.corner_edges.len() != corners || selected.len() != ne || nv >= i32::MAX as usize || corners >= i32::MAX as usize || ne >= i32::MAX as usize {
+        return refused32();
+    }
+    let faces = m.face_offsets.len() - 1;
+    if m.face_offsets[0] != 0 || m.face_offsets[faces] as usize != corners {
+        return refused32();
+    }
+    let mut chosen: Vec<u32> = Vec::new();
+    for e in 0..ne {
+        if selected[e] {
+            chosen.push(e as u32);
+        }
+    }
+    if chosen.is_empty() {
+        return Split32 { vertex_count: nv, edges: m.edges.to_vec(), corner_verts: m.corner_verts.to_vec(), corner_edges: m.corner_edges.to_vec(), vertex_origin: Vec::new(), edge_origin: Vec::new(), done: true };
+    }
+    let use_sparse = match sparse {
+        Some(x) => x,
+        None => chosen.len() * SPARSE_BELOW <= ne,
+    };
+    if use_sparse {
+        sparse32::<R>(m, selected, &chosen, threads)
+    } else {
+        dense32::<R>(m, selected, threads)
+    }
+}
+
+fn dense32<R: Run>(m: &Lists32, selected: &[bool], threads: usize) -> Split32 {
+    let nv = m.vertex_count;
+    let ne = m.edges.len();
+    let corners = m.corner_verts.len();
+    let faces = m.face_offsets.len() - 1;
+    for e in 0..ne {
+        let ends = m.edges[e];
+        if ends[0] < 0 || ends[1] < 0 || ends[0] as usize >= nv || ends[1] as usize >= nv {
+            return refused32();
+        }
+    }
+    let threads = R::threads(threads);
+    let parts = face_parts(m.face_offsets, if corners < 65_536 { 1 } else { threads });
+    // 1. every face checked, the ranges on threads
+    let fit = R::check(&parts, &|a: usize, b: usize| faces_fit(m, a, b));
+    if !fit {
+        return refused32();
+    }
+    let ce = m.corner_edges;
+    let cv = m.corner_verts;
+    let offs = m.face_offsets;
+    // 2. sides per edge (2 meaning two or more), the vertices at a
+    // selected edge and their selected loose edges
+    let mut sides = vec![0u8; ne];
+    for c in 0..corners {
+        let e = ce[c] as usize;
+        if sides[e] < 2 {
+            sides[e] += 1;
+        }
+    }
+    let mut touched = vec![false; nv];
+    let mut loose_count = vec![0u32; nv];
+    for e in 0..ne {
+        if selected[e] {
+            let (a, b) = (m.edges[e][0] as usize, m.edges[e][1] as usize);
+            touched[a] = true;
+            touched[b] = true;
+            if sides[e] == 0 {
+                loose_count[a] += 1;
+                if b != a {
+                    loose_count[b] += 1;
+                }
+            }
+        }
+    }
+    // 3. corners joined across each unsplit edge, end to end, where an
+    // end changes (split_edges_with's union, by faces)
+    let mut parent: Vec<u32> = Vec::with_capacity(corners);
+    for c in 0..corners {
+        parent.push(c as u32);
+    }
+    // each edge's first side and the corner after it
+    let mut first_side = vec![[u32::MAX; 2]; ne];
+    for f in 0..faces {
+        let (s, t) = (offs[f] as usize, offs[f + 1] as usize);
+        for c in s..t {
+            let e = ce[c] as usize;
+            if sides[e] < 2 || selected[e] {
+                continue;
+            }
+            let ends = m.edges[e];
+            if !(touched[ends[0] as usize] || touched[ends[1] as usize]) {
+                continue;
+            }
+            let n2 = if c + 1 == t { s } else { c + 1 };
+            if first_side[e][0] == u32::MAX {
+                first_side[e] = [c as u32, n2 as u32];
+                continue;
+            }
+            let (c1, n1) = (first_side[e][0] as usize, first_side[e][1] as usize);
+            if cv[c1] == cv[c] {
+                union(&mut parent, c1, c);
+                union(&mut parent, n1, n2);
+            } else {
+                union(&mut parent, c1, n2);
+                union(&mut parent, n1, c);
+            }
+        }
+    }
+    drop(first_side);
+    // 4. each touched corner's group at its vertex, numbered in the order
+    // the groups' first corners come
+    let mut groups = vec![0u32; nv];
+    let mut group_of = vec![u32::MAX; corners];
+    for c in 0..corners {
+        let v = cv[c] as usize;
+        if !touched[v] {
+            continue;
+        }
+        let r = find(&mut parent, c);
+        if r == c {
+            group_of[c] = groups[v];
+            groups[v] += 1;
+        } else {
+            group_of[c] = group_of[r];
+        }
+    }
+    drop(parent);
+    // 5. new vertices by the vertex they copy, then by group
+    let mut base = vec![0u32; nv];
+    let mut vertex_origin: Vec<i32> = Vec::new();
+    for v in 0..nv {
+        let total = (groups[v] + loose_count[v]) as usize;
+        if touched[v] && total > 1 {
+            base[v] = (nv + vertex_origin.len()) as u32;
+            for _ in 0..total - 1 {
+                vertex_origin.push(v as i32);
+            }
+        }
+    }
+    if nv + vertex_origin.len() >= i32::MAX as usize {
+        return refused32();
+    }
+    // 6. each corner's vertex, the face ranges on threads
+    let mut corner_verts = vec![0i32; corners];
+    {
+        let fill = |out: &mut [i32], a: usize, b: usize| {
+            let first = offs[a] as usize;
+            for c in first..offs[b] as usize {
+                let v = cv[c] as usize;
+                let total = groups[v] + loose_count[v];
+                out[c - first] = if !touched[v] || total < 2 {
+                    v as i32
+                } else {
+                    let g = group_of[c];
+                    if g == groups[v] - 1 { v as i32 } else { (base[v] + g) as i32 }
+                };
+            }
+        };
+        let slices = corner_slices(&mut corner_verts, offs, &parts);
+        R::each(slices, &parts, &|out: &mut [i32], a: usize, b: usize| -> bool {
+            fill(out, a, b);
+            true
+        });
+    }
+    drop(group_of);
+    // 7. loose edges: an end at a split vertex takes its own new vertex
+    let mut edges: Vec<[i32; 2]> = Vec::with_capacity(ne + ne / 2);
+    edges.extend_from_slice(m.edges);
+    let mut loose_seen = vec![0u32; nv];
+    for e in 0..ne {
+        if !(selected[e] && sides[e] == 0) {
+            continue;
+        }
+        let ends = m.edges[e];
+        for k in 0..2 {
+            let v = ends[k] as usize;
+            if k == 1 && ends[1] == ends[0] {
+                break;
+            }
+            let (g, l) = (groups[v], loose_count[v]);
+            let i = loose_seen[v];
+            loose_seen[v] += 1;
+            if g + l < 2 {
+                continue;
+            }
+            let at = if g > 0 { base[v] + (g - 1) + i } else if i == l - 1 { v as u32 } else { base[v] + i };
+            edges[e][k] = at as i32;
+        }
+    }
+    drop(loose_seen);
+    // 8. edges on faces, in corner order: the first side's pair stays at
+    // the edge (low vertex first), each other different pair is a new edge.
+    // An edge's first new pair is kept beside the edge (most edges have
+    // one at most); further ones (three faces or more) in a short list.
+    // Each corner of a new pair keeps its rank on the edge for now
+    // (negative: -1 - rank).
+    let mut corner_edges = vec![0i32; corners];
+    let mut seen = vec![false; ne];
+    let mut extra_n = vec![0u32; ne + 1];
+    let mut extra_key = vec![[0i32; 2]; ne];
+    // further pairs: (edge, the next further pair on the edge, pair)
+    let mut more: Vec<(u32, u32, [i32; 2])> = Vec::new();
+    let mut more_head = vec![u32::MAX; 0];
+    for f in 0..faces {
+        let (s, t) = (offs[f] as usize, offs[f + 1] as usize);
+        for c in s..t {
+            let e = ce[c] as usize;
+            let (a, b) = (corner_verts[c], corner_verts[if c + 1 == t { s } else { c + 1 }]);
+            let key = if a < b { [a, b] } else { [b, a] };
+            if !seen[e] {
+                seen[e] = true;
+                edges[e] = key;
+                corner_edges[c] = e as i32;
+                continue;
+            }
+            if edges[e] == key {
+                corner_edges[c] = e as i32;
+                continue;
+            }
+            let n = extra_n[e + 1];
+            if n == 0 {
+                extra_key[e] = key;
+                extra_n[e + 1] = 1;
+                corner_edges[c] = -1;
+                continue;
+            }
+            if extra_key[e] == key {
+                corner_edges[c] = -1;
+                continue;
+            }
+            // rank 1 and on: look along the edge's further pairs
+            if more_head.is_empty() {
+                more_head = vec![u32::MAX; ne];
+            }
+            let mut x = more_head[e];
+            let mut rank = 1;
+            let mut last = u32::MAX;
+            while x != u32::MAX && more[x as usize].2 != key {
+                last = x;
+                x = more[x as usize].1;
+                rank += 1;
+            }
+            if x == u32::MAX {
+                let at = more.len() as u32;
+                more.push((e as u32, u32::MAX, key));
+                if last == u32::MAX {
+                    more_head[e] = at;
+                } else {
+                    more[last as usize].1 = at;
+                }
+                extra_n[e + 1] += 1;
+            }
+            corner_edges[c] = -1 - rank as i32;
+        }
+    }
+    drop(seen);
+    // 9. the new edges numbered by the edge they copy, then by rank
+    for e in 0..ne {
+        extra_n[e + 1] += extra_n[e];
+    }
+    let added = extra_n[ne] as usize;
+    if ne + added >= i32::MAX as usize {
+        return refused32();
+    }
+    let mut edge_origin = vec![0i32; added];
+    edges.resize(ne + added, [0, 0]);
+    for e in 0..ne {
+        let (a, b) = (extra_n[e] as usize, extra_n[e + 1] as usize);
+        if b == a {
+            continue;
+        }
+        edges[ne + a] = extra_key[e];
+        edge_origin[a] = e as i32;
+        if b - a > 1 {
+            let mut x = more_head[e];
+            let mut k = a + 1;
+            while x != u32::MAX {
+                edges[ne + k] = more[x as usize].2;
+                edge_origin[k] = e as i32;
+                x = more[x as usize].1;
+                k += 1;
+            }
+        }
+    }
+    drop(extra_key);
+    drop(more);
+    drop(more_head);
+    if added > 0 {
+        let start = &extra_n;
+        let renumber = |out: &mut [i32], first: usize| {
+            for k in 0..out.len() {
+                if out[k] < 0 {
+                    let rank = (-1 - out[k]) as u32;
+                    out[k] = (ne as u32 + start[ce[first + k] as usize] + rank) as i32;
+                }
+            }
+        };
+        let slices = corner_slices(&mut corner_edges, offs, &parts);
+        R::each(slices, &parts, &|out: &mut [i32], a: usize, _b: usize| -> bool {
+            renumber(out, offs[a] as usize);
+            true
+        });
+    }
+    Split32 { vertex_count: nv + vertex_origin.len(), edges: edges, corner_verts: corner_verts, corner_edges: corner_edges, vertex_origin: vertex_origin, edge_origin: edge_origin, done: true }
+}
+
+// Pairs in rising order of their keys: a radix sort, 16 bits at a time
+// from the lowest (keys below 2^64; passes whose digit is the same for
+// every key are skipped).
+fn sort_keys(v: &mut Vec<(u64, [u32; 3])>) {
+    let n = v.len();
+    if n < 2 {
+        return;
+    }
+    let mut other = vec![(0u64, [0u32; 3]); n];
+    let mut from_v = true;
+    for pass in 0..4 {
+        let shift = 16 * pass;
+        let mut count = vec![0usize; 65_537];
+        {
+            let src: &Vec<(u64, [u32; 3])> = if from_v { &*v } else { &other };
+            for k in 0..n {
+                count[((src[k].0 >> shift) & 0xffff) as usize + 1] += 1;
+            }
+            let first = ((src[0].0 >> shift) & 0xffff) as usize;
+            if count[first + 1] == n {
+                continue;
+            }
+        }
+        for d in 0..65_536 {
+            count[d + 1] += count[d];
+        }
+        {
+            let (src, dst): (&Vec<(u64, [u32; 3])>, &mut Vec<(u64, [u32; 3])>) = if from_v { (&*v, &mut other) } else { (&other, &mut *v) };
+            for k in 0..n {
+                let d = ((src[k].0 >> shift) & 0xffff) as usize;
+                dst[count[d]] = src[k];
+                count[d] += 1;
+            }
+        }
+        from_v = !from_v;
+    }
+    if !from_v {
+        v.copy_from_slice(&other);
+    }
+}
+
+// The place of `x` in the rising list, if it is there.
+fn place_of(list: &[u32], x: u32) -> Option<usize> {
+    let (mut lo, mut hi) = (0usize, list.len());
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if list[mid] < x {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo < list.len() && list[lo] == x { Some(lo) } else { None }
+}
+
+// The face that holds corner `c`.
+fn face_at(offsets: &[i32], c: usize) -> usize {
+    let (mut lo, mut hi) = (0usize, offsets.len() - 1);
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        if offsets[mid] as usize <= c {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+fn bit(bits: &[u64], i: usize) -> bool {
+    bits[i >> 6] >> (i & 63) & 1 == 1
+}
+
+// One range of faces for the sparse way: the corner lists copied (each
+// index checked), the edges that have a face marked, the corners at a
+// changing vertex kept.
+struct Copied {
+    fits: bool,
+    has_face: Vec<u64>,
+    at_changing: Vec<u32>,
+    faces_of: Vec<u32>,
+}
+
+fn copy_faces(m: &Lists32, a: usize, b: usize, changing: &[u64], cv_out: &mut [i32], ce_out: &mut [i32]) -> Copied {
+    let (nv, ne) = (m.vertex_count, m.edges.len());
+    let mut r = Copied { fits: true, has_face: vec![0u64; ne / 64 + 1], at_changing: Vec::new(), faces_of: Vec::new() };
+    let first = m.face_offsets[a] as usize;
+    for f in a..b {
+        let (s, t) = (m.face_offsets[f], m.face_offsets[f + 1]);
+        if s < 0 || t <= s {
+            r.fits = false;
+            return r;
+        }
+        for c in s as usize..t as usize {
+            let (v, e) = (m.corner_verts[c], m.corner_edges[c]);
+            if v < 0 || v as usize >= nv || e < 0 || e as usize >= ne {
+                r.fits = false;
+                return r;
+            }
+            cv_out[c - first] = v;
+            ce_out[c - first] = e;
+            r.has_face[e as usize >> 6] |= 1u64 << (e as usize & 63);
+            if bit(changing, v as usize) {
+                r.at_changing.push(c as u32);
+                r.faces_of.push(f as u32);
+            }
+        }
+    }
+    r
+}
+
+// The sparse way (25 Dec 02:26): with few edges selected only the corners
+// round the vertices at their ends are worked on. Two walks over every
+// list remain, both split over threads: the corner lists are copied (each
+// index checked, the edges with a face marked, the corners at a changing
+// vertex picked out), and the edges are copied with those on a face
+// turned low vertex first, as Blender does whenever any edge is selected.
+// The rest goes by short lists: the sides of the edges at the changing
+// vertices (sorted by edge, then corner), the groups round each vertex
+// (a union of the picked corners), the new vertices and edges. Every work
+// list is the size of what changes, except one bit an edge for the faces
+// (on each thread) and one bit a vertex for the changing vertices. Each
+// side that is used is checked to join its corner to the next.
+fn sparse32<R: Run>(m: &Lists32, selected: &[bool], chosen: &[u32], threads: usize) -> Split32 {
+    let nv = m.vertex_count;
+    let ne = m.edges.len();
+    let corners = m.corner_verts.len();
+    let offs = m.face_offsets;
+    let cv_in = m.corner_verts;
+    let ce_in = m.corner_edges;
+    let threads = R::threads(threads);
+    // the changing vertices: the ends of the selected edges
+    let mut changing = vec![0u64; nv / 64 + 1];
+    for k in 0..chosen.len() {
+        let ends = m.edges[chosen[k] as usize];
+        for j in 0..2 {
+            if ends[j] < 0 || ends[j] as usize >= nv {
+                return refused32();
+            }
+            let v = ends[j] as usize;
+            changing[v >> 6] |= 1u64 << (v & 63);
+        }
+    }
+    // each word's count of changing vertices before it, so that a changing
+    // vertex's place among them is one count away
+    let mut before_word = vec![0u32; changing.len()];
+    let mut verts: Vec<u32> = Vec::new();
+    for w in 0..changing.len() {
+        before_word[w] = verts.len() as u32;
+        let mut word = changing[w];
+        while word != 0 {
+            let low = word.trailing_zeros() as usize;
+            verts.push((64 * w + low) as u32);
+            word &= word - 1;
+        }
+    }
+    let rank = |v: usize| -> usize { before_word[v >> 6] as usize + (changing[v >> 6] & ((1u64 << (v & 63)) - 1)).count_ones() as usize };
+    // 1. the corner lists copied, by ranges of faces
+    let parts = face_parts(offs, if corners < 65_536 { 1 } else { threads });
+    let mut corner_verts = vec![0i32; corners];
+    let mut corner_edges = vec![0i32; corners];
+    let mut copied: Vec<Copied> = {
+        let a_parts = corner_slices(&mut corner_verts, offs, &parts);
+        let b_parts = corner_slices(&mut corner_edges, offs, &parts);
+        let ch = &changing;
+        R::each2(a_parts, b_parts, &parts, &|cv_out: &mut [i32], ce_out: &mut [i32], a: usize, b: usize| -> Copied { copy_faces(m, a, b, ch, cv_out, ce_out) })
+    };
+    if copied.len() != parts.len() {
+        return refused32();
+    }
+    let mut picked: Vec<u32> = Vec::new();
+    let mut picked_face: Vec<u32> = Vec::new();
+    let mut has_face: Vec<u64> = Vec::new();
+    for k in 0..copied.len() {
+        if !copied[k].fits {
+            return refused32();
+        }
+        picked.extend_from_slice(&copied[k].at_changing);
+        picked_face.extend_from_slice(&copied[k].faces_of);
+        if k == 0 {
+            has_face = std::mem::take(&mut copied[0].has_face);
+        } else {
+            for w in 0..has_face.len() {
+                has_face[w] |= copied[k].has_face[w];
+            }
+        }
+    }
+    drop(copied);
+    // 2. the edges copied, those on a face low vertex first, by ranges
+    let mut edges: Vec<[i32; 2]> = vec![[0, 0]; ne];
+    {
+        let hf = &has_face;
+        let copy_edges = |out: &mut [[i32; 2]], first: usize| -> bool {
+            for k in 0..out.len() {
+                let ends = m.edges[first + k];
+                if ends[0] < 0 || ends[1] < 0 || ends[0] as usize >= nv || ends[1] as usize >= nv {
+                    return false;
+                }
+                out[k] = if bit(hf, first + k) && ends[1] < ends[0] { [ends[1], ends[0]] } else { ends };
+            }
+            true
+        };
+        let pieces = if ne < 65_536 { 1 } else { threads };
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        for p in 0..pieces {
+            ranges.push((ne * p / pieces, ne * (p + 1) / pieces));
+        }
+        let slices = split_ranges(&mut edges, &ranges);
+        let fits = R::each(slices, &ranges, &|out: &mut [[i32; 2]], a: usize, _b: usize| -> bool { copy_edges(out, a) });
+        if !fits {
+            return refused32();
+        }
+    }
+    // 3. the sides of the edges at changing vertices: from each picked
+    // corner, the side leaving it and the side coming into it
+    let next = |c: usize, f: usize| -> usize { if c + 1 == offs[f + 1] as usize { offs[f] as usize } else { c + 1 } };
+    let prev = |c: usize, f: usize| -> usize { if c == offs[f] as usize { offs[f + 1] as usize - 1 } else { c - 1 } };
+    // the place of a corner among the picked ones (u32::MAX for one at a
+    // vertex that keeps), from a neighbour's place: picked corners are in
+    // corner order, so a picked corner just before or after is one place
+    // away; otherwise (round the end of a face) it is looked up
+    let place_near = |c: usize, near: usize, k: usize| -> u32 {
+        if !bit(&changing, cv_in[c] as usize) {
+            return u32::MAX;
+        }
+        if c + 1 == near && k > 0 && picked[k - 1] as usize == c {
+            return (k - 1) as u32;
+        }
+        if c == near + 1 && k + 1 < picked.len() && picked[k + 1] as usize == c {
+            return (k + 1) as u32;
+        }
+        match place_of(&picked, c as u32) {
+            Some(i) => i as u32,
+            None => u32::MAX,
+        }
+    };
+    // each side as (edge << 32 | corner, [face, place of the corner, place
+    // of the next corner]): from each picked corner the side leaving it and
+    // the side coming into it
+    let mut keys: Vec<(u64, [u32; 3])> = Vec::with_capacity(2 * picked.len());
+    for k in 0..picked.len() {
+        let (c, f) = (picked[k] as usize, picked_face[k] as usize);
+        let (p, n) = (prev(c, f), next(c, f));
+        keys.push((((ce_in[c] as u64) << 32) | c as u64, [f as u32, k as u32, place_near(n, c, k)]));
+        keys.push((((ce_in[p] as u64) << 32) | p as u64, [f as u32, place_near(p, c, k), k as u32]));
+    }
+    sort_keys(&mut keys);
+    let mut sides: Vec<u64> = Vec::with_capacity(keys.len());
+    let mut side_place: Vec<[u32; 2]> = Vec::with_capacity(keys.len());
+    let mut side_next: Vec<u32> = Vec::with_capacity(keys.len());
+    let side_edge = |x: u64| -> usize { (x >> 32) as usize };
+    let side_corner = |x: u64| -> usize { (x & 0xffff_ffff) as usize };
+    for k in 0..keys.len() {
+        if k > 0 && keys[k].0 == keys[k - 1].0 {
+            continue;
+        }
+        let (e, c) = (side_edge(keys[k].0), side_corner(keys[k].0));
+        let n = next(c, keys[k].1[0] as usize);
+        // each side used joins its corner to the next
+        let (v, w) = (cv_in[c], cv_in[n]);
+        let ends = m.edges[e];
+        if !((ends[0] == v && ends[1] == w) || (ends[0] == w && ends[1] == v)) {
+            return refused32();
+        }
+        sides.push(keys[k].0);
+        side_place.push([keys[k].1[1], keys[k].1[2]]);
+        side_next.push(n as u32);
+    }
+    drop(keys);
+    // the edges with sides, as runs in `sides`
+    let mut runs: Vec<(u32, u32, u32)> = Vec::new();
+    let mut k = 0;
+    while k < sides.len() {
+        let e = side_edge(sides[k]);
+        let mut j = k + 1;
+        while j < sides.len() && side_edge(sides[j]) == e {
+            j += 1;
+        }
+        runs.push((e as u32, k as u32, j as u32));
+        k = j;
+    }
+    // selected loose edges counted at their ends
+    let mut groups = vec![0u32; verts.len()];
+    let mut loose_count = vec![0u32; verts.len()];
+    let mut loose: Vec<u32> = Vec::new();
+    let mut r = 0;
+    for k in 0..chosen.len() {
+        let e = chosen[k];
+        while r < runs.len() && runs[r].0 < e {
+            r += 1;
+        }
+        let has_sides = r < runs.len() && runs[r].0 == e;
+        if !has_sides {
+            loose.push(e);
+            let ends = m.edges[e as usize];
+            for j in 0..2 {
+                if j == 1 && ends[1] == ends[0] {
+                    break;
+                }
+                loose_count[rank(ends[j] as usize)] += 1;
+            }
+        }
+    }
+    // 4. the picked corners joined across each unsplit edge, end to end
+    let mut parent: Vec<u32> = Vec::with_capacity(picked.len());
+    for k in 0..picked.len() {
+        parent.push(k as u32);
+    }
+    for r in 0..runs.len() {
+        let (e, a, b) = (runs[r].0 as usize, runs[r].1 as usize, runs[r].2 as usize);
+        if b - a < 2 || selected[e] {
+            continue;
+        }
+        let c1 = side_corner(sides[a]);
+        let [p1, q1] = side_place[a];
+        for k in a + 1..b {
+            let c = side_corner(sides[k]);
+            let [p2, q2] = side_place[k];
+            let pairs = if cv_in[c1] == cv_in[c] { [(p1, p2), (q1, q2)] } else { [(p1, q2), (q1, p2)] };
+            for j in 0..2 {
+                let (x, y) = pairs[j];
+                if x != u32::MAX && y != u32::MAX {
+                    union(&mut parent, x as usize, y as usize);
+                }
+            }
+        }
+    }
+    // 5. the groups round each changing vertex, by their first corner
+    let mut vert_of: Vec<u32> = Vec::with_capacity(picked.len());
+    let mut group_of = vec![0u32; picked.len()];
+    for k in 0..picked.len() {
+        let i = rank(cv_in[picked[k] as usize] as usize);
+        vert_of.push(i as u32);
+        let root = find(&mut parent, k);
+        if root == k {
+            group_of[k] = groups[i];
+            groups[i] += 1;
+        } else {
+            group_of[k] = group_of[root];
+        }
+    }
+    drop(parent);
+    // 6. new vertices by the vertex they copy, then by group
+    let mut base = vec![0u32; verts.len()];
+    let mut vertex_origin: Vec<i32> = Vec::new();
+    for i in 0..verts.len() {
+        let total = (groups[i] + loose_count[i]) as usize;
+        if total > 1 {
+            base[i] = (nv + vertex_origin.len()) as u32;
+            for _ in 0..total - 1 {
+                vertex_origin.push(verts[i] as i32);
+            }
+        }
+    }
+    if nv + vertex_origin.len() >= i32::MAX as usize {
+        return refused32();
+    }
+    for k in 0..picked.len() {
+        let i = vert_of[k] as usize;
+        if groups[i] + loose_count[i] < 2 {
+            continue;
+        }
+        let g = group_of[k];
+        corner_verts[picked[k] as usize] = if g == groups[i] - 1 { verts[i] as i32 } else { (base[i] + g) as i32 };
+    }
+    // 7. selected loose edges: an end at a split vertex takes its own
+    let mut loose_seen = vec![0u32; verts.len()];
+    for k in 0..loose.len() {
+        let e = loose[k] as usize;
+        let ends = m.edges[e];
+        for j in 0..2 {
+            if j == 1 && ends[1] == ends[0] {
+                break;
+            }
+            let i = rank(ends[j] as usize);
+            let (g, l) = (groups[i], loose_count[i]);
+            let seen = loose_seen[i];
+            loose_seen[i] += 1;
+            if g + l < 2 {
+                continue;
+            }
+            let at = if g > 0 { base[i] + (g - 1) + seen } else if seen == l - 1 { verts[i] } else { base[i] + seen };
+            edges[e][j] = at as i32;
+        }
+    }
+    // 8. the edges at changing vertices, in edge order, each one's sides in
+    // corner order: the first side's pair stays at the edge, each other
+    // different pair is a new edge (by the edge it copies, then as found)
+    let mut edge_origin: Vec<i32> = Vec::new();
+    let mut found: Vec<[i32; 2]> = Vec::new();
+    for r in 0..runs.len() {
+        let (e, a, b) = (runs[r].0 as usize, runs[r].1 as usize, runs[r].2 as usize);
+        found.clear();
+        let first_new = edges.len();
+        for k in a..b {
+            let (c, n) = (side_corner(sides[k]), side_next[k] as usize);
+            let (x, y) = (corner_verts[c], corner_verts[n]);
+            let key = if x < y { [x, y] } else { [y, x] };
+            if k == a {
+                edges[e] = key;
+                continue;
+            }
+            if edges[e] == key {
+                continue;
+            }
+            let mut at = 0;
+            while at < found.len() && found[at] != key {
+                at += 1;
+            }
+            if at == found.len() {
+                found.push(key);
+                edges.push(key);
+                edge_origin.push(e as i32);
+            }
+            corner_edges[c] = (first_new + at) as i32;
+        }
+    }
+    if edges.len() >= i32::MAX as usize {
+        return refused32();
+    }
+    Split32 { vertex_count: nv + vertex_origin.len(), edges: edges, corner_verts: corner_verts, corner_edges: corner_edges, vertex_origin: vertex_origin, edge_origin: edge_origin, done: true }
+}

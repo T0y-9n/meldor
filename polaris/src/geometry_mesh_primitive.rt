@@ -1,0 +1,535 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Mesh primitives (Issue #128, group 3): Blender 5.3.1's Mesh Line, Mesh
+// Circle and Grid nodes, worked out from the meshes they make (no code
+// copied): see work/mesh_primitive/README.md.
+//
+//   let m = mesh_primitive::mesh_line(&mesh_primitive::line_settings());
+//   let m = mesh_primitive::mesh_circle(32, 1.0, mesh_primitive::FILL_NONE);
+//   let m = mesh_primitive::grid(1.0, 1.0, 3, 3);
+//
+// Measured:
+// - Mesh Line, Offset mode: Count points from Start Location, each Offset
+//   on from the one before (Count Mode Resolution makes no difference).
+//   End Points mode with Count Mode Total: Count points from Start to End
+//   Location, equally spaced (one point: Start alone). With Count Mode
+//   Resolution: as many points as fit at that spacing from Start towards
+//   End (the length over the spacing, rounded down, plus one), the
+//   spacing at least 0.0001; Start and End on one spot give Start alone.
+//   Edges join each point to the next.
+// - Mesh Circle: nothing below 3 vertices. Vertex i at angle 2 pi i / n,
+//   Radius out, in the XY plane; edges round the ring. N-Gon fill adds one
+//   face over the ring; Triangle Fan adds a centre vertex last, edges from
+//   it to each ring vertex (after the ring's), and a triangle (i, i + 1,
+//   centre) for each side.
+// - Grid: Vertices X columns of Vertices Y, vertex x * Vertices Y + y,
+//   centred, Size X by Size Y (a single column or row sits on the axis).
+//   Edges along Y first (column by column), then along X (row by row);
+//   faces (v, v + Y, v + Y + 1, v + 1), column by column. UV Map: each
+//   corner's vertex position across the size, (x + Size X / 2) / Size X
+//   (0 for a size of 0; a negative size runs it the other way), and the
+//   same in Y. Below 1 vertex either way: nothing.
+// Blender works in single precision, so positions agree to about 1e-6.
+// Settings that ask for more than MOST vertices, edges or face corners, or
+// for more than STEPS points along one line, ring or side (the largest
+// count numeric::real converts), are refused before anything is converted
+// or set aside (`refused`).
+
+use crate::geometry_accel::material_hash::{f32_round, floor_i};
+use crate::geometry_accel::numeric::{cosine, real, root, sine, TAU};
+
+pub const MODE_OFFSET: usize = 0;
+pub const MODE_END_POINTS: usize = 1;
+pub const COUNT_TOTAL: usize = 0;
+pub const COUNT_RESOLUTION: usize = 1;
+
+pub const FILL_NONE: usize = 0;
+pub const FILL_NGON: usize = 1;
+pub const FILL_TRIANGLE_FAN: usize = 2;
+
+// The least spacing of a Mesh Line by resolution.
+pub const LEAST_RESOLUTION: f64 = 0.0001;
+
+// A mesh as flat lists: face f's corners are corner_vertex[face_starts[f]
+// ..face_starts[f + 1]]; uv is one per corner when the node has a UV Map
+// (empty otherwise).
+pub struct Primitive {
+    // true when the settings ask for more vertices, edges or face corners
+    // than MOST, or more steps along one line than STEPS; then the lists are
+    // empty and nothing was set aside for them
+    pub refused: bool,
+    pub positions: Vec<[f64; 3]>,
+    pub edges: Vec<[usize; 2]>,
+    pub face_starts: Vec<usize>,
+    pub corner_vertex: Vec<usize>,
+    pub uv: Vec<[f64; 2]>,
+}
+
+// The most vertices, edges or face corners a primitive is made with:
+// Blender numbers them with 32-bit integers, so no node can make more.
+// Larger settings are refused before any list is set aside.
+pub const MOST: usize = 2_147_483_647;
+
+// The most steps along one line, ring or side: positions are worked out
+// from i / n with numeric::real, which takes no more than 10,000,000. The
+// shared function is left as it is, so larger settings are refused here,
+// before any count is converted.
+pub const STEPS: usize = 10_000_000;
+const STEPS_REAL: f64 = 10_000_000.0;
+
+fn refused() -> Primitive {
+    let mut out = empty();
+    out.refused = true;
+    out
+}
+
+// Whether every count fits under MOST (worked in 128 bits, so no product
+// overflows).
+fn fits(counts: &[u128]) -> bool {
+    let mut ok = true;
+    for i in 0..counts.len() {
+        if counts[i] > MOST as u128 {
+            ok = false;
+        }
+    }
+    ok
+}
+
+fn empty() -> Primitive {
+    Primitive { refused: false, positions: Vec::new(), edges: Vec::new(), face_starts: vec![0], corner_vertex: Vec::new(), uv: Vec::new() }
+}
+
+pub struct LineSettings {
+    pub mode: usize,
+    pub count_mode: usize,
+    pub count: i64,
+    pub resolution: f64,
+    pub start: [f64; 3],
+    pub offset: [f64; 3], // End Location in End Points mode
+}
+
+// The node's defaults: Offset mode, Total, 10 points, up by 1 in Z.
+pub fn line_settings() -> LineSettings {
+    LineSettings { mode: MODE_OFFSET, count_mode: COUNT_TOTAL, count: 10, resolution: 1.0, start: [0.0, 0.0, 0.0], offset: [0.0, 0.0, 1.0] }
+}
+
+// The line's point count and step, or Err when refused.
+fn line_plan(s: &LineSettings) -> std::result::Result<(usize, [f64; 3]), bool> {
+    let (count, step) = if s.mode == MODE_END_POINTS {
+        let d = [s.offset[0] - s.start[0], s.offset[1] - s.start[1], s.offset[2] - s.start[2]];
+        if s.count_mode == COUNT_RESOLUTION {
+            // the length and the count as Blender has them, in single
+            // precision
+            let mut l2 = 0.0;
+            for a in 0..3 {
+                let x = f32_round(d[a]);
+                l2 = f32_round(l2 + f32_round(x * x));
+            }
+            let length = f32_round(root(l2));
+            if length == 0.0 {
+                (1, [0.0, 0.0, 0.0])
+            } else {
+                let res = f32_round(s.resolution.max(LEAST_RESOLUTION));
+                let q = f32_round(length / res);
+                // q steps after the start (also refuses NaN)
+                if !(q <= STEPS_REAL) {
+                    return Err(true);
+                }
+                // a whole count from the existing floor, not a cast from a
+                // float (the reference build has no float-to-integer cast;
+                // q is checked above: 0 to STEPS, not NaN)
+                let n = floor_i(q) as usize + 1;
+                (n, [d[0] / length * res, d[1] / length * res, d[2] / length * res])
+            }
+        } else if s.count < 1 {
+            (0, [0.0, 0.0, 0.0])
+        } else if s.count == 1 {
+            (1, [0.0, 0.0, 0.0])
+        } else if (s.count - 1) as u64 > STEPS as u64 {
+            return Err(true);
+        } else {
+            let k = real((s.count - 1) as usize);
+            (s.count as usize, [d[0] / k, d[1] / k, d[2] / k])
+        }
+    } else if s.count < 1 {
+        (0, [0.0, 0.0, 0.0])
+    } else if (s.count - 1) as u64 > STEPS as u64 {
+        return Err(true);
+    } else {
+        (s.count as usize, s.offset)
+    };
+    if !fits(&[count as u128]) {
+        return Err(true);
+    }
+    Ok((count, step))
+}
+
+pub fn mesh_line(s: &LineSettings) -> Primitive {
+    let mut out = empty();
+    let (count, step) = match line_plan(s) {
+        Ok(p) => p,
+        Err(_) => return refused(),
+    };
+    out.positions = Vec::with_capacity(count);
+    out.edges = Vec::with_capacity(count.max(1) - 1);
+    for i in 0..count {
+        let t = real(i);
+        out.positions.push([s.start[0] + step[0] * t, s.start[1] + step[1] * t, s.start[2] + step[2] * t]);
+    }
+    for i in 1..count {
+        out.edges.push([i - 1, i]);
+    }
+    out
+}
+
+pub fn mesh_circle(vertices: i64, radius: f64, fill: usize) -> Primitive {
+    let mut out = empty();
+    if vertices < 3 {
+        return out;
+    }
+    if vertices as u64 > STEPS as u64 {
+        return refused();
+    }
+    let n = vertices as usize;
+    let fan = fill == FILL_TRIANGLE_FAN;
+    let big = n as u128;
+    if !fits(&[big + 1, 2 * big, 3 * big]) {
+        return refused();
+    }
+    out.positions.reserve(n + 1);
+    out.edges.reserve(if fan { 2 * n } else { n });
+    // Every 64th vertex's angle is measured with sine and cosine; the ones
+    // between are that vertex turned by the steps j = 1..63, whose sines
+    // and cosines are measured once (the same values to about 1e-15).
+    const RUN: usize = 64;
+    let mut turn_c = [0.0f64; RUN];
+    let mut turn_s = [0.0f64; RUN];
+    for j in 0..RUN.min(n) {
+        let a = TAU * real(j) / real(n);
+        turn_c[j] = cosine(a);
+        turn_s[j] = sine(a);
+    }
+    let mut i = 0;
+    while i < n {
+        let a = TAU * real(i) / real(n);
+        let (c0, s0) = (cosine(a), sine(a));
+        for j in 0..RUN.min(n - i) {
+            let c = c0 * turn_c[j] - s0 * turn_s[j];
+            let sn = s0 * turn_c[j] + c0 * turn_s[j];
+            out.positions.push([radius * c, radius * sn, 0.0]);
+        }
+        i += RUN;
+    }
+    for i in 0..n {
+        out.edges.push([i, if i + 1 == n { 0 } else { i + 1 }]);
+    }
+    if fill == FILL_NGON {
+        for i in 0..n {
+            out.corner_vertex.push(i);
+        }
+        out.face_starts.push(n);
+    } else if fan {
+        out.positions.push([0.0, 0.0, 0.0]);
+        for i in 0..n {
+            out.edges.push([n, i]);
+        }
+        out.corner_vertex.reserve(3 * n);
+        out.face_starts.reserve(n);
+        for i in 0..n {
+            out.corner_vertex.push(i);
+            out.corner_vertex.push(if i + 1 == n { 0 } else { i + 1 });
+            out.corner_vertex.push(n);
+            out.face_starts.push(out.corner_vertex.len());
+        }
+    }
+    out
+}
+
+// Grid's columns and rows: (nx, ny, x of each column, y of each row, u of
+// each column, v of each row), or Err(true) when refused, Err(false) when
+// there is nothing.
+struct Axes {
+    nx: usize,
+    ny: usize,
+    xs: Vec<f64>,
+    ys: Vec<f64>,
+    us: Vec<f64>,
+    vs: Vec<f64>,
+}
+
+fn grid_axes(size_x: f64, size_y: f64, vertices_x: i64, vertices_y: i64) -> std::result::Result<Axes, bool> {
+    if vertices_x < 1 || vertices_y < 1 {
+        return Err(false);
+    }
+    if (vertices_x - 1) as u64 > STEPS as u64 || (vertices_y - 1) as u64 > STEPS as u64 {
+        return Err(true);
+    }
+    let (bx, by) = (vertices_x as u128, vertices_y as u128);
+    if !fits(&[bx * by, bx * (by - 1) + by * (bx - 1), 4 * (bx - 1) * (by - 1)]) {
+        return Err(true);
+    }
+    let (nx, ny) = (vertices_x as usize, vertices_y as usize);
+    let dx = if nx > 1 { size_x / real(nx - 1) } else { 0.0 };
+    let dy = if ny > 1 { size_y / real(ny - 1) } else { 0.0 };
+    let (x0, y0) = (if nx > 1 { -size_x / 2.0 } else { 0.0 }, if ny > 1 { -size_y / 2.0 } else { 0.0 });
+    let xs: Vec<f64> = (0..nx).map(|x| x0 + dx * real(x)).collect();
+    let ys: Vec<f64> = (0..ny).map(|y| y0 + dy * real(y)).collect();
+    // UV from the position across the size (0 where the size is 0)
+    let across = |p: f64, size: f64| -> f64 { if size == 0.0 { 0.0 } else { (p + size / 2.0) / size } };
+    let us: Vec<f64> = (0..nx).map(|x| across(xs[x], size_x)).collect();
+    let vs: Vec<f64> = (0..ny).map(|y| across(ys[y], size_y)).collect();
+    Ok(Axes { nx: nx, ny: ny, xs: xs, ys: ys, us: us, vs: vs })
+}
+
+pub fn grid(size_x: f64, size_y: f64, vertices_x: i64, vertices_y: i64) -> Primitive {
+    let mut out = empty();
+    let g = match grid_axes(size_x, size_y, vertices_x, vertices_y) {
+        Ok(g) => g,
+        Err(true) => return refused(),
+        Err(false) => return out,
+    };
+    let (nx, ny, xs, ys, us, vs) = (g.nx, g.ny, &g.xs, &g.ys, &g.us, &g.vs);
+    out.positions = Vec::with_capacity(nx * ny);
+    for x in 0..nx {
+        for y in 0..ny {
+            out.positions.push([xs[x], ys[y], 0.0]);
+        }
+    }
+    out.edges = Vec::with_capacity(nx * (ny - 1) + ny * (nx - 1));
+    for x in 0..nx {
+        for y in 0..ny - 1 {
+            let v = x * ny + y;
+            out.edges.push([v, v + 1]);
+        }
+    }
+    for y in 0..ny {
+        for x in 0..nx - 1 {
+            let v = x * ny + y;
+            out.edges.push([v, v + ny]);
+        }
+    }
+    if nx > 1 && ny > 1 {
+        let faces = (nx - 1) * (ny - 1);
+        out.corner_vertex = Vec::with_capacity(4 * faces);
+        out.uv = Vec::with_capacity(4 * faces);
+        out.face_starts = Vec::with_capacity(faces + 1);
+        out.face_starts.push(0);
+        for x in 0..nx - 1 {
+            for y in 0..ny - 1 {
+                let v = x * ny + y;
+                out.corner_vertex.push(v);
+                out.corner_vertex.push(v + ny);
+                out.corner_vertex.push(v + ny + 1);
+                out.corner_vertex.push(v + 1);
+                out.uv.push([us[x], vs[y]]);
+                out.uv.push([us[x + 1], vs[y]]);
+                out.uv.push([us[x + 1], vs[y + 1]]);
+                out.uv.push([us[x], vs[y + 1]]);
+                out.face_starts.push(out.corner_vertex.len());
+            }
+        }
+    }
+    out
+}
+
+// The same meshes written straight in the types Blender keeps them in:
+// single-precision positions and UVs and 32-bit indices, with face
+// offsets (asked on Issue #128 on 24 Dec at 21:58: turning Primitive's
+// lists into these afterwards took 12.6 ms for a 1,000 x 1,000 Grid). The
+// lists are the caller's: each call clears and refills them, so their
+// space is kept from one call to the next.
+pub struct Mesh32 {
+    pub refused: bool,
+    pub positions: Vec<[f32; 3]>,
+    pub edges: Vec<[i32; 2]>,
+    pub face_offsets: Vec<i32>, // face f's corners are face_offsets[f]..face_offsets[f + 1]
+    pub corner_verts: Vec<i32>,
+    pub uv: Vec<[f32; 2]>,
+}
+
+pub fn mesh32() -> Mesh32 {
+    Mesh32 { refused: false, positions: Vec::new(), edges: Vec::new(), face_offsets: vec![0], corner_verts: Vec::new(), uv: Vec::new() }
+}
+
+fn restart(out: &mut Mesh32, refused: bool) {
+    out.refused = refused;
+    out.positions.clear();
+    out.edges.clear();
+    out.face_offsets.clear();
+    out.face_offsets.push(0);
+    out.corner_verts.clear();
+    out.uv.clear();
+}
+
+// x in single precision, nearest with ties to even, as the value a
+// computation in doubles gives when stored as a float. Values below the
+// smallest normal single (about 1.2e-38) are stored as 0 with their sign,
+// and values past the largest as infinity.
+pub fn single(x: f64) -> f32 {
+    let b = x.to_bits();
+    let e = (b >> 52) & 0x7ff;
+    if e.wrapping_sub(897) < 254 {
+        // a normal single: round the fraction's lowest 29 bits away, to
+        // nearest with ties to even (a carry moves into the exponent as it
+        // should), then move the exponent to single's bias
+        let r = (b & 0x7fff_ffff_ffff_ffff) + 0x0fff_ffff + ((b >> 29) & 1);
+        let m = (r >> 29) - ((1023 - 127) << 23);
+        let sign = ((b >> 32) as u32) & 0x8000_0000;
+        if m >= 0x7f80_0000 {
+            return f32::from_bits(sign | 0x7f80_0000);
+        }
+        return f32::from_bits(sign | (m as u32));
+    }
+    let sign = ((b >> 32) as u32) & 0x8000_0000;
+    if x != x {
+        return f32::NAN;
+    }
+    if e > 1150 {
+        // past the largest single, or infinite
+        return f32::from_bits(sign | 0x7f80_0000);
+    }
+    // 0, and doubles below the smallest normal single
+    f32::from_bits(sign)
+}
+
+fn singles(v: &Vec<f64>) -> Vec<f32> {
+    (0..v.len()).map(|i| single(v[i])).collect()
+}
+
+pub fn grid_into(size_x: f64, size_y: f64, vertices_x: i64, vertices_y: i64, out: &mut Mesh32) {
+    let g = match grid_axes(size_x, size_y, vertices_x, vertices_y) {
+        Ok(g) => g,
+        Err(r) => {
+            restart(out, r);
+            return;
+        }
+    };
+    restart(out, false);
+    let (nx, ny) = (g.nx, g.ny);
+    let (xs, ys, us, vs) = (singles(&g.xs), singles(&g.ys), singles(&g.us), singles(&g.vs));
+    out.positions.reserve(nx * ny);
+    for x in 0..nx {
+        let px = xs[x];
+        for y in 0..ny {
+            out.positions.push([px, ys[y], 0.0]);
+        }
+    }
+    out.edges.reserve(nx * (ny - 1) + ny * (nx - 1));
+    for x in 0..nx {
+        let v0 = (x * ny) as i32;
+        for y in 0..(ny - 1) as i32 {
+            out.edges.push([v0 + y, v0 + y + 1]);
+        }
+    }
+    let step = ny as i32;
+    for y in 0..ny {
+        for x in 0..nx - 1 {
+            let v = (x * ny + y) as i32;
+            out.edges.push([v, v + step]);
+        }
+    }
+    if nx > 1 && ny > 1 {
+        let faces = (nx - 1) * (ny - 1);
+        out.corner_verts.reserve(4 * faces);
+        out.uv.reserve(4 * faces);
+        out.face_offsets.reserve(faces);
+        let mut c = 0i32;
+        for x in 0..nx - 1 {
+            let (u0, u1) = (us[x], us[x + 1]);
+            let v0 = (x * ny) as i32;
+            for y in 0..ny - 1 {
+                let v = v0 + y as i32;
+                out.corner_verts.push(v);
+                out.corner_verts.push(v + step);
+                out.corner_verts.push(v + step + 1);
+                out.corner_verts.push(v + 1);
+                out.uv.push([u0, vs[y]]);
+                out.uv.push([u1, vs[y]]);
+                out.uv.push([u1, vs[y + 1]]);
+                out.uv.push([u0, vs[y + 1]]);
+                c += 4;
+                out.face_offsets.push(c);
+            }
+        }
+    }
+}
+
+pub fn mesh_line_into(s: &LineSettings, out: &mut Mesh32) {
+    let (count, step) = match line_plan(s) {
+        Ok(p) => p,
+        Err(r) => {
+            restart(out, r);
+            return;
+        }
+    };
+    restart(out, false);
+    out.positions.reserve(count);
+    out.edges.reserve(count.max(1) - 1);
+    for i in 0..count {
+        let t = real(i);
+        out.positions.push([single(s.start[0] + step[0] * t), single(s.start[1] + step[1] * t), single(s.start[2] + step[2] * t)]);
+    }
+    for i in 1..count as i32 {
+        out.edges.push([i - 1, i]);
+    }
+}
+
+pub fn mesh_circle_into(vertices: i64, radius: f64, fill: usize, out: &mut Mesh32) {
+    restart(out, false);
+    if vertices < 3 {
+        return;
+    }
+    if vertices as u64 > STEPS as u64 {
+        restart(out, true);
+        return;
+    }
+    let n = vertices as usize;
+    let fan = fill == FILL_TRIANGLE_FAN;
+    out.positions.reserve(n + 1);
+    out.edges.reserve(if fan { 2 * n } else { n });
+    // the angles as mesh_circle measures them
+    const RUN: usize = 64;
+    let mut turn_c = [0.0f64; RUN];
+    let mut turn_s = [0.0f64; RUN];
+    for j in 0..RUN.min(n) {
+        let a = TAU * real(j) / real(n);
+        turn_c[j] = cosine(a);
+        turn_s[j] = sine(a);
+    }
+    let mut i = 0;
+    while i < n {
+        let a = TAU * real(i) / real(n);
+        let (c0, s0) = (cosine(a), sine(a));
+        for j in 0..RUN.min(n - i) {
+            let c = c0 * turn_c[j] - s0 * turn_s[j];
+            let sn = s0 * turn_c[j] + c0 * turn_s[j];
+            out.positions.push([single(radius * c), single(radius * sn), 0.0]);
+        }
+        i += RUN;
+    }
+    let n32 = n as i32;
+    for i in 0..n32 {
+        out.edges.push([i, if i + 1 == n32 { 0 } else { i + 1 }]);
+    }
+    if fill == FILL_NGON {
+        out.corner_verts.reserve(n);
+        for i in 0..n32 {
+            out.corner_verts.push(i);
+        }
+        out.face_offsets.push(n32);
+    } else if fan {
+        out.positions.push([0.0, 0.0, 0.0]);
+        for i in 0..n32 {
+            out.edges.push([n32, i]);
+        }
+        out.corner_verts.reserve(3 * n);
+        out.face_offsets.reserve(n);
+        for i in 0..n32 {
+            out.corner_verts.push(i);
+            out.corner_verts.push(if i + 1 == n32 { 0 } else { i + 1 });
+            out.corner_verts.push(n32);
+            out.face_offsets.push(3 * (i + 1));
+        }
+    }
+}
