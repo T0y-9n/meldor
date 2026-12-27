@@ -96,6 +96,10 @@ def _issue(exc):
         return tr("A linked or edited part is protected.", "参照中・手編集の部品を保護しました")
     if "unit scale" in text:
         return tr("Set the unit scale to 1.", "単位の倍率を1に設定してください")
+    if text == "Reduce supports at most two UV maps":
+        return tr("Reduce supports up to two UV maps.", "減面で扱えるUVは2枚までです")
+    if text == "UV maps give different reductions":
+        return tr("UV boundaries conflict. Reduce before mapping.", "UVの境界が異なります。画像を貼る前に減面してください")
     if "UV map" in text:
         return tr("Use a copy with a single UV map.", "UVマップが1枚の複製で試してください")
     if "static object" in text:

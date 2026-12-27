@@ -14,6 +14,8 @@ _ERRORS = (ValueError, RuntimeError, TypeError, ReferenceError, AttributeError,
 
 
 _MESH_ERRORS = {
+    "Reduce supports at most two UV maps": "減面で扱えるUVマップは2枚までです。",
+    "UV maps give different reductions": "UVの境界が異なります。画像を貼る前に減面してください。",
     "Choose a mesh in Object or Edit Mode": "オブジェクトモードか編集モードでメッシュを選択してください。",
     "Choose an object in the current local scene": "現在のローカルシーンにあるオブジェクトを選択してください。",
     "Use a surface mesh without wire edges": "面に属さない辺を取り除いてから実行してください。",

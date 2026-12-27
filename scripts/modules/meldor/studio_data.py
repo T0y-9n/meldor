@@ -22,7 +22,8 @@ def _assembly_dimensions(design):
 
 
 def _mesh_stamp(obj):
-    return parts.digest([parts._object_stamp(obj, {}, {}), [list(row) for row in obj.matrix_world]])
+    roles = [(uv.active, uv.active_render, uv.active_clone) for uv in obj.data.uv_layers]
+    return parts.digest([parts._object_stamp(obj, {}, {}), [list(row) for row in obj.matrix_world], roles])
 
 
 def _mesh_allowed(obj):
@@ -76,6 +77,8 @@ class Review:
             _mesh_allowed(obj)
             if obj.get(parts.ID):
                 raise ValueError("Select the assembly instead")
+            if method == 'reduce' and len(obj.data.uv_layers) > 2:
+                raise ValueError("Reduce supports at most two UV maps")
             self.label = obj.name
             self.design = {}
             self.before = Shape.scene({obj.name: obj}, context)
@@ -183,7 +186,7 @@ class Review:
         if _mesh_stamp(self.obj) != self.stamp:
             raise ValueError("The mesh has changed")
         if self.method == 'reduce':
-            src = mesh_object._snapshot(self.obj, context, group=True, corner_normals=True)
+            src = mesh_object._snapshot(self.obj, context, group=True, corner_normals=True, collapse=True)
             mesh_object._no_creases(src)
             data, smooth = mesh_object._reduction_data(src, self.options.copy())
         else:

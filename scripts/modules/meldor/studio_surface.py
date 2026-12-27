@@ -43,7 +43,7 @@ def _scalar_input(link, graph):
     return link, 1.0
 
 
-def _finish(mat, uv):
+def _finish(mat, uv, uv_names=()):
     if not mat:
         return Finish()
     fallback = Finish(tuple(mat.diffuse_color[:3]), mat.metallic, mat.roughness,
@@ -55,7 +55,7 @@ def _finish(mat, uv):
     if not target or target.mute or "Surface" not in target.inputs:
         return fallback
     try:
-        textures = material_textures.TextureSet([uv],uv) if uv else None
+        textures = material_textures.TextureSet(uv_names or [uv],uv) if uv else None
         graph = material_nodes._Graph(tree, uv, uv, textures)
         source = graph.source(target, target.inputs["Surface"])
         if not source or source[0].bl_idname != "ShaderNodeBsdfPrincipled":
@@ -88,6 +88,13 @@ def _finish(mat, uv):
             images.append(use)
         if any(sock.is_linked and sock.identifier not in channels for sock in shader.inputs):
             partial = True
+        # The shader has one UV input per corner and uses render tangents.
+        # Keep its partial preview for a material that needs several UV sets
+        # or a normal map with a different tangent basis.
+        layers = {use.layer for use in images if use}
+        if len(layers) > 1 or (images[1] and images[1].layer != uv):
+            images = [use if use and use.layer == uv else None for use in images]
+            partial = True
         return Finish(base, metal, rough, emission, tuple(images) if any(images) else (), partial, glow,
                       (factors["Roughness"],factors["Metallic"]))
     except (KeyError, TypeError, AttributeError, ValueError, RuntimeError):
@@ -105,7 +112,11 @@ def _uv_layer(mesh):
     return next((layer for layer in mesh.uv_layers if layer.active_render), mesh.uv_layers.active)
 
 
-def _geometry(mesh, tangents):
+def _slot_uvs(finishes):
+    return tuple(next((use.layer for use in slot.images if use), None) for slot in finishes)
+
+
+def _geometry(mesh, tangents, slot_uvs=()):
     mesh.calc_loop_triangles()
     check_count(len(mesh.loop_triangles))
     v = _get(mesh.vertices, 'co', 3, np.float32)
@@ -115,6 +126,15 @@ def _geometry(mesh, tangents):
     edges = _get(mesh.edges, 'vertices', 2, np.int32).ravel()
     layer = _uv_layer(mesh)
     uv = _get(layer.uv,'vector',2,np.float32)[loops] if layer else None
+    if layer and slot_uvs:
+        # Use each material's UVs only for its triangles. Keep the render
+        # layer on the rest, including empty material slots.
+        for name in set(slot_uvs) - {None, layer.name}:
+            slots = [i for i, value in enumerate(slot_uvs) if value == name]
+            mask = np.repeat(np.isin(materials, slots), 3)
+            if mask.any():
+                coords = _get(mesh.uv_layers[name].uv, 'vector', 2, np.float32)
+                uv[mask] = coords[loops[mask]]
     basis = None
     if tangents and layer:
         # Blender's own per-corner tangent and handedness include UV seams and sharp edges.
@@ -153,17 +173,19 @@ def _place(data, matrix, translation, finishes):
 def _object(obj, cache, materials):
     layer = _uv_layer(obj.data)
     name = layer.name if layer else None
+    uv_names = tuple(obj.data.uv_layers.keys())
     finishes = []
     for slot in obj.material_slots:
         mat = slot.material
-        key = (mat,name)
+        key = (mat,name,uv_names)
         if key not in materials:
-            materials[key] = _finish(mat,name)
+            materials[key] = _finish(mat,name,uv_names)
         finishes.append(materials[key])
     tangents = any(f.images and f.images[1] for f in finishes)
-    key = (obj.data.as_pointer(),tangents)
+    slot_uvs = _slot_uvs(finishes) if len(uv_names) > 1 else ()
+    key = (obj.data.as_pointer(),tangents,slot_uvs)
     if key not in cache:
-        cache[key] = _geometry(obj.data,tangents)
+        cache[key] = _geometry(obj.data,tangents,slot_uvs)
     matrix = np.array(obj.matrix_world, np.float32)
     return _place(cache[key],matrix[:3,:3].T,matrix[:3,3],finishes or [Finish()])
 
@@ -290,8 +312,10 @@ class Shape:
             slots = [temp.materials.new("Slot") for _ in src.slots]
             mesh_object._fill_mesh(mesh,src,data,smooth,slots)
             matrix = np.asarray(src.matrix,np.float32)
-            piece = _place(_geometry(mesh,before.has_normal),matrix[:3,:3].T,
-                           matrix[:3,3],before.pieces[name].slots)
+            finishes = before.pieces[name].slots
+            slot_uvs = _slot_uvs(finishes) if len(mesh.uv_layers) > 1 else ()
+            piece = _place(_geometry(mesh,before.has_normal,slot_uvs),matrix[:3,:3].T,
+                           matrix[:3,3],finishes)
             shape = cls([(name,piece)])
             if retain_mesh:
                 shape.preview_mesh = mesh

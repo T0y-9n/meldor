@@ -1,15 +1,17 @@
-# Meldor 0.27.7
+# Meldor 0.28.0
 
 Meldor is a Blender 5.3.1 fork for modeling game assets. Build a part from a script, check how it fits, and edit the mesh in the 3D Viewport.
 
-[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.27.7)  
-[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.27.7/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.27.7/meldor/AI.en.md)
+[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.28.0)  
+[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.28.0/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.28.0/meldor/AI.en.md)
 
-## What's new in 0.27.7
+## What's new in 0.28.0
 
-The Smooth command in Weight Paint now reuses the list of neighboring vertices across passes. You can keep using vertex and face masks to control where smoothing applies.
+To put a label on one side of a box, select that face in Edit Mode and choose **Face → Apply Image to Faces**. Pick an image, then use **Fit Each Face** or keep the current layout with **Active UV**. Fit Each Face lets you rotate the image in 90° steps. Meldor packs it into the project when you save.
 
-The faster path starts at 64 participating vertices and eight passes across unlocked groups. For example, smooth one group eight times or four groups twice. The brush is unchanged.
+If several objects share the mesh, choose **Only This Object** to make a separate copy or **All Objects Sharing This Mesh** to update them together.
+
+Edge collapse can now preserve two UV maps. If the two maps lead to different geometry, reduction stops without changing the mesh. For meshes with three or more maps, use a copy with at most two maps before reducing.
 
 The Windows build compiles Meldor’s Rattle geometry modules in Rust compatibility mode.
 
@@ -19,14 +21,16 @@ The Windows build compiles Meldor’s Rattle geometry modules in Rust compatibil
 
 MeldorはBlender 5.3.1を基にしたゲーム素材向けの3D造形ソフトです。台本から部品を作り、組み合わせたときの収まりを調べ、3Dビューで形を調整できます。
 
-[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.27.7)  
-[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.27.7/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.27.7/meldor/AI.ja.md)
+[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.28.0)  
+[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.28.0/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.28.0/meldor/AI.ja.md)
 
-### 0.27.7 の変更点
+### 0.28.0 の変更点
 
-ウェイトペイントの「スムーズ」コマンドで、隣り合う頂点の一覧を繰り返し使うようにしました。頂点や面の選択マスクで、これまでどおり処理範囲を指定できます。
+箱の片側にラベルを貼るには、編集モードでその面を選び、**「面」→「選択面に画像を貼る」** を開きます。画像を指定し、「各面に合わせる」か「現在のUVを使う」を選んでください。「各面に合わせる」では画像を90度ずつ回転できます。画像は保存時に作品に埋め込まれます。
 
-対象の頂点が64個以上で、反復回数とロックされていない対象グループ数の積が8以上になると、自動で切り替わります。例えば、1グループを8回、または4グループを2回処理する場合です。ブラシの動作は変わりません。
+同じメッシュを使う物体が複数ある場合は、「この物体だけ」でメッシュを複製するか、「共有するすべての物体」でまとめて変更できます。
+
+辺を折り畳む減面では、UVマップを2枚まで保持できます。2枚の計算結果で形状が異なる場合、メッシュを変更せずに処理を止めます。3枚以上ある場合は、複製を作り、2枚以下に整理してから減面してください。
 
 WindowsではRattleの形状計算モジュールをRust互換モードでビルドします。
 

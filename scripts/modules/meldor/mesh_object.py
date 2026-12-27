@@ -34,7 +34,7 @@ def _mesh(obj):
         bpy.data.meshes.remove(disposable)
 
 
-def _snapshot(obj, context, *, group=False, corner_normals=False):
+def _snapshot(obj, context, *, group=False, corner_normals=False, collapse=False):
     if obj is None or obj.type != 'MESH' or obj.mode not in {'OBJECT', 'EDIT'}:
         raise ValueError("Choose a mesh in Object or Edit Mode")
     if context.scene.library or context.view_layer.objects.get(obj.name) != obj:
@@ -46,11 +46,23 @@ def _snapshot(obj, context, *, group=False, corner_normals=False):
         faces = [list(p.vertices) for p in mesh.polygons]
         if len({i for f in faces for i in f}) != len(mesh.vertices):
             raise ValueError("Remove isolated vertices before changing the topology")
-        if len(mesh.uv_layers) > 1:
+        if collapse and len(mesh.uv_layers) > 2:
+            raise ValueError("Reduce supports at most two UV maps")
+        if not collapse and len(mesh.uv_layers) > 1:
             raise ValueError("Use one UV map per mesh for this operation")
-        layer = mesh.uv_layers.active
+        layers = mesh.uv_layers
+        layer, extra = layers if len(layers) == 2 else (layers.active, None)
+        roles = tuple((uv.active, uv.active_render, uv.active_clone) for uv in layers)
+
+        def coordinates(uv):
+            if uv is None:
+                return None
+            return [[tuple(uv.uv[i].vector) for i in face.loop_indices] for face in mesh.polygons]
+
         slots = [slot.material for slot in obj.material_slots]
-        if any(m is None for m in slots):
+        # A partial face assignment can leave unpainted faces in an empty slot.
+        if any(m is None for m in slots) and not (
+                collapse and any(m and m.get("meldor_face_image_sha256") for m in slots)):
             raise ValueError("Remove empty material slots")
         if mesh.shape_keys or obj.data.shape_keys or mesh.color_attributes or (obj.vertex_groups and (not group or len(obj.vertex_groups) > 1)):
             raise ValueError("Use an unrigged mesh without shape keys, groups or color attributes")
@@ -83,8 +95,8 @@ def _snapshot(obj, context, *, group=False, corner_normals=False):
             corners=[] if cv is None else [(d.index, cv.data[d.index].value)
                                            for d in mesh.vertices if cv.data[d.index].value],
             uv_name=layer.name if layer else None,
-            uvs=None if layer is None else [[tuple(layer.uv[i].vector) for i in p.loop_indices]
-                                            for p in mesh.polygons],
+            uvs=coordinates(layer), extra_uvs=coordinates(extra),
+            extra_uv_name=extra.name if extra else None, uv_roles=roles,
         )
 
 
@@ -108,6 +120,15 @@ def _fill_mesh(mesh, source, data, smooth, materials):
         if layer:
             for i, uv in zip(face.loop_indices, data["uvs"][face.index], strict=True):
                 layer.uv[i].vector = uv
+    if source.extra_uv_name:
+        extra = mesh.uv_layers.new(name=source.extra_uv_name, do_init=False)
+        for face, row in zip(mesh.polygons, data["extra_uvs"], strict=True):
+            for i, uv in zip(face.loop_indices, row, strict=True):
+                extra.uv[i].vector = uv
+        for uv, flags in zip(mesh.uv_layers, source.uv_roles, strict=True):
+            for flag, enabled in zip(("active", "active_render", "active_clone"), flags):
+                if enabled:
+                    setattr(uv, flag, True)
     edges = {_pair(e): e.index for e in mesh.edges}
     for key, field in (("seams", "use_seam"), ("sharp", "use_edge_sharp")):
         for pair in data.get(key, ()):
@@ -130,12 +151,33 @@ def _fill_mesh(mesh, source, data, smooth, materials):
     mesh.calc_loop_triangles()
 
 
+def _transfer_face_uv(original, result):
+    # Never mark a hand-edited layer as safe to overwrite.
+    from array import array
+    from hashlib import sha256
+
+    name = original.get("meldor_face_uv")
+    if not isinstance(name, str) or name not in original.uv_layers or name not in result.uv_layers:
+        return
+
+    def stamp(mesh):
+        coords = array('f', [0]) * (2 * len(mesh.loops))
+        mesh.uv_layers[name].uv.foreach_get("vector", coords)
+        return sha256(coords).hexdigest()
+
+    if original.get("meldor_face_uv_stamp") == stamp(original):
+        result["meldor_face_uv"] = name
+        result["meldor_face_uv_stamp"] = stamp(result)
+
+
 def _finish(source, data, smooth, operation, beside):
     title = source.obj.name + " · " + operation
     mesh = bpy.data.meshes.new(title)
     result = None
     try:
         _fill_mesh(mesh, source, data, smooth, source.slots)
+        if operation == "Reduce" and source.obj.mode == 'OBJECT':
+            _transfer_face_uv(source.obj.data, mesh)
         result = bpy.data.objects.new(title, mesh)
         if source.weights is not None:
             group = result.vertex_groups.new(name=source.obj.vertex_groups[0].name)
@@ -219,8 +261,9 @@ def reduce_object(obj, *, context=None, beside=False, protect_selection=False, *
             raise ValueError("Distance levels use the original transform and two ratios")
         del options["mode"]
         return lod_object(obj, context=context, **options)
-    src = _snapshot(obj, context or bpy.context, group=True,
-                    corner_normals=options.get("mode", "collapse") == "collapse")
+    collapse = options.get("mode", "collapse") == "collapse"
+    src = _snapshot(obj, context or bpy.context, group=True, corner_normals=collapse,
+                    collapse=collapse and obj is not None and obj.mode == 'OBJECT')
     _no_creases(src)
     if protect_selection:
         if obj.mode != 'EDIT' or not src.selected_points:
@@ -237,8 +280,19 @@ def _reduction_data(src, options):
         if "weights" in options:
             raise ValueError("Specify either vertex weights or one source vertex group")
         options["weights"] = src.weights
-    data = reduce(src.vertices, src.faces, uvs=src.uvs, normals=src.normals, materials=src.materials,
-                  seams=src.seams, sharp=src.sharp, **options)
+
+    def run(uvs):
+        return reduce(src.vertices, src.faces, uvs=uvs, normals=src.normals, materials=src.materials,
+                      seams=src.seams, sharp=src.sharp, **options)
+
+    data = run(src.uvs)
+    if src.extra_uvs is not None:
+        # UV seams can change which edges collapse. Only pair identical results.
+        second = run(src.extra_uvs)
+        if data.keys() != second.keys() or any(
+                data[k] != second[k] for k in data if k not in {"uvs", "report"}):
+            raise ValueError("UV maps give different reductions")
+        data["extra_uvs"] = second["uvs"]
     smooth = [all(src.smooth[i] for i in sources) for sources in data["face_sources"]]
     return data, smooth
 
