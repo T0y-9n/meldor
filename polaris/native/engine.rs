@@ -155,3 +155,31 @@ pub unsafe extern "C" fn polaris_release_reply(handle: *mut String) {
 }
 
 mod geometry_accel;
+mod merge_by_distance;
+
+// SAFETY: the host owns n tightly packed float3s, n mask bytes and n writable
+// i32 slots in three disjoint buffers for the duration of this call.
+#[no_mangle]
+pub unsafe extern "C" fn meldor_node_targets(
+    xyz: *const [f32;3], mask: *const u8, n: i32, distance: f32, result: *mut i32
+) -> i32 {
+    if n<2 || n as usize>merge_by_distance::MAX_ELEMENTS ||
+        xyz.is_null() || mask.is_null() || result.is_null() {return -1;}
+    std::panic::catch_unwind(|| {
+        let count=n as usize;
+        let points=std::slice::from_raw_parts(xyz,count);
+        let chosen:Vec<bool>=std::slice::from_raw_parts(mask,count).iter().map(|&m|m!=0).collect();
+        let Some(target)=merge_by_distance::node_all_targets(points,&chosen,distance) else {return -1;};
+        if target.len()!=count {return -1;}
+        let mut removed=0;
+        for (v,&t) in target.iter().enumerate() {
+            if t>v || target[t]!=t {return -1;}
+            if v!=t {
+                if !chosen[v] || !chosen[t] {return -1;}
+                removed+=1;
+            }
+        }
+        for (i,&t) in target.iter().enumerate() {result.add(i).write(t as i32);}
+        removed
+    }).unwrap_or(-1)
+}

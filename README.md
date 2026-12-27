@@ -1,15 +1,15 @@
-# Meldor 0.27.1
+# Meldor 0.27.2
 
 Meldor is a Blender 5.3.1 fork for modeling game assets. Build a part from a script, check how it fits, and edit the mesh in the 3D Viewport.
 
-[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.27.1)  
-[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.27.1/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.27.1/meldor/AI.en.md)
+[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.27.2)  
+[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.27.2/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.27.2/meldor/AI.en.md)
 
-## What's new in 0.27.1
+## What's new in 0.27.2
 
-When **Meldor Reduce Mesh** can’t reach the face target, the warning now starts with the result and the target. For example, `6 faces (target 1) · No safe edge remains` means that reducing the mesh further would break a protection rule.
+In Geometry Nodes, **Merge by Distance → All** now searches nearby grid cells for vertices to merge. This can speed up cleanup on large meshes, especially when many vertices share the same position.
 
-You can see both counts even when the status bar cuts off the rest of the message. The reduction algorithm and the resulting mesh are unchanged.
+The node keeps the existing search for small meshes, sparse selections and widely separated vertices. Connected mode, point clouds and the Edit Mode tool are unchanged.
 
 The Windows build compiles Meldor’s Rattle geometry modules in Rust compatibility mode.
 
@@ -19,14 +19,14 @@ The Windows build compiles Meldor’s Rattle geometry modules in Rust compatibil
 
 MeldorはBlender 5.3.1を基にしたゲーム素材向けの3D造形ソフトです。台本から部品を作り、組み合わせたときの収まりを調べ、3Dビューで形を調整できます。
 
-[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.27.1)  
-[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.27.1/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.27.1/meldor/AI.ja.md)
+[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.27.2)  
+[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.27.2/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.27.2/meldor/AI.ja.md)
 
-### 0.27.1 の変更点
+### 0.27.2 の変更点
 
-**Meldor 減面**で目標面数まで減らせなかったとき、警告の先頭に結果と目標を表示します。たとえば `結果 6 面（目標 1 面） ・安全に減らせる辺なし` と出たら、保護条件を守ったまま減らせる辺が残っていません。
+ジオメトリノードの**「距離でマージ」→「すべて」**で、近くの区画から結合する頂点を探すようになりました。大きなメッシュで、多くの頂点が同じ位置に重なっているときなどに処理時間を短縮できます。
 
-ステータスバーが短くても、結果と目標を見比べやすくなりました。減面の計算方法と仕上がりは従来どおりです。
+小さなメッシュや選択した頂点の割合が低い場合、頂点同士が極端に離れている場合は従来の方法で探します。接続モード、点群、編集モードのツールは従来どおりです。
 
 WindowsではRattleの形状計算モジュールをRust互換モードでビルドします。
 

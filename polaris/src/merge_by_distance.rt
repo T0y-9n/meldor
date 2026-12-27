@@ -1,0 +1,257 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Geometry Nodes: find the representative of each vertex in Mesh / All.
+// The host owns topology construction and attribute interpolation.
+pub const MAX_ELEMENTS: usize = 10_000_000;
+
+fn wide(p: [f32; 3]) -> [f64; 3] {
+    [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])]
+}
+
+// Whether a and b are within `dist` (squared, so no root is taken).
+fn within(a: [f64; 3], b: [f64; 3], dist: f64) -> bool {
+    let (x, y, z) = (a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+    x * x + y * y + z * z <= dist * dist
+}
+
+// Whole part below t (|t| < 2^51), as a float: adding 1.5 x 2^52 leaves
+// no fraction on either side of zero.
+fn below(t: f64) -> f64 {
+    let r = (t + 6755399441055744.0) - 6755399441055744.0;
+    if r > t { r - 1.0 } else { r }
+}
+
+// The nonnegative cell index is at most 2^20. Adding the whole
+// part to 2^52 stores that exact integer in the low mantissa bits.
+fn cell_number(t: f64) -> u64 {
+    (4503599627370496.0 + below(t)).to_bits() - 0x4330000000000000u64
+}
+
+// Indices that sort `keys` (least significant digit first, 16 bits a
+// pass, as many passes as the largest key needs).
+fn sort_order(keys: &Vec<u64>) -> Vec<usize> {
+    let n = keys.len();
+    let mut a: Vec<usize> = (0..n).collect();
+    let mut top = 0u64;
+    for k in 0..n {
+        if keys[k] > top {
+            top = keys[k];
+        }
+    }
+    let mut b = vec![0usize; n];
+    let mut shift = 0u32;
+    while shift < 64 && (shift == 0 || (top >> shift) > 0) {
+        let mut count = vec![0usize; 65537];
+        for k in 0..n {
+            count[((keys[a[k]] >> shift) & 0xFFFF) as usize + 1] += 1;
+        }
+        for d in 0..65536 {
+            count[d + 1] += count[d];
+        }
+        for k in 0..n {
+            let d = ((keys[a[k]] >> shift) & 0xFFFF) as usize;
+            b[count[d]] = a[k];
+            count[d] += 1;
+        }
+        std::mem::swap(&mut a, &mut b);
+        shift += 16;
+    }
+    a
+}
+
+// Occupied spatial cells in key order.
+struct CellGrid {
+    keys: Vec<u64>,
+    starts: Vec<usize>,
+    vertices: Vec<usize>,
+}
+
+fn cell_grid(p: &Vec<[f64; 3]>, take: &[bool], dist: f64) -> Option<CellGrid> {
+    let n = p.len();
+    let mut lo = [0.0f64; 3];
+    let mut hi = [0.0f64; 3];
+    let mut any = false;
+    for k in 0..n {
+        if !take[k] {
+            continue;
+        }
+        for c in 0..3 {
+            if !any || p[k][c] < lo[c] {
+                lo[c] = p[k][c];
+            }
+            if !any || p[k][c] > hi[c] {
+                hi[c] = p[k][c];
+            }
+        }
+        any = true;
+    }
+    let mut span = 0.0f64;
+    for c in 0..3 {
+        if hi[c] - lo[c] > span {
+            span = hi[c] - lo[c];
+        }
+    }
+    // A distant outlier can force nearly all vertices into one bucket.
+    // Keep cells at the search radius. Use the host KD-tree if a coordinate
+    // would no longer fit in the 21-bit grid key with room for its neighbor.
+    if span > dist * 1048576.0 {
+        return None;
+    }
+    let cell = dist;
+    let number = |x: f64, c: usize| -> u64 { cell_number((x - lo[c]) / cell) };
+    let mut keys: Vec<u64> = Vec::new();
+    let mut who: Vec<usize> = Vec::new();
+    for k in 0..n {
+        if take[k] {
+            keys.push((number(p[k][2], 2) << 42) | (number(p[k][1], 1) << 21) | number(p[k][0], 0));
+            who.push(k);
+        }
+    }
+    let order = sort_order(&keys);
+    let m = keys.len();
+    let mut cell_key: Vec<u64> = Vec::new();
+    let mut cell_start: Vec<usize> = Vec::new();
+    let mut items = Vec::with_capacity(m);
+    for j in 0..m {
+        let o = order[j];
+        if j == 0 || keys[o] != keys[order[j - 1]] {
+            cell_key.push(keys[o]);
+            cell_start.push(j);
+        }
+        items.push(who[o]);
+    }
+    cell_start.push(m);
+    Some(CellGrid { keys: cell_key, starts: cell_start, vertices: items })
+}
+
+// Visit ci in ascending key order so each row cursor only moves forward.
+fn adjacent_rows(cell_key: &Vec<u64>, ci: usize, ptr: &mut [usize; 9]) -> [u32; 9] {
+    let cells = cell_key.len();
+    let mask = (1u64 << 21) - 1;
+    let key = cell_key[ci];
+    let (z, y, x) = (key >> 42, (key >> 21) & mask, key & mask);
+    let mut rows = [0u32; 9];
+    let mut count = 0usize;
+    for d in 0..9usize {
+        let (dz, dy) = ((d / 3) as u64, (d % 3) as u64);
+        if z + dz < 1 || y + dy < 1 {
+            continue;
+        }
+        let row = ((z + dz - 1) << 42) | ((y + dy - 1) << 21);
+        let from = row | (if x > 0 { x - 1 } else { 0 });
+        let to = row | (x + 1);
+        while ptr[d] < cells && cell_key[ptr[d]] < from {
+            ptr[d] += 1;
+        }
+        let mut q = ptr[d];
+        while q < cells && cell_key[q] <= to {
+            q += 1;
+        }
+        if q != ptr[d] {
+            // At most MAX_ELEMENTS (10 million) cells. The low two bits
+            // hold the run length (1 to 3); zero marks an empty slot.
+            rows[count] = ((ptr[d] as u32) << 2) | ((q - ptr[d]) as u32);
+            count += 1;
+        }
+    }
+    rows
+}
+
+// All on meshes consumes vertices in their original order. Save only
+// occupied row ranges, never individual pairs of vertices.
+fn mesh_near(a: [f32; 3], b: [f32; 3], dist: f64, radius: f32) -> bool {
+    if radius == 0.0 {
+        return within(wide(a), wide(b), dist);
+    }
+    let (x, y, z) = (a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+    x * x + y * y + z * z <= radius * radius
+}
+
+fn mesh_targets(p: &Vec<[f64; 3]>, source: &[[f32; 3]], take: &[bool], dist: f64, radius: f32) -> Option<Vec<usize>> {
+    // A difference just outside the exact radius may round down in f32.
+    // Widen only the search cells. The final test uses the original radius.
+    let cell = if radius > 0.0 {
+        wide([f32::from_bits(radius.to_bits() + 2), 0.0, 0.0])[0]
+    } else { dist };
+    let grid = match cell_grid(p, take, cell) {
+        Some(grid) => grid,
+        None => return None,
+    };
+    let cells = grid.keys.len();
+    let mut cell_of = vec![0u32; p.len()];
+    let mut rows = Vec::with_capacity(cells);
+    let mut ptr = [0usize; 9];
+    for ci in 0..cells {
+        for s in grid.starts[ci]..grid.starts[ci + 1] {
+            cell_of[grid.vertices[s]] = ci as u32;
+        }
+        rows.push(adjacent_rows(&grid.keys, ci, &mut ptr));
+    }
+    let mut target: Vec<usize> = (0..p.len()).collect();
+    for v in 0..p.len() {
+        if !take[v] || target[v] != v {
+            continue;
+        }
+        let ci = cell_of[v] as usize;
+        for j in 0..9 {
+            let row = rows[ci][j] as usize;
+            if row == 0 { break; }
+            let start = row >> 2;
+            let end = start + (row & 3);
+            for s in grid.starts[start]..grid.starts[end] {
+                let w = grid.vertices[s];
+                if w > v && target[w] == w && mesh_near(source[v], source[w], dist, radius) {
+                    target[w] = v;
+                }
+            }
+        }
+    }
+    Some(target)
+}
+
+fn group_mesh_all(p: &Vec<[f64; 3]>, source: &[[f32; 3]], sel: &[bool], dist: f64, radius: f32) -> Option<Vec<usize>> {
+    let n = sel.len();
+    let mut first = n;
+    for v in 0..n {
+        if sel[v] {
+            if first == n {
+                first = v;
+            } else if !mesh_near(source[first], source[v], dist, radius) {
+                return mesh_targets(p, source, sel, dist, radius);
+            }
+        }
+    }
+    let mut target = Vec::with_capacity(n);
+    for v in 0..n {
+        target.push(if sel[v] { first } else { v });
+    }
+    Some(target)
+}
+
+// Geometry Nodes, Mesh/All only. None requests the original KD-tree.
+// Let the host decide ties at tiny radii, where squared components can
+// flush to zero. Use a conservative lower bound of 2^-36 in scene units.
+// Keep all topology, attribute filtering and mixing in create_merged_mesh.
+pub fn node_all_targets(source: &[[f32; 3]], selected: &[bool], radius: f32) -> Option<Vec<usize>> {
+    if !(radius >= f32::from_bits(0x2d80_0000u32) && radius <= 1e9f32) {
+        return None;
+    }
+    let dist = f64::from(radius);
+
+    if source.len() != selected.len() || source.len() > MAX_ELEMENTS {
+        return None;
+    }
+    for point in source {
+        for c in 0..3 {
+            if !point[c].is_finite() {
+                return None;
+            }
+        }
+    }
+    let mut p = Vec::with_capacity(source.len());
+    for v in 0..source.len() {
+        p.push(wide(source[v]));
+    }
+    group_mesh_all(&p, source, selected, dist, radius)
+}

@@ -1282,6 +1282,44 @@ static Mesh *create_merged_mesh(const Mesh &mesh,
 /** \name Merge Map Creation
  * \{ */
 
+#ifdef WITH_MELDOR_MERGE_TARGETS
+extern "C" int meldor_node_targets(const void *positions,
+                                   const unsigned char *selected,
+                                   int count,
+                                   float distance,
+                                   int *result);
+#endif
+
+std::optional<Mesh *> mesh_merge_node_all(const Mesh &mesh,
+                                         const IndexMask &selection,
+                                         const float merge_distance,
+                                         const bke::AttributeFilter &attribute_filter)
+{
+#ifndef WITH_MELDOR_MERGE_TARGETS
+  return mesh_merge_by_distance_all(mesh, selection, merge_distance, attribute_filter);
+#else
+  static_assert(sizeof(float3) == 3 * sizeof(float));
+  static_assert(sizeof(int) == 4);
+  const int count = mesh.verts_num;
+  // A full mesh mask costs more than a selection-only search for sparse selections.
+  if (count < 1024 || count > 10000000 || selection.size() * 8 < count) {
+    return mesh_merge_by_distance_all(mesh, selection, merge_distance, attribute_filter);
+  }
+  Array<unsigned char> chosen(count, 0);
+  selection.foreach_index([&](const int i) { chosen[i] = 1; });
+  Array<int> target(count);
+  const int removed = meldor_node_targets(
+      mesh.vert_positions().data(), chosen.data(), count, merge_distance, target.data());
+  if (removed < 0) {
+    return mesh_merge_by_distance_all(mesh, selection, merge_distance, attribute_filter);
+  }
+  if (removed == 0) {
+    return std::nullopt;
+  }
+  return create_merged_mesh(mesh, target, removed, true, attribute_filter);
+#endif
+}
+
 std::optional<Mesh *> mesh_merge_by_distance_all(const Mesh &mesh,
                                                  const IndexMask &selection,
                                                  const float merge_distance,

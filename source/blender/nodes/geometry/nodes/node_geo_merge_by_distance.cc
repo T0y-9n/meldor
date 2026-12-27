@@ -101,7 +101,7 @@ static std::optional<Mesh *> mesh_merge_by_distance_all(const Mesh &mesh,
     return std::nullopt;
   }
 
-  return geometry::mesh_merge_by_distance_all(mesh, selection, merge_distance, attribute_filter);
+  return geometry::mesh_merge_node_all(mesh, selection, merge_distance, attribute_filter);
 }
 
 static void node_geo_exec(GeoNodeExecParams params)

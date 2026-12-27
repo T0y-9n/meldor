@@ -21,6 +21,12 @@ struct Mesh;
 
 namespace geometry {
 
+/* Geometry Nodes only. Keep the attribute filter when using the alternate target map. */
+std::optional<Mesh *> mesh_merge_node_all(const Mesh &mesh,
+                                         const IndexMask &selection,
+                                         float merge_distance,
+                                         const bke::AttributeFilter &attribute_filter);
+
 /**
  * Merge selected vertices into other selected vertices within the \a merge_distance. The merged
  * indices favor speed over accuracy, since the results will depend on the order of the vertices.
