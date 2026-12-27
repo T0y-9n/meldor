@@ -1,15 +1,13 @@
-# Meldor 0.27.4
+# Meldor 0.27.5
 
 Meldor is a Blender 5.3.1 fork for modeling game assets. Build a part from a script, check how it fits, and edit the mesh in the 3D Viewport.
 
-[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.27.4)  
-[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.27.4/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.27.4/meldor/AI.en.md)
+[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.27.5)  
+[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.27.5/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.27.5/meldor/AI.en.md)
 
-## What's new in 0.27.4
+## What's new in 0.27.5
 
-Meldor now fetches the topology map once per mirror operation. It swaps entire weight lists between paired vertices, keeping the groups in their original order.
-
-In Object Mode, run **Mirror Vertex Group** with **Mirror Weights**, **All Groups** and **Topology Mirror** on. Leave **Flip Group Names** and both selection masks off. This change applies to meshes with at least 64 vertices. Other settings keep the existing behavior.
+Smoothing vertex weights with X symmetry enabled could crash Meldor when you edited several meshes at once. Meldor now looks up mirrored vertices separately for each mesh, even when two meshes have the same number of vertices and edges.
 
 The Windows build compiles Meldor’s Rattle geometry modules in Rust compatibility mode.
 
@@ -19,14 +17,12 @@ The Windows build compiles Meldor’s Rattle geometry modules in Rust compatibil
 
 MeldorはBlender 5.3.1を基にしたゲーム素材向けの3D造形ソフトです。台本から部品を作り、組み合わせたときの収まりを調べ、3Dビューで形を調整できます。
 
-[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.27.4)  
-[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.27.4/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.27.4/meldor/AI.ja.md)
+[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.27.5)  
+[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.27.5/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.27.5/meldor/AI.ja.md)
 
-### 0.27.4 の変更点
+### 0.27.5 の変更点
 
-メッシュの左右でウェイトを入れ替えるとき、頂点のつながりから作った対応表を操作ごとに一度だけ取得し、左右の頂点のウェイトを一覧ごと交換します。各頂点がグループに入った順番も保ちます。
-
-オブジェクトモードの「頂点グループをミラー」で、ウェイトの反転、全グループ、トポロジーミラーをオンにします。グループ名の反転と、面・頂点の選択マスクはオフにしてください。対象は64頂点以上のメッシュです。それ以外の設定では従来の処理を使います。
+複数のメッシュを同時に編集し、X軸の対称編集を有効にして頂点のウェイトを滑らかにすると、Meldorが終了することがありました。頂点数と辺の数が同じメッシュでも、左右の頂点の対応をメッシュごとに調べるよう修正しました。
 
 WindowsではRattleの形状計算モジュールをRust互換モードでビルドします。
 

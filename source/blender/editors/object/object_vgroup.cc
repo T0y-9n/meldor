@@ -291,6 +291,18 @@ bool vgroup_parray_alloc(ID *id,
   return false;
 }
 
+/* Mirror lookups are lazy and share global tables. Indices and edit-mode vertex
+ * pointers are only valid for the mesh that populated the table. */
+static void vgroup_mirror_table_clear(Object *ob)
+{
+  if (id_cast<Mesh *>(ob->data)->editflag & ME_EDIT_MIRROR_TOPO) {
+    ED_mesh_mirror_topo_table_end(ob);
+  }
+  else {
+    ED_mesh_mirror_spatial_table_end(ob);
+  }
+}
+
 void vgroup_parray_mirror_sync(Object *ob,
                                MDeformVert **dvert_array,
                                const int dvert_tot,
@@ -308,6 +320,7 @@ void vgroup_parray_mirror_sync(Object *ob,
   if (BMesh *bm = BKE_editmesh_bmesh_get_for_write(ob)) {
     BM_mesh_elem_table_ensure(bm, BM_VERT);
   }
+  vgroup_mirror_table_clear(ob);
 
   int flip_map_len;
   const int *flip_map = BKE_object_defgroup_flip_map(ob, true, &flip_map_len);
@@ -330,6 +343,7 @@ void vgroup_parray_mirror_sync(Object *ob,
   }
 
   MEM_delete(flip_map);
+  vgroup_mirror_table_clear(ob);
   MEM_delete(dvert_array_all);
 }
 
@@ -347,6 +361,7 @@ void vgroup_parray_mirror_assign(Object *ob, MDeformVert **dvert_array, const in
   if (BMesh *bm = BKE_editmesh_bmesh_get_for_write(ob)) {
     BM_mesh_elem_table_ensure(bm, BM_VERT);
   }
+  vgroup_mirror_table_clear(ob);
 
   for (int i = 0; i < dvert_tot; i++) {
     if (dvert_array[i] == nullptr) {
@@ -359,6 +374,7 @@ void vgroup_parray_mirror_assign(Object *ob, MDeformVert **dvert_array, const in
     }
   }
 
+  vgroup_mirror_table_clear(ob);
   MEM_delete(dvert_array_all);
 }
 
