@@ -1831,6 +1831,25 @@ static void vgroup_smooth_subset(Object *ob,
       row_offsets.append(size_t(neighbors.size()));
     }
   }
+  else if (!bm && (ob->mode & OB_MODE_WEIGHT_PAINT) && used >= 64 &&
+           int64_t(repeat) * subset_count >= 8)
+  {
+    /* Preserve the edge-map order and the paint mask's visibility rules. */
+    const Span<int2> edges = mesh->edges();
+    row_offsets.reserve(used + 1);
+    neighbors.reserve(std::min<int64_t>(int64_t(used) * 4, int64_t(edges.size()) * 2));
+    row_offsets.append(0);
+    for (size_t k = 0; k < used; k++) {
+      const uint i = verts_used[k];
+      for (const int edge_i : emap[i]) {
+        const int other = bke::mesh::edge_other_vert(edges[edge_i], i);
+        if (!hide_vert[other]) {
+          neighbors.append(uint(other));
+        }
+      }
+      row_offsets.append(size_t(neighbors.size()));
+    }
+  }
 #endif
   for (subset_index = 0; subset_index < subset_count; subset_index++) {
     const int def_nr = vgroup_subset_map[subset_index];
