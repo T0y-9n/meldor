@@ -7,6 +7,7 @@
  */
 
 #include <algorithm>
+#include <cstddef>
 
 #include "DNA_anim_types.h"
 #include "DNA_key_types.h"
@@ -2859,6 +2860,11 @@ static void smooth_single_bp(BPoint *bp,
   }
 }
 
+#ifdef WITH_MELDOR_CURVE_SMOOTH
+extern "C" int meldor_curve_smooth(
+    void *data, int n, size_t stride, size_t selection, int bezier, int cyclic);
+#endif
+
 static wmOperatorStatus smooth_exec(bContext *C, wmOperator *op)
 {
   const float factor = 1.0f / 6.0f;
@@ -2883,6 +2889,30 @@ static wmOperatorStatus smooth_exec(bContext *C, wmOperator *op)
     int a, a_end;
 
     for (Nurb &nu : *editnurb) {
+#ifdef WITH_MELDOR_CURVE_SMOOTH
+      /* Preserve the editor's handle calculation and all bookkeeping. */
+      static_assert(offsetof(BezTriple, vec) == 0 && sizeof(BezTriple::vec) == 36);
+      static_assert(offsetof(BPoint, vec) == 0 && sizeof(BPoint::vec) == 16);
+      static_assert(sizeof(BezTriple::f2) == 1 && SELECT == 1);
+      if (nu.pntsv == 1 && nu.pntsu >= 64 &&
+          ((nu.type == CU_BEZIER && nu.bezt) || (nu.type == CU_POLY && nu.bp)))
+      {
+        const bool bezier = nu.type == CU_BEZIER;
+        const int result = meldor_curve_smooth(
+            bezier ? static_cast<void *>(nu.bezt) : static_cast<void *>(nu.bp),
+            nu.pntsu,
+            bezier ? sizeof(BezTriple) : sizeof(BPoint),
+            bezier ? offsetof(BezTriple, f2) : offsetof(BPoint, f1),
+            int(bezier),
+            int((nu.flagu & CU_NURB_CYCLIC) != 0));
+        if (result >= 0) {
+          if (bezier && result != 0) {
+            BKE_nurb_handles_calc(&nu);
+          }
+          continue;
+        }
+      }
+#endif
       if (nu.bezt) {
         /* duplicate the curve to use in weight calculation */
         const BezTriple *bezt_orig = MEM_dupalloc(nu.bezt);

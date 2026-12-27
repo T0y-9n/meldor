@@ -1,15 +1,15 @@
-# Meldor 0.27.2
+# Meldor 0.27.3
 
 Meldor is a Blender 5.3.1 fork for modeling game assets. Build a part from a script, check how it fits, and edit the mesh in the 3D Viewport.
 
-[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.27.2)  
-[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.27.2/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.27.2/meldor/AI.en.md)
+[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.27.3)  
+[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.27.3/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.27.3/meldor/AI.en.md)
 
-## What's new in 0.27.2
+## What's new in 0.27.3
 
-In Geometry Nodes, **Merge by Distance → All** now searches nearby grid cells for vertices to merge. This can speed up cleanup on large meshes, especially when many vertices share the same position.
+In Edit Mode, **Smooth** now keeps just the neighboring positions it needs as it moves along a curve. It no longer copies the entire spline for each pass.
 
-The node keeps the existing search for small meshes, sparse selections and widely separated vertices. Connected mode, point clouds and the Edit Mode tool are unchanged.
+The change applies to Bézier and poly splines with at least 64 control points, including closed loops. Shorter splines, NURBS and surfaces keep the existing behavior. Handle recalculation still runs in the editor.
 
 The Windows build compiles Meldor’s Rattle geometry modules in Rust compatibility mode.
 
@@ -19,14 +19,14 @@ The Windows build compiles Meldor’s Rattle geometry modules in Rust compatibil
 
 MeldorはBlender 5.3.1を基にしたゲーム素材向けの3D造形ソフトです。台本から部品を作り、組み合わせたときの収まりを調べ、3Dビューで形を調整できます。
 
-[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.27.2)  
-[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.27.2/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.27.2/meldor/AI.ja.md)
+[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.27.3)  
+[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.27.3/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.27.3/meldor/AI.ja.md)
 
-### 0.27.2 の変更点
+### 0.27.3 の変更点
 
-ジオメトリノードの**「距離でマージ」→「すべて」**で、近くの区画から結合する頂点を探すようになりました。大きなメッシュで、多くの頂点が同じ位置に重なっているときなどに処理時間を短縮できます。
+編集モードの**「スムーズ」**で、曲線全体をコピーせず、計算に必要な隣の点の位置だけを保持するようにしました。
 
-小さなメッシュや選択した頂点の割合が低い場合、頂点同士が極端に離れている場合は従来の方法で探します。接続モード、点群、編集モードのツールは従来どおりです。
+対象は制御点が64個以上のベジェとポリのスプラインです。閉じた曲線にも対応します。短いスプライン、NURBS、曲面の処理と、ハンドルの再計算は従来どおりです。
 
 WindowsではRattleの形状計算モジュールをRust互換モードでビルドします。
 

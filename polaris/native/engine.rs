@@ -183,3 +183,43 @@ pub unsafe extern "C" fn meldor_node_targets(
         removed
     }).unwrap_or(-1)
 }
+
+mod curve_edit;
+
+// SAFETY: the caller owns n contiguous BPoint or BezTriple records exclusively.
+// vec starts the record. Only the selection byte and the three coordinates of
+// each vector are accessed. Never read record padding or the fourth component.
+#[no_mangle]
+pub unsafe extern "C" fn meldor_curve_smooth(
+    data: *mut u8, n: i32, stride: usize, selection: usize, bezier: i32, cyclic: i32,
+) -> i32 {
+    let vectors = if bezier != 0 { 3usize } else { 1usize };
+    if data.is_null() || n < 3 || stride > 512 || selection >= stride || selection < vectors * 12 {
+        return -1;
+    }
+    let n = n as usize;
+    let middle = if bezier != 0 { 12 } else { 0 };
+    let read = |i: usize| {
+        data.add(i * stride + middle).cast::<[f32; 3]>().read_unaligned()
+    };
+    let first = read(0);
+    let mut prev = if cyclic != 0 { read(n - 1) } else { first };
+    let mut cur = first;
+    let mut changed = 0;
+    for i in 0..n {
+        let next = if i + 1 < n { read(i + 1) } else { first };
+        let rec = data.add(i * stride);
+        if (cyclic != 0 || (i > 0 && i + 1 < n)) && rec.add(selection).read() & 1 != 0 {
+            let delta = curve_edit::smooth_delta32(prev, cur, next);
+            for v in 0..vectors {
+                let xyz = rec.add(v * 12).cast::<[f32; 3]>();
+                let p = xyz.read_unaligned();
+                xyz.write_unaligned([p[0] + delta[0], p[1] + delta[1], p[2] + delta[2]]);
+            }
+            changed = 1;
+        }
+        prev = cur;
+        cur = next;
+    }
+    changed
+}

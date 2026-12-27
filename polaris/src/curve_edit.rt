@@ -1,0 +1,15 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Native Edit Mode uses 32-bit point coordinates. Keep the same rounding
+// steps as the editor, also when the center and a handle nearly cancel.
+// Only the original neighbors are needed, never a copy of the full spline.
+pub fn smooth_delta32(a: [f32; 3], p: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    let mut delta = [0.0f32; 3];
+    let factor = 1.0f32 / 6.0f32;
+    for k in 0..3 {
+        let mean = a[k] * 0.5f32 + b[k] * 0.5f32;
+        delta[k] = (p[k] * (1.0f32 - factor) + mean * factor) - p[k];
+    }
+    delta
+}
