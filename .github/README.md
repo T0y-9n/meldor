@@ -1,15 +1,15 @@
-# Meldor 0.27.0
+# Meldor 0.27.1
 
 Meldor is a Blender 5.3.1 fork for modeling game assets. Build a part from a script, check how it fits, and edit the mesh in the 3D Viewport.
 
-[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.27.0)  
-[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.27.0/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.27.0/meldor/AI.en.md)
+[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.27.1)  
+[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.27.1/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.27.1/meldor/AI.en.md)
 
-## What's new in 0.27.0
+## What's new in 0.27.1
 
-Select your Bézier splines and set the spline type to **NURBS**. When you convert all splines at once, Meldor writes positions, radii and tilt directly into the new curves if there are at least 4,096 control points in total and no other point attributes to transfer.
+When **Meldor Reduce Mesh** can’t reach the face target, the warning now starts with the result and the target. For example, `6 faces (target 1) · No safe edge remains` means that reducing the mesh further would break a protection rule.
 
-For smaller sets, partial selections or custom point attributes, Meldor uses the standard conversion. There’s no new setting to turn on.
+You can see both counts even when the status bar cuts off the rest of the message. The reduction algorithm and the resulting mesh are unchanged.
 
 The Windows build compiles Meldor’s Rattle geometry modules in Rust compatibility mode.
 
@@ -19,14 +19,14 @@ The Windows build compiles Meldor’s Rattle geometry modules in Rust compatibil
 
 MeldorはBlender 5.3.1を基にしたゲーム素材向けの3D造形ソフトです。台本から部品を作り、組み合わせたときの収まりを調べ、3Dビューで形を調整できます。
 
-[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.27.0)  
-[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.27.0/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.27.0/meldor/AI.ja.md)
+[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.27.1)  
+[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.27.1/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.27.1/meldor/AI.ja.md)
 
-### 0.27.0 の変更点
+### 0.27.1 の変更点
 
-ベジェ曲線を選び、スプラインのタイプを **NURBS** に変更します。すべてのスプラインをまとめて変換し、制御点が合計4,096点以上で、座標のほかに引き継ぐ点属性が半径と傾きだけなら、変換先に直接書き込みます。
+**Meldor 減面**で目標面数まで減らせなかったとき、警告の先頭に結果と目標を表示します。たとえば `結果 6 面（目標 1 面） ・安全に減らせる辺なし` と出たら、保護条件を守ったまま減らせる辺が残っていません。
 
-制御点が少ない場合、一部だけを選んだ場合、独自の点属性がある場合は標準の処理を使います。設定を切り替える必要はありません。
+ステータスバーが短くても、結果と目標を見比べやすくなりました。減面の計算方法と仕上がりは従来どおりです。
 
 WindowsではRattleの形状計算モジュールをRust互換モードでビルドします。
 

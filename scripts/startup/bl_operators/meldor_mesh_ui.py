@@ -183,7 +183,19 @@ class MeshAction:
                 "safety": ("Stopped to protect the surface", "表面の保護のため停止"),
             }
             reason = report["stop"]
-            message += " · " + text(*descriptions.get(reason, (reason, reason)))
+            if (reason == "face_goal_unmet" and report.get("max_faces") is not None
+                    and report.get("faces_after") is not None):
+                goal, actual = report["max_faces"], report["faces_after"]
+                # Keep the missed target visible even when the status bar clips the end.
+                details = message
+                message = text(f"{actual:,} faces (target {goal:,})",
+                               f"結果 {actual:,} 面（目標 {goal:,} 面）")
+                stop = report.get("engine_stop")
+                if stop in {"blocked", "no_grid"}:
+                    message += text(" · ", " ・") + text(*descriptions[stop])
+                message += text(" · ", " ・") + details
+            else:
+                message += " · " + text(*descriptions.get(reason, (reason, reason)))
         if isinstance(report.get("skipped"), list) and report["skipped"]:
             count = len(report["skipped"])
             message += text(f" · skipped {count}", f" ・未処理 {count} 箇所")
