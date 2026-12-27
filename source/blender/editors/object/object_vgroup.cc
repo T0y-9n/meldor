@@ -1332,6 +1332,14 @@ static bool vgroup_normalize(Object *ob)
   return false;
 }
 
+#ifdef WITH_MELDOR_WEIGHT_LEVELS
+static_assert(sizeof(MDeformWeight) == 8 && alignof(MDeformWeight) == 4);
+static_assert(offsetof(MDeformWeight, def_nr) == 0 && offsetof(MDeformWeight, weight) == 4);
+static_assert(sizeof(bool) == 1);
+extern "C" void meldor_weight_levels(
+    MDeformWeight *, size_t, const bool *, size_t, float, float);
+#endif
+
 static void vgroup_levels_subset(Object *ob,
                                  const bool *vgroup_validmap,
                                  const int vgroup_tot,
@@ -1358,6 +1366,15 @@ static void vgroup_levels_subset(Object *ob,
         continue;
       }
 
+#ifdef WITH_MELDOR_WEIGHT_LEVELS
+      /* Visit only memberships stored on this vertex. Keep mirror sync below. */
+      if (vgroup_tot >= 16) {
+        if (dv->totweight > 0) {
+          meldor_weight_levels(dv->dw, dv->totweight, vgroup_validmap, vgroup_tot, offset, gain);
+        }
+        continue;
+      }
+#endif
       int j = vgroup_tot;
       while (j--) {
         if (vgroup_validmap[j]) {

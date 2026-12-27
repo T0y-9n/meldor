@@ -263,3 +263,17 @@ pub unsafe extern "C" fn meldor_smooth_edit_pass(
         from_raw_parts(rows, count), from_raw_parts(offsets, count+1),
         from_raw_parts(neighbors, links), factor, expand);
 }
+
+mod weight_levels;
+
+// The editor passes one nonempty MDeformWeight row and its distinct
+// read-only group mask. The caller checks the layout at compile time.
+#[no_mangle]
+pub unsafe extern "C" fn meldor_weight_levels(
+    entries: *mut weight_levels::Entry, count: usize,
+    enabled: *const bool, groups: usize, offset: f32, gain: f32,
+) {
+    use std::slice::{from_raw_parts, from_raw_parts_mut};
+    weight_levels::levels(from_raw_parts_mut(entries, count),
+                          from_raw_parts(enabled, groups), offset, gain);
+}
