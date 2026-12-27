@@ -1,15 +1,15 @@
-# Meldor 0.27.3
+# Meldor 0.27.4
 
 Meldor is a Blender 5.3.1 fork for modeling game assets. Build a part from a script, check how it fits, and edit the mesh in the 3D Viewport.
 
-[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.27.3)  
-[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.27.3/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.27.3/meldor/AI.en.md)
+[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.27.4)  
+[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.27.4/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.27.4/meldor/AI.en.md)
 
-## What's new in 0.27.3
+## What's new in 0.27.4
 
-In Edit Mode, **Smooth** now keeps just the neighboring positions it needs as it moves along a curve. It no longer copies the entire spline for each pass.
+Meldor now fetches the topology map once per mirror operation. It swaps entire weight lists between paired vertices, keeping the groups in their original order.
 
-The change applies to Bézier and poly splines with at least 64 control points, including closed loops. Shorter splines, NURBS and surfaces keep the existing behavior. Handle recalculation still runs in the editor.
+In Object Mode, run **Mirror Vertex Group** with **Mirror Weights**, **All Groups** and **Topology Mirror** on. Leave **Flip Group Names** and both selection masks off. This change applies to meshes with at least 64 vertices. Other settings keep the existing behavior.
 
 The Windows build compiles Meldor’s Rattle geometry modules in Rust compatibility mode.
 
@@ -19,14 +19,14 @@ The Windows build compiles Meldor’s Rattle geometry modules in Rust compatibil
 
 MeldorはBlender 5.3.1を基にしたゲーム素材向けの3D造形ソフトです。台本から部品を作り、組み合わせたときの収まりを調べ、3Dビューで形を調整できます。
 
-[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.27.3)  
-[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.27.3/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.27.3/meldor/AI.ja.md)
+[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.27.4)  
+[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.27.4/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.27.4/meldor/AI.ja.md)
 
-### 0.27.3 の変更点
+### 0.27.4 の変更点
 
-編集モードの**「スムーズ」**で、曲線全体をコピーせず、計算に必要な隣の点の位置だけを保持するようにしました。
+メッシュの左右でウェイトを入れ替えるとき、頂点のつながりから作った対応表を操作ごとに一度だけ取得し、左右の頂点のウェイトを一覧ごと交換します。各頂点がグループに入った順番も保ちます。
 
-対象は制御点が64個以上のベジェとポリのスプラインです。閉じた曲線にも対応します。短いスプライン、NURBS、曲面の処理と、ハンドルの再計算は従来どおりです。
+オブジェクトモードの「頂点グループをミラー」で、ウェイトの反転、全グループ、トポロジーミラーをオンにします。グループ名の反転と、面・頂点の選択マスクはオフにしてください。対象は64頂点以上のメッシュです。それ以外の設定では従来の処理を使います。
 
 WindowsではRattleの形状計算モジュールをRust互換モードでビルドします。
 

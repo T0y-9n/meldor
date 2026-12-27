@@ -614,6 +614,9 @@ int ED_mesh_mirror_spatial_table_lookup(Object *ob, Mesh *mesh_eval, const float
  * which callers are currently checking for, but is not used so far.
  */
 void ED_mesh_mirror_topo_table_begin(Object *ob, Mesh *mesh_eval);
+#ifdef WITH_MELDOR_MIRROR_TOPOLOGY
+const intptr_t *mesh_mirror_object_topology_table(Object *ob);
+#endif
 void ED_mesh_mirror_topo_table_end(Object *ob);
 
 /**

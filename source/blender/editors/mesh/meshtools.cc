@@ -271,6 +271,15 @@ static bool ed_mesh_mirror_topo_table_update(Object *ob, Mesh *mesh_eval)
 
 /** \} */
 
+#ifdef WITH_MELDOR_MIRROR_TOPOLOGY
+const intptr_t *mesh_mirror_object_topology_table(Object *ob)
+{
+  if (!ed_mesh_mirror_topo_table_update(ob, nullptr) || mesh_topo_store.prev_is_editmode) {
+    return nullptr;
+  }
+  return mesh_topo_store.index_lookup;
+}
+#endif
 static int mesh_get_x_mirror_vert_spatial(Object *ob, Mesh *mesh_eval, int index)
 {
   Mesh *mesh = id_cast<Mesh *>(ob->data);

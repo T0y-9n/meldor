@@ -60,6 +60,10 @@
 #include "ED_curves.hh"
 #include "ED_grease_pencil.hh"
 #include "ED_mesh.hh"
+
+#ifdef WITH_MELDOR_MIRROR_TOPOLOGY
+#  include <type_traits>
+#endif
 #include "ED_object.hh"
 #include "ED_object_vgroup.hh"
 #include "ED_screen.hh"
@@ -2138,6 +2142,9 @@ static void dvert_mirror_op(MDeformVert *dvert,
   }
 }
 
+#ifdef WITH_MELDOR_MIRROR_TOPOLOGY
+extern "C" int meldor_mirror_topology(const intptr_t *, MDeformVert *, int, int *);
+#endif
 void vgroup_mirror(Object *ob,
                    const bool mirror_weights,
                    const bool flip_vgroups,
@@ -2241,6 +2248,23 @@ void vgroup_mirror(Object *ob,
       if (mesh->deform_verts().is_empty()) {
         goto cleanup;
       }
+
+#ifdef WITH_MELDOR_MIRROR_TOPOLOGY
+      if (use_topology && !use_sel && mirror_weights && all_vgroups && !flip_vgroups &&
+          mesh->verts_num >= 64 && ob->mode == OB_MODE_OBJECT)
+      {
+        static_assert(sizeof(MDeformVert) == 16 && std::is_trivially_copyable_v<MDeformVert>);
+        const intptr_t *table = mesh_mirror_object_topology_table(ob);
+        if (table != nullptr) {
+          MutableSpan<MDeformVert> rows = mesh->deform_verts_for_write();
+          const int done = meldor_mirror_topology(table, rows.data(), mesh->verts_num, &totfail);
+          if (done >= 0) {
+            totmirr = done;
+            goto cleanup;
+          }
+        }
+      }
+#endif
 
       BLI_bitmap *vert_tag = BLI_BITMAP_NEW(mesh->verts_num, __func__);
       MutableSpan<MDeformVert> dverts = mesh->deform_verts_for_write();

@@ -223,3 +223,27 @@ pub unsafe extern "C" fn meldor_curve_smooth(
     }
     changed
 }
+
+mod mirror_topology;
+
+// The host supplies disjoint buffers of n cache entries and n trivially
+// copyable MDeformVert records. No pointer into a weight row escapes.
+#[no_mangle]
+pub unsafe extern "C" fn meldor_mirror_topology(
+    table: *const isize, records: *mut u8, n: i32, missing: *mut i32,
+) -> i32 {
+    if table.is_null() || records.is_null() || missing.is_null() || n <= 0 {
+        return -1;
+    }
+    let map = std::slice::from_raw_parts(table, n as usize);
+    let (pairs, failed) = mirror_topology::topology_counts(map);
+    if pairs < 0 { return -1; }
+    let rows = records.cast::<std::mem::MaybeUninit<[u8; 16]>>();
+    for (i, &j) in map.iter().enumerate() {
+        if j > i as isize {
+            std::ptr::swap_nonoverlapping(rows.add(i), rows.add(j as usize), 1);
+        }
+    }
+    missing.write(failed);
+    pairs
+}
