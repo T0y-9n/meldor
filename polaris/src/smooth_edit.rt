@@ -1,0 +1,36 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Selected rows and visible neighbours are in the editor's disk order.
+// When all shares are zero the existing destination must be preserved.
+fn normal(x: f32) -> f32 {
+    if x.abs() < f32::MIN_POSITIVE { 0.0 } else { x }
+}
+
+pub fn smooth_pass(prev: &[f32], next: &mut [f32], rows: &[u32],
+                   offsets: &[usize], neighbors: &[u32], factor: f32, expand: f32) {
+    let rest = 1.0f32 - factor;
+    let a = expand.abs();
+    let keep = 1.0f32 - a;
+    for k in 0..rows.len() {
+        let i = rows[k] as usize;
+        let here = prev[i];
+        let mut sum = 0.0f32;
+        let mut shares = 0.0f32;
+        for j in offsets[k]..offsets[k+1] {
+            let u = prev[neighbors[j] as usize];
+            if (expand > 0.0 && u < here) || (expand < 0.0 && u > here) {
+                let moved = normal(here * a) + normal(u * keep);
+                sum += normal(keep * moved);
+                shares += keep;
+            } else {
+                sum += u;
+                shares += 1.0;
+            }
+        }
+        if shares != 0.0 {
+            let mean = normal(sum / shares);
+            let x = normal(here * rest) + normal(mean * factor);
+            next[i] = if x > 1.0 { 1.0 } else if x < 0.0 { 0.0 } else { x };
+        }
+    }
+}

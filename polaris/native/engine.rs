@@ -247,3 +247,19 @@ pub unsafe extern "C" fn meldor_mirror_topology(
     missing.write(failed);
     pairs
 }
+
+mod smooth_edit;
+
+// The editor owns two distinct arrays of n floats and a compact list of
+// participating vertices. Indices reference the current BMesh only.
+#[no_mangle]
+pub unsafe extern "C" fn meldor_smooth_edit_pass(
+    prev: *const f32, next: *mut f32, n: usize,
+    rows: *const u32, count: usize, offsets: *const usize,
+    neighbors: *const u32, links: usize, factor: f32, expand: f32,
+) {
+    use std::slice::{from_raw_parts, from_raw_parts_mut};
+    smooth_edit::smooth_pass(from_raw_parts(prev, n), from_raw_parts_mut(next, n),
+        from_raw_parts(rows, count), from_raw_parts(offsets, count+1),
+        from_raw_parts(neighbors, links), factor, expand);
+}

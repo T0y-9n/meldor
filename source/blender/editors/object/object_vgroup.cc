@@ -1690,6 +1690,11 @@ static void vgroup_invert_subset(Object *ob,
   }
 }
 
+#ifdef WITH_MELDOR_SMOOTH_EDIT
+extern "C" void meldor_smooth_edit_pass(const float *, float *, size_t,
+                                          const uint *, size_t, const size_t *,
+                                          const uint *, size_t, float, float);
+#endif
 static void vgroup_smooth_subset(Object *ob,
                                  const bool *vgroup_validmap,
                                  const int vgroup_tot,
@@ -1804,6 +1809,29 @@ static void vgroup_smooth_subset(Object *ob,
     }
   }
 
+#ifdef WITH_MELDOR_SMOOTH_EDIT
+  /* Reuse visible neighbors across groups and iterations in this call. */
+  Vector<size_t> row_offsets;
+  Vector<uint> neighbors;
+  const size_t used = STACK_SIZE(verts_used);
+  if (bm && used >= 64 && int64_t(repeat) * subset_count >= 4) {
+    row_offsets.reserve(used + 1);
+    neighbors.reserve(std::min<int64_t>(int64_t(used) * 4, int64_t(bm->totedge) * 2));
+    row_offsets.append(0);
+    for (size_t k = 0; k < used; k++) {
+      BMVert *v = BM_vert_at_index(bm, verts_used[k]);
+      BMIter eiter;
+      BMEdge *e;
+      BM_ITER_ELEM (e, &eiter, v, BM_EDGES_OF_VERT) {
+        BMVert *other = BM_edge_other_vert(e, v);
+        if (IS_BM_VERT_READ(other)) {
+          neighbors.append(uint(BM_elem_index_get(other)));
+        }
+      }
+      row_offsets.append(size_t(neighbors.size()));
+    }
+  }
+#endif
   for (subset_index = 0; subset_index < subset_count; subset_index++) {
     const int def_nr = vgroup_subset_map[subset_index];
     int iter;
@@ -1813,6 +1841,15 @@ static void vgroup_smooth_subset(Object *ob,
     memcpy(weight_accum_curr, weight_accum_prev, sizeof(*weight_accum_curr) * dvert_tot);
 
     for (iter = 0; iter < repeat; iter++) {
+#ifdef WITH_MELDOR_SMOOTH_EDIT
+      if (!neighbors.is_empty()) {
+        meldor_smooth_edit_pass(weight_accum_prev, weight_accum_curr, dvert_tot,
+                                verts_used, used, row_offsets.data(),
+                                neighbors.data(), neighbors.size(), fac, fac_expand);
+        std::swap(weight_accum_curr, weight_accum_prev);
+        continue;
+      }
+#endif
       uint *vi_step, *vi_end = verts_used + STACK_SIZE(verts_used);
 
       /* avoid looping over all verts */
