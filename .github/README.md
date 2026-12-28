@@ -1,15 +1,15 @@
-# Meldor 0.28.6
+# Meldor 0.28.7
 
 Meldor is a Blender 5.3.1 fork for modeling game assets. Build a part from a script, check how it fits, and edit the mesh in the 3D Viewport.
 
-[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.28.6)  
-[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.28.6/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.28.6/meldor/AI.en.md)
+[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.28.7)  
+[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.28.7/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.28.7/meldor/AI.en.md)
 
-## What's new in 0.28.6
+## What's new in 0.28.7
 
-In Armature Edit Mode, select the child bones, then select the parent last. Press **Ctrl+P → Connected** to move the head of each child to the tip of the parent. Choose **Keep Offset** instead if the bones should stay in place.
+If you have a face rig with a separate shape key for each expression, applying the object’s scale also updates every expression. In Object Mode, select the mesh and choose **Ctrl+A → Scale**. Check the result by moving the sliders in **Object Data Properties → Shape Keys**.
 
-Connecting many bones in a long chain now takes less time. Meldor uses a Rattle routine to track which descendants move with each bone. It keeps the order of the individual moves so rounding stays consistent. X-Axis Mirror and Keep Offset use the same code as before.
+Meldor now processes positions from multiple shape keys in parallel using Rattle. This applies to meshes with at least 1,024 vertices and four key blocks, including the basis. Smaller meshes keep the previous behavior.
 
 The Windows build compiles Meldor’s Rattle geometry modules in Rust compatibility mode.
 
@@ -19,14 +19,14 @@ The Windows build compiles Meldor’s Rattle geometry modules in Rust compatibil
 
 MeldorはBlender 5.3.1を基にしたゲーム素材向けの3D造形ソフトです。台本から部品を作り、組み合わせたときの収まりを調べ、3Dビューで形を調整できます。
 
-[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.28.6)  
-[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.28.6/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.28.6/meldor/AI.ja.md)
+[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.28.7)  
+[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.28.7/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.28.7/meldor/AI.ja.md)
 
-### 0.28.6 の変更点
+### 0.28.7 の変更点
 
-アーマチュアの編集モードで子にしたい骨を選び、最後に親にする骨を選びます。**Ctrl+P → 接続**で、子の骨の根元が親の先端に移動します。位置を変えずに親子関係を設定するには「オフセットを保持」を選びます。
+表情ごとにシェイプキーを作った顔モデルでは、オブジェクトのスケールを適用すると、各表情の頂点も変換されます。オブジェクトモードでメッシュを選び、**Ctrl+A → スケール**を実行します。適用後は「オブジェクトデータプロパティ → シェイプキー」のスライダーを動かして表情を確認できます。
 
-長い鎖状の骨をまとめて接続する処理を高速化しました。各骨と一緒に動く子孫の骨をRattleで追跡します。丸め方が変わらないように、移動を加える順番を保っています。X軸ミラーと「オフセットを保持」の処理は従来どおりです。
+複数のシェイプキーの頂点をRattleで並列処理するようにしました。対象は頂点が1,024個以上あり、基準の形を含めてシェイプキーが4個以上あるメッシュです。小さなメッシュでは従来の処理を使います。
 
 WindowsではRattleの形状計算モジュールをRust互換モードでビルドします。
 

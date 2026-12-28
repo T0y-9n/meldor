@@ -376,3 +376,18 @@ pub unsafe extern "C" fn meldor_connect_parent(
     }
     true
 }
+
+mod shape_transform;
+
+// SAFETY: matrix points to four column-major float4 columns. The caller owns
+// the contiguous slice of count float3 positions exclusively for this call.
+#[no_mangle]
+pub unsafe extern "C" fn meldor_transform_key(matrix: *const f32, data: *mut f32, count: i32) {
+    if matrix.is_null() || data.is_null() || count <= 0 {
+        return;
+    }
+    let m = matrix.cast::<[[f32; 4]; 4]>().read_unaligned();
+    let xyz = |v: [f32; 4]| [v[0], v[1], v[2]];
+    let points = std::slice::from_raw_parts_mut(data.cast::<[f32; 3]>(), count as usize);
+    shape_transform::carry(&[xyz(m[0]), xyz(m[1]), xyz(m[2])], xyz(m[3]), points);
+}

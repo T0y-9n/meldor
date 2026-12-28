@@ -1,0 +1,12 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Apply the editor matrix to a disjoint span of shape key positions.
+type Matrix = [[f32; 3]; 3];
+
+pub fn carry(m: &Matrix, t: [f32; 3], points: &mut [[f32; 3]]) {
+    let ([a, b, c], [u, v, w]) = (*m, t);
+    for p in points {
+        let [x, y, z] = *p;
+        *p = [x * a[0] + y * b[0] + z * c[0] + u, x * a[1] + y * b[1] + z * c[1] + v, x * a[2] + y * b[2] + z * c[2] + w];
+    }
+}

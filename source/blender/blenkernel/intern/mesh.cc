@@ -2088,13 +2088,55 @@ void mesh_translate(Mesh &mesh, const float3 &translation, const bool do_shape_k
   }
 }
 
+#ifdef WITH_MELDOR_SHAPE_TRANSFORM
+extern "C" void meldor_transform_key(const float *matrix, float *points, int count);
+
+/* Share one parallel loop across the key blocks. A key owns its positions, and
+ * each work item writes a disjoint slice. Keep the editor's existing path for
+ * incomplete keys, small edits and transforms it would skip. */
+static bool meldor_transform_shape_keys(Key &key, const int count, const float4x4 &transform)
+{
+  static_assert(sizeof(float3) == sizeof(float) * 3);
+  static_assert(sizeof(float4x4) == sizeof(float) * 16);
+  if (count < 1024 || key.totkey < 4 || key.elemsize != sizeof(float3) ||
+      math::is_equal(transform, float4x4::identity(), 1e-6f))
+  {
+    return false;
+  }
+  Vector<float3 *, 16> blocks;
+  Set<void *, 16> seen;
+  for (KeyBlock &kb : key.block) {
+    if (kb.totelem != count || !kb.data || !seen.add(kb.data)) {
+      return false;
+    }
+    blocks.append(static_cast<float3 *>(kb.data));
+  }
+
+  constexpr int batch = 4096;
+  const int64_t batches = 1 + (count - 1) / batch;
+  threading::parallel_for(IndexRange(blocks.size() * batches), 1, [&](const IndexRange range) {
+    for (const int64_t i : range) {
+      const int start = int(i % batches) * batch;
+      float3 *points = blocks[i / batches] + start;
+      meldor_transform_key(transform.base_ptr(), &points->x, std::min(batch, count - start));
+    }
+  });
+  return true;
+}
+#endif
+
 void mesh_transform(Mesh &mesh, const float4x4 &transform, bool do_shape_keys)
 {
   math::transform_points(transform, mesh.vert_positions_for_write());
 
   if (do_shape_keys && mesh.key) {
-    for (KeyBlock &kb : mesh.key->block) {
-      math::transform_points(transform, MutableSpan(static_cast<float3 *>(kb.data), kb.totelem));
+#ifdef WITH_MELDOR_SHAPE_TRANSFORM
+    if (!meldor_transform_shape_keys(*mesh.key, mesh.verts_num, transform))
+#endif
+    {
+      for (KeyBlock &kb : mesh.key->block) {
+        math::transform_points(transform, MutableSpan(static_cast<float3 *>(kb.data), kb.totelem));
+      }
     }
   }
   MutableAttributeAccessor attributes = mesh.attributes_for_write();
