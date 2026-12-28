@@ -508,6 +508,8 @@ const EnumPropertyItem prop_make_parent_types[] = {
     {0, nullptr, 0, nullptr, nullptr},
 };
 
+extern "C" int meldor_object_parent_inverse(const float input[4][4], float output[4][4]);
+
 static bool parent_set_with_depsgraph(ReportList *reports,
                                       const bContext *C,
                                       Scene *scene,
@@ -779,8 +781,12 @@ static bool parent_set_with_depsgraph(ReportList *reports,
     invert_m4_m4(ob->parentinv, BKE_object_calc_parent(depsgraph, scene, ob).ptr());
   }
   else {
-    /* calculate inverse parent matrix */
-    invert_m4_m4(ob->parentinv, BKE_object_calc_parent(depsgraph, scene, ob).ptr());
+    const float4x4 parent_matrix = BKE_object_calc_parent(depsgraph, scene, ob);
+    if (partype != PAR_OBJECT ||
+        !meldor_object_parent_inverse(parent_matrix.ptr(), ob->parentinv))
+    {
+      invert_m4_m4(ob->parentinv, parent_matrix.ptr());
+    }
   }
 
   DEG_id_tag_update(&par->id, ID_RECALC_TRANSFORM | ID_RECALC_GEOMETRY);

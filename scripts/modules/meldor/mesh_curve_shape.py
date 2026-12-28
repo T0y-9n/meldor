@@ -25,6 +25,7 @@ _FILL = ("full", "half", "front", "back")
 _TAPER = ("override", "multiply", "add")
 _AXES = ("x", "y", "z", "-x", "-y", "-z")
 _REJECTIONS = {
+    "needs_blender": ("Use the native curve bevel for this path.", "この経路には標準のカーブベベルを使ってください。"),
     "operation": ("The curve operation is unknown.", "未対応の曲線操作です。"),
     "layout": ("The request fields are incomplete or out of order.", "要求の項目数または順序が正しくありません。"),
     "attributes": ("These spline attributes cannot be combined.", "このスプライン属性は組み合わせて使えません。"),
@@ -55,10 +56,14 @@ class _ShapeReply(_Reply):
             self.finish()
             _check(len(fields) == 2 and fields[1] in _REJECTIONS, "curve shape rejection")
             _reject(fields[1])
-        statuses = ("0", "1") if allow_no_path else ("0",)
+        statuses = {"0": "done"}
+        if allow_no_path:
+            statuses["1"] = "no_path"
+        if operation == "deform":
+            statuses["3"] = "needs_blender"
         _check(len(fields) == width + 3 and fields[0] == "result"
                and fields[1] in statuses and fields[2] == operation, "curve shape header")
-        return ("done" if fields[1] == "0" else "no_path"), fields[3:]
+        return statuses[fields[1]], fields[3:]
 
 
 def _estimated_rows(spline, n, kind, resolution):
@@ -368,7 +373,7 @@ def _deform_result(reply, positions, ns):
            and (checks["worst_fold"] >= 1) == bool(checks["folds"]), "curve deformation checks")
     out = _positions(reply, n)
     reply.finish()
-    if status == "no_path":
+    if status in ("no_path", "needs_blender"):
         _check(not moved and checks["worst_fold"] == 0
                and all(tuple(point) == result for point, result in zip(positions, out, strict=True)),
                "unavailable deformation path")

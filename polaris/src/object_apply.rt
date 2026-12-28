@@ -1,0 +1,492 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Object > Apply for mesh objects: Blender 5.3.1's
+// object.transform_apply writes an object's location, rotation and scale
+// into its mesh and clears them; object.transforms_to_deltas moves them to
+// the delta transforms.
+//
+//   let r = object_apply::apply(&object, &points, &keys, [true, true, true]);
+//   // r.status STATUS_DONE: r.points, r.keys and r.object
+//   if r.mirrored {
+//       let t = object_apply::turn_faces(&mut faces);
+//       // t.from tells the old corner behind each new one, for UVs
+//   }
+//   let d = object_apply::to_deltas(&object, [true, true, true], true);
+//
+// Measured (single precision, in the order written here):
+// - The object's own matrix is delta rotation times rotation times the
+//   scale times the delta scale; the parent has no part in it.
+// - Rotation without scale: the mesh gets scale^-1 rotation scale, so that
+//   the scale left on the object gives the old shape. With a scale of 0 on
+//   an axis there is no such matrix, and nothing is applied at all.
+// - Location (with the delta location) is added last. When rotation or
+//   scale stays on the object, it first goes back through what stays. If
+//   what stays has no inverse, Blender still goes on, with the inverse's
+//   numerators alone; so does this.
+// - A matrix within NEAR of leaving everything in place, in every number,
+//   leaves the coordinates as they are; the object is cleared all the same.
+// - Mirrored (a negative determinant): each face keeps its first corner and
+//   turns the others round, and the corners' values go with them. Blender
+//   does so unless its Flip Normals is off; here the caller does it.
+// - The rotations of the other modes are cleared too, not only the one in
+//   use. Without anything to apply, nothing changes.
+// - To deltas: locations add up and scales multiply. Rotations multiply:
+//   an Euler rotation gives the angles nearest to the old rotation, a
+//   quaternion keeps the length of the old one. Axis angles stay as they
+//   are, even when the values are to be cleared.
+
+use crate::numeric::single;
+use crate::rotation::{determinant, from_euler, from_quaternion, length, sine_cosine, size, times, to_euler_near, to_quaternion, unit, Matrix, MODE_AXIS_ANGLE, MODE_QUATERNION, MODE_XYZ, NO_AXIS};
+
+pub const STATUS_DONE: usize = 0;
+pub const STATUS_INVALID: usize = 1;
+pub const STATUS_FLAT: usize = 2; // a scale of 0 that stays: Blender applies nothing either
+
+pub const INVALID_NONE: usize = 0;
+pub const INVALID_COUNT: usize = 1;   // more than MOST_POINTS vertices or face corners, a face with fewer than 3 corners, or a shape key of another length
+pub const INVALID_NUMBER: usize = 2;  // a value not finite or past its limit
+pub const INVALID_SETTING: usize = 3; // an unknown rotation mode
+pub const INVALID_RESULT: usize = 4;  // the new values are too large for single precision
+
+pub const MOST_POINTS: usize = 9999999;
+pub const MOST_LENGTH: f32 = 1e8;  // coordinates and locations
+pub const MOST_SCALE: f32 = 1e6;
+pub const MOST_ANGLE: f32 = 10000.0; // radians, and the parts of axes and quaternions
+
+const NEAR: f32 = 1e-6;
+
+#[derive(Clone, Copy)]
+pub struct Object {
+    pub mode: usize, // a MODE_ of rotation.rt
+    pub location: [f32; 3],
+    pub euler: [f32; 3],
+    pub quaternion: [f32; 4], // w first
+    pub axis_angle: [f32; 4], // the angle first
+    pub scale: [f32; 3],
+    pub delta_location: [f32; 3],
+    pub delta_euler: [f32; 3],
+    pub delta_quaternion: [f32; 4],
+    pub delta_scale: [f32; 3],
+}
+
+pub struct Applied {
+    pub status: usize,
+    pub invalid: usize,
+    pub object: Object,           // as it was unless done
+    pub mirrored: bool,           // the faces now look the other way: see turn_faces
+    pub points: Vec<[f32; 3]>,    // the lists are empty unless done
+    pub keys: Vec<Vec<[f32; 3]>>,
+}
+
+pub struct Cleared {
+    pub status: usize,
+    pub invalid: usize,
+    pub object: Object, // as it was unless done
+    pub mirrored: bool, // the faces now look the other way: see turn_faces
+}
+
+pub struct Turned {
+    pub status: usize,
+    pub invalid: usize,
+    pub from: Vec<usize>, // empty unless done; the old corner of each corner, both counted through all faces
+}
+
+pub struct Flipped {
+    pub status: usize,
+    pub invalid: usize,
+    pub corners: usize, // how many corners the faces have; 0 unless done
+}
+
+pub struct Moved {
+    pub status: usize,
+    pub invalid: usize,
+    pub object: Object, // as it was unless done
+}
+
+pub fn plain() -> Object {
+    let none = [0.0f32; 3];
+    let one = [1.0f32; 3];
+    let still = [1.0f32, 0.0, 0.0, 0.0];
+    Object {
+        mode: MODE_XYZ,
+        location: none,
+        euler: none,
+        quaternion: still,
+        axis_angle: [0.0f32, 0.0, 1.0, 0.0],
+        scale: one,
+        delta_location: none,
+        delta_euler: none,
+        delta_quaternion: still,
+        delta_scale: one,
+    }
+}
+
+fn turn(m: &Matrix, p: [f32; 3]) -> [f32; 3] {
+    let mut out = [0.0f32; 3];
+    for j in 0..3 {
+        out[j] = p[0] * m[0][j] + p[1] * m[1][j] + p[2] * m[2][j];
+    }
+    out
+}
+
+// The inverse; its numerators alone when the determinant is 0.
+pub fn inverse(a: &Matrix) -> Matrix {
+    let mut m = [
+        [a[1][1] * a[2][2] - a[1][2] * a[2][1], -a[0][1] * a[2][2] + a[0][2] * a[2][1], a[0][1] * a[1][2] - a[0][2] * a[1][1]],
+        [-a[1][0] * a[2][2] + a[1][2] * a[2][0], a[0][0] * a[2][2] - a[0][2] * a[2][0], -a[0][0] * a[1][2] + a[0][2] * a[1][0]],
+        [a[1][0] * a[2][1] - a[1][1] * a[2][0], -a[0][0] * a[2][1] + a[0][1] * a[2][0], a[0][0] * a[1][1] - a[0][1] * a[1][0]],
+    ];
+    let d = determinant(a);
+    if d != 0.0 {
+        let k = 1.0 / d;
+        for i in 0..3 {
+            for j in 0..3 {
+                m[i][j] *= k;
+            }
+        }
+    }
+    m
+}
+
+fn from_axis_angle(q: [f32; 4]) -> Matrix {
+    let d = q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+    if d <= NO_AXIS {
+        return unit();
+    }
+    let k = 1.0 / length(d);
+    let n = [q[1] * k, q[2] * k, q[3] * k];
+    let (s, c) = sine_cosine(q[0]);
+    let (s, c) = (single(s), single(c));
+    let rest = 1.0 - c;
+    let t = [n[0] * s, n[1] * s, n[2] * s];
+    let (xy, xz, yz) = (n[0] * n[1] * rest, n[0] * n[2] * rest, n[1] * n[2] * rest);
+    [
+        [n[0] * n[0] * rest + c, xy + t[2], xz - t[1]],
+        [xy - t[2], n[1] * n[1] * rest + c, yz + t[0]],
+        [xz + t[1], yz - t[0], n[2] * n[2] * rest + c],
+    ]
+}
+
+// The rotation with the delta rotation. Blender has a delta for axis angles
+// too, but no way to set it.
+pub fn rotation(o: &Object) -> Matrix {
+    match o.mode {
+        MODE_QUATERNION => times(&from_quaternion(o.delta_quaternion), &from_quaternion(o.quaternion)),
+        MODE_AXIS_ANGLE => times(&unit(), &from_axis_angle(o.axis_angle)),
+        _ => times(&from_euler(o.delta_euler, o.mode), &from_euler(o.euler, o.mode)),
+    }
+}
+
+fn within(v: &[f32], most: f32) -> bool {
+    for &x in v {
+        if !(x.abs() <= most) {
+            return false;
+        }
+    }
+    true
+}
+
+const BLOCK: usize = 256;
+
+// Looks at a block of points at a time without a way out in between, which
+// the compiler can do side by side.
+fn fits(all: &[[f32; 3]], most: f32) -> bool {
+    let n = all.len();
+    let mut at = 0;
+    while at < n {
+        let end = if n - at > BLOCK { at + BLOCK } else { n };
+        let mut good = true;
+        for p in &all[at..end] {
+            good &= (p[0].abs() <= most) & (p[1].abs() <= most) & (p[2].abs() <= most);
+        }
+        if !good {
+            return false;
+        }
+        at = end;
+    }
+    true
+}
+
+pub fn wrong_object(o: &Object) -> usize {
+    if o.mode > MODE_AXIS_ANGLE {
+        return INVALID_SETTING;
+    }
+    if within(&o.location, MOST_LENGTH) && within(&o.delta_location, MOST_LENGTH)
+        && within(&o.scale, MOST_SCALE) && within(&o.delta_scale, MOST_SCALE)
+        && within(&o.euler, MOST_ANGLE) && within(&o.delta_euler, MOST_ANGLE)
+        && within(&o.quaternion, MOST_ANGLE) && within(&o.delta_quaternion, MOST_ANGLE)
+        && within(&o.axis_angle, MOST_ANGLE)
+    {
+        INVALID_NONE
+    } else {
+        INVALID_NUMBER
+    }
+}
+
+fn wrong_mesh(points: &Vec<[f32; 3]>, keys: &Vec<Vec<[f32; 3]>>) -> usize {
+    if points.len() > MOST_POINTS {
+        return INVALID_COUNT;
+    }
+    for key in keys {
+        if key.len() != points.len() {
+            return INVALID_COUNT;
+        }
+    }
+    let mut good = fits(points, MOST_LENGTH);
+    for key in keys {
+        good = good && fits(key, MOST_LENGTH);
+    }
+    if good {
+        INVALID_NONE
+    } else {
+        INVALID_NUMBER
+    }
+}
+
+// Whether the matrix and the move leave everything where it is.
+fn stays(m: &Matrix, t: [f32; 3]) -> bool {
+    let one = unit();
+    for i in 0..3 {
+        for j in 0..3 {
+            if (m[i][j] - one[i][j]).abs() > NEAR {
+                return false;
+            }
+        }
+    }
+    within(&t, NEAR)
+}
+
+// Whether the matrix and the move keep every point of coordinates up to
+// MOST_LENGTH within single precision, whatever they are.
+fn safe(m: &Matrix, t: [f32; 3]) -> bool {
+    let mut most = 0.0;
+    for j in 0..3 {
+        most += f64::from(t[j].abs());
+        for i in 0..3 {
+            most += f64::from(m[i][j].abs()) * f64::from(MOST_LENGTH);
+        }
+    }
+    most < 1e38
+}
+
+// Whether every new point is within single precision.
+fn stays_finite(m: &Matrix, t: [f32; 3], points: &[[f32; 3]]) -> bool {
+    for p in points {
+        let q = turn(m, *p);
+        if !within(&[q[0] + t[0], q[1] + t[1], q[2] + t[2]], f32::MAX) {
+            return false;
+        }
+    }
+    true
+}
+
+fn carry(m: &Matrix, t: [f32; 3], points: &mut [[f32; 3]]) {
+    let ([a, b, c], [u, v, w]) = (*m, t);
+    for p in points {
+        let [x, y, z] = *p;
+        *p = [x * a[0] + y * b[0] + z * c[0] + u, x * a[1] + y * b[1] + z * c[1] + v, x * a[2] + y * b[2] + z * c[2] + w];
+    }
+}
+
+fn left(o: &Object, status: usize, invalid: usize) -> Cleared {
+    Cleared { status, invalid, object: *o, mirrored: false }
+}
+
+// Applies the location, the rotation and the scale, those of `what` that are
+// true, and gives the new coordinates as new lists.
+pub fn apply(o: &Object, points: &Vec<[f32; 3]>, keys: &Vec<Vec<[f32; 3]>>, what: [bool; 3]) -> Applied {
+    let mut new = points.clone();
+    let mut new_keys = keys.clone();
+    let r = apply_in_place(o, &mut new, &mut new_keys, what);
+    if r.status != STATUS_DONE {
+        new = Vec::new();
+        new_keys = Vec::new();
+    }
+    Applied { status: r.status, invalid: r.invalid, object: r.object, mirrored: r.mirrored, points: new, keys: new_keys }
+}
+
+// The same on the mesh itself, without copying it. Unless done, the
+// coordinates are as they were.
+pub fn apply_in_place(o: &Object, points: &mut Vec<[f32; 3]>, keys: &mut Vec<Vec<[f32; 3]>>, what: [bool; 3]) -> Cleared {
+    let mut wrong = wrong_object(o);
+    if wrong == INVALID_NONE {
+        wrong = wrong_mesh(points, keys);
+    }
+    if wrong != INVALID_NONE {
+        return left(o, STATUS_INVALID, wrong);
+    }
+    let [move_too, turn_too, scale_too] = what;
+    let mut scale = [[0.0f32; 3]; 3];
+    for i in 0..3 {
+        scale[i][i] = o.scale[i] * o.delta_scale[i];
+    }
+    let own = rotation(o);
+    let mut m = unit();
+    if turn_too && scale_too {
+        m = times(&own, &scale);
+    } else if scale_too {
+        m = scale;
+    } else if turn_too {
+        if determinant(&scale) == 0.0 {
+            return left(o, STATUS_FLAT, INVALID_NONE);
+        }
+        m = times(&times(&inverse(&scale), &own), &scale);
+    }
+    let mut t = [0.0f32; 3];
+    if move_too {
+        for k in 0..3 {
+            t[k] = o.location[k] + o.delta_location[k];
+        }
+        if !(turn_too && scale_too) {
+            t = turn(&times(&m, &inverse(&times(&own, &scale))), t);
+        }
+    }
+    if !stays(&m, t) {
+        if !within(&t, f32::MAX) || !fits(&m, f32::MAX) {
+            return left(o, STATUS_INVALID, INVALID_RESULT);
+        }
+        if !safe(&m, t) {
+            let mut good = stays_finite(&m, t, points);
+            for key in &*keys {
+                good = good && stays_finite(&m, t, key);
+            }
+            if !good {
+                return left(o, STATUS_INVALID, INVALID_RESULT);
+            }
+        }
+        carry(&m, t, points);
+        for key in keys {
+            carry(&m, t, key);
+        }
+    }
+    let mut r = left(o, STATUS_DONE, INVALID_NONE);
+    r.mirrored = determinant(&m) < 0.0;
+    let clear = plain();
+    if move_too {
+        r.object.location = clear.location;
+        r.object.delta_location = clear.delta_location;
+    }
+    if turn_too {
+        r.object.euler = clear.euler;
+        r.object.delta_euler = clear.delta_euler;
+        r.object.quaternion = clear.quaternion;
+        r.object.delta_quaternion = clear.delta_quaternion;
+        r.object.axis_angle = clear.axis_angle;
+    }
+    if scale_too {
+        r.object.scale = clear.scale;
+        r.object.delta_scale = clear.delta_scale;
+    }
+    r
+}
+
+fn countable(faces: &[Vec<usize>]) -> Option<usize> {
+    let mut corners = 0;
+    for face in faces {
+        corners += face.len();
+        if face.len() < 3 || corners > MOST_POINTS {
+            return None;
+        }
+    }
+    Some(corners)
+}
+
+fn turn_round(face: &mut Vec<usize>) {
+    if face.len() == 4 {
+        face.swap(1, 3);
+    } else {
+        face[1..].reverse();
+    }
+}
+
+// Turns the faces of a mirrored mesh round, to look the way they did. Leaves
+// them alone when any is refused. Values of the corners are turned with
+// flip_corners.
+pub fn flip_faces(faces: &mut Vec<Vec<usize>>) -> Flipped {
+    let corners = match countable(faces) {
+        Some(n) => n,
+        None => return Flipped { status: STATUS_INVALID, invalid: INVALID_COUNT, corners: 0 },
+    };
+    for face in faces {
+        turn_round(face);
+    }
+    Flipped { status: STATUS_DONE, invalid: INVALID_NONE, corners }
+}
+
+// Turns values of the corners (UVs, colors, normals), one for each corner of
+// every face in order, the way flip_faces turns the faces.
+pub fn flip_corners<T: Copy>(faces: &Vec<Vec<usize>>, values: &mut Vec<T>) -> Flipped {
+    let corners = match countable(faces) {
+        Some(n) if n == values.len() => n,
+        _ => return Flipped { status: STATUS_INVALID, invalid: INVALID_COUNT, corners: 0 },
+    };
+    let mut first = 0;
+    for face in faces {
+        let end = first + face.len();
+        values[first + 1..end].reverse();
+        first = end;
+    }
+    Flipped { status: STATUS_DONE, invalid: INVALID_NONE, corners }
+}
+
+// The same as flip_faces, and tells where each corner was: a list that takes
+// longer to make than the faces to turn.
+pub fn turn_faces(faces: &mut Vec<Vec<usize>>) -> Turned {
+    let corners = match countable(faces) {
+        Some(n) => n,
+        None => return Turned { status: STATUS_INVALID, invalid: INVALID_COUNT, from: Vec::new() },
+    };
+    let mut from = Vec::with_capacity(corners);
+    let mut first = 0;
+    for face in faces {
+        let n = face.len();
+        from.push(first);
+        for i in 1..n {
+            from.push(first + n - i);
+        }
+        turn_round(face);
+        first += n;
+    }
+    Turned { status: STATUS_DONE, invalid: INVALID_NONE, from }
+}
+
+// Moves the location, the rotation and the scale, those of `what` that are
+// true, to the delta transforms; `reset` clears the values moved.
+pub fn to_deltas(o: &Object, what: [bool; 3], reset: bool) -> Moved {
+    let wrong = wrong_object(o);
+    if wrong != INVALID_NONE {
+        return Moved { status: STATUS_INVALID, invalid: wrong, object: *o };
+    }
+    let mut n = *o;
+    let clear = plain();
+    if what[0] {
+        for k in 0..3 {
+            n.delta_location[k] = o.delta_location[k] + o.location[k];
+        }
+        if reset {
+            n.location = clear.location;
+        }
+    }
+    if what[1] && o.mode == MODE_QUATERNION {
+        let q = to_quaternion(&rotation(o));
+        let long = size(o.quaternion);
+        n.delta_quaternion = [q[0] * long, q[1] * long, q[2] * long, q[3] * long];
+        if reset {
+            n.quaternion = clear.quaternion;
+        }
+    } else if what[1] && o.mode != MODE_AXIS_ANGLE {
+        n.delta_euler = to_euler_near(&rotation(o), o.mode, o.euler);
+        if reset {
+            n.euler = clear.euler;
+        }
+    }
+    if what[2] {
+        for k in 0..3 {
+            n.delta_scale[k] = o.delta_scale[k] * o.scale[k];
+        }
+        if reset {
+            n.scale = clear.scale;
+        }
+    }
+    Moved { status: STATUS_DONE, invalid: INVALID_NONE, object: n }
+}

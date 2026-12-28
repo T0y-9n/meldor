@@ -1,0 +1,328 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Rotations as Blender 5.3.1 converts them: matrices, Euler
+// angles in the six orders and quaternions, single precision, with the
+// roundings in the same places. Shared by object_apply.rt and
+// constraints.rt, whose records from Blender check it.
+
+use crate::numeric::single;
+use crate::numeric::{angle, real, root, sine, TAU};
+
+pub const MODE_QUATERNION: usize = 0;
+pub const MODE_XYZ: usize = 1;
+pub const MODE_XZY: usize = 2;
+pub const MODE_YXZ: usize = 3;
+pub const MODE_YZX: usize = 4;
+pub const MODE_ZXY: usize = 5;
+pub const MODE_ZYX: usize = 6;
+pub const MODE_AXIS_ANGLE: usize = 7;
+
+pub const NO_AXIS: f32 = 1e-35; // an axis shorter than this (squared) has no direction
+const LEAST_STRETCH: f32 = 0.0006; // a quaternion this far from 1 long (squared) is made 1 long
+const QUARTER: f64 = 1.5707963267341256; // the first 33 bits of a quarter turn
+const QUARTER_REST: f64 = 6.077100506506192e-11;
+
+pub type Matrix = [[f32; 3]; 3]; // by columns, m[column][row]
+
+pub fn unit() -> Matrix {
+    [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+}
+
+pub fn length(a: f32) -> f32 {
+    single(root(f64::from(a)))
+}
+
+// a times b: b first, then a.
+pub fn times(a: &Matrix, b: &Matrix) -> Matrix {
+    let mut m = [[0.0f32; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            m[i][j] = b[i][0] * a[0][j] + b[i][1] * a[1][j] + b[i][2] * a[2][j];
+        }
+    }
+    m
+}
+
+pub fn determinant(m: &Matrix) -> f32 {
+    m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+        - m[1][0] * (m[0][1] * m[2][2] - m[0][2] * m[2][1])
+        + m[2][0] * (m[0][1] * m[1][2] - m[0][2] * m[1][1])
+}
+
+// The sine and the cosine. The nearest quarter turns come off in two parts,
+// QUARTER (whose multiples here are exact) and QUARTER_REST, so that near
+// them the small numbers left over are right to the last digits: the terms
+// of a rotation by half a turn cancel down to these.
+pub fn sine_cosine(a: f32) -> (f64, f64) {
+    let mut x = f64::from(a).abs();
+    let mut step = 8192;
+    let mut quarters = 0;
+    while step > 0 {
+        let part = QUARTER * real(step);
+        if x >= part {
+            x -= part;
+            quarters += step;
+        }
+        step /= 2;
+    }
+    if x > QUARTER * 0.5 {
+        x -= QUARTER;
+        quarters += 1;
+    }
+    x -= real(quarters) * QUARTER_REST;
+    let s = sine(x);
+    let h = sine(x * 0.5);
+    let c = 1.0 - 2.0 * h * h;
+    let (s, c) = match quarters % 4 {
+        0 => (s, c),
+        1 => (c, -s),
+        2 => (-s, -c),
+        _ => (-c, s),
+    };
+    if a < 0.0 {
+        (-s, c)
+    } else {
+        (s, c)
+    }
+}
+
+// The axes in the order they turn, and whether that order is odd.
+fn order(mode: usize) -> ([usize; 3], bool) {
+    match mode {
+        MODE_XZY => ([0, 2, 1], true),
+        MODE_YXZ => ([1, 0, 2], true),
+        MODE_YZX => ([1, 2, 0], false),
+        MODE_ZXY => ([2, 0, 1], false),
+        MODE_ZYX => ([2, 1, 0], true),
+        _ => ([0, 1, 2], false),
+    }
+}
+
+pub fn from_euler(e: [f32; 3], mode: usize) -> Matrix {
+    let ([i, j, k], odd) = order(mode);
+    let way = if odd { -1.0 } else { 1.0 };
+    let ((si, ci), (sj, cj), (sh, ch)) = (sine_cosine(e[i]), sine_cosine(e[j]), sine_cosine(e[k]));
+    let (si, sj, sh) = (si * way, sj * way, sh * way);
+    let mut m = [[0.0f32; 3]; 3];
+    m[i][i] = single(cj * ch);
+    m[j][i] = single(sj * (si * ch) - ci * sh);
+    m[k][i] = single(sj * (ci * ch) + si * sh);
+    m[i][j] = single(cj * sh);
+    m[j][j] = single(sj * (si * sh) + ci * ch);
+    m[k][j] = single(sj * (ci * sh) - si * ch);
+    m[i][k] = single(-sj);
+    m[j][k] = single(cj * si);
+    m[k][k] = single(cj * ci);
+    m
+}
+
+pub fn size(q: [f32; 4]) -> f32 {
+    length(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
+}
+
+pub fn from_quaternion(q: [f32; 4]) -> Matrix {
+    let long = size(q);
+    let mut w = [0.0f64, 1.0, 0.0, 0.0]; // a quaternion of nothing is half a turn about X
+    if long != 0.0 {
+        let k = 1.0 / long;
+        for i in 0..4 {
+            w[i] = f64::from(q[i] * k);
+        }
+    }
+    from_unit_quaternion(w)
+}
+
+// The matrix as it comes, without making the quaternion one long.
+pub fn from_unit_quaternion(w: [f64; 4]) -> Matrix {
+    let two = root(2.0);
+    let (a, b, c, d) = (two * w[0], two * w[1], two * w[2], two * w[3]);
+    [
+        [single(1.0 - c * c - d * d), single(a * d + b * c), single(-(a * c) + b * d)],
+        [single(-(a * d) + b * c), single(1.0 - b * b - d * d), single(a * b + c * d)],
+        [single(a * c + b * d), single(-(a * b) + c * d), single(1.0 - b * b - c * c)],
+    ]
+}
+
+// The arc tangent; -0 is below the axis, so that it gives -half a turn, and
+// left of it.
+pub fn arc(y: f32, x: f32) -> f32 {
+    let mut a = single(angle(f64::from(y.abs()), f64::from(x)));
+    if y == 0.0 && x == 0.0 && x.to_bits() >> 31 == 1 {
+        a = single(TAU * 0.5);
+    }
+    if y.to_bits() >> 31 == 1 {
+        -a
+    } else {
+        a
+    }
+}
+
+pub fn unit_columns(m: &Matrix) -> Matrix {
+    let mut out = *m;
+    for c in 0..3 {
+        let d = m[c][0] * m[c][0] + m[c][1] * m[c][1] + m[c][2] * m[c][2];
+        let k = if d > NO_AXIS { 1.0 / length(d) } else { 0.0 };
+        for r in 0..3 {
+            out[c][r] = if k == 0.0 { 0.0 } else { m[c][r] * k }; // no -0 there
+        }
+    }
+    out
+}
+
+// How many full turns take x nearest to 0.
+fn full_turns(x: f32) -> f32 {
+    let t = f64::from(x / single(TAU)) + 0.5;
+    let mut n = 0;
+    while real(n + 1) <= t {
+        n += 1;
+    }
+    single(real(n))
+}
+
+// The same rotation as `e`, each angle by full turns within half a turn of
+// the old one. An angle at just half a turn stays, unless it is the only one
+// that far off: it then goes to the other side.
+pub fn near(e: [f32; 3], old: [f32; 3]) -> [f32; 3] {
+    let tau = single(TAU);
+    let half = single(TAU * 0.5);
+    let quarter = single(TAU * 0.25);
+    let mut e = e;
+    let mut d = [0.0f32; 3];
+    for i in 0..3 {
+        d[i] = e[i] - old[i];
+        if d[i] > half {
+            e[i] -= full_turns(d[i]) * tau;
+        } else if d[i] < -half {
+            e[i] += full_turns(-d[i]) * tau;
+        }
+        d[i] = e[i] - old[i];
+    }
+    for i in 0..3 {
+        if d[i].abs() >= half && d[(i + 1) % 3].abs() < quarter && d[(i + 2) % 3].abs() < quarter {
+            if d[i] > 0.0 {
+                e[i] -= tau;
+            } else {
+                e[i] += tau;
+            }
+        }
+    }
+    e
+}
+
+// The two sets of angles of a rotation. At a quarter turn of the middle
+// angle there is only one: the last angle is 0 there.
+pub fn both_eulers(m: &Matrix, mode: usize) -> [[f32; 3]; 2] {
+    eulers_as_is(&unit_columns(m), mode)
+}
+
+// The same without making the columns 1 long first.
+fn eulers_as_is(m: &Matrix, mode: usize) -> [[f32; 3]; 2] {
+    let ([i, j, k], odd) = order(mode);
+    let cy = length(m[i][i] * m[i][i] + m[i][j] * m[i][j]);
+    let mut a = [0.0f32; 3];
+    let mut b = [0.0f32; 3];
+    if cy > 16.0 * f32::EPSILON {
+        a[i] = arc(m[j][k], m[k][k]);
+        a[j] = arc(-m[i][k], cy);
+        a[k] = arc(m[i][j], m[i][i]);
+        b[i] = arc(-m[j][k], -m[k][k]);
+        b[j] = arc(-m[i][k], -cy);
+        b[k] = arc(-m[i][j], -m[i][i]);
+    } else {
+        a[i] = arc(-m[k][j], m[j][j]);
+        a[j] = arc(-m[i][k], cy);
+        b = a;
+    }
+    if odd {
+        for x in 0..3 {
+            a[x] = -a[x];
+            b[x] = -b[x];
+        }
+    }
+    [a, b]
+}
+
+// The first set of angles, or the second when it is nearer to `old`.
+fn nearer(both: [[f32; 3]; 2], old: [f32; 3]) -> [f32; 3] {
+    let [a, b] = both;
+    let far = |e: [f32; 3]| (e[0] - old[0]).abs() + (e[1] - old[1]).abs() + (e[2] - old[2]).abs();
+    if far(a) > far(b) {
+        b
+    } else {
+        a
+    }
+}
+
+// The set with the smaller angles.
+pub fn to_euler(m: &Matrix, mode: usize) -> [f32; 3] {
+    nearer(both_eulers(m, mode), [0.0; 3])
+}
+
+// The set nearer to `old`, each angle within half a turn of it.
+pub fn to_euler_near(m: &Matrix, mode: usize, old: [f32; 3]) -> [f32; 3] {
+    let [a, b] = both_eulers(m, mode);
+    nearer([near(a, old), near(b, old)], old)
+}
+
+// One quaternion of a rotation. One from a sheared or flat matrix is not 1
+// long by itself.
+pub fn to_quaternion(m: &Matrix) -> [f32; 4] {
+    let mut q = largest_first(m);
+    let long = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+    if (long - 1.0).abs() > LEAST_STRETCH {
+        let k = 1.0 / length(long);
+        for i in 0..4 {
+            q[i] *= k;
+        }
+    }
+    q
+}
+
+// From the largest of its four parts.
+fn largest_first(m: &Matrix) -> [f32; 4] {
+    let m = unit_columns(m);
+    let mut q = [0.0f32; 4];
+    let trace = [m[0][0], m[1][1], m[2][2]];
+    let whole = if trace[2] < 0.0 {
+        if trace[0] > trace[1] { 1 } else { 2 }
+    } else if trace[0] < -trace[1] {
+        3
+    } else {
+        0
+    };
+    if whole == 0 {
+        let s = 2.0 * length(1.0 + trace[0] + trace[1] + trace[2]);
+        q[0] = 0.25 * s;
+        let s = 1.0 / s;
+        q[1] = (m[1][2] - m[2][1]) * s;
+        q[2] = (m[2][0] - m[0][2]) * s;
+        q[3] = (m[0][1] - m[1][0]) * s;
+        return q;
+    }
+    let (i, j, k) = (whole - 1, whole % 3, (whole + 1) % 3);
+    let mut t = 1.0f32;
+    for x in 0..3 {
+        t = if x == i { t + trace[x] } else { t - trace[x] };
+    }
+    let mut s = 2.0 * length(t);
+    if m[j][k] < m[k][j] {
+        s = -s;
+    }
+    q[whole] = 0.25 * s;
+    let s = 1.0 / s;
+    q[0] = (m[j][k] - m[k][j]) * s;
+    q[1 + j] = (m[i][j] + m[j][i]) * s;
+    q[1 + k] = (m[k][i] + m[i][k]) * s;
+    q
+}
+
+// The angles of a quaternion that need not be quite 1 long, taken as it is:
+// the smaller ones, or with `old` the ones nearest to it.
+pub fn quaternion_to_euler(q: [f32; 4], mode: usize, old: Option<[f32; 3]>) -> [f32; 3] {
+    let m = from_unit_quaternion([f64::from(q[0]), f64::from(q[1]), f64::from(q[2]), f64::from(q[3])]);
+    let [a, b] = eulers_as_is(&m, mode);
+    match old {
+        Some(old) => nearer([near(a, old), near(b, old)], old),
+        None => nearer([a, b], [0.0; 3]),
+    }
+}

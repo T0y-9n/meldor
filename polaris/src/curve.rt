@@ -313,6 +313,41 @@ fn aligned_handle(p: [f64; 3], other: [f64; 3], aligned: [f64; 3]) -> [f64; 3] {
     sub(p, scale(dir, len))
 }
 
+// Below this, a sum of two unit directions is only what rounding to single
+// precision left of it.
+const LEAST_WAY: f64 = 1e-6;
+const NEARLY_BACK: f64 = 0.03; // the sum where a curve all but turns back
+
+// x in single precision.
+fn single(x: f64) -> f64 {
+    let t = x * 536870913.0;
+    t - (t - x)
+}
+
+// The sum of the unit directions to and from p. Where the two all but cancel
+// out, what is left of them hangs on each rounding on the way, so each step is
+// in single precision, as in Blender.
+fn single_way(prev: [f64; 3], p: [f64; 3], next: [f64; 3]) -> [f64; 3] {
+    let step = |a: [f64; 3], b: [f64; 3]| -> [f64; 3] {
+        let mut d = [0.0; 3];
+        let mut sum = 0.0;
+        for k in 0..3 {
+            d[k] = single(single(b[k]) - single(a[k]));
+            sum = single(sum + single(d[k] * d[k]));
+        }
+        let mut len = single(root(sum));
+        if len == 0.0 {
+            len = 1.0;
+        }
+        for k in 0..3 {
+            d[k] = single(d[k] / len);
+        }
+        d
+    };
+    let (a, b) = (step(prev, p), step(p, next));
+    [single(b[0] + a[0]), single(b[1] + a[1]), single(b[2] + a[2])]
+}
+
 fn point_handles(tl: usize, tr: usize, p: [f64; 3], prev: [f64; 3], next: [f64; 3], left: &mut [f64; 3], right: &mut [f64; 3]) {
     if tl == HANDLE_AUTO || tr == HANDLE_AUTO {
         let pd = sub(p, prev);
@@ -325,10 +360,15 @@ fn point_handles(tl: usize, tr: usize, p: [f64; 3], prev: [f64; 3], next: [f64; 
         if nl == 0.0 {
             nl = 1.0;
         }
-        let dir = add(scale(nd, 1.0 / nl), scale(pd, 1.0 / pl));
+        let mut dir = add(scale(nd, 1.0 / nl), scale(pd, 1.0 / pl));
+        if length(dir) < NEARLY_BACK {
+            dir = single_way(prev, p, next);
+        }
         // the standard factor for a circular arc (kept at its older 2.5614).
         let len = length(dir) * 2.5614;
-        if len != 0.0 {
+        // Where the curve turns straight back there is no way along it, and the
+        // handles stay as they are.
+        if len > LEAST_WAY {
             if tl == HANDLE_AUTO {
                 let c = pl.min(nl * 5.0);
                 *left = add(p, scale(dir, -(c / len)));

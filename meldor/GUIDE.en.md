@@ -663,6 +663,10 @@ Open Meldor Selection in the Select menu to pick a loop or trace the shortest pa
 
 Selection changes apply to the mesh you are editing. Shape and marking operations create a copy at the same position. Switch to Object Mode and hide the original to compare the two. The operation stops if it cannot preserve data such as hidden elements, several UV maps or shape keys. A warning after Bisect can mean a cut was left open. Check the rim before saving.
 
+## Edit diagonals on a copy
+
+To change the diagonal between two faces, select their shared edge in Edit Mode. Choose Mesh → Meldor Shape Edit → Rotate Edges. Enable Counterclockwise for the other direction. To improve a patch of triangles, select its faces and choose Beautify Faces. The angle limit protects sharp bends. Both tools create an edited copy and leave the original in place.
+
 ## When a seam stays behind
 
 If a seam stretches out as you move an arm, select the affected mesh in Object Mode. Open Object, then Clean Up and choose Fill Missing Bone Weights on a Copy. The copy replaces the original in the viewport. Renders still use the original. Undo restores the previous view.

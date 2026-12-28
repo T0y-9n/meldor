@@ -30,6 +30,8 @@ _OPERATIONS = (
     ("relax", "Relax", "凹凸をならす"),
     ("space", "Space Evenly", "等間隔に並べる"),
     ("flatten", "Flatten", "平面にそろえる"),
+    ("edge_rotate", "Rotate Edges", "辺を回転"),
+    ("beautify_fill", "Beautify Faces", "面を整える"),
 )
 _OP_LABELS = {key: (en, ja) for key, en, ja in _OPERATIONS}
 
@@ -52,6 +54,8 @@ _FIELDS = {
     "subdivide_edges": (("cuts", "cuts"),),
     "tris_to_quads": (("face_angle", "face_angle"), ("shape_angle", "shape_angle"),
                       ("compare_materials", "compare_materials")),
+    "edge_rotate": (("ccw", "ccw"),),
+    "beautify_fill": (("angle_limit", "angle_limit"),),
     "grid_fill": (("span", "span"), ("offset_index", "offset")),
     "circle": (("factor", "factor"), ("fit", "fit"), ("regular", "regular"),
                ("rotation", "angle"), ("radius", "radius")),
@@ -61,6 +65,8 @@ _FIELDS = {
     "flatten": (("factor", "factor"), ("plane_method", "method")),
 }
 _FIELD_LABELS = {
+    "ccw": ("Counterclockwise", "反時計回り"),
+    "angle_limit": ("Angle Limit", "角度の上限"),
     "factor": ("Influence", "影響度"), "fit": ("Fit", "円の合わせ方"),
     "regular": ("Even Spacing", "等間隔"), "rotation": ("Rotation", "回転"),
     "radius": ("Radius (0 for automatic)", "半径（0で自動）"),
@@ -204,6 +210,8 @@ class MESH_OT_meldor_shape_edit(bpy.types.Operator):
                               subtype="ANGLE")
     shape_angle: FloatProperty(name="Shape Angle", default=math.radians(40.0), min=0.0, max=math.pi,
                                subtype="ANGLE")
+    ccw: BoolProperty(name="Counterclockwise")
+    angle_limit: FloatProperty(name="Angle Limit", default=math.pi, min=0.0, max=math.pi, subtype="ANGLE")
     compare_materials: BoolProperty(name="Compare Materials")
     span: IntProperty(name="Span", default=0, min=0, max=250_000)
     allow_damage: BoolProperty(name="Allow Failed Geometry Checks")
@@ -241,7 +249,7 @@ class MESH_OT_meldor_shape_edit(bpy.types.Operator):
                 value = tuple(value)
             elif ui_name == "angle":
                 value = _whole_turn(value)
-            elif ui_name in {"face_angle", "shape_angle"}:
+            elif ui_name in {"face_angle", "shape_angle", "angle_limit"}:
                 value = min(math.pi, value)
             elif ui_name in _ENUM_CODE:
                 value = _ENUM_CODE[ui_name][value]
@@ -314,7 +322,7 @@ class VIEW3D_MT_meldor_shape_edit(bpy.types.Menu):
     def draw(self, _context):
         layout = self.layout
         for index, (operation, en, ja) in enumerate(_OPERATIONS):
-            if index in {2, 4, 6, 9}:
+            if index in {2, 4, 6, 9, 13}:
                 layout.separator()
             button = layout.operator(MESH_OT_meldor_shape_edit.bl_idname,
                                      text=_text(en, ja), translate=False)

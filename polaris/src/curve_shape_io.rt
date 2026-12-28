@@ -160,7 +160,7 @@ fn read_spline(r: &mut Reader<'_, '_>, main: bool, smooth: f64) -> Result<(Splin
         _ => n,
     };
     if rows > MAX_ROWS { return Err("budget"); }
-    let passes = if main && rows >= 3 { 1 + crate::numeric::floor_count(real(resolution) * smooth) } else { 1 };
+    let passes = if main && rows >= 3 { 1 + legacy::smoothing_steps(resolution, smooth) } else { 1 };
     let cost = if kind == KIND_NURBS { order * order } else { passes };
     if cost > r.work / rows { return Err("budget"); }
     let work = rows * cost + normals;
@@ -382,6 +382,7 @@ fn show_bevel(r: &mut Reader<'_, '_>) -> Result<()> {
     r.finish()?;
     if rows > MAX_VERTICES / width { return Err("budget"); }
     let t = legacy::bevel(&c);
+    if t.status == legacy::STATUS_NEEDS_BLENDER { return Err("needs_blender"); }
     if t.status != legacy::STATUS_DONE { return Err(legacy_reason(t.invalid)); }
     let nv = t.positions.len();
     let nf = t.face_spline.len();
@@ -431,7 +432,7 @@ fn execute(items: &[&str]) -> Result<()> {
             twist(&mut r, &mut c)?;
             let (s, _) = read_spline(&mut r, true, c.twist_smooth)?;
             r.finish()?;
-            let list = match legacy::checked_list(&s, c.twist_mode, c.twist_smooth) {
+            let list = match legacy::checked_list(&s, c.twist_mode, c.twist_smooth, s.resolution) {
                 Ok(list) => list,
                 Err(reason) => return Err(legacy_reason(reason)),
             };

@@ -160,6 +160,7 @@ _EXTRA_WARNINGS = {
     41: ("Some edges do not form a loop", "輪を作れない辺があります"),
     42: ("No UV map to compare", "比較できるUVマップがありません"),
     50: ("Skipped a group with too few points", "点が足りない部分を残しました"),
+    60: ("Some selected edges could not be rotated", "回転できない辺がありました"),
     51: ("Could not determine a plane for part of the selection", "平面を決められない部分を残しました"),
 }
 

@@ -1,11 +1,21 @@
-# Meldor 0.29.5
+# Meldor 0.29.6
 
 Meldor is a Blender 5.3.1 fork for modeling game assets. Build a part from a script, check how it fits, and edit the mesh in the 3D Viewport.
 
-[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.5)  
-[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.5/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.5/meldor/AI.en.md)
+[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.6)  
+[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.6/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.6/meldor/AI.en.md)
 
-## What's new in 0.29.5
+## What's new in 0.29.6
+
+In Edit Mode, select an edge shared by two faces. Choose **Mesh → Meldor Shape Edit → Rotate Edges**. Turn on **Counterclockwise** to rotate the other way. To improve a patch of triangles, select its faces and choose **Beautify Faces**. Lower **Angle Limit** to leave sharper folds alone.
+
+Both tools create an edited copy. Other objects that share the original mesh keep their shape. By default, Meldor stops an edit that would increase the number of zero-area faces or edges where adjacent faces disagree about orientation.
+
+Object parenting now uses a new inverse transform for ordinary cases and keeps the existing calculation for unstable transforms. This release also updates the calculations behind vector math and color blending in material nodes.
+
+Curve deformation also checks for shapes where the result may differ from Blender. In those cases, Meldor directs you to the **Curve** modifier and leaves the mesh untouched.
+
+### Simple Deform · Taper
 
 To narrow one end of a cylinder, add a **Simple Deform** modifier and choose **Taper**. For a cylinder standing upright, select **Z** and drag **Factor**. Reverse the sign to narrow the other end. Lock **X** to change only the width along **Y**.
 
@@ -51,10 +61,20 @@ The Windows build compiles Meldor’s Rattle geometry modules in Rust compatibil
 
 MeldorはBlender 5.3.1を基にしたゲーム素材向けの3D造形ソフトです。台本から部品を作り、組み合わせたときの収まりを調べ、3Dビューで形を調整できます。
 
-[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.5)  
-[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.5/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.5/meldor/AI.ja.md)
+[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.6)  
+[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.6/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.6/meldor/AI.ja.md)
 
-### 0.29.5 の変更点
+### 0.29.6 の変更点
+
+編集モードで隣り合う2面の共通の辺を選び、**メッシュ → Meldor 形状編集 → 辺を回転** を使います。逆向きに回すときは「反時計回り」を有効にします。三角形の並びを整えるには、面を選び「面を整える」を使います。「角度の上限」を下げると、折れ曲がりが大きい辺を残せます。
+
+どちらも編集したコピーを作ります。元のメッシュを共有するほかの物体は変わりません。初期設定では、面積がゼロの面や、隣り合う面の向きが食い違う辺が増える場合に編集を止めます。
+
+オブジェクトに親を設定するときの逆行列の計算を更新しました。誤差が大きくなりそうな場合は従来の計算を使います。マテリアルノードのベクトル演算と色の混合処理も更新しました。
+
+曲線に沿って変形するときは、Blenderと結果がずれる可能性がある形も調べます。該当する場合はメッシュを変更せず、「カーブ」モディファイアーの使用を案内します。
+
+### シンプル変形のテーパー
 
 円柱の片端を細くするには、「シンプル変形」モディファイアーで「テーパー」を選びます。直立した円柱なら軸を「Z」にして「係数」を動かします。係数の正負を逆にすると、細くなる側が入れ替わります。「X」をロックすると、Y方向の幅だけが変わります。
 

@@ -1,0 +1,975 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Rotate Edge and Beautify Faces, on the basic edits'
+// working copy and checks (edit.rt): the input is never changed, faces keep
+// where they came from, materials and UVs are carried, and a result that
+// fails the checks is refused.
+//
+// Rotate Edge (Blender's Rotate Edge, clockwise or counter-clockwise): the
+// two faces on an edge are joined and split again along the diagonal one
+// corner further round. Vertices never move. Beautify Faces (Blender's
+// Beautify Faces): edges between chosen triangles are turned while the
+// turn makes the two triangles rounder (the larger sum of area over
+// perimeter, as Triangulate in mesh_tidy.rt), best turn first.
+//
+// The rules follow Blender 5.3.1, worked out from its results (no code
+// copied). In short:
+// - An edge is turned only when it has exactly two faces, the corners next
+//   to it on each side differ, and the new edge is not there already. In
+//   Rotate Edge, chosen edges whose faces are one chosen and one not are
+//   left alone.
+// - The corner of each vertex keeps its UV from the face it came from; the
+//   two new faces take the material of the face that was made last
+//   (clockwise) or first (counter-clockwise).
+//   Two faces that share a corner off the edge are left.
+// - When the two faces run the edge the same way (one faces up, one down),
+//   the edge turns as if the face made first faced as the one made last,
+//   and one of the new faces faces the other way again.
+// - Rotate Edge with several edges: when no two share a face, each turns
+//   in order. When some share faces, edges with at most one face touching
+//   another chosen edge go first, the longest first; then the rest, the
+//   longest first, and an edge whose turn would fold a face over is left.
+//   Edges that a turn sets free go before those that were waiting.
+// - Beautify Faces keeps, per edge, the states it has been in, so it never
+//   turns back into one.
+// - Lengths and gains are worked out in single precision, step by step as
+//   Blender's results show: on even shapes the last digit decides.
+
+use crate::edit::*;
+use crate::edit_topo::NONE;
+use crate::numeric::single;
+use crate::mesh_tidy::normal_of;
+use crate::numeric::{angle, root};
+
+pub const WARN_NOT_ROTATED: usize = 60; // some chosen edges could not be turned
+const EPS: f32 = 1e-12;
+pub const ANGLE_LIMIT_NONE: f64 = 3.141592653589793;
+
+pub struct RotateSettings {
+    pub ccw: bool,
+    // Edges in the order to visit them when lengths tie (Blender's edge
+    // order); chosen edges not listed follow by vertex numbers.
+    pub order: Vec<[usize; 2]>,
+    pub allow_damage: bool,
+}
+
+pub fn rotate_settings() -> RotateSettings {
+    RotateSettings { ccw: false, order: Vec::new(), allow_damage: false }
+}
+
+pub struct BeautifySettings {
+    pub angle_limit: f64, // radians: only edges whose faces bend less; pi = no limit
+    pub order: Vec<[usize; 2]>,
+    pub fixed: Vec<[usize; 2]>, // edges never turned (Fill's own chosen edges)
+    pub allow_damage: bool,
+}
+
+pub fn beautify_settings() -> BeautifySettings {
+    BeautifySettings { angle_limit: ANGLE_LIMIT_NONE, order: Vec::new(), fixed: Vec::new(), allow_damage: false }
+}
+
+pub struct RotateReport {
+    pub output: Output,
+    pub chosen: usize,     // edges the edit tried to turn
+    pub turned: usize,     // turns made (Beautify can turn one edge more than once)
+    pub not_turned: usize, // chosen edges that were never turned
+}
+
+fn report(o: Output) -> RotateReport {
+    RotateReport { output: o, chosen: 0, turned: 0, not_turned: 0 }
+}
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn norm(a: [f64; 3]) -> [f64; 3] {
+    match unit(a) {
+        Some(u) => u,
+        None => a,
+    }
+}
+
+fn cross2(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+fn len2(a: [f64; 2], b: [f64; 2]) -> f64 {
+    root((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]))
+}
+
+// Take x and y out of a list, keeping the order of the rest.
+fn drop_two(list: &mut Vec<usize>, x: usize, y: usize) {
+    let mut keep = 0;
+    for i in 0..list.len() {
+        let v = list[i];
+        if v != x && v != y {
+            list[keep] = v;
+            keep += 1;
+        }
+    }
+    list.truncate(keep);
+}
+
+fn place(f: &Vec<usize>, v: usize) -> usize {
+    for i in 0..f.len() {
+        if f[i] == v {
+            return i;
+        }
+    }
+    NONE
+}
+
+fn after(f: &Vec<usize>, v: usize) -> usize {
+    f[(place(f, v) + 1) % f.len()]
+}
+
+fn before(f: &Vec<usize>, v: usize) -> usize {
+    let n = f.len();
+    f[(place(f, v) + n - 1) % n]
+}
+
+// Faces round each vertex, and the order Blender made the faces in (an
+// edge's "first" face is the one made last).
+struct Topo {
+    at: Vec<Vec<usize>>,
+    age: Vec<usize>,
+    next_age: usize,
+}
+
+fn topo_of(w: &Work) -> Topo {
+    let mut t = Topo { at: vec![Vec::new(); w.pos.len()], age: Vec::new(), next_age: w.faces.len() };
+    for f in 0..w.faces.len() {
+        t.age.push(f);
+        if !w.falive[f] {
+            continue;
+        }
+        for i in 0..w.faces[f].len() {
+            t.at[w.faces[f][i]].push(f);
+        }
+    }
+    t
+}
+
+fn faces_on(w: &Work, t: &Topo, a: usize, b: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    for k in 0..t.at[a].len() {
+        let f = t.at[a][k];
+        let c = &w.faces[f];
+        let n = c.len();
+        let i = place(c, a);
+        if c[(i + 1) % n] == b || c[(i + n - 1) % n] == b {
+            out.push(f);
+        }
+    }
+    out
+}
+
+// The two faces on an edge, the one made last after the other.
+fn both(w: &Work, t: &Topo, e: [usize; 2]) -> Vec<usize> {
+    let mut fs = faces_on(w, t, e[0], e[1]);
+    if fs.len() == 2 && t.age[fs[0]] > t.age[fs[1]] {
+        fs.swap(0, 1);
+    }
+    fs
+}
+
+// The corner that ends edge e in a face that has it.
+fn after_edge(c: &Vec<usize>, e: [usize; 2]) -> usize {
+    let n = c.len();
+    let i = place(c, e[0]);
+    if c[(i + 1) % n] == e[1] { (i + 1) % n } else { i }
+}
+
+fn edge_exists(w: &Work, t: &Topo, a: usize, b: usize) -> bool {
+    if !faces_on(w, t, a, b).is_empty() {
+        return true;
+    }
+    for i in 0..w.loose.len() {
+        let e = w.loose[i];
+        if (e[0] == a && e[1] == b) || (e[0] == b && e[1] == a) {
+            return true;
+        }
+    }
+    false
+}
+
+// The corner next to v in a face, on the side away from the edge v-u.
+fn beyond(f: &Vec<usize>, v: usize, u: usize) -> usize {
+    let x = after(f, v);
+    if x == u { before(f, v) } else { x }
+}
+
+fn can_turn(w: &Work, t: &Topo, a: usize, b: usize) -> bool {
+    let fs = faces_on(w, t, a, b);
+    if fs.len() != 2 {
+        return false;
+    }
+    let (ca, cb) = (&w.faces[fs[0]], &w.faces[fs[1]]);
+    beyond(ca, a, b) != beyond(cb, a, b) && beyond(ca, b, a) != beyond(cb, b, a)
+}
+
+fn reversed<T: Copy>(x: &Vec<T>) -> Vec<T> {
+    let n = x.len();
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        out.push(x[n - 1 - i]);
+    }
+    out
+}
+
+// The same with the first one still first, as Blender leaves a face.
+fn turned_over<T: Copy>(x: &Vec<T>) -> Vec<T> {
+    let mut out = reversed(x);
+    let first = out.pop();
+    match first {
+        Some(v) => out.insert(0, v),
+        None => {}
+    }
+    out
+}
+
+// Would the turn fold a face over or leave a corner with no area?
+fn folds(p: &Vec<[f64; 3]>, a: usize, b: usize, c: usize, d: usize, c2: usize, d2: usize) -> bool {
+    let d_old = norm(sub(p[a], p[b]));
+    let d_new = norm(sub(p[c], p[d]));
+    let c_old = norm(sub(p[a], p[c]));
+    let e_old = norm(sub(p[b], p[d]));
+    let c_new = norm(sub(p[c], p[c2]));
+    let e_new = norm(sub(p[d], p[d2]));
+    if dot(cross(d_old, c_old), cross(d_new, c_new)) < 0.0 {
+        return true;
+    }
+    if dot(cross(d_old, e_old), cross(d_new, e_new)) < 0.0 {
+        return true;
+    }
+    dot(d_new, c_new) > 0.999 || -dot(d_new, e_new) > 0.999
+}
+
+// Turn edge a-b; the new edge, or None when it cannot be turned.
+fn turn(w: &mut Work, t: &mut Topo, a: usize, b: usize, ccw: bool, check_fold: bool) -> Option<[usize; 2]> {
+    if !can_turn(w, t, a, b) {
+        return None;
+    }
+    let fs = both(w, t, [a, b]);
+    let (early, late) = (fs[0], fs[1]);
+    let mut c0 = w.faces[early].clone();
+    let c1 = w.faces[late].clone();
+    let mut u0 = w.fuv[early].clone();
+    let u1 = w.fuv[late].clone();
+    let mixed = (after(&c0, a) == b) == (after(&c1, a) == b);
+    if mixed {
+        // One faces up and one down: turned as if the first made faced as
+        // the last made.
+        c0 = reversed(&c0);
+        u0 = reversed(&u0);
+    }
+    let first = after(&c0, a) == b;
+    let (fa, fb) = if first { (early, late) } else { (late, early) };
+    let (ca, ua, cb, ub) = if first { (c0, u0, c1, u1) } else { (c1, u1, c0, u0) };
+    let (c, d, c2, d2) = if ccw {
+        let c = after(&cb, a);
+        let d = after(&ca, b);
+        (c, d, after(&cb, c), after(&ca, d))
+    } else {
+        let c = before(&ca, a);
+        let d = before(&cb, b);
+        (c, d, before(&ca, c), before(&cb, d))
+    };
+    // (c is d where two faces that face both ways meet again next to the edge)
+    if c == d || edge_exists(w, t, c, d) {
+        return None;
+    }
+    if check_fold && folds(&w.pos, a, b, c, d, c2, d2) {
+        return None;
+    }
+    // A corner in both faces besides a and b would be in the ring twice.
+    let (few, other) = if ca.len() < cb.len() { (&ca, fb) } else { (&cb, fa) };
+    for i in 0..few.len() {
+        if few[i] != a && few[i] != b && t.at[few[i]].contains(&other) {
+            if mixed {
+                // Blender can't join the two, but by then has turned one over
+                // to make them face alike, and leaves it so.
+                let f = if ccw { late } else { early };
+                w.faces[f] = turned_over(&w.faces[f]);
+                w.fuv[f] = turned_over(&w.fuv[f]);
+            }
+            return None;
+        }
+    }
+    // The joined ring: fa from b up to a, then fb from a up to b; each
+    // vertex keeps the corner (and UV) that does not run along a-b.
+    let mut ring: Vec<usize> = Vec::new();
+    let mut ruv: Vec<[f64; 2]> = Vec::new();
+    let na = ca.len();
+    let mut k = place(&ca, b);
+    while ca[k] != a {
+        ring.push(ca[k]);
+        ruv.push(ua[k]);
+        k = (k + 1) % na;
+    }
+    let nb = cb.len();
+    k = place(&cb, a);
+    while cb[k] != b {
+        ring.push(cb[k]);
+        ruv.push(ub[k]);
+        k = (k + 1) % nb;
+    }
+    let n = ring.len();
+    if mixed && ccw {
+        // The two ends keep their corners in the other face.
+        ruv[place(&ring, a)] = ua[place(&ca, a)];
+        ruv[place(&ring, b)] = ub[place(&cb, b)];
+    }
+    let i1 = place(&ring, c);
+    let i2 = place(&ring, d);
+    let mut f1 = Vec::new();
+    let mut u1 = Vec::new();
+    k = i1;
+    loop {
+        f1.push(ring[k]);
+        u1.push(ruv[k]);
+        if k == i2 {
+            break;
+        }
+        k = (k + 1) % n;
+    }
+    let mut f2 = Vec::new();
+    let mut u2 = Vec::new();
+    k = i2;
+    loop {
+        f2.push(ring[k]);
+        u2.push(ruv[k]);
+        if k == i1 {
+            break;
+        }
+        k = (k + 1) % n;
+    }
+    if mixed {
+        // One of the new ones faces the other way again: clockwise that at
+        // the end where the edge starts in the face made last.
+        let start = if after(&w.faces[late], a) == b { a } else { b };
+        if (place(&f1, start) != NONE) != ccw {
+            f1 = reversed(&f1);
+            u1 = reversed(&u1);
+        } else {
+            f2 = reversed(&f2);
+            u2 = reversed(&u2);
+        }
+    }
+    let mat = if ccw { w.fmat[early] } else { w.fmat[late] };
+    // Faces round the vertices of the old faces, then of the new.
+    for i in 0..ca.len() {
+        drop_two(&mut t.at[ca[i]], fa, fb);
+    }
+    for i in 0..cb.len() {
+        drop_two(&mut t.at[cb[i]], fa, fb);
+    }
+    for i in 0..f1.len() {
+        t.at[f1[i]].push(fa);
+    }
+    for i in 0..f2.len() {
+        t.at[f2[i]].push(fb);
+    }
+    w.faces[fa] = f1;
+    w.fuv[fa] = u1;
+    w.faces[fb] = f2;
+    w.fuv[fb] = u2;
+    w.fmat[fa] = mat;
+    w.fmat[fb] = mat;
+    w.fnew[fa] = true;
+    w.fnew[fb] = true;
+    // The half on the side of the face that was made last counts as last.
+    t.age[fa] = t.next_age + usize::from(late == fa);
+    t.age[fb] = t.next_age + usize::from(late == fb);
+    t.next_age += 2;
+    Some([c, d])
+}
+
+// A binary heap of item numbers, least value first, ties as Blender's.
+struct Heap {
+    val: Vec<f32>,
+    item: Vec<usize>,
+    pos: Vec<usize>,
+}
+
+fn heap_of(items: usize) -> Heap {
+    Heap { val: Vec::new(), item: Vec::new(), pos: vec![NONE; items] }
+}
+
+impl Heap {
+    fn len(&self) -> usize {
+        self.item.len()
+    }
+    fn has(&self, it: usize) -> bool {
+        self.pos[it] != NONE
+    }
+    fn swap(&mut self, i: usize, j: usize) {
+        self.val.swap(i, j);
+        self.item.swap(i, j);
+        self.pos[self.item[i]] = i;
+        self.pos[self.item[j]] = j;
+    }
+    fn push(&mut self, v: f32, it: usize) {
+        self.val.push(v);
+        self.item.push(it);
+        let mut i = self.item.len() - 1;
+        self.pos[it] = i;
+        while i > 0 {
+            let p = (i - 1) / 2;
+            if self.val[p] < self.val[i] {
+                break;
+            }
+            self.swap(p, i);
+            i = p;
+        }
+    }
+    fn pop(&mut self) -> usize {
+        let it = self.item[0];
+        let last = self.item.len() - 1;
+        self.swap(0, last);
+        self.val.pop();
+        self.item.pop();
+        self.pos[it] = NONE;
+        let n = self.item.len();
+        let mut i = 0;
+        loop {
+            let l = 2 * i + 1;
+            let r = 2 * i + 2;
+            let mut m = i;
+            if l < n && self.val[l] < self.val[m] {
+                m = l;
+            }
+            if r < n && self.val[r] < self.val[m] {
+                m = r;
+            }
+            if m == i {
+                break;
+            }
+            self.swap(i, m);
+            i = m;
+        }
+        it
+    }
+    fn remove(&mut self, it: usize) {
+        let mut i = self.pos[it];
+        while i > 0 {
+            let p = (i - 1) / 2;
+            self.swap(p, i);
+            i = p;
+        }
+        self.pop();
+    }
+}
+
+// Edges to visit: those listed in `order` first, then by vertex numbers.
+fn visit_order(fl: &Flags, nv: usize, order: &Vec<[usize; 2]>) -> Vec<usize> {
+    let t = &fl.table;
+    let mut seen = vec![false; t.count()];
+    let mut out = Vec::new();
+    for i in 0..order.len() {
+        let e = order[i];
+        if e[0] >= nv || e[1] >= nv {
+            continue;
+        }
+        let x = t.find(e[0], e[1], nv);
+        if x != NONE && !seen[x] {
+            seen[x] = true;
+            out.push(x);
+        }
+    }
+    for x in 0..t.count() {
+        if !seen[x] {
+            out.push(x);
+        }
+    }
+    out
+}
+
+// In single precision, as in Blender: rounding tells edges of an even grid
+// apart.
+fn len_sq(p: &Vec<[f64; 3]>, e: [usize; 2]) -> f32 {
+    let mut out = 0.0f32;
+    for k in 0..3 {
+        let d = single(p[e[0]][k]) - single(p[e[1]][k]);
+        out += d * d;
+    }
+    out
+}
+
+// Does a chosen edge (other than e) lie on face f?
+fn touches_other(w: &Work, f: usize, e: [usize; 2], live: &Vec<bool>, slots: &Vec<[usize; 2]>, by_vertex: &Vec<Vec<usize>>) -> bool {
+    let c = &w.faces[f];
+    let n = c.len();
+    for i in 0..n {
+        let (p, q) = (c[i], c[(i + 1) % n]);
+        if (p == e[0] && q == e[1]) || (p == e[1] && q == e[0]) {
+            continue;
+        }
+        if slot_of(p, q, live, slots, by_vertex) != NONE {
+            return true;
+        }
+    }
+    false
+}
+
+fn slot_of(p: usize, q: usize, live: &Vec<bool>, slots: &Vec<[usize; 2]>, by_vertex: &Vec<Vec<usize>>) -> usize {
+    for k in 0..by_vertex[p].len() {
+        let s = by_vertex[p][k];
+        let e = slots[s];
+        if live[s] && ((e[0] == p && e[1] == q) || (e[0] == q && e[1] == p)) {
+            return s;
+        }
+    }
+    NONE
+}
+
+pub fn rotate_edges(m: &Mesh, sel: &Selection, s: &RotateSettings) -> RotateReport {
+    let mut b = settings(MOVE);
+    b.allow_damage = s.allow_damage;
+    let mut w = match begin(m, sel, &b) {
+        Ok(w) => w,
+        Err(o) => return report(o),
+    };
+    let fl = flags(&w, sel);
+    let nv = w.pos.len();
+    let mut remaining = MAX_EDIT_WORK;
+    if !spend_work(&mut remaining, nv + fl.table.count()) {
+        return report(invalid(INVALID_COUNT, NONE));
+    }
+    let mut t = topo_of(&w);
+    // Chosen edges with two faces, both chosen or both not.
+    let mut slots: Vec<[usize; 2]> = Vec::new();
+    let visit = visit_order(&fl, nv, &s.order);
+    for i in 0..visit.len() {
+        let x = visit[i];
+        if !fl.e[x] || fl.table.faces[x] != 2 {
+            continue;
+        }
+        let f = fl.table.first[x];
+        if fl.f[f[0]] == fl.f[f[1]] {
+            slots.push(fl.table.ends[x]);
+        }
+    }
+    if slots.is_empty() {
+        return report(invalid(INVALID_EMPTY, NONE));
+    }
+    let n = slots.len();
+    let mut live = vec![true; n];
+    let mut by_vertex: Vec<Vec<usize>> = vec![Vec::new(); nv];
+    for k in 0..n {
+        by_vertex[slots[k][0]].push(k);
+        by_vertex[slots[k][1]].push(k);
+    }
+    // Do any two chosen edges share a face?
+    let mut used = vec![false; w.faces.len()];
+    let mut shared = false;
+    for k in 0..n {
+        let fs = faces_on(&w, &t, slots[k][0], slots[k][1]);
+        for j in 0..fs.len() {
+            if used[fs[j]] {
+                shared = true;
+            }
+            used[fs[j]] = true;
+        }
+    }
+    let check_fold = n > 1;
+    let mut new_edges: Vec<[usize; 2]> = Vec::new();
+    if !shared {
+        for k in 0..n {
+            if !spend_work(&mut remaining, 64) {
+                return report(invalid(INVALID_COUNT, NONE));
+            }
+            match turn(&mut w, &mut t, slots[k][0], slots[k][1], s.ccw, check_fold) {
+                Some(e) => {
+                    live[k] = false;
+                    new_edges.push(e);
+                }
+                None => {}
+            }
+        }
+    } else {
+        let mut h = heap_of(n);
+        let mut pass = 0;
+        while pass < 2 && new_edges.len() < n {
+            // A pass goes over the edges again while it still turns some.
+            // Every round counts as work, also over edges that are done.
+            if !spend_work(&mut remaining, n) {
+                return report(invalid(INVALID_COUNT, NONE));
+            }
+            let before = new_edges.len();
+            for k in 0..n {
+                if !live[k] || h.has(k) {
+                    continue;
+                }
+                let e = slots[k];
+                if pass == 0 {
+                    let fs = faces_on(&w, &t, e[0], e[1]);
+                    let mut touching = 0;
+                    for j in 0..fs.len() {
+                        if touches_other(&w, fs[j], e, &live, &slots, &by_vertex) {
+                            touching += 1;
+                        }
+                    }
+                    if touching > 1 {
+                        continue;
+                    }
+                }
+                if can_turn(&w, &t, e[0], e[1]) {
+                    // Longest first either way, but the inverse makes more
+                    // lengths alike, and what the turns add goes before it.
+                    let l = len_sq(&w.pos, e);
+                    h.push(if pass == 0 { 1.0 / l } else { -l }, k);
+                }
+            }
+            while h.len() > 0 {
+                // Trying costs less than turning, and an edge that stays is
+                // tried again in every round.
+                if !spend_work(&mut remaining, 64) {
+                    return report(invalid(INVALID_COUNT, NONE));
+                }
+                let k = h.pop();
+                if !live[k] {
+                    continue;
+                }
+                let e = slots[k];
+                match turn(&mut w, &mut t, e[0], e[1], s.ccw, true) {
+                    Some(ne) => {
+                        if !spend_work(&mut remaining, 192) {
+                            return report(invalid(INVALID_COUNT, NONE));
+                        }
+                        live[k] = false;
+                        new_edges.push(ne);
+                        // Chosen edges round the new edge may turn now.
+                        for f in both(&w, &t, ne) {
+                            let c = w.faces[f].clone();
+                            let cn = c.len();
+                            let from = after_edge(&c, ne);
+                            for i in 0..cn - 1 {
+                                let x = slot_of(c[(from + i) % cn], c[(from + i + 1) % cn], &live, &slots, &by_vertex);
+                                if x != NONE && !h.has(x) && can_turn(&w, &t, slots[x][0], slots[x][1]) {
+                                    h.push(-len_sq(&w.pos, slots[x]), x);
+                                }
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
+            if new_edges.len() == before {
+                pass += 1;
+            }
+        }
+    }
+    let turned = new_edges.len();
+    if turned < n {
+        w.warnings.push(WARN_NOT_ROTATED);
+    }
+    w.sel_v.clear();
+    w.sel_f.clear();
+    w.sel_e = new_edges;
+    let o = finish(m, w, &fl.table, false, &b, false, Vec::new(), Vec::new(), 0);
+    RotateReport { output: o, chosen: n, turned: turned, not_turned: n - turned }
+}
+
+type Flat = [f32; 2];
+
+fn sub32(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn cross32(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn dot32(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn root32(a: f32) -> f32 {
+    single(root(f64::from(a)))
+}
+
+// An orthonormal frame round unit normal n (as Blender builds it), so the
+// four corners can be measured in the plane.
+fn frame(n: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    let f = n[0] * n[0] + n[1] * n[1];
+    if f > 1.1920929e-7 {
+        let d = 1.0 / root32(f);
+        let a = [n[1] * d, -n[0] * d, 0.0];
+        let b = [-n[2] * a[1], n[2] * a[0], n[0] * a[1] - n[1] * a[0]];
+        (a, b)
+    } else {
+        ([if n[2] < 0.0 { -1.0 } else { 1.0 }, 0.0, 0.0], [0.0, 1.0, 0.0])
+    }
+}
+
+fn sign_of(x: f32, eps: f32) -> i32 {
+    if x > eps {
+        1
+    } else if x < -eps {
+        -1
+    } else {
+        0
+    }
+}
+
+fn side(a: Flat, b: Flat, c: Flat) -> f32 {
+    (a[0] - b[0]) * (b[1] - c[1]) + (a[1] - b[1]) * (c[0] - b[0])
+}
+
+fn apart(a: Flat, b: Flat) -> f32 {
+    let (x, y) = (a[0] - b[0], a[1] - b[1]);
+    root32(x * x + y * y)
+}
+
+// Below zero when turning the edge v2-v4 of quad v1 v2 v3 v4 into v1-v3
+// makes the two triangles rounder. In single precision, as in Blender: in
+// even shapes rounding decides which edges turn. Of 432 orders to work this
+// out in, only this one and two that come to the same give what Blender does.
+fn gain(p: &Vec<[f64; 3]>, v1: usize, v2: usize, v3: usize, v4: usize) -> f32 {
+    if v1 == v3 {
+        return f32::MAX;
+    }
+    let at = |v: usize| -> [f32; 3] { [single(p[v][0]), single(p[v][1]), single(p[v][2])] };
+    let q = [at(v1), at(v2), at(v3), at(v4)];
+    let na = cross32(sub32(q[3], q[2]), sub32(q[1], q[2]));
+    let nb = cross32(sub32(q[0], q[3]), sub32(q[1], q[3]));
+    let mut no = [na[0] + nb[0], na[1] + nb[1], na[2] + nb[2]];
+    let scale = root32(dot32(no, no));
+    if scale == 0.0 {
+        return f32::MAX;
+    }
+    let to = 1.0 / scale;
+    no = [no[0] * to, no[1] * to, no[2] * to];
+    let (fa, fb) = frame(no);
+    let mut f: [Flat; 4] = [[0.0; 2]; 4];
+    for i in 0..4 {
+        f[i] = [dot32(fa, q[i]), dot32(fb, q[i])];
+    }
+    // Faces already facing opposite ways, or both without area: leave.
+    if sign_of(side(f[1], f[2], f[3]) / scale, 1e-5) + sign_of(side(f[1], f[3], f[0]) / scale, 1e-5) == 0 {
+        return f32::MAX;
+    }
+    measure(f[0], f[1], f[2], f[3])
+}
+
+// `rotate_measure` of mesh_tidy.rt in single precision.
+fn measure(v1: Flat, v2: Flat, v3: Flat, v4: Flat) -> f32 {
+    let (a234, a241) = (side(v2, v3, v4), side(v2, v4, v1));
+    let (a123, a134) = (side(v1, v2, v3), side(v1, v3, v4));
+    if (a123 >= 0.0) != (a134 >= 0.0) || a123.abs() <= EPS || a134.abs() <= EPS {
+        return f32::MAX; // 1-3 unusable
+    }
+    if (a234 >= 0.0) != (a241 >= 0.0) {
+        return f32::MAX; // folded over along 2-4, if only by rounding: leave
+    }
+    if a234.abs() <= EPS || a241.abs() <= EPS {
+        return -f32::MAX; // no area on one side of 2-4: always turn
+    }
+    let (l12, l23, l34, l41) = (apart(v1, v2), apart(v2, v3), apart(v3, v4), apart(v4, v1));
+    let (l13, l24) = (apart(v1, v3), apart(v2, v4));
+    let f24 = a234.abs() / (l23 + l34 + l24) + a241.abs() / (l41 + l12 + l24);
+    let f13 = a123.abs() / (l12 + l23 + l13) + a134.abs() / (l34 + l41 + l13);
+    f24 - f13
+}
+
+// The gain of turning edge e (two triangles), measured from the face that
+// was made last, as Blender does.
+fn edge_gain(w: &Work, t: &Topo, e: [usize; 2]) -> f32 {
+    let fs = faces_on(w, t, e[0], e[1]);
+    if fs.len() != 2 || w.faces[fs[0]].len() != 3 || w.faces[fs[1]].len() != 3 {
+        return f32::MAX;
+    }
+    let (late, early) = if t.age[fs[0]] > t.age[fs[1]] { (fs[0], fs[1]) } else { (fs[1], fs[0]) };
+    let c = &w.faces[late];
+    let x = if after(c, e[0]) == e[1] { e[0] } else { e[1] };
+    let y = if x == e[0] { e[1] } else { e[0] };
+    let o = &w.faces[early];
+    let mut v3 = NONE;
+    for i in 0..3 {
+        if o[i] != e[0] && o[i] != e[1] {
+            v3 = o[i];
+        }
+    }
+    gain(&w.pos, before(c, x), x, v3, y)
+}
+
+fn opposite(w: &Work, t: &Topo, e: [usize; 2]) -> [usize; 2] {
+    let fs = faces_on(w, t, e[0], e[1]);
+    let mut o = [NONE, NONE];
+    for j in 0..fs.len() {
+        if j > 1 {
+            break;
+        }
+        let c = &w.faces[fs[j]];
+        for i in 0..c.len() {
+            if c[i] != e[0] && c[i] != e[1] {
+                o[j] = c[i];
+            }
+        }
+    }
+    o
+}
+
+fn lo_hi(e: [usize; 2]) -> [usize; 2] {
+    if e[0] < e[1] { e } else { [e[1], e[0]] }
+}
+
+pub fn beautify_faces(m: &Mesh, sel: &Selection, s: &BeautifySettings) -> RotateReport {
+    if !s.angle_limit.is_finite() || s.angle_limit < 0.0 {
+        return report(invalid(INVALID_SETTINGS, NONE));
+    }
+    let mut b = settings(MOVE);
+    b.allow_damage = s.allow_damage;
+    let mut w = match begin(m, sel, &b) {
+        Ok(w) => w,
+        Err(o) => return report(o),
+    };
+    let fl = flags(&w, sel);
+    let nv = w.pos.len();
+    let mut remaining = MAX_EDIT_WORK;
+    if !spend_work(&mut remaining, nv + fl.table.count()) {
+        return report(invalid(INVALID_COUNT, NONE));
+    }
+    let mut t = topo_of(&w);
+    let mut marked = vec![false; w.faces.len()];
+    for f in 0..w.faces.len() {
+        marked[f] = fl.f[f] && w.faces[f].len() == 3;
+    }
+    let limit = s.angle_limit < ANGLE_LIMIT_NONE;
+    let mut slots: Vec<[usize; 2]> = Vec::new();
+    let mut fixed = vec![false; fl.table.count()];
+    for i in 0..s.fixed.len() {
+        let e = s.fixed[i];
+        if e[0] < nv && e[1] < nv {
+            let x = fl.table.find(e[0], e[1], nv);
+            if x != NONE {
+                fixed[x] = true;
+            }
+        }
+    }
+    let visit = visit_order(&fl, nv, &s.order);
+    for i in 0..visit.len() {
+        let x = visit[i];
+        if fixed[x] || fl.table.faces[x] != 2 {
+            continue;
+        }
+        let f = fl.table.first[x];
+        if !marked[f[0]] || !marked[f[1]] {
+            continue;
+        }
+        let e = fl.table.ends[x];
+        if !can_turn(&w, &t, e[0], e[1]) {
+            continue;
+        }
+        if limit {
+            let n0 = norm(normal_of(&w.pos, &w.faces[f[0]]));
+            let n1 = norm(normal_of(&w.pos, &w.faces[f[1]]));
+            let c = cross(n0, n1);
+            let bend = angle(root(dot(c, c)), dot(n0, n1));
+            if !(bend < s.angle_limit) {
+                continue;
+            }
+        }
+        slots.push(e);
+    }
+    if slots.is_empty() {
+        return report(invalid(INVALID_EMPTY, NONE));
+    }
+    let n = slots.len();
+    let live = vec![true; n];
+    let mut by_vertex: Vec<Vec<usize>> = vec![Vec::new(); nv];
+    for k in 0..n {
+        by_vertex[slots[k][0]].push(k);
+        by_vertex[slots[k][1]].push(k);
+    }
+    let mut states: Vec<Vec<[usize; 4]>> = vec![Vec::new(); n];
+    let mut ever = vec![false; n];
+    let mut h = heap_of(n);
+    for k in 0..n {
+        let g = edge_gain(&w, &t, slots[k]);
+        if g < 0.0 {
+            h.push(g, k);
+        }
+    }
+    let mut turned = 0;
+    while h.len() > 0 {
+        if !spend_work(&mut remaining, 256) {
+            return report(invalid(INVALID_COUNT, NONE));
+        }
+        let k = h.pop();
+        let e = slots[k];
+        let ne = match turn(&mut w, &mut t, e[0], e[1], false, false) {
+            Some(x) => x,
+            None => continue,
+        };
+        turned += 1;
+        ever[k] = true;
+        let ab = lo_hi(e);
+        let cd = lo_hi(ne);
+        states[k].push([cd[0], cd[1], ab[0], ab[1]]);
+        // The slot follows its edge.
+        drop_two(&mut by_vertex[e[0]], k, k);
+        drop_two(&mut by_vertex[e[1]], k, k);
+        slots[k] = ne;
+        by_vertex[ne[0]].push(k);
+        by_vertex[ne[1]].push(k);
+        // Edges round the new one are measured again.
+        for f in both(&w, &t, ne) {
+            let c = w.faces[f].clone();
+            let from = after_edge(&c, ne);
+            for i in 0..2 {
+                let p = c[(from + i) % 3];
+                let q = c[(from + i + 1) % 3];
+                let x = slot_of(p, q, &live, &slots, &by_vertex);
+                if x == NONE {
+                    continue;
+                }
+                if h.has(x) {
+                    h.remove(x);
+                }
+                let o = lo_hi(opposite(&w, &t, [p, q]));
+                let pq = lo_hi([p, q]);
+                let back = [o[0], o[1], pq[0], pq[1]];
+                let mut been = false;
+                for z in 0..states[x].len() {
+                    if states[x][z] == back {
+                        been = true;
+                    }
+                }
+                if been {
+                    continue;
+                }
+                let g = edge_gain(&w, &t, slots[x]);
+                if g < 0.0 {
+                    h.push(g, x);
+                }
+            }
+        }
+    }
+    let mut never = 0;
+    for k in 0..n {
+        if !ever[k] {
+            never += 1;
+        }
+    }
+    w.sel_v.clear();
+    w.sel_e.clear();
+    w.sel_f.clear();
+    for f in 0..w.faces.len() {
+        if fl.f[f] {
+            w.sel_f.push(f);
+        }
+    }
+    let o = finish(m, w, &fl.table, false, &b, false, Vec::new(), Vec::new(), 0);
+    RotateReport { output: o, chosen: n, turned: turned, not_turned: never }
+}

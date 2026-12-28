@@ -542,3 +542,28 @@ pub unsafe extern "C" fn meldor_taper_points(
     let points = std::slice::from_raw_parts_mut(xyz, count as usize);
     stretch_points::taper(points, axis as usize, locked, lower, upper, factor) as i32
 }
+
+// SAFETY: input and output each address four contiguous columns of four
+// floats for this call. Read before writing. A zero result leaves output alone.
+#[no_mangle]
+pub unsafe extern "C" fn meldor_object_parent_inverse(input: *const [[f32; 4]; 4],
+                                                       output: *mut [[f32; 4]; 4]) -> i32 {
+    if input.is_null() || output.is_null() {
+        return 0;
+    }
+    let a = unsafe { input.read_unaligned() };
+    if a[0][3] != 0.0 || a[1][3] != 0.0 || a[2][3] != 0.0 || a[3][3] != 1.0 {
+        return 0;
+    }
+    let xyz = |v: [f32; 4]| [v[0], v[1], v[2]];
+    let p = constraints::Place {
+        matrix: [xyz(a[0]), xyz(a[1]), xyz(a[2])],
+        location: xyz(a[3]),
+    };
+    let Some(inv) = object_parent::parent_inverse(&p) else { return 0; };
+    let col = |v: [f32; 3], w| [v[0], v[1], v[2], w];
+    let m = inv.matrix;
+    let out = [col(m[0], 0.0), col(m[1], 0.0), col(m[2], 0.0), col(inv.location, 1.0)];
+    unsafe { output.write_unaligned(out) };
+    1
+}

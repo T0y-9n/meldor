@@ -1,0 +1,439 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Parents of objects: where a child goes, and Blender 5.3.1's
+// Set Parent, Clear Parent and Make Parent without Inverse.
+//
+//   let r = object_parent::set(&child, &Parent::Nothing, &Parent::Object(body), false);
+//   // r.status STATUS_DONE: r.child, with the inverse that keeps it in place
+//   let now = object_parent::world(&r.child, &Parent::Object(body));
+//
+// Measured:
+// - A child's place is its parent's part, times its inverse, times its own
+//   location, rotation and scale with their deltas.
+// - A bone's part is that of its tail. With Relative Parenting it is the way
+//   that the bone went from its rest.
+// - A vertex's part is its place alone. Three vertices give their middle and
+//   a frame: X from the first to the second, Z square to the three; the
+//   mesh's object turns and scales it. With the three in a line, Z is Y.
+// - Set Parent sets the inverse of the new parent's part. The child's own
+//   values stay, so one that had another parent moves. Keep Transform writes
+//   its old place into its values first.
+// - Written into values, a place loses its shear. Where it is mirrored, all
+//   three scales are negative. The deltas stay, and the values make up for
+//   them.
+
+use crate::constraints::{carried, cosine_of, fits, parts, Place, MOST_LENGTH, MOST_SCALE, STATUS_DONE, STATUS_INVALID, STATUS_NEEDS_BLENDER};
+use crate::numeric::single;
+use crate::numeric::{angle, cosine, root, sine};
+use crate::object_apply::{inverse, rotation, wrong_object, Object};
+use crate::rotation::{determinant, from_euler, from_quaternion, length, quaternion_to_euler, times, to_quaternion, unit, unit_columns, Matrix, MODE_AXIS_ANGLE, MODE_QUATERNION, MODE_XZY, MODE_YXZ, MODE_YZX, MODE_ZXY};
+
+pub const INVALID_NONE: usize = 0;
+pub const INVALID_NUMBER: usize = 1;  // a value not finite or past its limit
+pub const INVALID_SETTING: usize = 2; // an unknown rotation mode or way to clear, or no parent to set
+
+pub const CLEAR: usize = 0;         // the child's own values stay
+pub const CLEAR_KEEP: usize = 1;    // the child stays in place
+pub const CLEAR_INVERSE: usize = 2; // the parent stays
+
+#[derive(Clone, Copy)]
+pub enum Parent {
+    Nothing,
+    Object(Place), // places of objects are the world's
+    Bone { rig: Place, pose: Place, length: f32 }, // the pose in the armature's space
+    BoneRelative { rig: Place, pose: Place, rest: Place },
+    Vertex { mesh: Place, point: [f32; 3] }, // points in the mesh's space
+    Triangle { mesh: Place, points: [[f32; 3]; 3] },
+}
+
+#[derive(Clone, Copy)]
+pub struct Child {
+    pub object: Object,
+    pub inverse: Place, // counts only with a parent
+}
+
+pub struct Parented {
+    pub status: usize,
+    pub invalid: usize,
+    pub child: Child, // as it was unless done
+}
+
+pub fn still() -> Place {
+    Place { matrix: unit(), location: [0.0; 3] }
+}
+
+fn joined(a: &Place, b: &Place) -> Place {
+    Place { matrix: times(&a.matrix, &b.matrix), location: carried(&a.matrix, b.location, a.location) }
+}
+
+fn undone(p: &Place) -> Place {
+    let m = inverse(&p.matrix);
+    let to = carried(&m, p.location, [0.0; 3]);
+    Place { matrix: m, location: [-to[0], -to[1], -to[2]] }
+}
+
+fn way(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [b[0] - a[0], b[1] - a[1], b[2] - a[2]]
+}
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn one_long(a: [f32; 3]) -> [f32; 3] {
+    let l = length(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+    if l > 0.0 { [a[0] / l, a[1] / l, a[2] / l] } else { [0.0; 3] }
+}
+
+// The turn that takes Z to `z` and X to `x`: first the short way from Z to
+// `z`, then about it. Blender knows the first angle by its cosine in single
+// precision, so a small one by a few digits only; the same is done here.
+fn frame(x: [f32; 3], z: [f32; 3]) -> Matrix {
+    let mut axis = one_long([-z[1], z[0], 0.0]);
+    if axis[0] == 0.0 && axis[1] == 0.0 {
+        axis = [-1.0, 0.0, 0.0]; // three vertices in a line get here, too: their Z is Y
+    }
+    let w = f64::from(z[2]).max(-1.0).min(1.0);
+    let (c, s) = halved(angle(root((1.0 - w) * (1.0 + w)), w));
+    let lean = from_quaternion([c, axis[0] * s, axis[1] * s, 0.0]);
+    let on = one_long([x[0] * lean[0][0] + x[1] * lean[0][1] + x[2] * lean[0][2], x[0] * lean[1][0] + x[1] * lean[1][1] + x[2] * lean[1][2], 0.0]);
+    let (d, t) = halved(angle(f64::from(on[1]), f64::from(on[0])));
+    from_quaternion([c * d, axis[0] * s * d + axis[1] * s * t, axis[1] * s * d - axis[0] * s * t, c * t])
+}
+
+// Cosine and sine of half an angle.
+fn halved(a: f64) -> (f32, f32) {
+    let half = 0.5 * f64::from(single(a));
+    (single(cosine(half)), single(sine(half)))
+}
+
+// What the parent gives its child.
+pub fn part(p: &Parent) -> Place {
+    match p {
+        Parent::Nothing => still(),
+        Parent::Object(at) => *at,
+        Parent::Bone { rig, pose, length } => {
+            let tail = Place { matrix: pose.matrix, location: carried(&pose.matrix, [0.0, *length, 0.0], pose.location) };
+            joined(rig, &tail)
+        }
+        Parent::BoneRelative { rig, pose, rest } => joined(rig, &joined(pose, &undone(rest))),
+        Parent::Vertex { mesh, point } => Place { matrix: unit(), location: carried(&mesh.matrix, *point, mesh.location) },
+        Parent::Triangle { mesh, points } => {
+            let [a, b, c] = *points;
+            let mut middle = [0.0f32; 3];
+            for k in 0..3 {
+                middle[k] = (a[k] + b[k] + c[k]) / 3.0;
+            }
+            joined(mesh, &Place { matrix: frame(one_long(way(a, b)), one_long(cross(way(a, b), way(a, c)))), location: middle })
+        }
+    }
+}
+
+// The child's own part.
+fn own(o: &Object) -> Place {
+    let mut out = Place { matrix: rotation(o), location: [0.0; 3] };
+    for k in 0..3 {
+        let s = o.scale[k] * o.delta_scale[k];
+        for i in 0..3 {
+            out.matrix[k][i] *= s;
+        }
+        out.location[k] = o.location[k] + o.delta_location[k];
+    }
+    out
+}
+
+pub fn world(c: &Child, p: &Parent) -> Place {
+    match p {
+        Parent::Nothing => own(&c.object),
+        _ => joined(&part(p), &joined(&c.inverse, &own(&c.object))),
+    }
+}
+
+// The object with the values that put it at `p`, as near as they can. Euler
+// angles are the smaller ones, or those nearest to the old ones.
+fn moved_to(o: &Object, p: &Place, near: bool) -> Option<Object> {
+    let mut n = *o;
+    let (turn, size) = parts(&p.matrix);
+    let q = to_quaternion(&turn); // square again after a shear, if not quite 1 long
+    for k in 0..3 {
+        n.location[k] = p.location[k] - o.delta_location[k];
+        n.scale[k] = if o.delta_scale[k] != 0.0 { size[k] / o.delta_scale[k] } else { size[k] };
+    }
+    match o.mode {
+        MODE_QUATERNION => n.quaternion = without(o.delta_quaternion, q),
+        MODE_AXIS_ANGLE => {
+            n.axis_angle = to_axis_angle(q);
+            // the smallest angles are told by the last digits of W
+            let lean = length(q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+            if lean > LOCKED && lean < FREE {
+                return None;
+            }
+        }
+        _ => {
+            let own = without(to_quaternion(&from_euler(o.delta_euler, o.mode)), q);
+            n.euler = quaternion_to_euler(own, o.mode, if near { Some(o.euler) } else { None });
+            // next to a quarter turn of the middle angle, the last digits
+            // decide the two others
+            let lean = cosine_of(n.euler[middle(o.mode)]).abs();
+            if lean > LOCKED && lean < FREE {
+                return None;
+            }
+        }
+    }
+    Some(n)
+}
+
+// The axis that turns second.
+fn middle(mode: usize) -> usize {
+    match mode {
+        MODE_XZY | MODE_YZX => 2,
+        MODE_YXZ | MODE_ZXY => 0,
+        _ => 1,
+    }
+}
+
+// The quaternion that gives `q` after `d`. Its W may be negative, as in
+// Blender.
+fn without(d: [f32; 4], q: [f32; 4]) -> [f32; 4] {
+    let l = length(d[0] * d[0] + d[1] * d[1] + d[2] * d[2] + d[3] * d[3]);
+    if l == 0.0 {
+        return [q[1], -q[0], q[3], -q[2]]; // a quaternion of nothing is half a turn about X
+    }
+    let [a, b, c, e] = [d[0] / l, -d[1] / l, -d[2] / l, -d[3] / l];
+    [
+        a * q[0] - b * q[1] - c * q[2] - e * q[3],
+        a * q[1] + b * q[0] + c * q[3] - e * q[2],
+        a * q[2] + c * q[0] + e * q[1] - b * q[3],
+        a * q[3] + e * q[0] + b * q[2] - c * q[1],
+    ]
+}
+
+// The angle from W alone and the axis over its sine, in single precision, as
+// Blender: with a quaternion that isn't quite 1 long, the axis isn't either.
+fn to_axis_angle(q: [f32; 4]) -> [f32; 4] {
+    let w = f64::from(q[0]).max(-1.0).min(1.0);
+    let half = single(angle(root((1.0 - w) * (1.0 + w)), w));
+    let mut s = single(sine(f64::from(half)));
+    if s.abs() < 0.0005 {
+        s = 1.0;
+    }
+    if q[1] == 0.0 && q[2] == 0.0 && q[3] == 0.0 {
+        return [2.0 * half, 0.0, 1.0, 0.0];
+    }
+    [2.0 * half, q[1] / s, q[2] / s, q[3] / s]
+}
+
+fn left(c: &Child, status: usize, invalid: usize) -> Parented {
+    Parented { status, invalid, child: *c }
+}
+
+fn done(object: Object, inverse: Place) -> Parented {
+    let child = Child { object, inverse };
+    let o = &child.object;
+    let mut good = fits(&child.inverse, f32::MAX, f32::MAX);
+    for k in 0..3 {
+        good = good && o.location[k].abs() <= f32::MAX && o.scale[k].abs() <= f32::MAX && o.euler[k].abs() <= f32::MAX;
+    }
+    if good { Parented { status: STATUS_DONE, invalid: INVALID_NONE, child } } else { left(&child, STATUS_NEEDS_BLENDER, INVALID_NONE) }
+}
+
+fn wrong_place(p: &Place) -> bool {
+    !fits(p, MOST_SCALE, MOST_LENGTH)
+}
+
+fn wrong_point(p: &[f32; 3]) -> bool {
+    !(p[0].abs() <= MOST_LENGTH && p[1].abs() <= MOST_LENGTH && p[2].abs() <= MOST_LENGTH)
+}
+
+fn wrong_parent(p: &Parent) -> bool {
+    match p {
+        Parent::Nothing => false,
+        Parent::Object(at) => wrong_place(at),
+        Parent::Bone { rig, pose, length } => wrong_place(rig) || wrong_place(pose) || !(length.abs() <= MOST_LENGTH),
+        Parent::BoneRelative { rig, pose, rest } => wrong_place(rig) || wrong_place(pose) || wrong_place(rest),
+        Parent::Vertex { mesh, point } => wrong_place(mesh) || wrong_point(point),
+        Parent::Triangle { mesh, points } => wrong_place(mesh) || wrong_point(&points[0]) || wrong_point(&points[1]) || wrong_point(&points[2]),
+    }
+}
+
+fn wrong(c: &Child, old: &Parent, new: &Parent) -> usize {
+    let own = wrong_object(&c.object);
+    if own != crate::object_apply::INVALID_NONE {
+        return if own == crate::object_apply::INVALID_SETTING { INVALID_SETTING } else { INVALID_NUMBER };
+    }
+    if wrong_place(&c.inverse) || wrong_parent(old) || wrong_parent(new) { INVALID_NUMBER } else { INVALID_NONE }
+}
+
+// Whether a matrix is too flat to be undone, or to tell its rotation.
+fn flat(m: &Matrix) -> bool {
+    let long = |v: [f32; 3]| -> f32 { length(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) };
+    !(determinant(m).abs() > LEAST_VOLUME * long(m[0]) * long(m[1]) * long(m[2]))
+}
+
+// Whether three vertices are so nearly in a line that rounding decides where
+// their Z goes. Exactly in a line they are as in
+// Blender, unless it runs along Y.
+fn thin(p: &Parent) -> bool {
+    if let Parent::Triangle { points, .. } = p {
+        let [a, b, c] = *points;
+        let (u, v) = (way(a, b), way(a, c));
+        let long = |v: [f32; 3]| -> f32 { length(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) };
+        let (z, most) = (cross(u, v), long(u) * long(v));
+        if z == [0.0; 3] && u != [0.0; 3] && long([u[0], 0.0, u[2]]) <= LEAST_SINE * long(u) {
+            return true; // that line is Y itself
+        }
+        return (z != [0.0; 3] && long(z) <= LEAST_SINE * most) || (most > 0.0 && most < LEAST_REACH);
+    }
+    false
+}
+
+const LEAST_VOLUME: f32 = 1e-4;
+const LEAST_SINE: f32 = 1e-4;
+const LEAST_REACH: f32 = 1e-15;
+const LOCKED: f32 = 1e-6; // the cosine of the middle angle, up to where Blender takes it for a quarter turn
+const FREE: f32 = 2e-3;   // and from where the other two are sure; the same for the sine of half the angle about an axis
+
+// Set Parent, with or without Keep Transform. `old` is the parent that the
+// child has now.
+pub fn set(c: &Child, old: &Parent, new: &Parent, keep: bool) -> Parented {
+    let why = wrong(c, old, new);
+    if why != INVALID_NONE {
+        return left(c, STATUS_INVALID, why);
+    }
+    if let Parent::Nothing = new {
+        return left(c, STATUS_INVALID, INVALID_SETTING);
+    }
+    let reach = part(new);
+    if flat(&reach.matrix) || thin(new) {
+        return left(c, STATUS_NEEDS_BLENDER, INVALID_NONE);
+    }
+    let mut object = c.object;
+    if keep {
+        let now = world(c, old);
+        if flat(&now.matrix) || thin(old) {
+            return left(c, STATUS_NEEDS_BLENDER, INVALID_NONE);
+        }
+        object = match moved_to(&object, &now, false) {
+            Some(o) => o,
+            None => return left(c, STATUS_NEEDS_BLENDER, INVALID_NONE),
+        };
+    }
+    done(object, undone(&reach))
+}
+
+// Clear Parent, one of its three ways.
+pub fn clear(c: &Child, old: &Parent, how: usize) -> Parented {
+    let why = wrong(c, old, &Parent::Nothing);
+    if why != INVALID_NONE {
+        return left(c, STATUS_INVALID, why);
+    }
+    if how > CLEAR_INVERSE {
+        return left(c, STATUS_INVALID, INVALID_SETTING);
+    }
+    let mut object = c.object;
+    if how == CLEAR_KEEP {
+        let now = world(c, old);
+        if flat(&now.matrix) || thin(old) {
+            return left(c, STATUS_NEEDS_BLENDER, INVALID_NONE);
+        }
+        object = match moved_to(&object, &now, true) {
+            Some(o) => o,
+            None => return left(c, STATUS_NEEDS_BLENDER, INVALID_NONE),
+        };
+    }
+    done(object, still())
+}
+
+// Make Parent without Inverse, with or without Keep Transform.
+pub fn set_without_inverse(c: &Child, old: &Parent, new: &Parent, keep: bool) -> Parented {
+    let why = wrong(c, old, new);
+    if why != INVALID_NONE {
+        return left(c, STATUS_INVALID, why);
+    }
+    if let Parent::Nothing = new {
+        return left(c, STATUS_INVALID, INVALID_SETTING);
+    }
+    let mut object = c.object;
+    if !keep {
+        object.location = [0.0; 3];
+        return done(object, still());
+    }
+    let (reach, now) = (part(new), world(c, old));
+    if flat(&reach.matrix) || flat(&now.matrix) || thin(new) || thin(old) {
+        return left(c, STATUS_NEEDS_BLENDER, INVALID_NONE);
+    }
+    // The new values hold the turn and the place against the parent's, and
+    // the inverse only what its scale does.
+    let bare = Place { matrix: unit_columns(&reach.matrix), location: reach.location };
+    object = match moved_to(&object, &joined(&undone(&bare), &now), false) {
+        Some(o) => o,
+        None => return left(c, STATUS_NEEDS_BLENDER, INVALID_NONE),
+    };
+    done(object, joined(&undone(&reach), &bare))
+}
+
+// The `count` vertices nearest to `at`, the nearest first: those that Set
+// Parent takes for a child there, 1 for Vertex and 3 for Vertex (Triangle).
+// Fewer when the mesh has fewer.
+pub fn nearest(mesh: &Place, points: &Vec<[f32; 3]>, at: [f32; 3], count: usize) -> Vec<usize> {
+    let far = |i: usize| -> f32 {
+        let d = way(at, carried(&mesh.matrix, points[i], mesh.location));
+        d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
+    };
+    let mut out: Vec<usize> = Vec::new();
+    let mut ways: Vec<f32> = Vec::new();
+    for i in 0..points.len() {
+        let d = far(i);
+        let mut k = out.len();
+        while k > 0 && d < ways[k - 1] {
+            k -= 1;
+        }
+        if k < count {
+            out.insert(k, i);
+            ways.insert(k, d);
+            out.truncate(count);
+            ways.truncate(count);
+        }
+    }
+    out
+}
+
+// Only the evaluated parent contribution is needed here. The editor owns
+// parenting rules, modifiers, undo, and the child's local transforms.
+pub fn parent_inverse(p: &Place) -> Option<Place> {
+    if wrong_place(p) || flat(&p.matrix) {
+        return None;
+    }
+    let inv = undone(p);
+    if wrong_place(&inv) {
+        return None;
+    }
+    // Even an apparently exact product can lose the child's displacement
+    // when adding opposite translations. Reserve half the 1e-5 tolerance
+    // for cancellation before checking the residual in both directions.
+    for row in 0..3 {
+        let mut magnitude = p.location[row].abs();
+        for column in 0..3 {
+            magnitude += (p.matrix[column][row] * inv.location[column]).abs();
+        }
+        if !(magnitude * f32::EPSILON <= 5e-6) {
+            return None;
+        }
+    }
+    // A narrow or highly sheared basis can amplify single-precision error.
+    // Use the editor's inverse if either product loses the unit basis.
+    for product in [joined(p, &inv), joined(&inv, p)] {
+        for i in 0..3 {
+            if !(product.location[i].abs() <= 1e-5) {
+                return None;
+            }
+            for j in 0..3 {
+                let want = if i == j { 1.0 } else { 0.0 };
+                if !((product.matrix[i][j] - want).abs() <= 1e-6) {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(inv)
+}

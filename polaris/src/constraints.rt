@@ -1,0 +1,697 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Constraints that copy a target or keep within limits:
+// Blender 5.3.1's Copy Location, Copy Rotation, Copy Scale, Copy Transforms,
+// Limit Location, Limit Rotation, Limit Scale and Limit Distance, for
+// objects and bones.
+//
+//   let c = Constraint::CopyLocation(CopyLocation { axes: [true; 3], invert: [false; 3], offset: false });
+//   let r = constraints::solve(&owner, &target, &c, MODE_XYZ, 1.0);
+//   // r.status STATUS_DONE: r.place, where the owner goes
+//
+// The places are matrices in one space, the world's or whichever the
+// constraint is set to; several constraints are solved one after the other,
+// each from the place that the last one gave.
+//
+// Measured:
+// - Rotations are copied and limited as Euler angles in the order chosen, or
+//   the owner's. A sheared place first loses its shear, Y being the axis
+//   that stays; the limits give back a place without shear even when no
+//   angle is limited.
+// - A limited angle goes to the nearer end of its range, over the full turn
+//   too. A range of a full turn or more limits nothing, and one that ends
+//   before it starts gives its start.
+// - Copy Rotation takes the target's angles nearest to the owner's. Offset
+//   turns them by the owner's angles, axis by axis, in the order X, Y, Z.
+// - Scales count without their sign; the owner's axes keep their direction.
+// - An influence below 1 mixes the places: locations straight, and the
+//   matrices as a rotation (turning evenly, the short way round) and what is
+//   left of them (evenly too).
+// - Where that rotation can not be told, or the two are half a turn apart,
+//   the last digits decide in Blender which way it goes: NEEDS_BLENDER.
+
+use crate::bevel_shape::{exp, ln};
+use crate::numeric::single;
+use crate::numeric::{angle, real, root, sine, TAU};
+use crate::rotation::{determinant, from_euler, from_unit_quaternion, length, near, sine_cosine, times, to_euler, to_euler_near, to_quaternion, Matrix, MODE_XYZ, MODE_ZYX, NO_AXIS};
+
+pub const MIX_REPLACE: usize = 0;
+pub const MIX_ADD: usize = 1;    // Copy Rotation: the angles added up
+pub const MIX_BEFORE: usize = 2; // the target's rotation before the owner's (Before Original)
+pub const MIX_AFTER: usize = 3;
+pub const MIX_OFFSET: usize = 4; // Copy Rotation: Offset (Legacy)
+pub const MIX_BEFORE_FULL: usize = 5; // Copy Transforms, from here on: the whole matrices
+pub const MIX_AFTER_FULL: usize = 6;
+pub const MIX_BEFORE_SPLIT: usize = 7; // the locations only added up
+pub const MIX_AFTER_SPLIT: usize = 8;
+
+pub const INSIDE: usize = 0;
+pub const OUTSIDE: usize = 1;
+pub const ON_SURFACE: usize = 2;
+
+pub const STATUS_DONE: usize = 0;
+pub const STATUS_INVALID: usize = 1;
+pub const STATUS_NEEDS_BLENDER: usize = 2; // see above: rounding decides
+
+pub const INVALID_NONE: usize = 0;
+pub const INVALID_NUMBER: usize = 1;  // a value not finite or past its limit
+pub const INVALID_SETTING: usize = 2; // an unknown order or mode, or an influence outside 0 to 1
+pub const INVALID_RESULT: usize = 3;  // the place is no number, as with a scale of 0 to a negative power
+
+pub const MOST_LENGTH: f32 = 1e8;  // locations, and what limits them
+pub const MOST_SCALE: f32 = 1e6;   // the numbers of a matrix, limits of scales
+pub const MOST_ANGLE: f32 = 1000.0; // radians
+pub const MOST_POWER: f32 = 1000.0;
+
+const HALF: f64 = 3.141592653589793;
+const LEAST_SHEAR: f32 = 1e-4;  // the cosine of the angle between two axes
+const LEAST_WIDTH: f64 = 1e-3;  // the second width of a matrix against its first, to tell a rotation
+const LEAST_DEPTH: f64 = 1e-6;  // the third
+const LEAST_COSINE: f64 = 2e-6; // between two quaternions half a turn apart
+
+#[derive(Clone, Copy)]
+pub struct Place {
+    pub matrix: Matrix, // by columns: where the X, Y and Z axes go
+    pub location: [f32; 3],
+}
+
+pub struct CopyLocation {
+    pub axes: [bool; 3],
+    pub invert: [bool; 3],
+    pub offset: bool,
+}
+
+pub struct CopyRotation {
+    pub axes: [bool; 3],
+    pub invert: [bool; 3],
+    pub order: Option<usize>, // MODE_XYZ to MODE_ZYX, or the owner's
+    pub mix: usize,
+}
+
+pub struct CopyScale {
+    pub axes: [bool; 3],
+    pub power: f32,
+    pub uniform: bool, // Make Uniform
+    pub offset: bool,
+    pub add: bool,     // Additive, with offset
+}
+
+pub struct CopyTransforms {
+    pub unshear: bool, // Remove Target Shear
+    pub mix: usize,
+}
+
+// Limits of locations or of scales, by axis.
+pub struct Limits {
+    pub low: [Option<f32>; 3],
+    pub high: [Option<f32>; 3],
+}
+
+pub struct LimitRotation {
+    pub range: [Option<[f32; 2]>; 3],
+    pub order: Option<usize>,
+    pub legacy: bool, // Legacy Behavior: angles not taken round the full turn
+}
+
+pub struct LimitDistance {
+    pub distance: f32, // 0: as far as it is (Blender then keeps that number)
+    pub mode: usize,
+}
+
+pub enum Constraint {
+    CopyLocation(CopyLocation),
+    CopyRotation(CopyRotation),
+    CopyScale(CopyScale),
+    CopyTransforms(CopyTransforms),
+    LimitLocation(Limits),
+    LimitRotation(LimitRotation),
+    LimitScale(Limits),
+    LimitDistance(LimitDistance), // from the target
+}
+
+pub struct Solved {
+    pub status: usize,
+    pub invalid: usize,
+    pub place: Place, // the owner's own unless done
+}
+
+pub fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+pub fn scale(a: [f32; 3], k: f32) -> [f32; 3] {
+    [a[0] * k, a[1] * k, a[2] * k]
+}
+
+pub fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn long(a: [f32; 3]) -> f32 {
+    length(dot(a, a))
+}
+
+pub fn direction(a: [f32; 3]) -> ([f32; 3], f32) {
+    let d = dot(a, a);
+    if d <= NO_AXIS {
+        return ([0.0; 3], 0.0);
+    }
+    let l = length(d);
+    (scale(a, 1.0 / l), l)
+}
+
+pub fn sized(m: &Matrix, s: [f32; 3]) -> Matrix {
+    [scale(m[0], s[0]), scale(m[1], s[1]), scale(m[2], s[2])]
+}
+
+fn sizes(m: &Matrix) -> [f32; 3] {
+    [long(m[0]), long(m[1]), long(m[2])]
+}
+
+// The rotation and the scale; mirrored, all three scales are negative.
+pub fn parts(m: &Matrix) -> (Matrix, [f32; 3]) {
+    let mut turn = *m;
+    let mut size = [0.0f32; 3];
+    for i in 0..3 {
+        let (d, l) = direction(m[i]);
+        turn[i] = d;
+        size[i] = l;
+    }
+    if determinant(&turn) < 0.0 {
+        for i in 0..3 {
+            turn[i] = [-turn[i][0], -turn[i][1], -turn[i][2]];
+            size[i] = -size[i];
+        }
+    }
+    (turn, size)
+}
+
+pub fn sine_of(a: f32) -> f32 {
+    single(sine_cosine(a).0)
+}
+
+pub fn cosine_of(a: f32) -> f32 {
+    single(sine_cosine(a).1)
+}
+
+pub fn arc_cosine(c: f64) -> f64 {
+    angle(root((1.0 - c * c).max(0.0)), c)
+}
+
+// Takes the shear out: X and Z are set square to Y, then turned apart (or
+// together) by the same angle until they are square to each other. The
+// volume stays, unless every axis is to be 1 long.
+pub fn unsheared(m: &Matrix, ones: bool) -> Matrix {
+    let mut y = m[1];
+    let (mut x, mut z) = (m[0], m[2]);
+    let d = dot(y, y);
+    if d > 0.0 {
+        x = add(x, scale(y, -dot(x, y) / d));
+        z = add(z, scale(y, -dot(z, y) / d));
+        if ones {
+            y = scale(y, 1.0 / length(d));
+        }
+    }
+    let (mut a, long_x) = direction(x);
+    let (mut b, long_z) = direction(z);
+    let c = dot(a, b);
+    if c.abs() > LEAST_SHEAR && c.abs() < 1.0 - f32::EPSILON {
+        let quarter = single(TAU * 0.25);
+        let between = single(arc_cosine(f64::from(c)));
+        let goal = between + (quarter - between) / 2.0;
+        a = add(a, scale(b, -c));
+        a = scale(a, sine_of(goal) / long(a));
+        a = add(a, scale(b, cosine_of(goal)));
+        b = direction(cross(cross(a, b), a)).0;
+        if !ones {
+            let k = length(sine_of(between));
+            x = scale(a, long_x * k);
+            z = scale(b, long_z * k);
+        }
+    }
+    if ones {
+        [a, y, b]
+    } else {
+        [x, y, z]
+    }
+}
+
+// The angle within half a turn.
+fn wrapped(a: f32) -> f32 {
+    let t = single((f64::from(a) + HALF) / TAU);
+    let mut whole = 0;
+    while real(whole + 1) <= f64::from(t.abs()) {
+        whole += 1;
+    }
+    let mut floor = single(real(whole));
+    if t < 0.0 {
+        floor = if -floor == t { t } else { -floor - 1.0 };
+    }
+    single(f64::from(t - floor) * TAU - HALF)
+}
+
+fn limited(e: f32, low: f32, high: f32, legacy: bool) -> f32 {
+    if legacy {
+        return if e > high {
+            high
+        } else if e < low {
+            low
+        } else {
+            e
+        };
+    }
+    if high - low >= single(TAU) {
+        return e;
+    }
+    if high <= low {
+        return low;
+    }
+    let (a, b) = (wrapped(low - e), wrapped(high - e));
+    if (a <= 0.0 && b >= 0.0) || (a > b && (a <= 0.0 || b >= 0.0)) {
+        return e;
+    }
+    if a.abs() < b.abs() {
+        e + a
+    } else {
+        e + b
+    }
+}
+
+// x to the power y, for x from 0; past all numbers for 0 to a negative one.
+pub fn power(x: f32, y: f32) -> f32 {
+    if y == 0.0 {
+        return 1.0;
+    }
+    if y == 1.0 {
+        return x;
+    }
+    if x == 0.0 {
+        return if y > 0.0 { 0.0 } else { f32::INFINITY };
+    }
+    let l = f64::from(y) * ln(f64::from(x));
+    if l > 100.0 {
+        f32::INFINITY
+    } else if l < -200.0 {
+        0.0
+    } else {
+        single(exp(l))
+    }
+}
+
+fn cube_root(x: f32) -> f32 {
+    if x == 0.0 {
+        return 0.0;
+    }
+    let a = f64::from(x);
+    let r = exp(ln(a) / 3.0);
+    single(r - (r * r * r - a) / (3.0 * r * r))
+}
+
+pub fn carried(m: &Matrix, p: [f32; 3], by: [f32; 3]) -> [f32; 3] {
+    let mut out = by;
+    for j in 0..3 {
+        out[j] = p[0] * m[0][j] + p[1] * m[1][j] + p[2] * m[2][j] + by[j];
+    }
+    out
+}
+
+// The same, added up in pairs: Blender's product of whole matrices.
+pub fn carried_in_pairs(m: &Matrix, p: [f32; 3], by: [f32; 3]) -> [f32; 3] {
+    let mut out = by;
+    for j in 0..3 {
+        out[j] = (p[0] * m[0][j] + p[1] * m[1][j]) + (p[2] * m[2][j] + by[j]);
+    }
+    out
+}
+
+fn copy_location(o: &mut Place, t: &Place, c: &CopyLocation) {
+    for k in 0..3 {
+        if c.axes[k] {
+            let to = if c.invert[k] { -t.location[k] } else { t.location[k] };
+            o.location[k] = if c.offset { to + o.location[k] } else { to };
+        }
+    }
+}
+
+fn copy_rotation(o: &mut Place, t: &Place, c: &CopyRotation, order: usize) {
+    let (turn, size) = parts(&o.matrix);
+    let own = to_euler(&o.matrix, order);
+    let mut e = to_euler_near(&unsheared(&t.matrix, true), order, own);
+    for k in 0..3 {
+        if c.axes[k] {
+            if c.mix == MIX_OFFSET {
+                let mut one = [0.0f32; 3];
+                one[k] = own[k];
+                e = to_euler(&times(&from_euler(e, order), &from_euler(one, order)), order);
+            }
+            if c.invert[k] {
+                e[k] = -e[k];
+            }
+        } else {
+            e[k] = if c.mix == MIX_REPLACE || c.mix == MIX_OFFSET { own[k] } else { 0.0 };
+        }
+    }
+    if c.mix == MIX_ADD {
+        e = add(e, own);
+    }
+    let mut new = from_euler(near(e, own), order);
+    if c.mix == MIX_BEFORE {
+        new = times(&new, &turn);
+    } else if c.mix == MIX_AFTER {
+        new = times(&turn, &new);
+    }
+    o.matrix = sized(&new, size);
+}
+
+fn copy_scale(o: &mut Place, t: &Place, c: &CopyScale) {
+    let own = sizes(&o.matrix);
+    let mut size = sizes(&t.matrix);
+    if c.uniform {
+        let mut all = 1.0f32;
+        for k in 0..3 {
+            if c.axes[k] {
+                all *= size[k];
+            }
+        }
+        if c.axes == [true; 3] {
+            all = determinant(&t.matrix).abs();
+        }
+        size = [cube_root(all); 3];
+    }
+    for k in 0..3 {
+        size[k] = power(size[k], c.power);
+        if c.offset {
+            size[k] = if c.add { size[k] + own[k] - 1.0 } else { size[k] * own[k] };
+        }
+        if (c.axes[k] || c.uniform) && own[k] != 0.0 {
+            o.matrix[k] = scale(o.matrix[k], size[k] / own[k]);
+        }
+    }
+}
+
+fn copy_transforms(o: &mut Place, t: &Place, c: &CopyTransforms) {
+    let from = if c.unshear { unsheared(&t.matrix, false) } else { t.matrix };
+    let own = *o;
+    if c.mix == MIX_REPLACE {
+        *o = Place { matrix: from, location: t.location };
+        return;
+    }
+    if c.mix == MIX_BEFORE_FULL {
+        o.matrix = times(&from, &own.matrix);
+        o.location = carried_in_pairs(&from, own.location, t.location);
+        return;
+    }
+    if c.mix == MIX_AFTER_FULL {
+        o.matrix = times(&own.matrix, &from);
+        o.location = carried_in_pairs(&own.matrix, t.location, own.location);
+        return;
+    }
+    let ((a, s), (b, u)) = (parts(&from), parts(&own.matrix));
+    let before = c.mix == MIX_BEFORE || c.mix == MIX_BEFORE_SPLIT;
+    let turn = if before { times(&a, &b) } else { times(&b, &a) };
+    o.matrix = sized(&turn, [s[0] * u[0], s[1] * u[1], s[2] * u[2]]);
+    o.location = match c.mix {
+        MIX_BEFORE => carried(&from, own.location, t.location),
+        MIX_AFTER => carried(&own.matrix, t.location, own.location),
+        _ => add(own.location, t.location),
+    };
+}
+
+fn held(x: f32, low: Option<f32>, high: Option<f32>) -> f32 {
+    let mut x = x;
+    if let Some(l) = low {
+        if x < l {
+            x = l;
+        }
+    }
+    if let Some(h) = high {
+        if x > h {
+            x = h;
+        }
+    }
+    x
+}
+
+fn limit_rotation(o: &mut Place, c: &LimitRotation, order: usize) {
+    o.matrix = unsheared(&o.matrix, false);
+    let mut any = false;
+    let mut e = to_euler(&o.matrix, order);
+    for k in 0..3 {
+        if let Some([low, high]) = c.range[k] {
+            any = true;
+            e[k] = limited(e[k], low, high, c.legacy);
+        }
+    }
+    if any {
+        o.matrix = sized(&from_euler(e, order), sizes(&o.matrix));
+    }
+}
+
+fn limit_scale(o: &mut Place, c: &Limits) {
+    for k in 0..3 {
+        let own = long(o.matrix[k]);
+        if own != 0.0 {
+            o.matrix[k] = scale(o.matrix[k], held(own, c.low[k], c.high[k]) / own);
+        }
+    }
+}
+
+fn limit_distance(o: &mut Place, t: &Place, c: &LimitDistance) {
+    let (p, q) = (o.location, t.location);
+    let d = long([p[0] - q[0], p[1] - q[1], p[2] - q[2]]);
+    let out = match c.mode {
+        INSIDE => d > c.distance,
+        OUTSIDE => d < c.distance,
+        _ => d != c.distance,
+    };
+    if out && d != 0.0 && c.distance != 0.0 {
+        let k = c.distance / d;
+        for x in 0..3 {
+            o.location[x] = (1.0 - k) * q[x] + k * p[x];
+        }
+    }
+}
+
+pub type Wide = [[f64; 3]; 3];
+
+// The cofactors: the inverse, turned over and times the determinant.
+pub fn cofactors(m: &Wide) -> Wide {
+    let mut c = [[0.0f64; 3]; 3];
+    for i in 0..3 {
+        let (a, b) = (m[(i + 1) % 3], m[(i + 2) % 3]);
+        for j in 0..3 {
+            let (k, l) = ((j + 1) % 3, (j + 2) % 3);
+            c[i][j] = a[k] * b[l] - a[l] * b[k];
+        }
+    }
+    c
+}
+
+pub fn whole(m: &Wide) -> f64 {
+    let mut s = 0.0;
+    for c in m {
+        s += c[0] * c[0] + c[1] * c[1] + c[2] * c[2];
+    }
+    root(s)
+}
+
+// The matrix as a rotation after a rest that is the same turned over: the
+// rotation nearest to it, found by averaging with the inverse turned over.
+// None when the matrix is too flat to have one.
+pub fn turn_and_rest(m: &Matrix) -> Option<(Matrix, Wide)> {
+    let mut wide = [[0.0f64; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            wide[i][j] = f64::from(m[i][j]);
+        }
+    }
+    let size = whole(&wide);
+    let c = cofactors(&wide);
+    let flat = whole(&c);
+    let volume = wide[0][0] * c[0][0] + wide[0][1] * c[0][1] + wide[0][2] * c[0][2];
+    if !(flat > LEAST_WIDTH * size * size) || !(volume.abs() > LEAST_DEPTH * size * flat) {
+        return None;
+    }
+    let mut x = wide;
+    for _ in 0..60 {
+        let c = cofactors(&x);
+        let d = x[0][0] * c[0][0] + x[0][1] * c[0][1] + x[0][2] * c[0][2];
+        let g = root(whole(&c) / (d.abs() * whole(&x)));
+        let mut change = 0.0;
+        for i in 0..3 {
+            for j in 0..3 {
+                let new = 0.5 * (g * x[i][j] + c[i][j] / (d * g));
+                change += (new - x[i][j]).abs();
+                x[i][j] = new;
+            }
+        }
+        if change < 1e-14 {
+            break;
+        }
+    }
+    let way = if volume < 0.0 { -1.0 } else { 1.0 };
+    let mut turn = *m;
+    let mut rest = [[0.0f64; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            x[i][j] *= way;
+            turn[i][j] = single(x[i][j]);
+        }
+    }
+    for i in 0..3 {
+        for j in 0..3 {
+            rest[i][j] = x[j][0] * wide[i][0] + x[j][1] * wide[i][1] + x[j][2] * wide[i][2];
+        }
+    }
+    Some((turn, rest))
+}
+
+fn mixed(o: &Place, n: &Place, share: f32) -> Option<Place> {
+    let mut out = *o;
+    for k in 0..3 {
+        out.location[k] = (1.0 - share) * o.location[k] + share * n.location[k];
+    }
+    if o.matrix == n.matrix {
+        return Some(out);
+    }
+    let ((a, r), (b, s)) = match (turn_and_rest(&o.matrix), turn_and_rest(&n.matrix)) {
+        (Some(x), Some(y)) => (x, y),
+        _ => return None,
+    };
+    let (p, q) = (to_quaternion(&a), to_quaternion(&b));
+    let mut c = 0.0;
+    for i in 0..4 {
+        c += f64::from(p[i]) * f64::from(q[i]);
+    }
+    if c.abs() < LEAST_COSINE {
+        return None;
+    }
+    let way = if c < 0.0 { -1.0 } else { 1.0 };
+    let w = f64::from(share);
+    let mut k = [1.0 - w, w];
+    if c.abs() < 1.0 - 1e-4 {
+        let between = arc_cosine(c.abs());
+        k = [sine(k[0] * between) / sine(between), sine(k[1] * between) / sine(between)];
+    }
+    let mut turn = [0.0f64; 4];
+    for i in 0..4 {
+        turn[i] = k[0] * way * f64::from(p[i]) + k[1] * f64::from(q[i]);
+    }
+    let turn = from_unit_quaternion(turn);
+    for i in 0..3 {
+        for j in 0..3 {
+            let mut x = 0.0;
+            for l in 0..3 {
+                x += f64::from(turn[l][j]) * ((1.0 - w) * r[i][l] + w * s[i][l]);
+            }
+            out.matrix[i][j] = single(x);
+        }
+    }
+    Some(out)
+}
+
+pub fn within(v: &[f32], most: f32) -> bool {
+    for &x in v {
+        if !(x.abs() <= most) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn fits(p: &Place, size: f32, far: f32) -> bool {
+    within(&p.matrix[0], size) && within(&p.matrix[1], size) && within(&p.matrix[2], size) && within(&p.location, far)
+}
+
+fn holds(l: &Limits, most: f32) -> bool {
+    for k in 0..3 {
+        if !within(&[l.low[k].unwrap_or(0.0), l.high[k].unwrap_or(0.0)], most) {
+            return false;
+        }
+    }
+    true
+}
+
+fn wrong(o: &Place, t: &Place, c: &Constraint, order: usize, influence: f32) -> usize {
+    let mut good = fits(o, MOST_SCALE, MOST_LENGTH) && fits(t, MOST_SCALE, MOST_LENGTH);
+    let mut known = influence >= 0.0 && influence <= 1.0;
+    let mut chosen = Some(order);
+    match c {
+        Constraint::CopyLocation(_) => {}
+        Constraint::CopyRotation(c) => {
+            known = known && c.mix <= MIX_OFFSET;
+            chosen = c.order.or(chosen);
+        }
+        Constraint::CopyScale(c) => good = good && within(&[c.power], MOST_POWER),
+        Constraint::CopyTransforms(c) => known = known && c.mix <= MIX_AFTER_SPLIT && c.mix != MIX_ADD && c.mix != MIX_OFFSET,
+        Constraint::LimitLocation(c) => good = good && holds(c, MOST_LENGTH),
+        Constraint::LimitRotation(c) => {
+            chosen = c.order.or(chosen);
+            for k in 0..3 {
+                if let Some(range) = c.range[k] {
+                    good = good && within(&range, MOST_ANGLE);
+                }
+            }
+        }
+        Constraint::LimitScale(c) => good = good && holds(c, MOST_SCALE),
+        Constraint::LimitDistance(c) => {
+            good = good && within(&[c.distance], MOST_LENGTH);
+            known = known && c.mode <= ON_SURFACE;
+        }
+    }
+    let order = chosen.unwrap_or(0);
+    if !good {
+        INVALID_NUMBER
+    } else if !known || order < MODE_XYZ || order > MODE_ZYX {
+        INVALID_SETTING
+    } else {
+        INVALID_NONE
+    }
+}
+
+// The place that a constraint gives, as far as its influence goes.
+pub fn settled(owner: &Place, new: Place, influence: f32) -> Solved {
+    if influence == 0.0 {
+        return Solved { status: STATUS_DONE, invalid: INVALID_NONE, place: *owner };
+    }
+    if !fits(&new, f32::MAX, f32::MAX) {
+        return Solved { status: STATUS_INVALID, invalid: INVALID_RESULT, place: *owner };
+    }
+    if influence == 1.0 {
+        return Solved { status: STATUS_DONE, invalid: INVALID_NONE, place: new };
+    }
+    match mixed(owner, &new, influence) {
+        Some(place) => Solved { status: STATUS_DONE, invalid: INVALID_NONE, place },
+        None => Solved { status: STATUS_NEEDS_BLENDER, invalid: INVALID_NONE, place: *owner },
+    }
+}
+
+// Where the constraint takes the owner. `order` is the owner's rotation
+// order (MODE_XYZ for quaternions and axis angles, as in Blender). The
+// limits other than LimitDistance do not look at the target.
+pub fn solve(owner: &Place, target: &Place, c: &Constraint, order: usize, influence: f32) -> Solved {
+    let why = wrong(owner, target, c, order, influence);
+    if why != INVALID_NONE {
+        return Solved { status: STATUS_INVALID, invalid: why, place: *owner };
+    }
+    let mut new = *owner;
+    match c {
+        Constraint::CopyLocation(c) => copy_location(&mut new, target, c),
+        Constraint::CopyRotation(c) => copy_rotation(&mut new, target, c, c.order.unwrap_or(order)),
+        Constraint::CopyScale(c) => copy_scale(&mut new, target, c),
+        Constraint::CopyTransforms(c) => copy_transforms(&mut new, target, c),
+        Constraint::LimitLocation(c) => {
+            for k in 0..3 {
+                new.location[k] = held(new.location[k], c.low[k], c.high[k]);
+            }
+        }
+        Constraint::LimitRotation(c) => limit_rotation(&mut new, c, c.order.unwrap_or(order)),
+        Constraint::LimitScale(c) => limit_scale(&mut new, c),
+        Constraint::LimitDistance(c) => limit_distance(&mut new, target, c),
+    }
+    settled(owner, new, influence)
+}

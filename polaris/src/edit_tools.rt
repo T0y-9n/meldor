@@ -8,6 +8,7 @@ use crate::mesh_select as select;
 use crate::mesh_select_mark::{self as mark, EdgeMarks};
 use crate::mesh_select_slide as slide;
 use crate::mesh_tidy as tidy;
+use crate::edge_rotate as turn;
 use crate::mesh_tidy_join as join;
 use crate::shape_edit as shape;
 use crate::shape_edit_bisect as plane;
@@ -72,6 +73,16 @@ fn marking(op: &str, m: &Mesh, sel: &Selection, k: &EdgeMarks, r: &mut Reader) -
     })
 }
 
+// Preserve the order of mesh edges when two diagonals have equal scores.
+fn read_order(r: &mut Reader, m: &Mesh) -> ReadResult<Vec<[usize; 2]>> {
+    let limit = (m.corners.len() + m.loose_edges.len()).min(MAX_EDGES);
+    let n = r.count(limit)?;
+    if r.remaining() != 2 * n { return Err("layout"); }
+    let mut order = Vec::new();
+    for _ in 0..n { order.push(r.edge(m.positions.len())?); }
+    Ok(order)
+}
+
 fn apply(op: &str, m: &Mesh, sel: &Selection, r: &mut Reader, paths: &mut Vec<[usize; 3]>) -> ReadResult<Output> {
     Ok(match op {
         "spin" | "screw" => shape::spin(m, sel, &shape::SpinSettings {
@@ -102,6 +113,14 @@ fn apply(op: &str, m: &Mesh, sel: &Selection, r: &mut Reader, paths: &mut Vec<[u
             shape_angle: r.scalar(0.0, crate::numeric::TAU * 0.5)?,
             compare_materials: r.flag()?, allow_damage: r.flag()?,
         }),
+        "edge_rotate" => turn::rotate_edges(m, sel, &turn::RotateSettings {
+            ccw: r.flag()?, allow_damage: r.flag()?, order: read_order(r, m)?,
+        }).output,
+        "beautify_fill" => turn::beautify_faces(m, sel, &turn::BeautifySettings {
+            angle_limit: r.scalar(0.0, turn::ANGLE_LIMIT_NONE)?, allow_damage: r.flag()?,
+            fixed: Vec::new(),
+            order: read_order(r, m)?,
+        }).output,
         "grid_fill" => join::grid_fill(m, sel, &join::GridFillSettings {
             span: r.count(edit::MAX_VERTICES)?, offset: r.count(edit::MAX_VERTICES)?, allow_damage: r.flag()?,
         }),

@@ -11,15 +11,38 @@
 // - orientation as a rotation (quaternion) that takes +Z to the direction
 //   with +Y kept up, then for "minimum twist"
 //   carried from point to point by the smallest turn, with a closed
-//   curve's mismatch spread over its points; optional smoothing; tilt
-//   about the direction last;
+//   curve's mismatch spread over its points; optional smoothing, in as
+//   many steps as the last spline's resolution times Smooth; tilt about the
+//   direction last;
 // - a profile point (0, y, z) lands at point + factor x the orientation
 //   applied to (y + offset - 1, z, 0), the factor being the radius or the
 //   taper curve's height there.
 //
-use crate::curve::{add, cross, dot, is_zero, length, scale, segments, sub, unit, Spline,
-    HANDLE_VECTOR, KIND_BEZIER, KIND_CATMULL_ROM, KIND_NURBS, KIND_POLY, MAX_POINTS};
+use crate::curve::{add, cross, dot, inv_root, is_zero, length, nurbs_knots, scale, segments, sub, unit, Spline,
+    HANDLE_VECTOR, KIND_BEZIER, KIND_CATMULL_ROM, KIND_NURBS, KIND_POLY, KNOTS_BEZIER, KNOTS_NORMAL, MAX_POINTS};
+use crate::material_hash::f32_round;
 use crate::numeric::{angle, cosine, real, root, sine, TAU};
+
+const ROUNDS: usize = 4; // of nudges
+const NUDGE: f64 = 1e-6;
+const LOOSE: f64 = 3e-4; // how far a nudge may turn the path, as the sine of half the angle
+const MIDWAY: f64 = 0.03; // the same before the last step of smoothing
+// Where the nudge itself turns the path by no more than STEADY and only the
+// smoothing makes that grow, Blender's path is at most half as far off as the
+// nudged one (0.8 if it was further off on the way; measured).
+const STEADY: f64 = 3e-6;
+const LOOSE_GROWN: f64 = 9e-4;
+const LOOSE_BACK: f64 = 5e-4; // further off on the way
+const UNIT: f64 = 2e-7; // of a direction 1 long
+const LAST: f64 = 5e-7; // some last digits in single precision
+const COSINE: f64 = 1.2e-7; // two last digits of a cosine next to 1
+const HALF: f64 = 3e-6; // the least cosine between two turns that aren't half a turn apart
+const LEAST_BEND: f64 = 3e-3; // of a path that turns back on itself: the length of the sum of the two directions
+
+// Closer to straight up or down than this, the angle to +Z is none, or a half
+// turn, in Blender's single precision. (How a direction rounds moves the
+// border between 2.4e-4 and 4.3e-4.)
+const UPRIGHT: f64 = 3.4e-4;
 
 pub const TWIST_Z_UP: usize = 0;
 pub const TWIST_MINIMUM: usize = 1;
@@ -35,6 +58,7 @@ pub const TAPER_ADD: usize = 2;
 
 pub const STATUS_DONE: usize = 0;
 pub const STATUS_INVALID: usize = 2;
+pub const STATUS_NEEDS_BLENDER: usize = 3; // rounding decides how a spline is turned (see `loose_points`): no geometry
 
 pub const INVALID_NONE: usize = 0;
 pub const INVALID_KIND: usize = 1;     // a spline that is not poly or Bezier, an unknown mode
@@ -148,9 +172,10 @@ pub fn qmul(a: Quat, b: Quat) -> Quat {
 }
 
 pub fn qnormalize(q: Quat) -> Quat {
-    let l = root(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
-    if l > 0.0 {
-        [q[0] / l, q[1] / l, q[2] / l, q[3] / l]
+    let d = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+    if d > 0.0 {
+        let k = inv_root(d);
+        [q[0] * k, q[1] * k, q[2] * k, q[3] * k]
     } else {
         [1.0, 0.0, 0.0, 0.0]
     }
@@ -196,19 +221,56 @@ pub fn vec_to_quat(dir: [f64; 3]) -> Quat {
         return [1.0, 0.0, 0.0, 0.0];
     }
     let t = dir;
+    let side = upright(dir);
+    let below = |x: f64| -> bool { x.to_bits() >> 63 == 1 };
+    let small = t[0].abs() + t[1].abs() < 1e-4;
+    if side < UPRIGHT && t[2] > 0.0 {
+        // Straight up, only the signs decide which way +Y goes. Blender's half
+        // turn goes a last digit too far, which settles the way back from it.
+        let ahead = below(t[0]) && (small || below(t[1]));
+        return if ahead { [1.0, 0.0, 0.0, 0.0] } else { [-4.371138828673793e-8, t[0] / len, t[1] / len, t[2] / len] };
+    }
     let mut nor = [-t[1], t[0], 0.0];
-    if t[0].abs() + t[1].abs() < 1e-4 {
+    if small {
         nor[0] = 1.0;
     }
-    let co = (t[2] / len).max(-1.0).min(1.0);
-    let q1 = axis_angle(nor, angle(root((1.0 - co * co).max(0.0)), co));
     // Where +Z went (the direction), then a turn about it that keeps the
     // Y axis up.
-    let fp = qrotate(q1, [0.0, 0.0, 1.0]);
+    let (q1, fp) = if side < UPRIGHT {
+        // Straight down is half a turn, and Blender's goes a last digit too
+        // far: +Z ends up on the other side.
+        let l = length(nor);
+        ([0.0, nor[0] / l, nor[1] / l, 0.0], [-nor[1], nor[0]])
+    } else {
+        let co = (t[2] / len).max(-1.0).min(1.0);
+        let q = axis_angle(nor, angle(root((1.0 - co * co).max(0.0)), co));
+        let z = qrotate(q, [0.0, 0.0, 1.0]);
+        (q, [z[0], z[1]])
+    };
     let a = -0.5 * angle_signed(-fp[0], -fp[1]);
     let (co2, si) = (cosine(a), sine(a) / len);
     let q2 = [co2, t[0] * si, t[1] * si, t[2] * si];
     qmul(q2, q1)
+}
+
+// Whether a direction straight up, off by up to `may` along each axis, gives
+// one answer to `ahead` in `vec_to_quat`.
+fn sign_is_sure(dir: [f64; 3], may: [f64; 3]) -> bool {
+    let sure = |k: usize| -> bool { may[k] == 0.0 || dir[k].abs() > may[k] };
+    dir[2] < 0.0 || (sure(0) && (dir[0] > 0.0 || sure(1)))
+}
+
+// How far a direction is from straight up or down: the share of its length
+// that goes sideways.
+fn upright(dir: [f64; 3]) -> f64 {
+    length([dir[0], dir[1], 0.0]) / length(dir)
+}
+
+// Whether a path that goes this way is straight up or down to Blender, or so
+// close that rounding decides it. Its turn there is up to two steps of
+// Blender's arc cosine (3.45e-4 each) off.
+pub fn on_end(dir: [f64; 3]) -> bool {
+    upright(dir) < UPRIGHT * 1.35
 }
 
 // atan2(y, x) in -pi..pi.
@@ -238,6 +300,17 @@ pub fn slerp(a: Quat, b: Quat, t: f64) -> Quat {
         (1.0 - t, t)
     };
     [wa * a[0] + wb * b[0], wa * a[1] + wb * b[1], wa * a[2] + wb * b[2], wa * a[3] + wb * b[3]]
+}
+
+// Halfway from one unit quaternion to the other, the shorter way: what
+// `slerp` gives at a half, normalized, without its sines.
+fn middle(a: Quat, b: Quat) -> Quat {
+    let c = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+    if c < 0.0 {
+        qnormalize([a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]])
+    } else {
+        qnormalize([a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]])
+    }
 }
 
 #[derive(Clone)]
@@ -290,13 +363,15 @@ fn raw_points(s: &Spline) -> Vec<BevPoint> {
         if s.types_right[i] == HANDLE_VECTOR && s.types_left[j] == HANDLE_VECTOR {
             out.push(bp(p[i], rad(i), tlt(i)));
         } else {
+            // An axis on which nothing changes stays the same to the last digit.
+            let same = [0, 1, 2].map(|x| -> bool { let at = f32_round(p[i][x]); at == f32_round(r[i][x]) && at == f32_round(l[j][x]) && at == f32_round(p[j][x]) });
             for m in 0..res {
                 let t = real(m) / real(res);
                 let u = 1.0 - t;
                 let (a, b, c, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
                 let mut v = [0.0; 3];
                 for x in 0..3 {
-                    v[x] = a * p[i][x] + b * r[i][x] + c * l[j][x] + d * p[j][x];
+                    v[x] = if same[x] { p[i][x] } else { a * p[i][x] + b * r[i][x] + c * l[j][x] + d * p[j][x] };
                 }
                 out.push(bp(v, interpolate(rad(i), rad(j), t), interpolate(tlt(i), tlt(j), t)));
             }
@@ -349,8 +424,10 @@ fn drop_repeats(mut pts: Vec<BevPoint>, cyclic: bool, threshold: f64) -> Vec<Bev
 }
 
 fn bisect(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> [f64; 3] {
-    let incoming = unit(sub(b, a));
-    let outgoing = unit(sub(c, b));
+    halfway(unit(sub(b, a)), unit(sub(c, b)))
+}
+
+fn halfway(incoming: [f64; 3], outgoing: [f64; 3]) -> [f64; 3] {
     let sum = add(incoming, outgoing);
     // A reversal has no bisector. Continue from the outgoing segment.
     if length(sum) <= 1e-12 { outgoing } else { unit(sum) }
@@ -382,14 +459,18 @@ fn calc_bisect(pts: &mut Vec<BevPoint>, cyclic: bool) {
 fn carry_rotation(frame: Quat, from: [f64; 3], to: [f64; 3]) -> Quat {
     if is_zero(to) { return frame; }
     if is_zero(from) { return vec_to_quat(to); }
-    let mut axis = cross(from, to);
-    let a = angle(length(axis), dot(from, to));
-    if a == 0.0 { return frame; }
-    if length(axis) <= 1e-12 && dot(from, to) < 0.0 {
+    let axis = cross(from, to);
+    let (s, c) = (dot(axis, axis), dot(from, to));
+    if s == 0.0 && c > 0.0 { return frame; }
+    if s <= 1e-24 && c < 0.0 {
         // The previous frame's up axis preserves roll during a half turn.
-        axis = qrotate(frame, [0.0, 1.0, 0.0]);
+        let up = qrotate(frame, [0.0, 1.0, 0.0]);
+        return qmul([0.0, up[0], up[1], up[2]], frame);
     }
-    qmul(axis_angle(axis, a), frame)
+    // The cosine and the sine of half the angle, both times twice the cosine.
+    // Near a half turn, one plus the cosine loses its digits; the sine has them.
+    let w = if c < 0.0 { s / (root(s + c * c) - c) } else { root(s + c * c) + c };
+    qmul(qnormalize([w, axis[0], axis[1], axis[2]]), frame)
 }
 
 fn twist_from(cur: &mut BevPoint, prev: &BevPoint) {
@@ -397,8 +478,26 @@ fn twist_from(cur: &mut BevPoint, prev: &BevPoint) {
 }
 
 fn minimum_twist(pts: &mut Vec<BevPoint>, cyclic: bool) {
-    let n = pts.len();
     calc_bisect(pts, cyclic);
+    carried(pts, cyclic, 0.0);
+}
+
+// `vec_to_quat`, with the cosine to +Z off by `slack`. Near straight up or
+// down that tilts the turn by much more than a last digit.
+fn leaning(dir: [f64; 3], slack: f64) -> Quat {
+    let q = vec_to_quat(dir);
+    let side = upright(dir);
+    if slack == 0.0 || !(side > UPRIGHT) {
+        return q;
+    }
+    let lean = 0.5 * slack / side;
+    let l = side * length(dir);
+    qnormalize(qmul([1.0, -dir[1] / l * lean, dir[0] / l * lean, 0.0], q))
+}
+
+// The turns of "minimum twist", from the directions. (`slack`: see `leaning`.)
+fn carried(pts: &mut Vec<BevPoint>, cyclic: bool, slack: f64) {
+    let n = pts.len();
     // Order: the last point, then 0, 1, ..., n - 2; the first visits set
     // their own orientation (one when cyclic, two when open).
     let fresh = if cyclic { 1 } else { 2 };
@@ -406,7 +505,7 @@ fn minimum_twist(pts: &mut Vec<BevPoint>, cyclic: bool) {
     for k in 0..n {
         let i = order(k);
         if k < fresh {
-            pts[i].quat = vec_to_quat(pts[i].dir);
+            pts[i].quat = leaning(pts[i].dir, if k == 0 { slack } else { -slack });
         } else {
             let prev = pts[order(k - 1)].clone();
             let mut cur = pts[i].clone();
@@ -454,39 +553,306 @@ fn smooth(pts: &mut Vec<BevPoint>, cyclic: bool, iterations: usize) {
         for k in start..start + count {
             let i = idx(k);
             let next = if cyclic { if k == 0 { 0 } else { k % n } } else { k };
-            let q = qnormalize(slerp(prev_quat, pts[next].quat, 0.5));
+            let q = middle(prev_quat, pts[next].quat);
             let z = qrotate(q, [0.0, 0.0, 1.0]);
             prev_quat = pts[i].quat;
             let q = carry_rotation(q, z, pts[i].dir);
-            pts[i].quat = qnormalize(slerp(pts[i].quat, q, 0.5));
+            pts[i].quat = middle(pts[i].quat, q);
         }
     }
 }
 
+// The turn that takes the Z axis of `q` to `to` the short way, after `q`.
+fn swung(q: Quat, to: [f64; 3]) -> Quat {
+    let z = qrotate(q, [0.0, 0.0, 1.0]);
+    let w = 1.0 + dot(z, to);
+    if !(w > 1e-12) {
+        return q;
+    }
+    let c = cross(z, to);
+    qmul(qnormalize([w, c[0], c[1], c[2]]), q)
+}
+
+// To the digits of single precision: what is left of x after a sum in which
+// all lower ones are lost. (Exact ties can go the other way than in f32_round.)
+fn single_turn(q: Quat) -> Quat {
+    let cut = |x: f64| -> f64 { let t = x * 536870913.0; t - (t - x) };
+    [cut(q[0]), cut(q[1]), cut(q[2]), cut(q[3])]
+}
+
+// Whether two turns are less than half a turn apart by more than rounding, so
+// that there is one shorter way from one to the other.
+pub(crate) fn one_way(a: Quat, b: Quat) -> bool {
+    (a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]).abs() > HALF
+}
+
+// The turns after one more step of `smooth`. With `off`, each is kept in
+// single precision, as Blender does, and is off by some last digits the same
+// way in each step. False where two turns to be mixed are half a turn apart, so
+// that rounding decides the way from one to the other.
+fn smoother(turns: &mut Vec<Quat>, along: &Vec<[f64; 3]>, cyclic: bool, off: Option<usize>) -> bool {
+    let n = turns.len();
+    let kept = |q: Quat| -> Quat { if off.is_some() { single_turn(q) } else { q } };
+    let mut before = if cyclic { turns[n - 2] } else { turns[0] };
+    let (first, count) = if cyclic { (n - 1, n) } else { (1, n - 2) };
+    let mut sure = true;
+    for k in 0..count {
+        let i = (first + k) % n;
+        let next = turns[(i + 1) % n];
+        sure = sure && one_way(before, next);
+        let mut between = middle(before, next);
+        if let Some(round) = off {
+            for m in 0..4 {
+                between[m] += LAST * sign(i * 7 + m * 3, round);
+            }
+        }
+        before = turns[i];
+        let to = kept(swung(kept(between), along[i]));
+        sure = sure && one_way(turns[i], to);
+        turns[i] = kept(middle(turns[i], to));
+    }
+    sure
+}
+
+// The points of a spline's list where Blender's last digits decide how it is
+// turned: where it turns back on itself, where moving its points and turning
+// them by a few last digits turns it much more than that after the smoothing
+// or far more at any of its steps, each of which is off by a few last digits
+// too. The points are
+// `exact` when they are the ones given, as for a poly spline: then only what
+// Blender makes of them is off.
+pub(crate) fn loose_points(list: &BevList, twist: usize, iterations: usize, exact: bool) -> Vec<bool> {
+    let n = list.points.len();
+    let mut out = vec![false; n];
+    if n < 2 {
+        return out;
+    }
+    // two points are only turned each by itself
+    let (twist, iterations) = if n == 2 { (TWIST_Z_UP, 0) } else { (twist, iterations) };
+    let far = twist == TWIST_MINIMUM || iterations > 0;
+    let pieces = if list.cyclic { n } else { n - 1 };
+    let mut steps = Vec::with_capacity(pieces);
+    let mut most = [0.0f64; 3];
+    for i in 0..n {
+        let a = list.points[i].vec;
+        for k in 0..3 {
+            most[k] = most[k].max(a[k].abs());
+        }
+        if i < pieces {
+            steps.push(sub(list.points[(i + 1) % n].vec, a));
+        }
+    }
+    let mut back = false;
+    for i in 0..n {
+        if n > 2 && (list.cyclic || (i > 0 && i + 1 < n)) {
+            // (next to the seam, points can be at the same place)
+            let (mut j, mut k) = ((i + n - 1) % n, i);
+            for _ in 0..n {
+                if is_zero(steps[j]) { j = (j + n - 1) % n; }
+                if is_zero(steps[k]) { k = (k + 1) % n; }
+            }
+            if !(length(add(unit(steps[j]), unit(steps[k]))) > LEAST_BEND) {
+                out[i] = true;
+                back = true;
+            }
+        }
+    }
+    if back && far {
+        return vec![true; n];
+    }
+    // How far rounding may move a way along axis k, or an end's direction. One
+    // that doesn't move at all along it is the same number twice.
+    let loose = |v: f64, k: usize| -> f64 { if exact || v == 0.0 { v.abs() } else { most[k] } };
+    // the list again, without tilt and smoothing
+    let turned = |by: f64, round: usize| -> Vec<BevPoint> {
+        let mut ways = Vec::with_capacity(pieces);
+        for i in 0..pieces {
+            let mut v = steps[i];
+            for k in 0..3 {
+                v[k] += sign(i * 5 + k * 3, round) * by * loose(v[k], k);
+            }
+            let mut v = unit(v);
+            for k in 0..3 {
+                v[k] += sign(i * 5 + k * 3 + 2, round) * if by > 0.0 { UNIT * v[k] } else { 0.0 };
+            }
+            ways.push(v);
+        }
+        let mut pts = Vec::with_capacity(n);
+        for i in 0..n {
+            let q = &list.points[i];
+            let mut p = bp(q.vec, 1.0, 0.0);
+            let end = n == 2 || (!list.cyclic && (i == 0 || i == n - 1));
+            if end {
+                let near = if i == 0 { 0 } else { n - 2 };
+                p.dir = if is_zero(q.dir) { ways[near] } else { q.dir };
+                let l = length(steps[near]);
+                for k in 0..3 {
+                    p.dir[k] += sign(i * 5 + k * 3 + 1, round) * by * if exact || p.dir[k] == 0.0 { p.dir[k] } else if l > most[k] { most[k] / l } else { 1.0 };
+                }
+                p.dir = unit(p.dir);
+            } else {
+                p.dir = halfway(ways[(i + n - 1) % n], ways[i]);
+            }
+            pts.push(p);
+        }
+        let lean = |i: usize| -> f64 { if by > 0.0 { COSINE * sign(i * 5 + 4, round) } else { 0.0 } };
+        if twist == TWIST_MINIMUM {
+            carried(&mut pts, list.cyclic, lean(0));
+        } else {
+            for i in 0..n {
+                pts[i].quat = leaning(pts[i].dir, lean(i));
+            }
+        }
+        pts
+    };
+    let plain = turned(0.0, 0);
+    // where a direction is so near straight up or down that rounding decides
+    // whether it counts as such, or which way it leans
+    for i in 0..n {
+        let side = upright(plain[i].dir);
+        let mut may = [0.0; 3];
+        for j in [(i + n - 1) % n, i] {
+            if j < pieces {
+                for k in 0..3 {
+                    may[k] += 2.0 * NUDGE * loose(steps[j][k], k) / length(steps[j]);
+                }
+            }
+        }
+        if (side > UPRIGHT * 0.65 && side < UPRIGHT * 1.35) || (side < UPRIGHT && !sign_is_sure(plain[i].dir, may)) {
+            if twist != TWIST_MINIMUM && iterations == 0 {
+                out[i] = true;
+            } else if twist != TWIST_MINIMUM || i == n - 1 || (i == 0 && !list.cyclic) {
+                return vec![true; n];
+            }
+        }
+    }
+    let (mut turns, mut along) = (Vec::with_capacity(n), Vec::with_capacity(n));
+    for q in &plain {
+        turns.push(q.quat);
+        along.push(q.dir);
+    }
+    let mut others = Vec::with_capacity(ROUNDS);
+    let mut start = 0.0f64;
+    for round in 0..ROUNDS {
+        let other = turned(NUDGE, round);
+        let (mut moved, mut to) = (Vec::with_capacity(n), Vec::with_capacity(n));
+        for i in 0..n {
+            let by = |k: usize| -> f64 { NUDGE * sign(i * 7 + k, round) };
+            moved.push(qnormalize(qmul([1.0, by(1), by(3), by(5)], other[i].quat)));
+            to.push(other[i].dir);
+            let off = apart(plain[i].quat, other[i].quat);
+            start = start.max(off);
+            out[i] = out[i] || !(off <= if iterations > 0 { MIDWAY } else { LOOSE });
+        }
+        others.push((moved, to));
+    }
+    // Turns that part a little on the way, up to MIDWAY, often come together
+    // again while they are smoothed on. Further apart, Blender's need not.
+    let mut left = n;
+    let mut peak = 0.0f64;
+    for step in 0..iterations {
+        if left == 0 {
+            break;
+        }
+        if !smoother(&mut turns, &along, list.cyclic, None) {
+            return vec![true; n];
+        }
+        let mut off = vec![0.0f64; n];
+        let mut most = 0.0f64;
+        for round in 0..ROUNDS {
+            let (moved, to) = &mut others[round];
+            smoother(moved, to, list.cyclic, Some(round));
+            for i in 0..n {
+                off[i] = off[i].max(apart(turns[i], moved[i]));
+                most = most.max(off[i]);
+            }
+        }
+        let may = if step + 1 < iterations {
+            MIDWAY
+        } else if start > STEADY {
+            LOOSE
+        } else if peak > most {
+            LOOSE_BACK
+        } else {
+            LOOSE_GROWN
+        };
+        peak = peak.max(most);
+        for i in 0..n {
+            out[i] = out[i] || !(off[i] <= may);
+        }
+        left = 0;
+        for i in 0..n {
+            if !out[i] {
+                left += 1;
+            }
+        }
+    }
+    out
+}
+
+// One way or the other, by a digit of a product that has no pattern.
+fn sign(i: usize, round: usize) -> f64 {
+    if ((i + 1) * 40503 >> (round + 4)) % 2 == 0 { 1.0 } else { -1.0 }
+}
+
+// How far apart two turns are: the sine of half the angle.
+fn apart(a: Quat, b: Quat) -> f64 {
+    let d = qmul(a, [b[0], -b[1], -b[2], -b[3]]);
+    let s = length([d[1], d[2], d[3]]);
+    if s >= 0.0 { s } else { 1.0 } // (no number: as far as can be)
+}
+
+// How many steps of smoothing there are: the resolution times Smooth, in
+// single precision, as Blender: 10 times 0.7 is 7 steps.
+pub fn smoothing_steps(resolution: usize, twist_smooth: f64) -> usize {
+    floor_usize(f32_round(real(resolution.max(1)) * twist_smooth))
+}
+
 // Points, directions and orientations (with tilt). Invalid input gives an empty list.
+// For a spline of a curve object with others, see `path` in curve_deform.rt.
 pub fn bevel_list(s: &Spline, twist: usize, twist_smooth: f64) -> BevList {
-    match checked_list(s, twist, twist_smooth) {
+    match checked_list(s, twist, twist_smooth, s.resolution) {
         Ok(list) => list,
         Err(_) => BevList { points: Vec::new(), cyclic: false },
     }
 }
 
-pub(crate) fn checked_list(s: &Spline, twist: usize, twist_smooth: f64) -> Result<BevList, usize> {
-    build_list(s, twist, twist_smooth, &mut Budget::new())
+// `steps` is the resolution that counts the steps of the smoothing.
+pub(crate) fn checked_list(s: &Spline, twist: usize, twist_smooth: f64, steps: usize) -> Result<BevList, usize> {
+    build_list(s, twist, twist_smooth, steps, &mut Budget::new())
 }
 
-fn build_list(s: &Spline, twist: usize, twist_smooth: f64, budget: &mut Budget) -> Result<BevList, usize> {
+// With an order of 2, Bezier knots are the plain ones; a closed path of two
+// points has them too, where the curve itself has none.
+pub(crate) fn knots_of(s: &Spline) -> Vec<f64> {
+    let mode = if s.knots_mode == KNOTS_BEZIER && s.order == 2 && s.cyclic { KNOTS_NORMAL } else { s.knots_mode };
+    nurbs_knots(s.positions.len(), mode, s.order, s.cyclic, &s.knots)
+}
+
+// The resolution that counts the steps of the smoothing, for all splines of
+// a curve object: that of the last one that Blender makes points for.
+pub(crate) fn smoothing_resolution(c: &CurveObject) -> usize {
+    let mut res = 0;
+    for s in &c.splines {
+        if s.positions.len() > 1 && (s.kind != KIND_NURBS || !knots_of(s).is_empty()) {
+            res = s.resolution;
+        }
+    }
+    res
+}
+
+fn build_list(s: &Spline, twist: usize, twist_smooth: f64, steps: usize, budget: &mut Budget) -> Result<BevList, usize> {
     if twist > TWIST_MINIMUM || !twist_smooth.is_finite() || twist_smooth < 0.0 {
         return Err(INVALID_SETTINGS);
     }
     if s.kind != KIND_POLY && s.kind != KIND_BEZIER { return Err(INVALID_KIND); }
     let count = input_count(s)?;
     let res = s.resolution.max(1);
-    let requested = real(res) * twist_smooth;
+    let requested = f32_round(real(steps.max(1)) * twist_smooth);
     if count >= 3 && requested >= real((budget.work / count).min(MAX_POINTS) + 1) {
         return Err(INVALID_TOO_MANY);
     }
-    let iterations = if count >= 3 { floor_usize(requested) } else { 0 };
+    let iterations = if count >= 3 { smoothing_steps(steps, twist_smooth) } else { 0 };
     let work = count.checked_mul(iterations + 1).ok_or(INVALID_TOO_MANY)?;
     budget.take(count, work.checked_add(s.custom_normals.len()).ok_or(INVALID_TOO_MANY)?)?;
     let evaluated = crate::curve::evaluate(s);
@@ -727,9 +1093,18 @@ fn refuse(why: usize) -> Tube {
 
 // Rings joined by quads, with no end caps.
 pub fn bevel(c: &CurveObject) -> Tube {
-    match build_tube(c) { Ok(tube) => tube, Err(why) => refuse(why) }
+    match build_tube(c) {
+        Ok(tube) => tube,
+        Err(INVALID_NONE) => {
+            let mut tube = refuse(INVALID_NONE);
+            tube.status = STATUS_NEEDS_BLENDER;
+            tube
+        }
+        Err(why) => refuse(why),
+    }
 }
 
+// Without a reason, the error is that a spline's turns are Blender's to give.
 fn build_tube(c: &CurveObject) -> Result<Tube, usize> {
     if c.twist_mode > TWIST_MINIMUM || c.taper_mode > TAPER_ADD
         || !c.twist_smooth.is_finite() || c.twist_smooth < 0.0 || !c.offset.is_finite()
@@ -751,8 +1126,17 @@ fn build_tube(c: &CurveObject) -> Result<Tube, usize> {
     let mut out = refuse(INVALID_NONE);
     let mut vertices = 0;
     let mut faces = 0;
+    let steps = smoothing_resolution(c);
     for s in &c.splines {
-        let list = build_list(s, c.twist_mode, c.twist_smooth, &mut budget)?;
+        let mut list = build_list(s, c.twist_mode, c.twist_smooth, steps, &mut budget)?;
+        if prof.is_some() && s.positions.len() == 1 {
+            // Blender makes no ring for a spline of one point, though it does
+            // for one whose points all lie together.
+            list.points.clear();
+        }
+        if prof.is_some() && loose_points(&list, c.twist_mode, smoothing_steps(steps, c.twist_smooth), s.kind == KIND_POLY).contains(&true) {
+            return Err(INVALID_NONE);
+        }
         let n = list.points.len();
         let count = n.checked_mul(width).ok_or(INVALID_TOO_MANY)?;
         if count > MAX_RING_POINTS - vertices { return Err(INVALID_TOO_MANY); }

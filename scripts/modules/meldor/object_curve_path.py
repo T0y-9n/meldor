@@ -145,6 +145,9 @@ def deform_curve_object(obj, path, *, axis="x", stretch=None, bounds_clamp=None,
         use_radius=use_radius, weights=weights, invert_weights=invert_weights, **twist,
     )
     report["checks"]["ignored_splines"] = len(splines) - 1
+    if report["status"] == "needs_blender":
+        _refuse("needs_blender", "The path direction is sensitive to rounding. Use the Curve modifier.",
+                "丸めで経路の向きが変わるため、カーブモディファイアを使ってください。", report=report)
     if report["status"] == "no_path":
         _refuse("no_path", "The first spline has no usable length.",
                 "最初のスプラインに有効な長さがありません。", report=report)

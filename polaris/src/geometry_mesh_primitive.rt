@@ -1,9 +1,9 @@
 #![dialect(Rust)]
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Mesh primitives (Issue #128, group 3): Blender 5.3.1's Mesh Line, Mesh
+// Mesh primitives: Blender 5.3.1's Mesh Line, Mesh
 // Circle and Grid nodes, worked out from the meshes they make (no code
-// copied): see work/mesh_primitive/README.md.
+// copied).
 //
 //   let m = mesh_primitive::mesh_line(&mesh_primitive::line_settings());
 //   let m = mesh_primitive::mesh_circle(32, 1.0, mesh_primitive::FILL_NONE);
@@ -335,7 +335,7 @@ pub fn grid(size_x: f64, size_y: f64, vertices_x: i64, vertices_y: i64) -> Primi
 
 // The same meshes written straight in the types Blender keeps them in:
 // single-precision positions and UVs and 32-bit indices, with face
-// offsets (asked on Issue #128 on 24 Dec at 21:58: turning Primitive's
+// offsets (turning Primitive's
 // lists into these afterwards took 12.6 ms for a 1,000 x 1,000 Grid). The
 // lists are the caller's: each call clears and refills them, so their
 // space is kept from one call to the next.
@@ -362,36 +362,7 @@ fn restart(out: &mut Mesh32, refused: bool) {
     out.uv.clear();
 }
 
-// x in single precision, nearest with ties to even, as the value a
-// computation in doubles gives when stored as a float. Values below the
-// smallest normal single (about 1.2e-38) are stored as 0 with their sign,
-// and values past the largest as infinity.
-pub fn single(x: f64) -> f32 {
-    let b = x.to_bits();
-    let e = (b >> 52) & 0x7ff;
-    if e.wrapping_sub(897) < 254 {
-        // a normal single: round the fraction's lowest 29 bits away, to
-        // nearest with ties to even (a carry moves into the exponent as it
-        // should), then move the exponent to single's bias
-        let r = (b & 0x7fff_ffff_ffff_ffff) + 0x0fff_ffff + ((b >> 29) & 1);
-        let m = (r >> 29) - ((1023 - 127) << 23);
-        let sign = ((b >> 32) as u32) & 0x8000_0000;
-        if m >= 0x7f80_0000 {
-            return f32::from_bits(sign | 0x7f80_0000);
-        }
-        return f32::from_bits(sign | (m as u32));
-    }
-    let sign = ((b >> 32) as u32) & 0x8000_0000;
-    if x != x {
-        return f32::NAN;
-    }
-    if e > 1150 {
-        // past the largest single, or infinite
-        return f32::from_bits(sign | 0x7f80_0000);
-    }
-    // 0, and doubles below the smallest normal single
-    f32::from_bits(sign)
-}
+pub use crate::numeric::single;
 
 fn singles(v: &Vec<f64>) -> Vec<f32> {
     (0..v.len()).map(|i| single(v[i])).collect()

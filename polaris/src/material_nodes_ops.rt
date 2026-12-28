@@ -398,21 +398,18 @@ pub fn normalize_safe(a: [f64; 3]) -> [f64; 3] {
     if l != 0.0 && l.is_finite() { [a[0] / l, a[1] / l, a[2] / l] } else if l == 0.0 { [0.0; 3] } else { [f64::NAN; 3] }
 }
 
-fn each<F: Fn(f64) -> f64>(a: [f64; 3], f: F) -> [f64; 3] {
-    [f(a[0]), f(a[1]), f(a[2])]
-}
-
-fn each2<F: Fn(f64, f64) -> f64>(a: [f64; 3], b: [f64; 3], f: F) -> [f64; 3] {
-    [f(a[0], b[0]), f(a[1], b[1]), f(a[2], b[2])]
+// Dispatch through the scalar math operations already used for individual sockets.
+fn component_math(op: usize, a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [math(op, a[0], b[0], 0.0), math(op, a[1], b[1], 0.0), math(op, a[2], b[2], 0.0)]
 }
 
 pub fn vector_math(op: usize, a: [f64; 3], b: [f64; 3], c: [f64; 3], scale: f64) -> ([f64; 3], f64) {
     let z = [0.0; 3];
     match op {
-        VMATH_ADD => (each2(a, b, |x, y| x + y), 0.0),
-        VMATH_SUBTRACT => (each2(a, b, |x, y| x - y), 0.0),
-        VMATH_MULTIPLY => (each2(a, b, |x, y| x * y), 0.0),
-        VMATH_DIVIDE => (each2(a, b, divide_safe), 0.0),
+        VMATH_ADD => (component_math(MATH_ADD, a, b), 0.0),
+        VMATH_SUBTRACT => (component_math(MATH_SUBTRACT, a, b), 0.0),
+        VMATH_MULTIPLY => (component_math(MATH_MULTIPLY, a, b), 0.0),
+        VMATH_DIVIDE => (component_math(MATH_DIVIDE, a, b), 0.0),
         VMATH_MULTIPLY_ADD => ([a[0] * b[0] + c[0], a[1] * b[1] + c[1], a[2] * b[2] + c[2]], 0.0),
         VMATH_CROSS_PRODUCT => (cross3(a, b), 0.0),
         VMATH_PROJECT => {
@@ -448,16 +445,16 @@ pub fn vector_math(op: usize, a: [f64; 3], b: [f64; 3], c: [f64; 3], scale: f64)
         VMATH_LENGTH => (z, length3(a)),
         VMATH_SCALE => ([a[0] * scale, a[1] * scale, a[2] * scale], 0.0),
         VMATH_NORMALIZE => (normalize_safe(a), 0.0),
-        VMATH_ABSOLUTE => (each(a, |x| x.abs()), 0.0),
-        VMATH_POWER => (each2(a, b, pow_safe), 0.0),
-        VMATH_SIGN => (each(a, sign_compatible), 0.0),
-        VMATH_MINIMUM => (each2(a, b, |x, y| x.min(y)), 0.0),
-        VMATH_MAXIMUM => (each2(a, b, |x, y| x.max(y)), 0.0),
-        VMATH_ROUND => (each(a, |x| floor_f(x + 0.5)), 0.0),
-        VMATH_FLOOR => (each(a, floor_f), 0.0),
-        VMATH_CEIL => (each(a, ceil_f), 0.0),
-        VMATH_FRACTION => (each(a, fract), 0.0),
-        VMATH_MODULO => (each2(a, b, modulo_safe), 0.0),
+        VMATH_ABSOLUTE => (component_math(MATH_ABSOLUTE, a, b), 0.0),
+        VMATH_POWER => (component_math(MATH_POWER, a, b), 0.0),
+        VMATH_SIGN => (component_math(MATH_SIGN, a, b), 0.0),
+        VMATH_MINIMUM => (component_math(MATH_MINIMUM, a, b), 0.0),
+        VMATH_MAXIMUM => (component_math(MATH_MAXIMUM, a, b), 0.0),
+        VMATH_ROUND => (component_math(MATH_ROUND, a, b), 0.0),
+        VMATH_FLOOR => (component_math(MATH_FLOOR, a, b), 0.0),
+        VMATH_CEIL => (component_math(MATH_CEIL, a, b), 0.0),
+        VMATH_FRACTION => (component_math(MATH_FRACT, a, b), 0.0),
+        VMATH_MODULO => (component_math(MATH_MODULO, a, b), 0.0),
         VMATH_WRAP => {
             // safe_floored_fmod(value - min, max - min) + min, per component.
             let mut r = [0.0; 3];
@@ -475,9 +472,9 @@ pub fn vector_math(op: usize, a: [f64; 3], b: [f64; 3], c: [f64; 3], scale: f64)
             }
             (r, 0.0)
         }
-        VMATH_SINE => (each(a, sin_any), 0.0),
-        VMATH_COSINE => (each(a, cos_any), 0.0),
-        VMATH_TANGENT => (each(a, tan_any), 0.0),
+        VMATH_SINE => (component_math(MATH_SINE, a, b), 0.0),
+        VMATH_COSINE => (component_math(MATH_COSINE, a, b), 0.0),
+        VMATH_TANGENT => (component_math(MATH_TANGENT, a, b), 0.0),
         _ => (z, 0.0),
     }
 }
@@ -618,11 +615,21 @@ pub fn gamma(c: [f64; 3], g: f64) -> [f64; 3] {
     if g == 0.0 {
         return [1.0, 1.0, 1.0];
     }
-    each(c, |x| if x > 0.0 { pow_pos(x, g) } else { x })
+    let mut out = c;
+    for i in 0..3 {
+        if c[i] > 0.0 {
+            out[i] = pow_pos(c[i], g);
+        }
+    }
+    out
 }
 
 pub fn invert(fac: f64, c: [f64; 3]) -> [f64; 3] {
-    each(c, |x| fac * (1.0 - x) + (1.0 - fac) * x)
+    let mut out = [0.0; 3];
+    for i in 0..3 {
+        out[i] = fac * (1.0 - c[i]) + (1.0 - fac) * c[i];
+    }
+    out
 }
 
 pub const CLAMP_MINMAX: usize = 0;
@@ -668,45 +675,41 @@ fn interp3(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
     [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]), a[2] + t * (b[2] - a[2])]
 }
 
+fn blend_channel(mode: usize, t: f64, x: f64, y: f64) -> f64 {
+    let tm = 1.0 - t;
+    match mode {
+        BLEND_MULTIPLY => x * (tm + t * y),
+        BLEND_SCREEN => 1.0 - (tm + t * (1.0 - y)) * (1.0 - x),
+        BLEND_OVERLAY => {
+            if x < 0.5 { x * (tm + 2.0 * t * y) } else { 1.0 - (tm + 2.0 * t * (1.0 - y)) * (1.0 - x) }
+        }
+        BLEND_DIVIDE => if y != 0.0 { tm * x + t * x / y } else { x },
+        BLEND_DIFFERENCE => x + t * ((x - y).abs() - x),
+        BLEND_EXCLUSION => (x + t * ((x + y - 2.0 * x * y) - x)).max(0.0),
+        BLEND_DARKEN => x + t * (x.min(y) - x),
+        BLEND_LIGHTEN => x + t * (x.max(y) - x),
+        BLEND_DODGE => {
+            let d = 1.0 - t * y;
+            if x == 0.0 { x } else if d <= 0.0 { 1.0 } else { (x / d).min(1.0) }
+        }
+        BLEND_BURN => {
+            let d = tm + t * y;
+            if d <= 0.0 { 0.0 } else { (1.0 - (1.0 - x) / d).max(0.0).min(1.0) }
+        }
+        BLEND_SOFT_LIGHT => {
+            let scr = 1.0 - (1.0 - y) * (1.0 - x);
+            tm * x + t * ((1.0 - x) * y * x + x * scr)
+        }
+        _ => 0.0,
+    }
+}
+
 pub fn blend(mode: usize, t: f64, a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     let tm = 1.0 - t;
     match mode {
         BLEND_MIX => lerp3(a, b, t),
         BLEND_ADD => [a[0] + t * b[0], a[1] + t * b[1], a[2] + t * b[2]],
-        BLEND_MULTIPLY => each2(a, b, |x, y| x * (tm + t * y)),
-        BLEND_SCREEN => each2(a, b, |x, y| 1.0 - (tm + t * (1.0 - y)) * (1.0 - x)),
-        BLEND_OVERLAY => each2(a, b, |x, y| {
-            if x < 0.5 { x * (tm + 2.0 * t * y) } else { 1.0 - (tm + 2.0 * t * (1.0 - y)) * (1.0 - x) }
-        }),
         BLEND_SUBTRACT => [a[0] - t * b[0], a[1] - t * b[1], a[2] - t * b[2]],
-        BLEND_DIVIDE => each2(a, b, |x, y| if y != 0.0 { tm * x + t * x / y } else { x }),
-        BLEND_DIFFERENCE => interp3(a, each2(a, b, |x, y| (x - y).abs()), t),
-        BLEND_EXCLUSION => {
-            let r = interp3(a, each2(a, b, |x, y| x + y - 2.0 * x * y), t);
-            each(r, |x| x.max(0.0))
-        }
-        BLEND_DARKEN => interp3(a, each2(a, b, |x, y| x.min(y)), t),
-        BLEND_LIGHTEN => interp3(a, each2(a, b, |x, y| x.max(y)), t),
-        BLEND_DODGE => each2(a, b, |x, y| {
-            if x == 0.0 {
-                x
-            } else {
-                let d = 1.0 - t * y;
-                if d <= 0.0 {
-                    1.0
-                } else {
-                    (x / d).min(1.0)
-                }
-            }
-        }),
-        BLEND_BURN => each2(a, b, |x, y| {
-            let d = tm + t * y;
-            if d <= 0.0 {
-                0.0
-            } else {
-                (1.0 - (1.0 - x) / d).max(0.0).min(1.0)
-            }
-        }),
         BLEND_HUE => {
             let h2 = rgb_to_hsv(b);
             if h2[1] != 0.0 {
@@ -744,12 +747,12 @@ pub fn blend(mode: usize, t: f64, a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
                 a
             }
         }
-        BLEND_SOFT_LIGHT => each2(a, b, |x, y| {
-            let scr = 1.0 - (1.0 - y) * (1.0 - x);
-            tm * x + t * ((1.0 - x) * y * x + x * scr)
-        }),
         BLEND_LINEAR_LIGHT => [a[0] + t * (2.0 * b[0] - 1.0), a[1] + t * (2.0 * b[1] - 1.0), a[2] + t * (2.0 * b[2] - 1.0)],
-        _ => [0.0; 3],
+        _ => [
+            blend_channel(mode, t, a[0], b[0]),
+            blend_channel(mode, t, a[1], b[1]),
+            blend_channel(mode, t, a[2], b[2]),
+        ],
     }
 }
 

@@ -139,7 +139,7 @@ def _edge_marks(mesh):
     return dict(seams=seams, sharp=sharp, creases=creases)
 
 
-def _source(obj, context, explicit, *, allow_marks=False):
+def _source(obj, context, explicit, *, allow_marks=False, ordered=False):
     if (obj is None or obj.type != 'MESH' or obj.data is None
             or (obj.mode, context.mode) not in {('OBJECT', 'OBJECT'), ('EDIT', 'EDIT_MESH')}):
         raise ValueError(_text("Choose a mesh in Object or Edit Mode",
@@ -189,6 +189,7 @@ def _source(obj, context, explicit, *, allow_marks=False):
             name=obj.name, matrix=matrix, collection=collection, slots=slots,
             uv_name=None if layer is None else layer.name, smooth=smooth,
             positions=positions, faces=faces, uvs=uvs, materials=indices if slots else (),
+            edge_order=tuple(_pair(e.vertices) for e in mesh.edges) if ordered else (),
             loose=loose, selection=selection, marks=_edge_marks(mesh) if allow_marks else {},
         )
 
@@ -346,14 +347,17 @@ def edit_object(obj, operation, *, vertices=None, edges=None, selected_faces=Non
     The source and the current object selection stay in place.
     """
     extended = isinstance(operation, str) and operation in edit_options.EDIT
-    source, request = _object_request(obj, vertices, edges, selected_faces, settings, extended)
+    ordered = extended and operation in edit_options.ORDERED_EDITS
+    source, request = _object_request(obj, vertices, edges, selected_faces, settings, extended, ordered=ordered)
+    if ordered:
+        request["edge_order"] = source.edge_order
     report = editing.edit_mesh(source.positions, source.faces, operation=operation,
                                locked=locked, **request, **settings)
     return _publish_edit(source, report)
 
 
-def _object_request(obj, vertices, edges, selected_faces, settings, allow_marks):
-    if {"positions", "faces", "uvs", "materials", "loose_edges", "seams", "sharp", "creases"}.intersection(settings):
+def _object_request(obj, vertices, edges, selected_faces, settings, allow_marks, *, ordered=False):
+    if {"positions", "faces", "uvs", "materials", "loose_edges", "seams", "sharp", "creases", "edge_order"}.intersection(settings):
         raise ValueError(_text("Geometry and attributes come from the source mesh",
                                "形状と属性は元のメッシュから読み取ります"))
     explicit = None
@@ -363,7 +367,7 @@ def _object_request(obj, vertices, edges, selected_faces, settings, allow_marks)
                              for rows in (vertices, edges, selected_faces))
         except TypeError as exc:
             raise ValueError(_text("Selections must be iterable", "選択は要素の列で指定してください")) from exc
-    source = _source(obj, bpy.context, explicit, allow_marks=allow_marks)
+    source = _source(obj, bpy.context, explicit, allow_marks=allow_marks, ordered=ordered)
     points, edge_selection, faces = source.selection
     request = dict(vertices=points, edges=edge_selection, selected_faces=faces,
                    uvs=source.uvs, materials=source.materials,

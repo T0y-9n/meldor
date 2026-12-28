@@ -67,6 +67,14 @@ OPERATIONS = {
         ("compare_materials", "bool", False),
         ("allow_damage", "bool", False),
     ),
+    "edge_rotate": (
+        ("ccw", "bool", False),
+        ("allow_damage", "bool", False),
+    ),
+    "beautify_fill": (
+        ("angle_limit", "real", math.pi, 0.0, math.pi),
+        ("allow_damage", "bool", False),
+    ),
     "grid_fill": (
         ("span", "int", 0, 0, _MAX_INDEX),
         ("offset", "int", 0, 0, _MAX_INDEX),
@@ -172,6 +180,7 @@ SELECT = frozenset((
     "select_linked", "select_sharp", "select_non_manifold", "select_similar", "shortest_path",
 ))
 MARK = frozenset(("mark", "sharp_by_angle", "seams_from_islands"))
+ORDERED_EDITS = frozenset(("edge_rotate", "beautify_fill"))
 EDIT = frozenset(OPERATIONS) - SELECT - MARK
 
 

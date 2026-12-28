@@ -214,6 +214,9 @@ def _request(positions, faces, operation, vertices, edges, selected_faces,
     _require(isinstance(operation, str) and operation in allowed[group],
              "Unsupported editing operation", "未対応の編集操作です")
     extended = operation in options.OPERATIONS
+    if operation in options.ORDERED_EDITS:
+        settings = dict(settings)
+        order = settings.pop("edge_order", ())
     fields, path = (options.tokens(operation, settings), ()) if extended else _setting_tokens(settings)
     counts, face_rows, loose_rows, locked, mesh_edges = _mesh_fields(
         positions, faces, uvs, materials, loose_edges, locked)
@@ -268,6 +271,13 @@ def _request(positions, faces, operation, vertices, edges, selected_faces,
                 add((str(a), str(b), *value))
         if fields:
             add(fields)
+        if operation in options.ORDERED_EDITS:
+            add((str(_size(order, "edge_order", limit)),))
+            rows, ordered_edges = _edge_list(order, "edge_order", nv)
+            _require(ordered_edges <= mesh_edges, "Edge order contains an unknown edge",
+                     "指定した順序に存在しない辺があります")
+            for row in rows:
+                add(map(str, row))
     if group != "edit":
         return stream.getvalue(), mesh_edges
     return stream.getvalue()
@@ -409,9 +419,10 @@ def _read_marks(lines, edges):
     return result
 
 
-def _warnings(lines, count):
-    values = [_count(_row(lines, "warning", 1)[0], 51) for _ in range(count)]
-    _check(set(values) <= {0, 1, 2, 3, 4, 5, 20, 21, 22, 23, 30, 31, 40, 41, 42, 50, 51}, "warning")
+def _warnings(lines, count, operation=None):
+    limit = 60 if operation == "edge_rotate" else 51
+    values = [_count(_row(lines, "warning", 1)[0], limit) for _ in range(count)]
+    _check(set(values) <= {0, 1, 2, 3, 4, 5, 20, 21, 22, 23, 30, 31, 40, 41, 42, 50, 51, 60}, "warning")
     return values
 
 
@@ -460,7 +471,7 @@ def _decode(text, positions, faces, loose_edges, locked, operation, *, marked=Fa
                   for _ in range(nse)]
     selected_f = [_count(_row(lines, "sf", 1)[0], len(mesh["faces"]) - 1) for _ in range(nsf)]
     _check(all(_edge(a, b) in mesh_edges for a, b in selected_e), "selection")
-    warnings = _warnings(lines, nw)
+    warnings = _warnings(lines, nw, operation)
     skipped, skipped_why = [], []
     for _ in range(ns):
         i, why = _row(lines, "skip", 2)
