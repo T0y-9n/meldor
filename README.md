@@ -1,15 +1,17 @@
-# Meldor 0.28.7
+# Meldor 0.29.0
 
 Meldor is a Blender 5.3.1 fork for modeling game assets. Build a part from a script, check how it fits, and edit the mesh in the 3D Viewport.
 
-[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.28.7)  
-[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.28.7/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.28.7/meldor/AI.en.md)
+[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.0)  
+[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.0/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.0/meldor/AI.en.md)
 
-## What's new in 0.28.7
+## What's new in 0.29.0
 
-If you have a face rig with a separate shape key for each expression, applying the object’s scale also updates every expression. In Object Mode, select the mesh and choose **Ctrl+A → Scale**. Check the result by moving the sliders in **Object Data Properties → Shape Keys**.
+In Object Mode, select an object and press **N** in the 3D Viewport. Open **Meldor → AI Live**. Leave **Local** selected, type `move 1 0 0` and choose **Preview**. Check the object name and the proposed move before you click **Apply**. Watch the object move one unit along X. Press **Ctrl+Z** to undo.
 
-Meldor now processes positions from multiple shape keys in parallel using Rattle. This applies to meshes with at least 1,024 vertices and four key blocks, including the basis. Smaller meshes keep the previous behavior.
+Local commands work offline. Try `rotate 0 0 30` or `scale 1.2 1.2 1.2`. For free-form requests, allow online access in System preferences and choose **ChatGPT · Codex** (requires Codex and an eligible plan) or **OpenAI API** (separately billed). Sending a message shares your text with the provider. Meldor does not attach your project. Stopping the wait discards the reply, but the request may still count toward usage.
+
+Use **Start AI Live** only with a trusted local agent. While that session is open, local programs can submit edits directly. Choose **Stop AI Live** when you finish.
 
 The Windows build compiles Meldor’s Rattle geometry modules in Rust compatibility mode.
 
@@ -19,14 +21,16 @@ The Windows build compiles Meldor’s Rattle geometry modules in Rust compatibil
 
 MeldorはBlender 5.3.1を基にしたゲーム素材向けの3D造形ソフトです。台本から部品を作り、組み合わせたときの収まりを調べ、3Dビューで形を調整できます。
 
-[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.28.7)  
-[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.28.7/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.28.7/meldor/AI.ja.md)
+[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.0)  
+[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.0/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.0/meldor/AI.ja.md)
 
-### 0.28.7 の変更点
+### 0.29.0 の変更点
 
-表情ごとにシェイプキーを作った顔モデルでは、オブジェクトのスケールを適用すると、各表情の頂点も変換されます。オブジェクトモードでメッシュを選び、**Ctrl+A → スケール**を実行します。適用後は「オブジェクトデータプロパティ → シェイプキー」のスライダーを動かして表情を確認できます。
+オブジェクトモードで対象を選び、3Dビューで **N** キーを押して **Meldor → AI Live** を開きます。接続先を **Local** のまま「右に1動かして」と入力し、**確認** を押します。対象の名前と移動量を確認して **適用** を押すと、X方向に1移動します。**Ctrl+Z** で元に戻せます。
 
-複数のシェイプキーの頂点をRattleで並列処理するようにしました。対象は頂点が1,024個以上あり、基準の形を含めてシェイプキーが4個以上あるメッシュです。小さなメッシュでは従来の処理を使います。
+「Z軸に30度回転」「1.2倍にして」などの定型指示は通信なしで使えます。自由な文章で指示するには、設定の「システム」でオンラインアクセスを許可し、**ChatGPT · Codex**（Codexと対象プランが必要）か **OpenAI API**（別料金）を選びます。送信時には入力文を接続先に送ります。作品は添付しません。応答待ちをやめると返答を破棄しますが、送信分は利用枠や料金に計上される場合があります。
+
+「ライブ操作を開始」は信頼できる外部エージェントと連携するときだけ使ってください。連携中は同じパソコンのプログラムから直接操作できます。使い終わったら「ライブ操作を停止」を押してください。
 
 WindowsではRattleの形状計算モジュールをRust互換モードでビルドします。
 

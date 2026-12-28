@@ -34,6 +34,7 @@ _modules = [
     "polaris_boolean",
     "meldor_assembly",
     "meldor_mesh_ui",
+    "meldor_live",
     "meldor_fillet",
     "meldor_reduce",
     "meldor_subdivide",
@@ -98,6 +99,7 @@ def register():
 
     bone_selection_sets.register()
     copy_global_transform.register()
+    meldor_live.register()
 
 
 def unregister():
@@ -108,6 +110,7 @@ def unregister():
     )
 
     bone_selection_sets.unregister()
+    meldor_live.unregister()
     copy_global_transform.unregister()
 
     for mod in reversed(_modules_loaded):
