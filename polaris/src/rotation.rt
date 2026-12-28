@@ -17,6 +17,7 @@ pub const MODE_ZXY: usize = 5;
 pub const MODE_ZYX: usize = 6;
 pub const MODE_AXIS_ANGLE: usize = 7;
 
+const LOCKED: f32 = 3.75e-5; // the cosine of the middle angle up to which Blender takes it for a quarter turn
 pub const NO_AXIS: f32 = 1e-35; // an axis shorter than this (squared) has no direction
 const LEAST_STRETCH: f32 = 0.0006; // a quaternion this far from 1 long (squared) is made 1 long
 const QUARTER: f64 = 1.5707963267341256; // the first 33 bits of a quarter turn
@@ -218,10 +219,12 @@ pub fn both_eulers(m: &Matrix, mode: usize) -> [[f32; 3]; 2] {
 // The same without making the columns 1 long first.
 fn eulers_as_is(m: &Matrix, mode: usize) -> [[f32; 3]; 2] {
     let ([i, j, k], odd) = order(mode);
-    let cy = length(m[i][i] * m[i][i] + m[i][j] * m[i][j]);
+    // summed in double precision, as Blender: next to a gimbal lock its last digit shows in all angles
+    let (x, y) = (f64::from(m[i][i]), f64::from(m[i][j]));
+    let cy = single(root(x * x + y * y));
     let mut a = [0.0f32; 3];
     let mut b = [0.0f32; 3];
-    if cy > 16.0 * f32::EPSILON {
+    if cy > LOCKED {
         a[i] = arc(m[j][k], m[k][k]);
         a[j] = arc(-m[i][k], cy);
         a[k] = arc(m[i][j], m[i][i]);
@@ -258,6 +261,11 @@ pub fn to_euler(m: &Matrix, mode: usize) -> [f32; 3] {
     nearer(both_eulers(m, mode), [0.0; 3])
 }
 
+// The same for a matrix whose columns are 1 long already.
+pub fn unit_to_euler(m: &Matrix, mode: usize) -> [f32; 3] {
+    nearer(eulers_as_is(m, mode), [0.0; 3])
+}
+
 // The set nearer to `old`, each angle within half a turn of it.
 pub fn to_euler_near(m: &Matrix, mode: usize, old: [f32; 3]) -> [f32; 3] {
     let [a, b] = both_eulers(m, mode);
@@ -267,6 +275,12 @@ pub fn to_euler_near(m: &Matrix, mode: usize, old: [f32; 3]) -> [f32; 3] {
 // One quaternion of a rotation. One from a sheared or flat matrix is not 1
 // long by itself.
 pub fn to_quaternion(m: &Matrix) -> [f32; 4] {
+    unit_to_quaternion(&unit_columns(m))
+}
+
+// The same for a matrix whose columns are 1 long already: once more changes
+// the last digits.
+pub fn unit_to_quaternion(m: &Matrix) -> [f32; 4] {
     let mut q = largest_first(m);
     let long = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
     if (long - 1.0).abs() > LEAST_STRETCH {
@@ -280,7 +294,6 @@ pub fn to_quaternion(m: &Matrix) -> [f32; 4] {
 
 // From the largest of its four parts.
 fn largest_first(m: &Matrix) -> [f32; 4] {
-    let m = unit_columns(m);
     let mut q = [0.0f32; 4];
     let trace = [m[0][0], m[1][1], m[2][2]];
     let whole = if trace[2] < 0.0 {
@@ -313,6 +326,23 @@ fn largest_first(m: &Matrix) -> [f32; 4] {
     q[0] = (m[j][k] - m[k][j]) * s;
     q[1 + j] = (m[i][j] + m[j][i]) * s;
     q[1 + k] = (m[k][i] + m[i][k]) * s;
+    q
+}
+
+// The quaternion of Euler angles, straight from the half angles. Its W may
+// be negative.
+pub fn euler_to_quaternion(e: [f32; 3], mode: usize) -> [f32; 4] {
+    let ([i, j, k], odd) = order(mode);
+    let ((si, ci), (sj, cj), (sh, ch)) = (sine_cosine(e[i] * 0.5), sine_cosine(if odd { -e[j] * 0.5 } else { e[j] * 0.5 }), sine_cosine(e[k] * 0.5));
+    let (cc, cs, sc, ss) = (ci * ch, ci * sh, si * ch, si * sh);
+    let mut q = [0.0f32; 4];
+    q[0] = single(cj * cc + sj * ss);
+    q[1 + i] = single(cj * sc - sj * cs);
+    q[1 + j] = single(cj * ss + sj * cc);
+    q[1 + k] = single(cj * cs - sj * sc);
+    if odd {
+        q[1 + j] = -q[1 + j];
+    }
     q
 }
 

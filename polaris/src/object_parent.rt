@@ -22,11 +22,11 @@
 //   three scales are negative. The deltas stay, and the values make up for
 //   them.
 
-use crate::constraints::{carried, cosine_of, fits, parts, Place, MOST_LENGTH, MOST_SCALE, STATUS_DONE, STATUS_INVALID, STATUS_NEEDS_BLENDER};
+use crate::constraints::{carried, carried_in_pairs, cosine_of, fits, parts, Place, MOST_LENGTH, MOST_SCALE, STATUS_DONE, STATUS_INVALID, STATUS_NEEDS_BLENDER};
 use crate::numeric::single;
 use crate::numeric::{angle, cosine, root, sine};
-use crate::object_apply::{inverse, rotation, wrong_object, Object};
-use crate::rotation::{determinant, from_euler, from_quaternion, length, quaternion_to_euler, times, to_quaternion, unit, unit_columns, Matrix, MODE_AXIS_ANGLE, MODE_QUATERNION, MODE_XZY, MODE_YXZ, MODE_YZX, MODE_ZXY};
+use crate::object_apply::{numerators, rotation, wrong_object, Object};
+use crate::rotation::{determinant, euler_to_quaternion, from_quaternion, length, quaternion_to_euler, times, unit, unit_columns, unit_to_quaternion, Matrix, MODE_AXIS_ANGLE, MODE_QUATERNION, MODE_XZY, MODE_YXZ, MODE_YZX, MODE_ZXY};
 
 pub const INVALID_NONE: usize = 0;
 pub const INVALID_NUMBER: usize = 1;  // a value not finite or past its limit
@@ -62,14 +62,30 @@ pub fn still() -> Place {
     Place { matrix: unit(), location: [0.0; 3] }
 }
 
-fn joined(a: &Place, b: &Place) -> Place {
-    Place { matrix: times(&a.matrix, &b.matrix), location: carried(&a.matrix, b.location, a.location) }
+pub fn joined(a: &Place, b: &Place) -> Place {
+    Place { matrix: times(&a.matrix, &b.matrix), location: carried_in_pairs(&a.matrix, b.location, a.location) }
 }
 
-fn undone(p: &Place) -> Place {
-    let m = inverse(&p.matrix);
-    let to = carried(&m, p.location, [0.0; 3]);
-    Place { matrix: m, location: [-to[0], -to[1], -to[2]] }
+// What brings a place back: the numerators of the whole over its
+// determinant, added up in the order that gives Blender's numbers bit for
+// bit.
+pub fn undone(p: &Place) -> Place {
+    let a = &p.matrix;
+    let mut m = numerators(a);
+    let dot = |a: [f32; 3], b: [f32; 3]| -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] };
+    let over = cross(a[2], p.location);
+    let mut to = [-dot(a[1], over), dot(a[0], over), -dot(p.location, cross(a[0], a[1]))];
+    let d = a[2][0] * m[0][2] + a[2][1] * m[1][2] + a[2][2] * m[2][2];
+    if d != 0.0 {
+        let k = 1.0 / d;
+        for i in 0..3 {
+            to[i] *= k;
+            for j in 0..3 {
+                m[i][j] *= k;
+            }
+        }
+    }
+    Place { matrix: m, location: to }
 }
 
 fn way(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
@@ -151,36 +167,40 @@ pub fn world(c: &Child, p: &Parent) -> Place {
 
 // The object with the values that put it at `p`, as near as they can. Euler
 // angles are the smaller ones, or those nearest to the old ones.
-fn moved_to(o: &Object, p: &Place, near: bool) -> Option<Object> {
+pub fn valued(o: &Object, p: &Place, near: bool) -> Object {
     let mut n = *o;
     let (turn, size) = parts(&p.matrix);
-    let q = to_quaternion(&turn); // square again after a shear, if not quite 1 long
+    let q = unit_to_quaternion(&turn); // square again after a shear, if not quite 1 long
     for k in 0..3 {
         n.location[k] = p.location[k] - o.delta_location[k];
         n.scale[k] = if o.delta_scale[k] != 0.0 { size[k] / o.delta_scale[k] } else { size[k] };
     }
     match o.mode {
         MODE_QUATERNION => n.quaternion = without(o.delta_quaternion, q),
-        MODE_AXIS_ANGLE => {
-            n.axis_angle = to_axis_angle(q);
-            // the smallest angles are told by the last digits of W
-            let lean = length(q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
-            if lean > LOCKED && lean < FREE {
-                return None;
-            }
-        }
+        MODE_AXIS_ANGLE => n.axis_angle = to_axis_angle(q),
         _ => {
-            let own = without(to_quaternion(&from_euler(o.delta_euler, o.mode)), q);
+            let own = without_unit(euler_to_quaternion(o.delta_euler, o.mode), q);
             n.euler = quaternion_to_euler(own, o.mode, if near { Some(o.euler) } else { None });
-            // next to a quarter turn of the middle angle, the last digits
-            // decide the two others
-            let lean = cosine_of(n.euler[middle(o.mode)]).abs();
-            if lean > LOCKED && lean < FREE {
-                return None;
-            }
         }
     }
-    Some(n)
+    n
+}
+
+// The same, or None where the last digits decide the angles.
+fn moved_to(o: &Object, p: &Place, near: bool) -> Option<Object> {
+    let n = valued(o, p, near);
+    let lean = match o.mode {
+        MODE_QUATERNION => return Some(n),
+        MODE_AXIS_ANGLE => {
+            // the smallest angles are told by the last digits of W
+            let q = unit_to_quaternion(&parts(&p.matrix).0);
+            length(q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
+        }
+        // next to a quarter turn of the middle angle, the last digits decide
+        // the two others
+        _ => cosine_of(n.euler[middle(o.mode)]).abs(),
+    };
+    if lean > LOCKED && lean < FREE { None } else { Some(n) }
 }
 
 // The axis that turns second.
@@ -199,7 +219,12 @@ fn without(d: [f32; 4], q: [f32; 4]) -> [f32; 4] {
     if l == 0.0 {
         return [q[1], -q[0], q[3], -q[2]]; // a quaternion of nothing is half a turn about X
     }
-    let [a, b, c, e] = [d[0] / l, -d[1] / l, -d[2] / l, -d[3] / l];
+    let l = 1.0 / l;
+    without_unit([d[0] * l, d[1] * l, d[2] * l, d[3] * l], q)
+}
+
+fn without_unit(d: [f32; 4], q: [f32; 4]) -> [f32; 4] {
+    let [a, b, c, e] = [d[0], -d[1], -d[2], -d[3]];
     [
         a * q[0] - b * q[1] - c * q[2] - e * q[3],
         a * q[1] + b * q[0] + c * q[3] - e * q[2],
@@ -210,7 +235,7 @@ fn without(d: [f32; 4], q: [f32; 4]) -> [f32; 4] {
 
 // The angle from W alone and the axis over its sine, in single precision, as
 // Blender: with a quaternion that isn't quite 1 long, the axis isn't either.
-fn to_axis_angle(q: [f32; 4]) -> [f32; 4] {
+pub fn to_axis_angle(q: [f32; 4]) -> [f32; 4] {
     let w = f64::from(q[0]).max(-1.0).min(1.0);
     let half = single(angle(root((1.0 - w) * (1.0 + w)), w));
     let mut s = single(sine(f64::from(half)));

@@ -508,7 +508,9 @@ const EnumPropertyItem prop_make_parent_types[] = {
     {0, nullptr, 0, nullptr, nullptr},
 };
 
+#ifdef WITH_MELDOR_PARENT_INVERSE
 extern "C" int meldor_object_parent_inverse(const float input[4][4], float output[4][4]);
+#endif
 
 static bool parent_set_with_depsgraph(ReportList *reports,
                                       const bContext *C,
@@ -782,8 +784,10 @@ static bool parent_set_with_depsgraph(ReportList *reports,
   }
   else {
     const float4x4 parent_matrix = BKE_object_calc_parent(depsgraph, scene, ob);
+#ifdef WITH_MELDOR_PARENT_INVERSE
     if (partype != PAR_OBJECT ||
         !meldor_object_parent_inverse(parent_matrix.ptr(), ob->parentinv))
+#endif
     {
       invert_m4_m4(ob->parentinv, parent_matrix.ptr());
     }

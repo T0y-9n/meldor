@@ -1,11 +1,17 @@
-# Meldor 0.29.6
+# Meldor 0.29.7
 
 Meldor is a Blender 5.3.1 fork for modeling game assets. Build a part from a script, check how it fits, and edit the mesh in the 3D Viewport.
 
-[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.6)  
-[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.6/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.6/meldor/AI.en.md)
+[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.7)  
+[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.7/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.7/meldor/AI.en.md)
 
-## What's new in 0.29.6
+## What's new in 0.29.7
+
+Use **Set Inverse** in a **Child Of** constraint to keep a prop in place as you attach it to a moving target. For example, you can attach a cup to a hand without first moving the cup to the hand’s origin.
+
+Meldor now uses Rattle to calculate the inverse for objects and pose bones. If the calculation fails its precision checks, Meldor uses Blender’s original calculation. The controls stay in the same place.
+
+### Mesh and curve editing
 
 In Edit Mode, select an edge shared by two faces. Choose **Mesh → Meldor Shape Edit → Rotate Edges**. Turn on **Counterclockwise** to rotate the other way. To improve a patch of triangles, select its faces and choose **Beautify Faces**. Lower **Angle Limit** to leave sharper folds alone.
 
@@ -61,10 +67,16 @@ The Windows build compiles Meldor’s Rattle geometry modules in Rust compatibil
 
 MeldorはBlender 5.3.1を基にしたゲーム素材向けの3D造形ソフトです。台本から部品を作り、組み合わせたときの収まりを調べ、3Dビューで形を調整できます。
 
-[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.6)  
-[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.6/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.6/meldor/AI.ja.md)
+[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.7)  
+[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.7/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.7/meldor/AI.ja.md)
 
-### 0.29.6 の変更点
+### 0.29.7 の変更点
+
+動く手にカップを持たせるときは、カップに「チャイルド」コンストレイントを追加して手をターゲットに指定し、「逆補正を設定」を押します。カップを手の原点に移さず、今の位置から手の動きに追従させられます。
+
+オブジェクトとポーズボーンの逆補正にRattleを使うようにしました。計算結果が精度の基準を満たさない場合は、Blender従来の計算を使います。操作手順は同じです。
+
+### メッシュと曲線の編集
 
 編集モードで隣り合う2面の共通の辺を選び、**メッシュ → Meldor 形状編集 → 辺を回転** を使います。逆向きに回すときは「反時計回り」を有効にします。三角形の並びを整えるには、面を選び「面を整える」を使います。「角度の上限」を下げると、折れ曲がりが大きい辺を残せます。
 

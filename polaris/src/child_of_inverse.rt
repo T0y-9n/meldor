@@ -1,0 +1,100 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Set Inverse for a Child Of constraint: the matrix that
+// Blender 5.3.1's button (constraint.childof_set_inverse) writes, so that
+// the owner stays where it is when it gets the parent.
+//
+//   let r = child_of_inverse::set_inverse(&target, &child_of, None);
+//   child_of.inverse = r.inverse; // Clear Inverse writes `cleared()`
+//
+// Measured: it is the inverse of the target's place, made up from the
+// channels that are on when any is off. For a bone, the place of its
+// armature follows: `armature` is that, and None for an object. The owner,
+// the influence and other constraints have no part in it. A bone therefore
+// moves in spite of it when channels are off.
+
+use crate::constraint_more::{chosen, ChildOf};
+use crate::constraints::{cofactors, fits, Place, Wide, MOST_LENGTH, MOST_SCALE};
+use crate::numeric::single;
+use crate::numeric::root;
+use crate::rotation::{unit, MODE_XYZ, MODE_ZYX};
+
+pub const STATUS_DONE: usize = 0;
+pub const STATUS_INVALID: usize = 1;
+
+pub const INVALID_NONE: usize = 0;
+pub const INVALID_NUMBER: usize = 1;  // a value not finite or past its limit, also in the result
+pub const INVALID_SETTING: usize = 2; // an unknown rotation order
+pub const INVALID_FLAT: usize = 3;    // the target has a scale of 0, or nearly: Blender's matrix is of no use
+
+const LEAST_VOLUME: f64 = 1e-6; // of the target's axes, against that of a box as long
+
+pub struct Inverted {
+    pub status: usize,
+    pub invalid: usize,
+    pub inverse: Place, // `cleared()` when invalid
+}
+
+pub fn cleared() -> Place {
+    Place { matrix: unit(), location: [0.0; 3] }
+}
+
+fn refuse(invalid: usize) -> Inverted {
+    Inverted { status: STATUS_INVALID, invalid: invalid, inverse: cleared() }
+}
+
+pub fn set_inverse(target: &Place, c: &ChildOf, armature: Option<&Place>) -> Inverted {
+    let fine = match armature {
+        Some(a) => fits(a, MOST_SCALE, MOST_LENGTH),
+        None => true,
+    };
+    if !fine || !fits(target, MOST_SCALE, MOST_LENGTH) {
+        return refuse(INVALID_NUMBER);
+    }
+    if c.order < MODE_XYZ || c.order > MODE_ZYX {
+        return refuse(INVALID_SETTING);
+    }
+    let all = c.location == [true; 3] && c.rotation == [true; 3] && c.scale == [true; 3];
+    let t = if all { *target } else { chosen(target, c, c.order) };
+    let mut m: Wide = [[0.0; 3]; 3];
+    let mut box_size = 1.0;
+    for i in 0..3 {
+        let mut long = 0.0;
+        for j in 0..3 {
+            m[i][j] = f64::from(t.matrix[i][j]);
+            long += m[i][j] * m[i][j];
+        }
+        box_size *= root(long);
+    }
+    // the inverse, by rows but for the volume: the cofactors
+    let f = cofactors(&m);
+    let volume = m[0][0] * f[0][0] + m[0][1] * f[0][1] + m[0][2] * f[0][2];
+    if !(volume.abs() > LEAST_VOLUME * box_size) {
+        return refuse(INVALID_FLAT);
+    }
+    let from = match armature {
+        Some(a) => *a,
+        None => cleared(),
+    };
+    let taken = |v: [f64; 3]| -> [f32; 3] {
+        let mut out = [0.0f32; 3];
+        for j in 0..3 {
+            out[j] = single((v[0] * f[j][0] + v[1] * f[j][1] + v[2] * f[j][2]) / volume);
+        }
+        out
+    };
+    let mut inverse = cleared();
+    for i in 0..3 {
+        let a = from.matrix[i];
+        inverse.matrix[i] = taken([f64::from(a[0]), f64::from(a[1]), f64::from(a[2])]);
+    }
+    let mut d = [0.0; 3];
+    for k in 0..3 {
+        d[k] = f64::from(from.location[k]) - f64::from(t.location[k]);
+    }
+    inverse.location = taken(d);
+    if !fits(&inverse, MOST_SCALE, MOST_LENGTH) {
+        return refuse(INVALID_NUMBER);
+    }
+    Inverted { status: STATUS_DONE, invalid: INVALID_NONE, inverse: inverse }
+}

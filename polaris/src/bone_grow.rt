@@ -1,0 +1,387 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// New bones from the ones that are there: Blender 5.3.1's
+// Extrude (armature.extrude), Duplicate (armature.duplicate), Fill Between
+// Joints (armature.fill) and AutoName by side (armature.autoside_names).
+//
+//   let r = bone_grow::extrude(&bones);
+//   let r = bone_grow::duplicate(&bones, active);
+//   let r = bone_grow::fill(&bones, active, cursor);
+//   let r = bone_grow::name_by_side(&bones, axis);
+//   // r.status STATUS_DONE: r.bones, r.from[i], the bone that bone i was or
+//   // came from, and r.active
+//
+// Measured:
+// - Extrude gives each visible bone whose tail is selected a connected
+//   child of no length at the tail. A bone with only its head selected gets
+//   a sister at the head instead, unless it is connected to a parent that is
+//   seen, or its parent comes later in the list with a selected tail. Both
+//   take the tail's radius, a roll of 0 and no lock.
+// - Duplicate copies the bones with both ends selected. A copy hangs on the
+//   copy of its parent; when the parent was not copied, on the parent
+//   itself, not connected. A connected bone counts as selected at its head
+//   when its parent's tail is, also under a hidden parent.
+// - Fill takes the selected tails and the selected heads that are not
+//   connected, a head on the tail of its parent as one point. From one
+//   point the bone goes to the cursor and hangs on no other. Between two it
+//   goes from one to the other: it starts at a tail when the other point is
+//   only a head; when both are heads or both are tails, away from the active
+//   bone, else from the point nearer to the cursor. It is connected to the
+//   bone whose tail it starts at, or hangs on the one whose head it is.
+// - AutoName takes a side at the end of the name off (.L .R .Fr .Bk .Top
+//   .Bot) and puts on the one where the bone's head is, or its tail when the
+//   head is on the middle. Locked bones keep their names.
+
+use crate::bone_edit::Names;
+use crate::bone_tree::{check, Bone, INVALID_COUNT, INVALID_NONE, INVALID_SETTING, MOST_BONES, MOST_LENGTH};
+use crate::vertex_group_lists::{free_name_in, NAME_BYTES};
+use std::collections::BTreeSet;
+
+pub const STATUS_DONE: usize = 0;
+pub const STATUS_INVALID: usize = 1;
+pub const STATUS_NOTHING: usize = 2; // nothing selected to work on: Blender changes nothing
+pub const STATUS_REFUSED: usize = 3; // Fill: Blender refuses; `reason` says why
+
+// `reason` with STATUS_INVALID is one of bone_tree.rt's INVALID_ values
+// (INVALID_SETTING: no such active bone or axis, or a cursor not finite).
+pub const REFUSED_POINTS: usize = 6; // more than two points
+pub const REFUSED_SAME: usize = 7;   // both ends of one bone
+
+pub const AXIS_X: usize = 0; // .R and .L
+pub const AXIS_Y: usize = 1; // .Fr and .Bk
+pub const AXIS_Z: usize = 2; // .Bot and .Top
+
+const NONE: usize = usize::MAX;
+const MIDDLE: f32 = 1e-6;
+
+pub struct Grown {
+    pub status: usize,
+    pub reason: usize,
+    pub bad: usize,       // the bone an INVALID_ answer is about
+    pub bones: Vec<Bone>, // empty unless done
+    pub from: Vec<Option<usize>>,
+    pub active: Option<usize>,
+}
+
+fn without(status: usize, why: usize, bad: usize) -> Grown {
+    Grown { status: status, reason: why, bad: bad, bones: Vec::new(), from: Vec::new(), active: None }
+}
+
+fn same_place(a: [f32; 3], b: [f32; 3]) -> bool {
+    a[0] == b[0] && a[1] == b[1] && a[2] == b[2]
+}
+
+fn names_of(bones: &Vec<Bone>) -> Names {
+    let mut taken = BTreeSet::new();
+    for b in bones {
+        taken.insert(b.name.clone());
+    }
+    Names::of(taken)
+}
+
+fn free(names: &mut Names, wanted: &String) -> String {
+    if names.taken.contains(wanted) && wanted.len() <= NAME_BYTES {
+        return names.next(wanted);
+    }
+    let out = free_name_in(&names.taken, wanted);
+    names.taken.insert(out.clone());
+    out
+}
+
+fn done(bones: Vec<Bone>, from: Vec<Option<usize>>, active: Option<usize>) -> Grown {
+    if bones.len() > MOST_BONES {
+        return without(STATUS_INVALID, INVALID_COUNT, 0);
+    }
+    Grown { status: STATUS_DONE, reason: INVALID_NONE, bad: 0, bones: bones, from: from, active: active }
+}
+
+fn refused(bones: &Vec<Bone>, active: Option<usize>) -> Option<Grown> {
+    let [why, bad] = check(bones);
+    if why != INVALID_NONE {
+        return Some(without(STATUS_INVALID, why, bad));
+    }
+    if let Some(a) = active {
+        if a >= bones.len() {
+            return Some(without(STATUS_INVALID, INVALID_SETTING, 0));
+        }
+    }
+    None
+}
+
+fn unselected(bones: &Vec<Bone>) -> (Vec<Bone>, Vec<Option<usize>>) {
+    let mut out = bones.clone();
+    let mut from = Vec::new();
+    for i in 0..out.len() {
+        if !out[i].hidden {
+            out[i].ends = [false; 2];
+        }
+        from.push(Some(i));
+    }
+    (out, from)
+}
+
+/// Extrude. The new bones have no length yet: the tool then moves their
+/// tails, which are selected.
+pub fn extrude(bones: &Vec<Bone>) -> Grown {
+    if let Some(r) = refused(bones, None) {
+        return r;
+    }
+    let mut names = names_of(bones);
+    let (mut out, mut from) = unselected(bones);
+    let mut active = None;
+    for i in 0..bones.len() {
+        let b = &bones[i];
+        let at_tail = b.ends[1];
+        // A parent that is seen grows from its tail for a connected bone, and so
+        // does one further down the list whose tail is still selected here.
+        let held = match b.parent {
+            Some(p) => !bones[p].hidden && (b.connected || (p > i && bones[p].ends[1])),
+            None => false,
+        };
+        if b.hidden || !(at_tail || (b.ends[0] && !held)) {
+            continue;
+        }
+        let mut n = b.clone();
+        n.name = names.next(&b.name);
+        n.roll = 0.0;
+        n.locked = false;
+        n.ends = [false, true];
+        if at_tail {
+            n.head = b.tail;
+            n.parent = Some(i);
+            n.connected = true;
+        }
+        n.tail = n.head;
+        n.head_radius = b.tail_radius;
+        active = Some(out.len());
+        out.push(n);
+        from.push(Some(i));
+    }
+    match active {
+        Some(_) => done(out, from, active),
+        None => without(STATUS_NOTHING, INVALID_NONE, 0),
+    }
+}
+
+/// Duplicate. A copied active bone hands that on to its copy.
+pub fn duplicate(bones: &Vec<Bone>, active: Option<usize>) -> Grown {
+    if let Some(r) = refused(bones, active) {
+        return r;
+    }
+    // The selection as it was given decides whether there is work, even if
+    // the parents' tails below then leave no bone to copy.
+    let mut any = false;
+    for b in bones {
+        any = any || (b.ends[0] && b.ends[1] && !b.hidden);
+    }
+    if !any {
+        return without(STATUS_NOTHING, INVALID_NONE, 0);
+    }
+    let mut names = names_of(bones);
+    // A connected bone's head goes by its parent's tail, a hidden one too.
+    let mut told = bones.clone();
+    for i in 0..bones.len() {
+        if let (Some(p), true) = (bones[i].parent, bones[i].connected) {
+            told[i].ends[0] = bones[p].ends[1];
+        }
+    }
+    let bones = &told;
+    let (mut out, mut from) = unselected(bones);
+    let mut copy = vec![NONE; bones.len()];
+    for i in 0..bones.len() {
+        if bones[i].ends[0] && bones[i].ends[1] && !bones[i].hidden {
+            copy[i] = out.len();
+            let mut n = bones[i].clone();
+            n.name = names.next(&n.name);
+            out.push(n);
+            from.push(Some(i));
+        }
+    }
+    for k in bones.len()..out.len() {
+        if let Some(p) = out[k].parent {
+            if copy[p] != NONE {
+                out[k].parent = Some(copy[p]);
+            } else {
+                out[k].connected = false;
+            }
+        }
+    }
+    let active = match active {
+        Some(a) => Some(if copy[a] != NONE { copy[a] } else { a }),
+        None => None,
+    };
+    done(out, from, active)
+}
+
+struct Point {
+    at: [f32; 3],
+    head: Option<usize>, // the last bone whose head it is
+    tail: Option<usize>, // and whose tail
+}
+
+// A head and the tail of its bone's parent are one point where they meet.
+fn add_point(points: &mut Vec<Point>, bones: &Vec<Bone>, at: [f32; 3], bone: usize, tail: bool) {
+    let mut k = 0;
+    while k < points.len() {
+        let kin = match (tail, points[k].head, points[k].tail) {
+            (true, Some(child), _) => bones[child].parent == Some(bone),
+            (false, _, Some(p)) => bones[bone].parent == Some(p),
+            _ => false,
+        };
+        if kin && same_place(points[k].at, at) {
+            break;
+        }
+        k += 1;
+    }
+    if k == points.len() {
+        points.push(Point { at: at, head: None, tail: None });
+    }
+    if tail {
+        points[k].tail = Some(bone);
+    } else {
+        points[k].head = Some(bone);
+    }
+}
+
+fn apart(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let d = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
+}
+
+/// Fill Between Joints. `cursor` is the 3D cursor in the armature's space.
+pub fn fill(bones: &Vec<Bone>, active: Option<usize>, cursor: [f32; 3]) -> Grown {
+    if let Some(r) = refused(bones, active) {
+        return r;
+    }
+    for x in cursor {
+        if !(x <= MOST_LENGTH && x >= -MOST_LENGTH) {
+            return without(STATUS_INVALID, INVALID_SETTING, 0);
+        }
+    }
+    let mut points: Vec<Point> = Vec::new();
+    for i in 0..bones.len() {
+        let b = &bones[i];
+        if !b.hidden && b.ends[0] && !b.connected {
+            add_point(&mut points, bones, b.head, i, false);
+        }
+        if !b.hidden && b.ends[1] {
+            add_point(&mut points, bones, b.tail, i, true);
+        }
+        if points.len() > 2 {
+            return without(STATUS_REFUSED, REFUSED_POINTS, i);
+        }
+    }
+    if points.is_empty() {
+        return without(STATUS_NOTHING, INVALID_NONE, 0);
+    }
+    let (mut parent, mut connected) = (None, false);
+    let (head, tail);
+    if points.len() == 1 {
+        head = points[0].at;
+        tail = cursor;
+    } else {
+        let (a, b) = (&points[0], &points[1]);
+        let both = |x: Option<usize>, y: Option<usize>| -> bool { x.is_some() && x == y };
+        if both(a.head, b.tail) || both(a.tail, b.head) {
+            return without(STATUS_REFUSED, REFUSED_SAME, a.head.unwrap_or(0));
+        }
+        let first = if (a.head.is_some() && b.head.is_some()) || (a.tail.is_some() && b.tail.is_some()) {
+            if both(active, a.head) || both(active, a.tail) {
+                false
+            } else if both(active, b.head) || both(active, b.tail) {
+                true
+            } else {
+                apart(a.at, cursor) < apart(b.at, cursor)
+            }
+        } else {
+            a.tail.is_some()
+        };
+        let (from, to) = if first { (a, b) } else { (b, a) };
+        head = from.at;
+        tail = to.at;
+        parent = if from.tail.is_some() { from.tail } else { from.head };
+        connected = from.tail.is_some();
+    }
+    let mut names = names_of(bones);
+    let (mut out, mut from) = unselected(bones);
+    out.push(Bone { name: free(&mut names, &"Bone".to_string()), head: head, tail: tail, roll: 0.0, parent: parent, connected: connected, hidden: false, locked: false, ends: [false, true], head_radius: 0.1, tail_radius: 0.05 });
+    from.push(None);
+    let new = out.len() - 1;
+    done(out, from, Some(new))
+}
+
+fn ends_with(name: &Vec<u8>, side: &str) -> bool {
+    let s = side.as_bytes();
+    let n = s.len();
+    if name.len() < n + 2 || name[name.len() - n - 1] != b'.' {
+        return false;
+    }
+    for k in 0..n {
+        if name[name.len() - n + k] != s[k] {
+            return false;
+        }
+    }
+    true
+}
+
+/// AutoName by side, for the selected bones.
+pub fn name_by_side(bones: &Vec<Bone>, axis: usize) -> Grown {
+    if let Some(r) = refused(bones, None) {
+        return r;
+    }
+    let sides = match axis {
+        AXIS_X => ["R", "L"],
+        AXIS_Y => ["Fr", "Bk"],
+        AXIS_Z => ["Bot", "Top"],
+        _ => return without(STATUS_INVALID, INVALID_SETTING, 0),
+    };
+    let mut names = names_of(bones);
+    let mut out = bones.clone();
+    let mut from = Vec::new();
+    let mut any = false;
+    for i in 0..bones.len() {
+        from.push(Some(i));
+        let b = &bones[i];
+        if !(b.ends[0] && b.ends[1]) || b.hidden || b.locked {
+            continue;
+        }
+        any = true;
+        let x = if b.head[axis].abs() < MIDDLE { b.tail[axis] } else { b.head[axis] };
+        if x == 0.0 {
+            continue;
+        }
+        let side = if x < 0.0 { sides[0] } else { sides[1] };
+        let mut name = b.name.as_bytes().to_vec();
+        loop {
+            let mut cut = 0;
+            for s in ["L", "R", "Fr", "Bk", "Top", "Bot"] {
+                if ends_with(&name, s) {
+                    cut = s.len() + 1;
+                }
+            }
+            if cut == 0 {
+                break;
+            }
+            name.truncate(name.len() - cut);
+        }
+        // cut to leave room for the side, but no character in two
+        let mut end = name.len();
+        if end > NAME_BYTES - 2 - side.len() {
+            end = NAME_BYTES - 2 - side.len();
+            while end > 0 && name[end] & 0xC0 == 0x80 {
+                end -= 1;
+            }
+        }
+        name.truncate(end);
+        name.push(b'.');
+        for c in side.as_bytes() {
+            name.push(*c);
+        }
+        let name = String::from_utf8_lossy(&name).to_string();
+        if name != b.name {
+            out[i].name = free(&mut names, &name);
+            names.release(&b.name);
+        }
+    }
+    if any { done(out, from, None) } else { without(STATUS_NOTHING, INVALID_NONE, 0) }
+}

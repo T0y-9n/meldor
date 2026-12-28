@@ -1,0 +1,743 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The vertex group list tools of Blender 5.3.1's Data panel and Weights
+// menu: sort by name or by bones, duplicate, add, move,
+// remove, remove from, lock, assign, assign to a new group, and the active
+// vertex's copy, paste and delete.
+//
+// Groups holds the list as the panel shows it (names, locks, active) and,
+// for each vertex, its groups with their weights in the vertex's own
+// order. That order is kept as Blender keeps it: a taken-out group leaves
+// its place to the vertex's last one, and new ones go to the end.
+//
+// Sort by name is the one with surprises: the order is not transitive for
+// names that mix leading zeros, dots and shorter names, so the result
+// depends on which pairs are compared. name_before and the bottom-up merge
+// in sort_by_name reproduce it.
+//
+// Every function returns a new Groups. When the input is refused, status is
+// STATUS_INVALID, invalid says why and groups is the input unchanged.
+
+pub const NAME_BYTES: usize = 63; // the longest name Blender keeps, in UTF-8 bytes
+
+pub const UP: usize = 0;
+pub const DOWN: usize = 1;
+
+pub const ACTION_TOGGLE: usize = 0;
+pub const ACTION_LOCK: usize = 1;
+pub const ACTION_UNLOCK: usize = 2;
+pub const ACTION_INVERT: usize = 3;
+
+pub const MASK_ALL: usize = 0;
+pub const MASK_ACTIVE: usize = 1;       // Blender's "Selected"
+pub const MASK_OTHERS: usize = 2;       // "Unselected"
+pub const MASK_ACTIVE_OTHERS: usize = 3; // "Invert Unselected": the opposite for the others
+
+pub const STATUS_DONE: usize = 0;
+pub const STATUS_INVALID: usize = 1;
+
+pub const INVALID_NONE: usize = 0;
+pub const INVALID_NAME: usize = 1;    // empty, too long, holding a NUL, or used twice
+pub const INVALID_COUNT: usize = 2;   // locks or selection of another length, or no group to work on
+pub const INVALID_GROUP: usize = 3;   // a group out of range (the active one too), or twice in one vertex
+pub const INVALID_WEIGHT: usize = 4;  // not finite or outside 0..1
+pub const INVALID_LOCKED: usize = 5;  // the group to change is locked (Blender refuses too)
+pub const INVALID_VERTEX: usize = 6;  // the active vertex is out of range or not selected
+pub const INVALID_BONES: usize = 7;   // a bone name used twice, a parent out of range, or a loop
+pub const INVALID_SETTING: usize = 8; // an unknown direction, action or mask
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Groups {
+    pub names: Vec<String>,
+    pub locks: Vec<bool>,
+    pub active: usize, // 0 when there are no groups
+    pub vertices: Vec<Vec<(usize, f32)>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bone {
+    pub name: String,
+    pub parent: Option<usize>, // index in the same list
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Listed {
+    pub status: usize,
+    pub invalid: usize,
+    pub changed: bool,
+    pub groups: Groups,
+}
+
+fn refused(g: &Groups, why: usize) -> Listed {
+    Listed { status: STATUS_INVALID, invalid: why, changed: false, groups: g.clone() }
+}
+
+fn done(before: &Groups, after: Groups) -> Listed {
+    Listed { status: STATUS_DONE, invalid: INVALID_NONE, changed: *before != after, groups: after }
+}
+
+fn weight_ok(x: f32) -> bool {
+    x.is_finite() && x >= 0.0 && x <= 1.0
+}
+
+/// INVALID_NONE when the groups are consistent.
+pub fn check(g: &Groups) -> usize {
+    let n = g.names.len();
+    let mut seen: std::collections::BTreeSet<Vec<u8>> = std::collections::BTreeSet::new();
+    for name in &g.names {
+        let s = name.as_bytes().to_vec();
+        if s.is_empty() || s.len() > NAME_BYTES || s.contains(&0) || !seen.insert(s) {
+            return INVALID_NAME;
+        }
+    }
+    if g.locks.len() != n {
+        return INVALID_COUNT;
+    }
+    if g.active >= n && !(n == 0 && g.active == 0) {
+        return INVALID_GROUP;
+    }
+    let mut last: Vec<usize> = vec![0; n]; // the last vertex (from 1) that had the group
+    for v in 0..g.vertices.len() {
+        for &(k, x) in &g.vertices[v] {
+            if k >= n || last[k] == v + 1 {
+                return INVALID_GROUP;
+            }
+            last[k] = v + 1;
+            if !weight_ok(x) {
+                return INVALID_WEIGHT;
+            }
+        }
+    }
+    INVALID_NONE
+}
+
+// For the tools that need a group.
+fn check_some(g: &Groups) -> usize {
+    let why = check(g);
+    if why == INVALID_NONE && g.names.is_empty() {
+        return INVALID_COUNT;
+    }
+    why
+}
+
+fn find(list: &Vec<(usize, f32)>, group: usize) -> Option<usize> {
+    for i in 0..list.len() {
+        if list[i].0 == group {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn put(list: &mut Vec<(usize, f32)>, group: usize, weight: f32) {
+    match find(list, group) {
+        Some(i) => list[i].1 = weight,
+        None => list.push((group, weight)),
+    }
+}
+
+// The vertex's last group takes the place of the one taken out.
+fn take(list: &mut Vec<(usize, f32)>, group: usize) {
+    if let Some(i) = find(list, group) {
+        list.swap_remove(i);
+    }
+}
+
+fn digit(c: u8) -> bool {
+    c >= b'0' && c <= b'9'
+}
+
+fn lower(c: u8) -> u8 {
+    if c >= b'A' && c <= b'Z' { c + 32 } else { c }
+}
+
+// The end of the digits from i.
+fn digits_end(s: &[u8], i: usize) -> usize {
+    let mut k = i;
+    while k < s.len() && digit(s[k]) {
+        k += 1;
+    }
+    k
+}
+
+// Compares two runs of digits as numbers of any length: -1, 0 or 1.
+fn compare_numbers(a: &[u8], b: &[u8]) -> i32 {
+    let mut i = 0;
+    while i < a.len() && a[i] == b'0' {
+        i += 1;
+    }
+    let mut j = 0;
+    while j < b.len() && b[j] == b'0' {
+        j += 1;
+    }
+    let (la, lb) = (a.len() - i, b.len() - j);
+    if la != lb {
+        return if la < lb { -1 } else { 1 };
+    }
+    for k in 0..la {
+        if a[i + k] != b[j + k] {
+            return if a[i + k] < b[j + k] { -1 } else { 1 };
+        }
+    }
+    0
+}
+
+/// Whether name a may stand before name b (true for equal names) in
+/// Blender's Sort by Name. Digits compare as numbers, a dot comes before
+/// anything else and ASCII letters compare without case. As soon as either
+/// name ends, the first pair of equal numbers written with a different
+/// number of digits decides (fewer first), and without one the plain bytes.
+pub fn name_before(a: &str, b: &str) -> bool {
+    let (s, t) = (a.as_bytes(), b.as_bytes());
+    let (mut i, mut j) = (0, 0);
+    let mut zeros = 0;
+    loop {
+        if i < s.len() && j < t.len() && digit(s[i]) && digit(t[j]) {
+            let (ei, ej) = (digits_end(s, i), digits_end(t, j));
+            let c = compare_numbers(&s[i..ei], &t[j..ej]);
+            if c != 0 {
+                return c < 0;
+            }
+            if zeros == 0 && ei - i != ej - j {
+                zeros = if ei - i < ej - j { -1 } else { 1 };
+            }
+            i = ei;
+            j = ej;
+        }
+        if i >= s.len() || j >= t.len() {
+            break;
+        }
+        let (c, d) = (lower(s[i]), lower(t[j]));
+        if c != d {
+            if c == b'.' {
+                return true;
+            }
+            if d == b'.' {
+                return false;
+            }
+            return c < d;
+        }
+        i += 1;
+        j += 1;
+    }
+    if zeros != 0 {
+        return zeros < 0;
+    }
+    s <= t
+}
+
+// Puts the groups in the given order (old indices); the active group stays
+// the active one.
+fn reordered(g: &Groups, order: &Vec<usize>) -> Groups {
+    let mut place = vec![0; order.len()];
+    let mut names: Vec<String> = Vec::with_capacity(order.len());
+    let mut locks: Vec<bool> = Vec::with_capacity(order.len());
+    for new in 0..order.len() {
+        let old = order[new];
+        place[old] = new;
+        names.push(g.names[old].clone());
+        locks.push(g.locks[old]);
+    }
+    let mut vertices = g.vertices.clone();
+    for list in &mut vertices {
+        for e in list {
+            e.0 = place[e.0];
+        }
+    }
+    let active = if order.is_empty() { 0 } else { place[g.active] };
+    Groups { names, locks, active, vertices }
+}
+
+/// Sort by Name.
+pub fn sort_by_name(g: &Groups) -> Listed {
+    let why = check(g);
+    if why != INVALID_NONE {
+        return refused(g, why);
+    }
+    // Merges runs of 1, 2, 4... from the start; which pairs meet matters.
+    let n = g.names.len();
+    let mut from: Vec<usize> = (0..n).collect();
+    let mut width = 1;
+    while width < n {
+        let mut to: Vec<usize> = Vec::with_capacity(n);
+        let mut start = 0;
+        while start < n {
+            let mid = (start + width).min(n);
+            let end = (mid + width).min(n);
+            let (mut a, mut b) = (start, mid);
+            while a < mid && b < end {
+                if name_before(&g.names[from[a]], &g.names[from[b]]) {
+                    to.push(from[a]);
+                    a += 1;
+                } else {
+                    to.push(from[b]);
+                    b += 1;
+                }
+            }
+            to.extend_from_slice(&from[a..mid]);
+            to.extend_from_slice(&from[b..end]);
+            start = end;
+        }
+        from = to;
+        width *= 2;
+    }
+    done(g, reordered(g, &from))
+}
+
+/// Sort by Bone Hierarchy: the groups named like a bone first, each bone
+/// followed by its children (roots and siblings in the list's order), then
+/// the other groups as they were.
+pub fn sort_by_bones(g: &Groups, bones: &Vec<Bone>) -> Listed {
+    let why = check(g);
+    if why != INVALID_NONE {
+        return refused(g, why);
+    }
+    let mut group_of: std::collections::BTreeMap<Vec<u8>, usize> = std::collections::BTreeMap::new();
+    for i in 0..g.names.len() {
+        group_of.insert(g.names[i].as_bytes().to_vec(), i);
+    }
+    let mut seen: std::collections::BTreeSet<Vec<u8>> = std::collections::BTreeSet::new();
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); bones.len()];
+    let mut stack: Vec<usize> = Vec::new();
+    for back in 0..bones.len() {
+        let i = bones.len() - 1 - back; // last first, so that the stack gives the first
+        if !seen.insert(bones[i].name.as_bytes().to_vec()) {
+            return refused(g, INVALID_BONES);
+        }
+        match bones[i].parent {
+            None => stack.push(i),
+            Some(p) if p < bones.len() => children[p].push(i),
+            Some(_) => return refused(g, INVALID_BONES),
+        }
+    }
+    let mut order: Vec<usize> = Vec::with_capacity(g.names.len());
+    let mut used = vec![false; g.names.len()];
+    let mut visited = 0;
+    while let Some(i) = stack.pop() {
+        visited += 1;
+        if let Some(&k) = group_of.get(bones[i].name.as_bytes()) {
+            order.push(k);
+            used[k] = true;
+        }
+        for &c in &children[i] {
+            stack.push(c);
+        }
+    }
+    if visited != bones.len() {
+        return refused(g, INVALID_BONES); // bones that hang from each other in a loop
+    }
+    for k in 0..used.len() {
+        if !used[k] {
+            order.push(k);
+        }
+    }
+    done(g, reordered(g, &order))
+}
+
+// The first bytes of a name, at most `most`, without cutting a character.
+fn cut(s: &[u8], most: usize) -> Vec<u8> {
+    let mut end = s.len();
+    if end > most {
+        end = most;
+        while end > 0 && s[end] & 0xC0 == 0x80 {
+            end -= 1;
+        }
+    }
+    s[..end].to_vec()
+}
+
+// Blender counts in a signed 32-bit number.
+const MOST_NUMBER: i64 = 2147483647;
+const LEAST_NUMBER: i64 = -2147483648;
+
+// A dot, a minus below 0 and the number, with at least three digits.
+fn number_tail(number: i64) -> Vec<u8> {
+    let mut back: Vec<u8> = Vec::new();
+    let mut n = if number < 0 { -number } else { number };
+    while n > 0 || back.len() < 3 {
+        back.push(b'0' + (n % 10) as u8);
+        n /= 10;
+    }
+    if number < 0 {
+        back.push(b'-');
+    }
+    back.push(b'.');
+    back.reverse();
+    back
+}
+
+/// The name Blender gives a new group: the wanted one, cut to 63 bytes, or
+/// when it is taken the first free of base.001, base.002... A number after
+/// the last dot is counted on from (up to 2147483647; a larger one, or one
+/// with a sign, is part of the base). After 2147483647 comes -2147483648
+/// and on from there, as measured on Linux and on Windows.
+pub fn free_name(taken: &Vec<String>, wanted: &str) -> String {
+    let mut have = std::collections::BTreeSet::new();
+    for name in taken {
+        have.insert(name.clone());
+    }
+    free_name_in(&have, wanted)
+}
+
+/// The same with the taken names in a set, for many names in a row.
+pub fn free_name_in(have: &std::collections::BTreeSet<String>, wanted: &str) -> String {
+    let have = |name: &Vec<u8>| -> bool { have.contains(&String::from_utf8_lossy(name).to_string()) };
+    let mut out = cut(wanted.as_bytes(), NAME_BYTES);
+    if have(&out) {
+        let mut base = out.clone();
+        let mut number: i64 = 0;
+        let mut first = out.len(); // the first digit of the number at the end
+        while first > 0 && digit(out[first - 1]) {
+            first -= 1;
+        }
+        if first > 0 && first < out.len() && out[first - 1] == b'.' {
+            let mut value: i64 = 0;
+            for k in first..out.len() {
+                if value <= MOST_NUMBER {
+                    value = value * 10 + (out[k] - b'0') as i64;
+                }
+            }
+            if value <= MOST_NUMBER {
+                number = value;
+                base.truncate(first - 1);
+            }
+        }
+        while have(&out) {
+            number = if number == MOST_NUMBER { LEAST_NUMBER } else { number + 1 };
+            let tail = number_tail(number);
+            out = cut(&base, NAME_BYTES - tail.len());
+            out.extend_from_slice(&tail);
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+// Whether the name holds "_copy" somewhere.
+fn holds_copy(s: &[u8]) -> bool {
+    let mark = b"_copy";
+    let mut i = 0;
+    while i + mark.len() <= s.len() {
+        if s[i..i + mark.len()] == mark[..] {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Duplicate Vertex Group: a new last group with the active one's lock and
+/// weights, which becomes active. The name gets "_copy" unless it already
+/// holds it somewhere.
+pub fn duplicate(g: &Groups) -> Listed {
+    let why = check_some(g);
+    if why != INVALID_NONE {
+        return refused(g, why);
+    }
+    let mut out = g.clone();
+    let mut wanted = g.names[g.active].as_bytes().to_vec();
+    if !holds_copy(&wanted) {
+        wanted.extend_from_slice(b"_copy");
+    }
+    out.names.push(free_name(&g.names, &String::from_utf8_lossy(&wanted).to_string()));
+    out.locks.push(g.locks[g.active]);
+    out.active = g.names.len();
+    for list in &mut out.vertices {
+        if let Some(i) = find(list, g.active) {
+            let x = list[i].1;
+            list.push((out.active, x));
+        }
+    }
+    done(g, out)
+}
+
+/// Add Vertex Group: an empty, unlocked last group named "Group", active.
+pub fn add(g: &Groups) -> Listed {
+    let why = check(g);
+    if why != INVALID_NONE {
+        return refused(g, why);
+    }
+    let mut out = g.clone();
+    out.names.push(free_name(&g.names, "Group"));
+    out.locks.push(false);
+    out.active = g.names.len();
+    done(g, out)
+}
+
+/// Move Vertex Group: the active group one place UP or DOWN; at the end of
+/// the list nothing happens.
+pub fn move_active(g: &Groups, direction: usize) -> Listed {
+    let why = check_some(g);
+    if why != INVALID_NONE {
+        return refused(g, why);
+    }
+    let n = g.names.len();
+    let other = match direction {
+        UP if g.active > 0 => g.active - 1,
+        DOWN if g.active + 1 < n => g.active + 1,
+        UP | DOWN => g.active,
+        _ => return refused(g, INVALID_SETTING),
+    };
+    let mut order: Vec<usize> = (0..n).collect();
+    order.swap(g.active, other);
+    done(g, reordered(g, &order))
+}
+
+// Takes out the marked groups one after the other, first to last. The
+// active index goes down by one for each at or before it.
+fn without(g: &Groups, gone: &Vec<bool>) -> Groups {
+    let mut place = vec![0; gone.len()];
+    let mut names: Vec<String> = Vec::new();
+    let mut locks: Vec<bool> = Vec::new();
+    let mut active = g.active;
+    for k in 0..gone.len() {
+        place[k] = names.len();
+        if !gone[k] {
+            names.push(g.names[k].clone());
+            locks.push(g.locks[k]);
+        } else if active > 0 && active >= names.len() {
+            active -= 1;
+        }
+    }
+    let mut vertices = g.vertices.clone();
+    for list in &mut vertices {
+        let mut out: Vec<usize> = Vec::new();
+        for e in &*list {
+            if gone[e.0] {
+                out.push(e.0);
+            }
+        }
+        out.sort_unstable();
+        for k in out {
+            take(list, k);
+        }
+        for e in list {
+            e.0 = place[e.0];
+        }
+    }
+    Groups { names, locks, active, vertices }
+}
+
+/// Remove Vertex Group: the active one, locked or not. The one before it
+/// becomes active.
+pub fn remove_active(g: &Groups) -> Listed {
+    let why = check_some(g);
+    if why != INVALID_NONE {
+        return refused(g, why);
+    }
+    let mut gone = vec![false; g.names.len()];
+    gone[g.active] = true;
+    done(g, without(g, &gone))
+}
+
+/// Remove All Groups (locked ones too) or, with only_unlocked, Remove All
+/// Unlocked Groups.
+pub fn remove_all(g: &Groups, only_unlocked: bool) -> Listed {
+    let why = check(g);
+    if why != INVALID_NONE {
+        return refused(g, why);
+    }
+    let mut gone = vec![true; g.names.len()];
+    if only_unlocked {
+        for k in 0..gone.len() {
+            gone[k] = !g.locks[k];
+        }
+    }
+    done(g, without(g, &gone))
+}
+
+/// Remove from Vertex Group. The active group must not be locked. With
+/// all_groups the selected vertices lose every group, the locked ones too,
+/// and all_vertices has no effect (as in Blender). Otherwise the selected
+/// vertices, or all of them, lose the active group.
+pub fn remove_from(g: &Groups, selected: &Vec<bool>, all_groups: bool, all_vertices: bool) -> Listed {
+    let why = check_some(g);
+    if why != INVALID_NONE {
+        return refused(g, why);
+    }
+    if selected.len() != g.vertices.len() {
+        return refused(g, INVALID_COUNT);
+    }
+    if g.locks[g.active] {
+        return refused(g, INVALID_LOCKED);
+    }
+    let mut out = g.clone();
+    for v in 0..selected.len() {
+        if all_groups {
+            if selected[v] {
+                out.vertices[v].clear();
+            }
+        } else if selected[v] || all_vertices {
+            take(&mut out.vertices[v], g.active);
+        }
+    }
+    done(g, out)
+}
+
+/// Change the Lock On Vertex Groups. TOGGLE unlocks when any group of the
+/// mask is locked and locks otherwise; for MASK_ACTIVE_OTHERS it looks at
+/// the active group alone.
+pub fn set_locks(g: &Groups, action: usize, mask: usize) -> Listed {
+    let why = check_some(g);
+    if why != INVALID_NONE {
+        return refused(g, why);
+    }
+    if action > ACTION_INVERT || mask > MASK_ACTIVE_OTHERS {
+        return refused(g, INVALID_SETTING);
+    }
+    let mut what = action;
+    if action == ACTION_TOGGLE {
+        what = ACTION_LOCK;
+        for k in 0..g.locks.len() {
+            let looked = match mask {
+                MASK_ALL => true,
+                MASK_OTHERS => k != g.active,
+                _ => k == g.active,
+            };
+            if looked && g.locks[k] {
+                what = ACTION_UNLOCK;
+            }
+        }
+    }
+    let mut out = g.clone();
+    for k in 0..g.locks.len() {
+        let here = k == g.active;
+        let direct = mask == MASK_ALL || (mask == MASK_OTHERS) != here;
+        if direct {
+            out.locks[k] = match what {
+                ACTION_LOCK => true,
+                ACTION_UNLOCK => false,
+                _ => !g.locks[k],
+            };
+        } else if mask == MASK_ACTIVE_OTHERS && what != ACTION_INVERT {
+            out.locks[k] = what == ACTION_UNLOCK;
+        }
+    }
+    done(g, out)
+}
+
+/// Assign to Active Group: the selected vertices get the weight in the
+/// active group, which must not be locked.
+pub fn assign(g: &Groups, selected: &Vec<bool>, weight: f32) -> Listed {
+    let why = check_some(g);
+    if why != INVALID_NONE {
+        return refused(g, why);
+    }
+    if selected.len() != g.vertices.len() {
+        return refused(g, INVALID_COUNT);
+    }
+    if !weight_ok(weight) {
+        return refused(g, INVALID_WEIGHT);
+    }
+    if g.locks[g.active] {
+        return refused(g, INVALID_LOCKED);
+    }
+    let mut out = g.clone();
+    for v in 0..selected.len() {
+        if selected[v] {
+            put(&mut out.vertices[v], g.active, weight);
+        }
+    }
+    done(g, out)
+}
+
+/// Assign to New Group: add, then assign.
+pub fn assign_new(g: &Groups, selected: &Vec<bool>, weight: f32) -> Listed {
+    let added = add(g);
+    if added.status != STATUS_DONE {
+        return refused(g, added.invalid);
+    }
+    let r = assign(&added.groups, selected, weight);
+    if r.status != STATUS_DONE {
+        return refused(g, r.invalid);
+    }
+    done(g, r.groups)
+}
+
+// Checks for the active vertex's tools; None means no active vertex.
+fn check_vertex(g: &Groups, selected: &Vec<bool>, vertex: Option<usize>) -> usize {
+    let why = check_some(g);
+    if why != INVALID_NONE {
+        return why;
+    }
+    if selected.len() != g.vertices.len() {
+        return INVALID_COUNT;
+    }
+    match vertex {
+        Some(v) if v >= selected.len() || !selected[v] => INVALID_VERTEX,
+        _ => INVALID_NONE,
+    }
+}
+
+// One group of the active vertex onto the other selected ones. A vertex
+// that has the group when the active one has not gets 0 and stays in it.
+fn spread(out: &mut Groups, selected: &Vec<bool>, from: usize, group: usize) {
+    let source = find(&out.vertices[from], group).map(|i| out.vertices[from][i].1);
+    for v in 0..selected.len() {
+        if selected[v] && v != from {
+            match source {
+                Some(x) => put(&mut out.vertices[v], group, x),
+                None => {
+                    if find(&out.vertices[v], group).is_some() {
+                        put(&mut out.vertices[v], group, 0.0);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Copy Active: the active vertex's weights in every group, locked ones
+/// too, onto the other selected vertices.
+pub fn copy_vertex(g: &Groups, selected: &Vec<bool>, vertex: Option<usize>) -> Listed {
+    let why = check_vertex(g, selected, vertex);
+    if why != INVALID_NONE {
+        return refused(g, why);
+    }
+    let mut out = g.clone();
+    if let Some(v) = vertex {
+        for k in 0..g.names.len() {
+            spread(&mut out, selected, v, k);
+        }
+    }
+    done(g, out)
+}
+
+/// Paste Weight to Selected: one group of the active vertex onto the other
+/// selected vertices. The group must not be locked.
+pub fn paste_one(g: &Groups, selected: &Vec<bool>, vertex: Option<usize>, group: usize) -> Listed {
+    let why = check_vertex(g, selected, vertex);
+    if why != INVALID_NONE {
+        return refused(g, why);
+    }
+    if group >= g.names.len() {
+        return refused(g, INVALID_GROUP);
+    }
+    if g.locks[group] {
+        return refused(g, INVALID_LOCKED);
+    }
+    let mut out = g.clone();
+    if let Some(v) = vertex {
+        spread(&mut out, selected, v, group);
+    }
+    done(g, out)
+}
+
+/// Delete Weight: takes the active vertex, and only it, out of one group,
+/// which must not be locked.
+pub fn delete_one(g: &Groups, selected: &Vec<bool>, vertex: Option<usize>, group: usize) -> Listed {
+    let why = check_vertex(g, selected, vertex);
+    if why != INVALID_NONE {
+        return refused(g, why);
+    }
+    if group >= g.names.len() {
+        return refused(g, INVALID_GROUP);
+    }
+    if g.locks[group] {
+        return refused(g, INVALID_LOCKED);
+    }
+    let mut out = g.clone();
+    if let Some(v) = vertex {
+        take(&mut out.vertices[v], group);
+    }
+    done(g, out)
+}

@@ -1034,6 +1034,12 @@ static void childof_flush_tars(bConstraint *con, ListBaseT<bConstraintTarget> *l
   }
 }
 
+#ifdef WITH_MELDOR_PARENT_INVERSE
+extern "C" int meldor_child_of_inverse(const float parent[4][4],
+                                       const float armature[4][4],
+                                       float output[4][4]);
+#endif
+
 static void childof_evaluate(bConstraint *con,
                              bConstraintOb *cob,
                              ListBaseT<bConstraintTarget> *targets)
@@ -1114,9 +1120,15 @@ static void childof_evaluate(bConstraint *con,
 
   /* If requested, compute the inverse matrix from the computed parent matrix. */
   if (data->flag & CHILDOF_SET_INVERSE) {
-    invert_m4_m4(data->invmat, parmat);
-    if (cob->pchan != nullptr) {
-      mul_m4_series(data->invmat, data->invmat, cob->ob->object_to_world().ptr());
+    const float (*armature)[4] = cob->pchan ? cob->ob->object_to_world().ptr() : nullptr;
+#ifdef WITH_MELDOR_PARENT_INVERSE
+    if (!meldor_child_of_inverse(parmat, armature, data->invmat))
+#endif
+    {
+      invert_m4_m4(data->invmat, parmat);
+      if (armature) {
+        mul_m4_series(data->invmat, data->invmat, armature);
+      }
     }
 
     copy_m4_m4(inverse_matrix, data->invmat);

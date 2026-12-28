@@ -1,0 +1,130 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Apply Visual Transform for objects: the own location,
+// rotation and scale that put an object where its constraints have taken it,
+// as Blender 5.3.1's object.visual_transform_apply writes them.
+//
+//   let r = object_visual::apply(&child, &parent, &world);
+//   // r.status STATUS_DONE: r.object, with the new values
+//
+// Measured:
+// - The values lead from where the parent is seen now, with the parent
+//   inverse, to where the object is seen now. The deltas stay.
+// - Mirrored, all three scales are negative. Shear is left out.
+// - The rotation goes through a quaternion, and Euler angles to within half
+//   a turn of the old ones.
+
+use crate::constraints::{fits, sine_of, Place, MOST_LENGTH, MOST_SCALE};
+use crate::object_apply::{wrong_object, Object};
+use crate::object_parent::{joined, part, undone, valued, Child, Parent};
+use crate::rotation::{determinant, unit_columns, MODE_AXIS_ANGLE, MODE_QUATERNION};
+
+pub const STATUS_DONE: usize = 0;
+pub const STATUS_INVALID: usize = 1;
+
+pub const INVALID_NONE: usize = 0;
+pub const INVALID_NUMBER: usize = 1;  // a value not finite or past its limit, also in the result
+pub const INVALID_SETTING: usize = 2; // an unknown rotation mode
+pub const INVALID_FLAT: usize = 3;    // the place, or what the parent hands down, has no volume
+
+const LEAST_VOLUME: f32 = 1e-4; // of the box between three axes 1 long
+const CLOSE: f32 = 1e-6; // a turn that rounding can make
+const JUMP: f32 = 1e-3;
+const HALF: f32 = 3.1415927; // a turn
+const LEAST_LEAN: f32 = 2e-3; // of half the angle about an axis, its sine: below, the last digits of W tell the angle, and the axis can be any
+
+pub struct Applied {
+    pub status: usize,
+    pub invalid: usize,
+    pub object: Object, // as it was unless done
+    pub unsure: bool,   // rounding decides between two ways to write the rotation: Blender's may be the other
+}
+
+fn alike(a: &Object, b: &Object) -> bool {
+    for i in 0..4 {
+        if !((a.quaternion[i] - b.quaternion[i]).abs() < JUMP && (a.axis_angle[i] - b.axis_angle[i]).abs() < JUMP) {
+            return false;
+        }
+    }
+    (a.euler[0] - b.euler[0]).abs() < JUMP && (a.euler[1] - b.euler[1]).abs() < JUMP && (a.euler[2] - b.euler[2]).abs() < JUMP
+}
+
+// Whether the least further turn is written in another way.
+fn jumps(old: &Object, at: &Place, here: &Object) -> bool {
+    if old.mode == MODE_AXIS_ANGLE {
+        if sine_of(here.axis_angle[0] * 0.5).abs() < LEAST_LEAN {
+            return true;
+        }
+    } else if old.mode != MODE_QUATERNION {
+        // just half a turn from the old angle
+        for k in 0..3 {
+            if (here.euler[k] - old.euler[k]).abs() > HALF - 4.0 * CLOSE {
+                return true;
+            }
+        }
+    }
+    for i in 0..3 {
+        for step in [-CLOSE, CLOSE] {
+            let (a, b) = ((i + 1) % 3, (i + 2) % 3);
+            let mut p = *at;
+            for k in 0..3 {
+                p.matrix[k][a] = at.matrix[k][a] - step * at.matrix[k][b];
+                p.matrix[k][b] = at.matrix[k][b] + step * at.matrix[k][a];
+            }
+            if !alike(&valued(old, &p, true), here) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn flat(p: &Place) -> bool {
+    !(determinant(&unit_columns(&p.matrix)).abs() > LEAST_VOLUME)
+}
+
+fn sound(o: &Object) -> bool {
+    let mut most = 0.0f32;
+    for k in 0..3 {
+        most = most.max(o.location[k].abs()).max(o.scale[k].abs());
+        if !(o.location[k].abs() <= f32::MAX && o.scale[k].abs() <= f32::MAX && o.euler[k].abs() <= f32::MAX) {
+            return false;
+        }
+    }
+    most <= f32::MAX
+}
+
+pub fn apply(c: &Child, parent: &Parent, world: &Place) -> Applied {
+    let refuse = |invalid: usize| -> Applied { Applied { status: STATUS_INVALID, invalid: invalid, object: c.object, unsure: false } };
+    let own = wrong_object(&c.object);
+    if own != crate::object_apply::INVALID_NONE {
+        return refuse(if own == crate::object_apply::INVALID_SETTING { INVALID_SETTING } else { INVALID_NUMBER });
+    }
+    if !fits(world, MOST_SCALE, MOST_LENGTH) {
+        return refuse(INVALID_NUMBER);
+    }
+    let local = match parent {
+        Parent::Nothing => *world,
+        _ => {
+            let from = joined(&part(parent), &c.inverse);
+            if !fits(&from, MOST_SCALE, MOST_LENGTH) {
+                return refuse(INVALID_NUMBER);
+            }
+            if flat(&from) {
+                return refuse(INVALID_FLAT);
+            }
+            joined(&undone(&from), world)
+        }
+    };
+    if !fits(&local, MOST_SCALE, MOST_LENGTH) {
+        return refuse(INVALID_NUMBER);
+    }
+    if flat(&local) {
+        return refuse(INVALID_FLAT);
+    }
+    let object = valued(&c.object, &local, true);
+    if !sound(&object) {
+        return refuse(INVALID_NUMBER);
+    }
+    Applied { status: STATUS_DONE, invalid: INVALID_NONE, object: object, unsure: jumps(&c.object, &local, &object) }
+}

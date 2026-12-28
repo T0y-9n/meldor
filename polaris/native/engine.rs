@@ -543,27 +543,78 @@ pub unsafe extern "C" fn meldor_taper_points(
     stretch_points::taper(points, axis as usize, locked, lower, upper, factor) as i32
 }
 
-// SAFETY: input and output each address four contiguous columns of four
-// floats for this call. Read before writing. A zero result leaves output alone.
+fn affine(a: [[f32; 4]; 4]) -> Option<constraints::Place> {
+    if a[0][3] != 0.0 || a[1][3] != 0.0 || a[2][3] != 0.0 || a[3][3] != 1.0 {
+        return None;
+    }
+    let xyz = |v: [f32; 4]| [v[0], v[1], v[2]];
+    Some(constraints::Place {
+        matrix: [xyz(a[0]), xyz(a[1]), xyz(a[2])],
+        location: xyz(a[3]),
+    })
+}
+
+fn columns(p: &constraints::Place) -> [[f32; 4]; 4] {
+    let col = |v: [f32; 3], w| [v[0], v[1], v[2], w];
+    let m = p.matrix;
+    [col(m[0], 0.0), col(m[1], 0.0), col(m[2], 0.0), col(p.location, 1.0)]
+}
+
+// SAFETY: Non-null pointers address four columns of four floats for this call.
+// Inputs are copied before writing. A zero return leaves the output untouched.
 #[no_mangle]
 pub unsafe extern "C" fn meldor_object_parent_inverse(input: *const [[f32; 4]; 4],
                                                        output: *mut [[f32; 4]; 4]) -> i32 {
     if input.is_null() || output.is_null() {
         return 0;
     }
-    let a = unsafe { input.read_unaligned() };
-    if a[0][3] != 0.0 || a[1][3] != 0.0 || a[2][3] != 0.0 || a[3][3] != 1.0 {
+    let Some(p) = affine(unsafe { input.read_unaligned() }) else { return 0; };
+    let Some(inv) = object_parent::parent_inverse(&p) else { return 0; };
+    unsafe { output.write_unaligned(columns(&inv)) };
+    1
+}
+
+// SAFETY: Same matrix layout as above. A null armature denotes an object owner.
+#[no_mangle]
+pub unsafe extern "C" fn meldor_child_of_inverse(parent: *const [[f32; 4]; 4],
+                                                 armature: *const [[f32; 4]; 4],
+                                                 output: *mut [[f32; 4]; 4]) -> i32 {
+    if parent.is_null() || output.is_null() {
         return 0;
     }
-    let xyz = |v: [f32; 4]| [v[0], v[1], v[2]];
-    let p = constraints::Place {
-        matrix: [xyz(a[0]), xyz(a[1]), xyz(a[2])],
-        location: xyz(a[3]),
+    let Some(p) = affine(unsafe { parent.read_unaligned() }) else { return 0; };
+    let rig = if armature.is_null() {
+        None
+    } else {
+        let Some(a) = affine(unsafe { armature.read_unaligned() }) else { return 0; };
+        Some(a)
     };
-    let Some(inv) = object_parent::parent_inverse(&p) else { return 0; };
-    let col = |v: [f32; 3], w| [v[0], v[1], v[2], w];
-    let m = inv.matrix;
-    let out = [col(m[0], 0.0), col(m[1], 0.0), col(m[2], 0.0), col(inv.location, 1.0)];
-    unsafe { output.write_unaligned(out) };
+    // The evaluator already filtered the channels and resolved the target space.
+    let channels = constraint_more::ChildOf {
+        location: [true; 3], rotation: [true; 3], scale: [true; 3],
+        order: rotation::MODE_XYZ, inverse: child_of_inverse::cleared(),
+    };
+    let result = child_of_inverse::set_inverse(&p, &channels, rig.as_ref());
+    if result.status != child_of_inverse::STATUS_DONE {
+        return 0;
+    }
+    let inv = result.inverse;
+    // Avoid amplifying rounding errors when converting back to the owner's space.
+    let want = rig.unwrap_or_else(child_of_inverse::cleared);
+    let basis = rotation::times(&p.matrix, &inv.matrix);
+    let pos = constraints::carried_in_pairs(&p.matrix, inv.location, p.location);
+    for row in 0..3 {
+        let mut magnitude = p.location[row].abs();
+        for column in 0..3 {
+            magnitude += (p.matrix[column][row] * inv.location[column]).abs();
+            if !((basis[column][row] - want.matrix[column][row]).abs() <= 1e-6) {
+                return 0;
+            }
+        }
+        if !(magnitude * f32::EPSILON <= 5e-6 && (pos[row] - want.location[row]).abs() <= 1e-5) {
+            return 0;
+        }
+    }
+    unsafe { output.write_unaligned(columns(&inv)) };
     1
 }

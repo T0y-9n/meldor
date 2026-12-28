@@ -1,0 +1,491 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Editing the tree of bones: Blender 5.3.1's Armature > Delete
+// Bones (armature.delete), Dissolve Bones (armature.dissolve), Split
+// (armature.split), Clear Parent (armature.parent_clear) and Make Parent
+// (armature.parent_set).
+//
+//   let r = bone_tree::delete(&bones);
+//   let r = bone_tree::dissolve(&bones);
+//   let r = bone_tree::split(&bones);
+//   let r = bone_tree::clear_parent(&bones, keep);     // keep: Disconnect Bone
+//   let r = bone_tree::make_parent(&bones, active, connected);
+//   // r.status STATUS_DONE: r.bones, and r.from[i], the bone that bone i was
+//
+// Measured, with "selected" for a visible bone with both ends selected:
+// - Delete takes the selected bones out, locked ones too. Their children go
+//   to the nearest ancestor that is left, and are no longer connected.
+// - Dissolve merges a bone with its child when its tail is selected and
+//   exactly one child is connected there, both visible. It keeps the name,
+//   head and roll of the upper bone and takes the tail of the lower, over
+//   whole chains. The children of the merged bones go to the merged one.
+// - Split parts selected bones from bones that are not selected, in both
+//   directions, and leaves only the selected bones selected.
+// - Clear Parent changes the selected bones that are not locked, and
+//   deselects the tails of the parents they had.
+// - Make Parent hangs the other selected bones that are not locked on the
+//   active one. When it is below such a bone, the link in between that
+//   would close a ring is cut. Connected bones move with everything below
+//   them to the active bone's tail. When no other bone is selected, the
+//   active one is connected to the parent it has: its head goes there, its
+//   tail stays.
+
+use crate::vertex_group_lists::NAME_BYTES;
+
+pub const STATUS_DONE: usize = 0;
+pub const STATUS_INVALID: usize = 1;
+pub const STATUS_NOTHING: usize = 2; // no bone to work on: Blender changes nothing
+
+pub const INVALID_NONE: usize = 0;
+pub const INVALID_COUNT: usize = 1;   // more than MOST_BONES
+pub const INVALID_NAME: usize = 2;    // a name empty, too long, holding a NUL, or used twice
+pub const INVALID_NUMBER: usize = 3;  // a value not finite or past MOST_LENGTH
+pub const INVALID_PARENT: usize = 4;  // a parent out of range, parents in a ring, or connected without a parent
+pub const INVALID_SETTING: usize = 5; // no such active bone
+
+pub const MOST_BONES: usize = 100000;
+pub const MOST_LENGTH: f32 = 1e8;
+
+#[derive(Clone)]
+pub struct Bone {
+    pub name: String,
+    pub head: [f32; 3],
+    pub tail: [f32; 3],
+    pub roll: f32,
+    pub parent: Option<usize>,
+    pub connected: bool,
+    pub hidden: bool,
+    pub locked: bool,
+    pub ends: [bool; 2],  // whether the head and the tail are selected
+    pub head_radius: f32, // the bone's own; it may differ from the parent's tail radius when connected
+    pub tail_radius: f32,
+}
+
+pub struct Edited {
+    pub status: usize,
+    pub invalid: usize,
+    pub bad: usize,       // the bone an INVALID_ answer is about
+    pub bones: Vec<Bone>, // empty unless done
+    pub from: Vec<usize>,
+}
+
+fn without(status: usize, why: usize, bad: usize) -> Edited {
+    Edited { status: status, invalid: why, bad: bad, bones: Vec::new(), from: Vec::new() }
+}
+
+// What is wrong with the bones, and with which.
+pub fn check(bones: &Vec<Bone>) -> [usize; 2] {
+    if bones.len() > MOST_BONES {
+        return [INVALID_COUNT, 0];
+    }
+    let mut names: Vec<(&[u8], usize)> = Vec::with_capacity(bones.len());
+    for i in 0..bones.len() {
+        let b = &bones[i];
+        let name = b.name.as_bytes();
+        if name.is_empty() || name.len() > NAME_BYTES || name.contains(&0) {
+            return [INVALID_NAME, i];
+        }
+        names.push((name, i));
+        for x in [b.head[0], b.head[1], b.head[2], b.tail[0], b.tail[1], b.tail[2], b.roll, b.head_radius, b.tail_radius] {
+            if !(x <= MOST_LENGTH && x >= -MOST_LENGTH) {
+                return [INVALID_NUMBER, i];
+            }
+        }
+        let known = match b.parent {
+            Some(p) => p < bones.len(),
+            None => !b.connected,
+        };
+        if !known {
+            return [INVALID_PARENT, i];
+        }
+    }
+    names.sort_unstable();
+    for i in 1..names.len() {
+        if names[i].0 == names[i - 1].0 {
+            return [INVALID_NAME, names[i].1];
+        }
+    }
+    let mut seen = vec![0usize; bones.len()]; // the walk that came by, from 1
+    for i in 0..bones.len() {
+        let mut at = Some(i);
+        while let Some(b) = at {
+            if seen[b] == i + 1 {
+                return [INVALID_PARENT, b];
+            }
+            if seen[b] != 0 {
+                break;
+            }
+            seen[b] = i + 1;
+            at = bones[b].parent;
+        }
+    }
+    [INVALID_NONE, 0]
+}
+
+// The bones without the ones that are gone, whose children must already
+// have another parent. A connected bone's head goes by its parent's tail.
+fn finish(mut bones: Vec<Bone>, gone: &Vec<bool>) -> Edited {
+    for i in 0..bones.len() {
+        if let (Some(p), true) = (bones[i].parent, bones[i].connected) {
+            bones[i].ends[0] = bones[p].ends[1];
+        }
+    }
+    let mut place = vec![0; bones.len()];
+    let mut from: Vec<usize> = Vec::new();
+    for i in 0..bones.len() {
+        if !gone[i] {
+            place[i] = from.len();
+            from.push(i);
+        }
+    }
+    let mut out: Vec<Bone> = Vec::with_capacity(from.len());
+    for &i in &from {
+        let mut b = bones[i].clone();
+        if let Some(p) = b.parent {
+            b.parent = Some(place[p]);
+        }
+        out.push(b);
+    }
+    Edited { status: STATUS_DONE, invalid: INVALID_NONE, bad: 0, bones: out, from: from }
+}
+
+fn selected(b: &Bone) -> bool {
+    b.ends[0] && b.ends[1] && !b.hidden
+}
+
+/// Delete Bones.
+pub fn delete(bones: &Vec<Bone>) -> Edited {
+    let [why, bad] = check(bones);
+    if why != INVALID_NONE {
+        return without(STATUS_INVALID, why, bad);
+    }
+    let mut gone = vec![false; bones.len()];
+    let mut any = false;
+    for i in 0..bones.len() {
+        gone[i] = selected(&bones[i]);
+        any = any || gone[i];
+    }
+    if !any {
+        return without(STATUS_NOTHING, INVALID_NONE, 0);
+    }
+    // per bone that goes, the ancestor its children get, once it is known
+    let mut above: Vec<Option<Option<usize>>> = vec![None; bones.len()];
+    let mut out = bones.clone();
+    for i in 0..bones.len() {
+        let first = match bones[i].parent {
+            Some(p) => p,
+            None => continue,
+        };
+        if gone[i] || !gone[first] {
+            continue;
+        }
+        let mut walked: Vec<usize> = Vec::new();
+        let mut at = Some(first);
+        while let Some(b) = at {
+            if !gone[b] {
+                break;
+            }
+            if let Some(known) = above[b] {
+                at = known;
+                break;
+            }
+            walked.push(b);
+            at = bones[b].parent;
+        }
+        for b in walked {
+            above[b] = Some(at);
+        }
+        out[i].parent = at;
+        out[i].connected = false;
+    }
+    finish(out, &gone)
+}
+
+/// Dissolve Bones.
+pub fn dissolve(bones: &Vec<Bone>) -> Edited {
+    let [why, bad] = check(bones);
+    if why != INVALID_NONE {
+        return without(STATUS_INVALID, why, bad);
+    }
+    let count = bones.len();
+    let mut hangs = vec![0usize; count]; // the connected children, and the last of them
+    let mut child = vec![0usize; count];
+    for i in 0..count {
+        if let (Some(p), true) = (bones[i].parent, bones[i].connected) {
+            hangs[p] += 1;
+            child[p] = i;
+        }
+    }
+    let mut next: Vec<Option<usize>> = vec![None; count];
+    let mut gone = vec![false; count];
+    let mut any = false;
+    for i in 0..count {
+        if bones[i].ends[1] && !bones[i].hidden && hangs[i] == 1 && !bones[child[i]].hidden {
+            next[i] = Some(child[i]);
+            gone[child[i]] = true;
+            any = true;
+        }
+    }
+    if !any {
+        return without(STATUS_NOTHING, INVALID_NONE, 0);
+    }
+    let mut out = bones.clone();
+    let mut into: Vec<usize> = (0..count).collect(); // the bone that each becomes a part of
+    for i in 0..count {
+        if gone[i] {
+            continue;
+        }
+        let mut last = i;
+        while let Some(b) = next[last] {
+            into[b] = i;
+            last = b;
+        }
+        out[i].tail = bones[last].tail;
+        out[i].tail_radius = bones[last].tail_radius;
+        out[i].ends[1] = bones[last].ends[1];
+    }
+    for i in 0..count {
+        if let (Some(p), false) = (bones[i].parent, gone[i]) {
+            if into[p] != p {
+                out[i].parent = Some(into[p]);
+                if bones[i].connected {
+                    out[i].head_radius = out[into[p]].tail_radius;
+                }
+            }
+        }
+    }
+    finish(out, &gone)
+}
+
+/// Split.
+pub fn split(bones: &Vec<Bone>) -> Edited {
+    let [why, bad] = check(bones);
+    if why != INVALID_NONE {
+        return without(STATUS_INVALID, why, bad);
+    }
+    let mut out = bones.clone();
+    for i in 0..bones.len() {
+        let on = selected(&bones[i]);
+        if let Some(p) = bones[i].parent {
+            if selected(&bones[p]) != on {
+                out[i].parent = None;
+                out[i].connected = false;
+            }
+        }
+        out[i].ends = [on; 2];
+    }
+    finish(out, &vec![false; bones.len()])
+}
+
+/// Clear Parent; with `keep`, Disconnect Bone: the parents stay.
+pub fn clear_parent(bones: &Vec<Bone>, keep: bool) -> Edited {
+    let [why, bad] = check(bones);
+    if why != INVALID_NONE {
+        return without(STATUS_INVALID, why, bad);
+    }
+    let mut out = bones.clone();
+    let mut any = false;
+    for i in 0..bones.len() {
+        if !selected(&bones[i]) || bones[i].locked {
+            continue;
+        }
+        any = true;
+        if let Some(p) = bones[i].parent {
+            out[p].ends[1] = false;
+        }
+        out[i].connected = false;
+        if !keep {
+            out[i].parent = None;
+        }
+    }
+    if !any {
+        return without(STATUS_NOTHING, INVALID_NONE, 0);
+    }
+    finish(out, &vec![false; bones.len()])
+}
+
+fn plus(p: [f32; 3], by: [f32; 3]) -> [f32; 3] {
+    [p[0] + by[0], p[1] + by[1], p[2] + by[2]]
+}
+
+const TOGETHER: usize = 16; // bones moved side by side
+
+// Moves the bones `others`, one after the other, so that their heads come to
+// `to`, each with what still hangs below it: a bone goes with one above it
+// as long as no link between them has been cut, cut[b] being the turn that
+// takes b from its parent.
+//
+// So a bone in a chain moves once for each bone above it, and each move is
+// rounded: they can not be put together into one. But they need not be made
+// turn by turn. The last bone that moves b (`by`) has itself been moved by
+// all the others that move b, in the same order. The moves of b are then
+// those on the way from the top of this second tree down to b, and going
+// through that tree, one list holds them (`moves`). Bones that follow each
+// other there share nearly all of it, and take it side by side.
+fn connect(bones: &Vec<Bone>, others: &Vec<usize>, cut: &Vec<usize>, to: [f32; 3], out: &mut Vec<Bone>) {
+    let count = bones.len();
+    let mut mover = vec![false; count];
+    for &i in others {
+        mover[i] = true;
+    }
+    let mut line: Vec<usize> = Vec::with_capacity(count); // parents before their children
+    let mut first = vec![count; count]; // a child of each bone, and the next one of the same parent
+    let mut next = vec![count; count];
+    for i in 0..count {
+        match bones[i].parent {
+            Some(p) => {
+                next[i] = first[p];
+                first[p] = i;
+            }
+            None => line.push(i),
+        }
+    }
+    // The second tree. Upwards the numbers of the bones fall, so that the
+    // nearest one below a limit is found by leaps.
+    let mut by = vec![count; count];
+    let mut leap = vec![count; count];
+    let mut depth = vec![0; count];
+    let mut first_moved = vec![count; count];
+    let mut next_moved = vec![count; count];
+    let mut tops: Vec<usize> = Vec::new();
+    let mut k = 0;
+    while k < line.len() {
+        let b = line[k];
+        k += 1;
+        let mut c = first[b];
+        while c < count {
+            line.push(c);
+            c = next[c];
+        }
+        if let Some(p) = bones[b].parent {
+            let mut a = if mover[p] { p } else { by[p] };
+            while a < count && a >= cut[b] {
+                a = if leap[a] < count && leap[a] >= cut[b] { leap[a] } else { by[a] };
+            }
+            by[b] = a;
+            if a < count {
+                depth[b] = depth[a] + 1;
+                next_moved[b] = first_moved[a];
+                first_moved[a] = b;
+                let l = leap[a];
+                let even = l < count && leap[l] < count && depth[a] - depth[l] == depth[l] - depth[leap[l]];
+                leap[b] = if even { leap[l] } else { a };
+            }
+        }
+        if mover[b] && by[b] == count {
+            tops.push(b);
+        }
+    }
+    let mut order: Vec<usize> = Vec::new();
+    while let Some(b) = tops.pop() {
+        order.push(b);
+        let mut c = first_moved[b];
+        while c < count {
+            tops.push(c);
+            c = next_moved[c];
+        }
+    }
+    let mut moves = vec![[0.0f32; 3]; order.len()];
+    let mut start = 0;
+    while start < order.len() {
+        let end = (start + TOGETHER).min(order.len());
+        let mut shared = depth[order[start]];
+        let mut lanes = [[0.0f32; TOGETHER]; 6];
+        for n in start..end {
+            let b = order[n];
+            shared = shared.min(depth[b]);
+            for x in 0..3 {
+                lanes[x][n - start] = bones[b].head[x];
+                lanes[x + 3][n - start] = bones[b].tail[x];
+            }
+        }
+        for m in &moves[..shared] {
+            for x in 0..3 {
+                for n in 0..TOGETHER {
+                    lanes[x][n] += m[x];
+                    lanes[x + 3][n] += m[x];
+                }
+            }
+        }
+        for n in start..end {
+            let b = order[n];
+            let l = n - start;
+            let mut head = [lanes[0][l], lanes[1][l], lanes[2][l]];
+            let mut tail = [lanes[3][l], lanes[4][l], lanes[5][l]];
+            for m in &moves[shared..depth[b]] {
+                head = plus(head, *m);
+                tail = plus(tail, *m);
+            }
+            if mover[b] {
+                let last = [to[0] - head[0], to[1] - head[1], to[2] - head[2]];
+                moves[depth[b]] = last;
+                head = to;
+                tail = plus(tail, last);
+            }
+            out[b].head = head;
+            out[b].tail = tail;
+        }
+        start = end;
+    }
+}
+
+/// Make Parent, Connected or (Keep Offset) not.
+pub fn make_parent(bones: &Vec<Bone>, active: usize, connected: bool) -> Edited {
+    let [why, bad] = check(bones);
+    if why != INVALID_NONE {
+        return without(STATUS_INVALID, why, bad);
+    }
+    if active >= bones.len() {
+        return without(STATUS_INVALID, INVALID_SETTING, 0);
+    }
+    let count = bones.len();
+    let mut out = bones.clone();
+    let mut others: Vec<usize> = Vec::new();
+    for i in 0..count {
+        if i != active && selected(&bones[i]) && !bones[i].locked {
+            others.push(i);
+        }
+    }
+    if others.is_empty() {
+        match (bones[active].parent, selected(&bones[active])) {
+            (Some(p), true) => {
+                out[active].connected = true;
+                out[active].head = bones[p].tail;
+                out[active].head_radius = bones[p].tail_radius;
+            }
+            _ => return without(STATUS_NOTHING, INVALID_NONE, 0),
+        }
+    }
+    // the active bone and its ancestors, as far as they are left
+    let mut path: Vec<usize> = Vec::new();
+    let mut place = vec![count; count];
+    let mut at = Some(active);
+    while let Some(b) = at {
+        place[b] = path.len();
+        path.push(b);
+        at = bones[b].parent;
+    }
+    let mut cut = vec![count; count]; // the bone whose turn takes this one from its parent
+    for &i in &others {
+        if let (Some(p), true) = (out[i].parent, out[i].connected) {
+            out[p].ends[1] = false;
+        }
+        if place[i] < path.len() {
+            let under = path[place[i] - 1];
+            out[under].parent = None;
+            out[under].connected = false;
+            path.truncate(place[i]);
+            cut[under] = i;
+        }
+        out[i].parent = Some(active);
+        out[i].connected = connected;
+        cut[i] = cut[i].min(i);
+    }
+    if connected {
+        connect(bones, &others, &cut, bones[active].tail, &mut out);
+        for &i in &others {
+            out[i].head_radius = out[active].tail_radius;
+        }
+    }
+    Edited { status: STATUS_DONE, invalid: INVALID_NONE, bad: 0, bones: out, from: (0..count).collect() }
+}

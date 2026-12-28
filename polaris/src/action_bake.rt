@@ -1,0 +1,253 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Bake Action: keys for the location, rotation and scale of an
+// object or a bone from the places it is seen at, frame by frame, as
+// Blender 5.3.1's nla.bake writes them.
+//
+//   let r = action_bake::bake(&places, first, step, &Settings { bone, mode, clean, mend });
+//   // r.status STATUS_DONE: r.location, r.rotation, r.scale, the keys of each curve
+//
+// Places are in the parent: for a bone with visual keying, those of
+// bone_pose::own, for an object, those of `within` here. Without visual
+// keying they are what the own values make, before constraints.
+//
+// Measured:
+// - The keys are linear, with auto clamped handles.
+// - Euler angles start with the smaller ones of the two ways to write them,
+//   and go on with the way and the full turns nearest to the frame before.
+// - A quaternion that points away from the one before is turned about, and
+//   all are as long as the first, which a shear can leave not quite 1 long.
+//   An axis and angle comes as it is, whatever came before.
+// - Mirrored, all three scales are negative. The Euler angles from the
+//   second frame on are not those that go with them, but those of the
+//   place as it is: the object then jumps. `mend` puts that right.
+// - Cleaning goes along the curve and drops a key when the steps from the key
+//   that stayed before it and to the next one are together below 1e-4. The
+//   first and the last key stay.
+
+use crate::constraints::{fits, parts, sine_of, Place, MOST_LENGTH, MOST_SCALE};
+use crate::numeric::single;
+use crate::object_apply::plain;
+use crate::object_parent::{joined, part, to_axis_angle, undone, valued, Parent};
+use crate::rotation::{determinant, size, to_euler_near, unit_columns, unit_to_euler, unit_to_quaternion, Matrix, MODE_AXIS_ANGLE, MODE_QUATERNION};
+
+pub const STATUS_DONE: usize = 0;
+pub const STATUS_INVALID: usize = 1;
+
+pub const INVALID_NONE: usize = 0;
+pub const INVALID_NUMBER: usize = 1;  // a value not finite or past its limit
+pub const INVALID_SETTING: usize = 2; // an unknown rotation mode
+pub const INVALID_FRAME: usize = 3;   // a step that is not above 0, or a frame past MOST_FRAME
+
+pub const MOST_FRAME: f32 = 1048574.0;
+
+const SAME: f32 = 1e-4;       // values that need no key between them
+const CLOSE: f32 = 1e-6;      // a turn that rounding can make
+const JUMP: f32 = 1e-3;
+const HALF: f32 = 3.1415927; // a turn
+const LEAST_LEAN: f32 = 2e-3; // of half the angle about an axis, its sine: below, the last digits of W tell the angle, and the axis can be any
+const LEAST_VOLUME: f32 = 1e-4; // of the box between three axes 1 long
+
+#[derive(Clone, Copy)]
+pub struct Settings {
+    pub bone: bool,  // the first rotation of a bone and an object are told in two ways, apart only when sheared
+    pub mode: usize, // a MODE_ of rotation.rt
+    pub clean: bool,
+    pub mend: bool,  // off as in Blender; on, the angles of mirrored places go with their scale
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Key {
+    pub frame: f32,
+    pub value: f32,
+}
+
+pub struct Baked {
+    pub status: usize,
+    pub invalid: usize,
+    pub bad: usize, // the place, when invalid
+    pub location: Vec<Vec<Key>>,
+    pub rotation: Vec<Vec<Key>>, // 4 curves for a quaternion (W first) or an axis and angle (the angle first), 3 for Euler angles
+    pub scale: Vec<Vec<Key>>,
+    pub unsure: Vec<usize>, // places where rounding decides between two ways to write the rotation: Blender's may be the other, and stay so
+}
+
+// The place of an object in its parent. As Blender bakes it, that is in the
+// object that is the parent, leaving out what undoes the parent and, for a
+// bone or vertices as the parent, them: the object then moves. With `stay`
+// it is the place that keeps the object where it is.
+pub fn within(parent: &Parent, inverse: &Place, world: &Place, stay: bool) -> Place {
+    let from = if stay {
+        match parent {
+            Parent::Nothing => return *world,
+            _ => joined(&part(parent), inverse),
+        }
+    } else {
+        match parent {
+            Parent::Nothing => return *world,
+            Parent::Object(at) => *at,
+            Parent::Bone { rig, .. } | Parent::BoneRelative { rig, .. } => *rig,
+            Parent::Vertex { mesh, .. } | Parent::Triangle { mesh, .. } => *mesh,
+        }
+    };
+    joined(&undone(&from), world)
+}
+
+fn away(a: &[f32; 4], b: &[f32; 4]) -> bool {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3] < 0.0
+}
+
+fn minus(m: &Matrix) -> Matrix {
+    let mut out = *m;
+    for c in 0..3 {
+        for r in 0..3 {
+            out[c][r] = -m[c][r];
+        }
+    }
+    out
+}
+
+// The rotation of a place in the mode of the settings; the fourth number is
+// 0 for Euler angles.
+fn turned(s: &Settings, p: &Place, old: Option<[f32; 4]>) -> [f32; 4] {
+    let four = |e: [f32; 3]| -> [f32; 4] { [e[0], e[1], e[2], 0.0] };
+    if s.mode == MODE_QUATERNION || s.mode == MODE_AXIS_ANGLE {
+        let q = unit_to_quaternion(&parts(&p.matrix).0);
+        if s.mode == MODE_AXIS_ANGLE {
+            return to_axis_angle(q);
+        }
+        return match old {
+            Some(o) => {
+                let k = size(o) * if away(&q, &o) { -1.0 } else { 1.0 };
+                [q[0] * k, q[1] * k, q[2] * k, q[3] * k]
+            }
+            None => q,
+        };
+    }
+    match old {
+        Some(o) => {
+            let near = [o[0], o[1], o[2]];
+            if s.mend && determinant(&p.matrix) < 0.0 { four(to_euler_near(&minus(&p.matrix), s.mode, near)) } else { four(to_euler_near(&p.matrix, s.mode, near)) }
+        }
+        None => {
+            if s.bone {
+                return four(unit_to_euler(&parts(&p.matrix).0, s.mode));
+            }
+            let mut o = plain();
+            o.mode = s.mode;
+            four(valued(&o, p, false).euler)
+        }
+    }
+}
+
+// Whether the least further turn is written in another way.
+fn jumps(s: &Settings, p: &Place, old: Option<[f32; 4]>, here: &[f32; 4]) -> bool {
+    if s.mode == MODE_AXIS_ANGLE && sine_of(here[0] * 0.5).abs() < LEAST_LEAN {
+        return true;
+    }
+    if let Some(o) = old {
+        // just half a turn from the angle before
+        for k in 0..3 {
+            if s.mode != MODE_AXIS_ANGLE && s.mode != MODE_QUATERNION && (here[k] - o[k]).abs() > HALF - 4.0 * CLOSE {
+                return true;
+            }
+        }
+    }
+    for i in 0..3 {
+        for step in [-CLOSE, CLOSE] {
+            let (a, b) = ((i + 1) % 3, (i + 2) % 3);
+            let mut m = *p;
+            for k in 0..3 {
+                m.matrix[k][a] = p.matrix[k][a] - step * p.matrix[k][b];
+                m.matrix[k][b] = p.matrix[k][b] + step * p.matrix[k][a];
+            }
+            let other = turned(s, &m, old);
+            for k in 0..4 {
+                if !((other[k] - here[k]).abs() < JUMP) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn flat(m: &Matrix) -> bool {
+    !(determinant(&unit_columns(m)).abs() > LEAST_VOLUME)
+}
+
+fn curve(frames: &Vec<f32>, values: &Vec<f32>, clean: bool) -> Vec<Key> {
+    let n = values.len();
+    let mut out = Vec::new();
+    let mut last = 0.0f32; // the key before that stayed
+    for i in 0..n {
+        let v = values[i];
+        if clean && i > 0 && i + 1 < n && (last - v).abs() + (values[i + 1] - v).abs() < SAME {
+            continue;
+        }
+        last = v;
+        out.push(Key { frame: frames[i], value: v });
+    }
+    out
+}
+
+// The keys at the frames `first`, `first + step` and so on, one for each
+// place.
+pub fn bake(places: &Vec<Place>, first: f32, step: f32, s: &Settings) -> Baked {
+    let refuse = |invalid: usize, bad: usize| -> Baked { Baked { status: STATUS_INVALID, invalid: invalid, bad: bad, location: Vec::new(), rotation: Vec::new(), scale: Vec::new(), unsure: Vec::new() } };
+    if s.mode > MODE_AXIS_ANGLE {
+        return refuse(INVALID_SETTING, 0);
+    }
+    if !(step > 0.0 && step <= MOST_FRAME) {
+        return refuse(INVALID_FRAME, 0);
+    }
+    let n = places.len();
+    let mut frames = Vec::new();
+    let mut at = f64::from(first);
+    let mut locations: Vec<[f32; 3]> = Vec::new();
+    let mut turns: Vec<[f32; 4]> = Vec::new();
+    let mut scales: Vec<[f32; 3]> = Vec::new();
+    let mut unsure = Vec::new();
+    let mut old: Option<[f32; 4]> = None;
+    for i in 0..n {
+        if !(at.abs() <= f64::from(MOST_FRAME)) {
+            return refuse(INVALID_FRAME, i);
+        }
+        frames.push(single(at));
+        at += f64::from(step);
+        let p = &places[i];
+        if !fits(p, MOST_SCALE, MOST_LENGTH) {
+            return refuse(INVALID_NUMBER, i);
+        }
+        let turn = turned(s, p, old);
+        if flat(&p.matrix) || jumps(s, p, old, &turn) {
+            unsure.push(i);
+        }
+        old = Some(turn);
+        locations.push(p.location);
+        turns.push(turn);
+        scales.push(parts(&p.matrix).1);
+    }
+    let count = if s.mode == MODE_QUATERNION || s.mode == MODE_AXIS_ANGLE { 4 } else { 3 };
+    let mut out = refuse(INVALID_NONE, 0);
+    out.status = STATUS_DONE;
+    for k in 0..3 {
+        let mut v = Vec::new();
+        let mut w = Vec::new();
+        for i in 0..n {
+            v.push(locations[i][k]);
+            w.push(scales[i][k]);
+        }
+        out.location.push(curve(&frames, &v, s.clean));
+        out.scale.push(curve(&frames, &w, s.clean));
+    }
+    for k in 0..count {
+        let mut v = Vec::new();
+        for i in 0..n {
+            v.push(turns[i][k]);
+        }
+        out.rotation.push(curve(&frames, &v, s.clean));
+    }
+    out.unsure = unsure;
+    out
+}

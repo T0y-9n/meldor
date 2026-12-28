@@ -1,0 +1,414 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// More constraints for objects and bones: Blender 5.3.1's
+// Child Of, Transformation, Maintain Volume, Floor and Pivot.
+//
+//   let c = More::Floor(Floor { side: AXIS_Z, turned: false, offset: 0.0 });
+//   let r = constraint_more::solve(&owner, &target, &c, MODE_XYZ, 1.0);
+//   // r.status STATUS_DONE: r.place, where the owner goes
+//
+// Places, statuses and limits are those of constraints.rt.
+//
+// Measured:
+// - Child Of puts the target's place times the inverse that is set in front
+//   of the owner's. With a channel off, the target and the inverse are first
+//   built anew from location, angles and scales (without shear and mirroring)
+//   with 0, 0 and 1 in the channels that are off: the target's angles in its
+//   own order, the inverse's in the owner's. The owner keeps its location
+//   along an axis that is off.
+// - Transformation takes the owner's shear out. A mirrored target has three
+//   negative scales. A range that ends where it starts gives the start of
+//   the other range; one that ends before it starts holds the number at its
+//   start from below, and otherwise at its end from above.
+// - Maintain Volume counts scales without their sign; with nothing to
+//   divide by it does nothing.
+// - Floor keeps the offset's direction for the negative sides: the owner
+//   stays below the target's place plus the offset.
+// - Pivot turns the owner's place by its own rotation about the pivot, moved
+//   along the axis of that rotation to the owner's height.
+
+use crate::constraint_track::{cross, minus, square_root, AXIS_NEGATIVE_Z, AXIS_Z};
+use crate::constraints::{add, arc_cosine, carried, carried_in_pairs, cosine_of, direction, dot, fits, parts, scale, settled, sine_of, sized, within, Place, Solved, INVALID_NONE, INVALID_NUMBER, INVALID_SETTING, MIX_ADD, MIX_AFTER, MIX_AFTER_SPLIT, MIX_BEFORE, MIX_REPLACE, MOST_ANGLE, MOST_LENGTH, MOST_SCALE, STATUS_INVALID, STATUS_NEEDS_BLENDER};
+use crate::numeric::single;
+use crate::numeric::{angle, root, TAU};
+use crate::rotation::{arc, determinant, from_euler, length, times, to_euler, to_quaternion, Matrix, MODE_XYZ, MODE_ZYX};
+
+pub const LOCATION: usize = 0; // Transformation: Map From and Map To
+pub const ROTATION: usize = 1;
+pub const SCALE: usize = 2;
+
+pub const ANGLES_AUTO: usize = 0; // Transformation, Mode: the owner's order; or MODE_XYZ to MODE_ZYX
+pub const ANGLES_QUATERNION: usize = 7;
+pub const ANGLES_SWING_X: usize = 8; // Swing and X Twist
+pub const ANGLES_SWING_Y: usize = 9;
+pub const ANGLES_SWING_Z: usize = 10;
+
+pub const MIX_MULTIPLY: usize = MIX_AFTER_SPLIT + 1; // Transformation, to scales
+
+pub const VOLUME_STRICT: usize = 0;
+pub const VOLUME_UNIFORM: usize = 1;
+pub const VOLUME_SINGLE: usize = 2;
+
+pub const ALWAYS: usize = 0; // Pivot: the rotation that it takes to turn
+pub const WHEN_NEGATIVE_X: usize = 1;
+pub const WHEN_NEGATIVE_Y: usize = 2;
+pub const WHEN_NEGATIVE_Z: usize = 3;
+pub const WHEN_X: usize = 4;
+pub const WHEN_Y: usize = 5;
+pub const WHEN_Z: usize = 6;
+
+const LEAST_DEPTH: f64 = 1e-3; // the volume of a box against that of its sides set square
+const MOST_TURNED: f32 = 20000.0; // radians that a rotation is made from
+
+pub struct ChildOf {
+    pub location: [bool; 3],
+    pub rotation: [bool; 3],
+    pub scale: [bool; 3],
+    pub order: usize,   // the target's, MODE_XYZ to MODE_ZYX
+    pub inverse: Place, // Set Inverse
+}
+
+pub struct Transformation {
+    pub from: usize,
+    pub to: usize,
+    pub axes: [usize; 3], // the target's axis that each of the owner's takes
+    pub extrapolate: bool,
+    pub angles: usize,        // how the target's rotation is read
+    pub order: Option<usize>, // of the angles put in, or the owner's
+    pub mix: usize,           // MIX_REPLACE; MIX_ADD (locations, angles); MIX_BEFORE, MIX_AFTER (angles); MIX_MULTIPLY (scales)
+    pub from_range: [[f32; 2]; 3],
+    pub to_range: [[f32; 2]; 3],
+}
+
+pub struct MaintainVolume {
+    pub mode: usize,
+    pub axis: usize, // the free one
+    pub volume: f32,
+}
+
+pub struct Floor {
+    pub side: usize,  // AXIS_X to AXIS_NEGATIVE_Z
+    pub turned: bool, // Use Rotation: the target's axes
+    pub offset: f32,
+}
+
+pub struct Pivot {
+    pub target: bool,   // about the target, or without one
+    pub relative: bool, // without a target: the offset is from the owner
+    pub offset: [f32; 3],
+    pub when: usize,
+}
+
+pub enum More {
+    ChildOf(ChildOf),
+    Transformation(Transformation),
+    MaintainVolume(MaintainVolume),
+    Floor(Floor),
+    Pivot(Pivot),
+}
+
+// The place from the channels that are on.
+pub fn chosen(p: &Place, c: &ChildOf, order: usize) -> Place {
+    let mut e = to_euler(&p.matrix, order);
+    let mut size = [1.0f32; 3];
+    let mut location = [0.0f32; 3];
+    for k in 0..3 {
+        if c.scale[k] {
+            size[k] = length(dot(p.matrix[k], p.matrix[k]));
+        }
+        if c.location[k] {
+            location[k] = p.location[k];
+        }
+        if !c.rotation[k] {
+            e[k] = 0.0;
+        }
+    }
+    Place { matrix: sized(&from_euler(e, order), size), location }
+}
+
+fn child_of(o: &Place, t: &Place, c: &ChildOf, order: usize) -> Place {
+    let (mut t, mut i) = (*t, c.inverse);
+    if !(c.location == [true; 3] && c.rotation == [true; 3] && c.scale == [true; 3]) {
+        t = chosen(&t, c, c.order);
+        i = chosen(&i, c, order);
+    }
+    let above = times(&t.matrix, &i.matrix);
+    let at = carried_in_pairs(&t.matrix, i.location, t.location);
+    let mut new = Place { matrix: times(&above, &o.matrix), location: carried_in_pairs(&above, o.location, at) };
+    for k in 0..3 {
+        if !c.location[k] {
+            new.location[k] = o.location[k];
+        }
+    }
+    new
+}
+
+fn arc_sine(x: f32) -> f32 {
+    if x.abs() >= 1.0 {
+        return if x > 0.0 { single(TAU * 0.25) } else { -single(TAU * 0.25) };
+    }
+    let x = f64::from(x);
+    single(angle(x, root(1.0 - x * x)))
+}
+
+// The target's rotation as three numbers.
+fn read_angles(t: &Matrix, how: usize, order: usize) -> [f32; 3] {
+    if how < ANGLES_QUATERNION {
+        return to_euler(t, if how == ANGLES_AUTO { order } else { how });
+    }
+    let mut q = to_quaternion(&parts(t).0);
+    if how == ANGLES_QUATERNION {
+        return [2.0 * arc_sine(q[1]), 2.0 * arc_sine(q[2]), 2.0 * arc_sine(q[3])];
+    }
+    // the turn about one axis, and the quaternion with that turn taken back
+    let i = how - ANGLES_SWING_X;
+    let (j, k) = ((i + 1) % 3, (i + 2) % 3);
+    let twist = arc(q[i + 1], q[0]);
+    let (s, c) = (-sine_of(twist), cosine_of(twist));
+    let was = q;
+    q[j + 1] = was[j + 1] * c + was[k + 1] * s;
+    q[k + 1] = was[k + 1] * c - was[j + 1] * s;
+    let mut out = [0.0f32; 3];
+    out[i] = 2.0 * twist;
+    out[j] = 2.0 * arc_sine(q[j + 1]);
+    out[k] = 2.0 * arc_sine(q[k + 1]);
+    out
+}
+
+fn transformation(o: &Place, t: &Place, c: &Transformation, order: usize) -> Option<Place> {
+    let mut read = t.location;
+    if c.from == ROTATION {
+        read = read_angles(&t.matrix, c.angles, order);
+    }
+    if c.from == SCALE {
+        let way = if determinant(&t.matrix) < 0.0 { -1.0 } else { 1.0 };
+        for k in 0..3 {
+            read[k] = way * length(dot(t.matrix[k], t.matrix[k]));
+        }
+    }
+    let mut share = [0.0f32; 3];
+    for k in 0..3 {
+        let [low, high] = c.from_range[k];
+        let mut x = read[k];
+        if !c.extrapolate {
+            if x < low {
+                x = low;
+            } else if x > high {
+                x = high;
+            }
+        }
+        if low != high {
+            share[k] = (x - low) / (high - low);
+        }
+    }
+    let mut new = [0.0f32; 3];
+    for k in 0..3 {
+        let [low, high] = c.to_range[k];
+        new[k] = low + share[c.axes[k]] * (high - low);
+    }
+    let (mut turn, mut size) = parts(&o.matrix);
+    let mut location = o.location;
+    if c.to == LOCATION {
+        location = if c.mix == MIX_ADD { add(location, new) } else { new };
+    } else if c.to == SCALE {
+        for k in 0..3 {
+            size[k] = if c.mix == MIX_MULTIPLY { size[k] * new[k] } else { new[k] };
+        }
+    } else {
+        let order = c.order.unwrap_or(order);
+        if c.mix == MIX_ADD {
+            new = add(new, to_euler(&turn, order));
+        }
+        if !within(&new, MOST_TURNED) {
+            return None;
+        }
+        let by = from_euler(new, order);
+        turn = match c.mix {
+            MIX_BEFORE => times(&by, &turn),
+            MIX_AFTER => times(&turn, &by),
+            _ => by,
+        };
+    }
+    Some(Place { matrix: sized(&turn, size), location })
+}
+
+fn maintain_volume(o: &Place, c: &MaintainVolume) -> Place {
+    let mut size = [0.0f32; 3];
+    for k in 0..3 {
+        size[k] = length(dot(o.matrix[k], o.matrix[k]));
+    }
+    let free = size[c.axis];
+    let now = match c.mode {
+        VOLUME_STRICT => size[0] * size[1] * size[2],
+        VOLUME_UNIFORM => free * free * free,
+        _ => free,
+    };
+    let mut new = *o;
+    if now != 0.0 {
+        let by = square_root(c.volume / now);
+        for k in 0..3 {
+            if k != c.axis {
+                new.matrix[k] = scale(new.matrix[k], by);
+            }
+        }
+    }
+    new
+}
+
+fn wide(v: [f32; 3]) -> [f64; 3] {
+    [f64::from(v[0]), f64::from(v[1]), f64::from(v[2])]
+}
+
+fn along(v: [f64; 3], w: [f64; 3]) -> f64 {
+    v[0] * w[0] + v[1] * w[1] + v[2] * w[2]
+}
+
+// Goes from the numbers of a point to how far it is along one of the axes,
+// in that axis's scale. None when the matrix is too flat to tell.
+fn measure(m: &Matrix, axis: usize) -> Option<[f64; 3]> {
+    let (a, b, c) = (wide(m[axis]), wide(m[(axis + 1) % 3]), wide(m[(axis + 2) % 3]));
+    let square = [b[1] * c[2] - b[2] * c[1], b[2] * c[0] - b[0] * c[2], b[0] * c[1] - b[1] * c[0]];
+    let volume = along(square, a);
+    let most = root(along(a, a)) * root(along(b, b)) * root(along(c, c));
+    if volume.abs() > LEAST_DEPTH * most {
+        Some([square[0] / volume, square[1] / volume, square[2] / volume])
+    } else {
+        None
+    }
+}
+
+// With an influence below 1, Blender mixes the owner's matrix with one that
+// went into the target's space and back; for a flat one rounding decides.
+fn floor(o: &Place, t: &Place, c: &Floor, part: bool) -> Option<Place> {
+    let k = c.side % 3;
+    let above = c.side <= AXIS_Z;
+    let mut new = *o;
+    if !c.turned {
+        let (own, limit) = (o.location[k], t.location[k]);
+        if (above && limit > own - c.offset) || (!above && own > limit + c.offset) {
+            new.location[k] = limit + c.offset;
+        }
+        return Some(new);
+    }
+    if part && measure(&o.matrix, 0).is_none() {
+        return None;
+    }
+    let to_height = match measure(&t.matrix, k) {
+        Some(m) => m,
+        None => return None,
+    };
+    let (own, from) = (wide(o.location), wide(t.location));
+    let off = f64::from(c.offset) - along(to_height, [own[0] - from[0], own[1] - from[1], own[2] - from[2]]);
+    if (above && off > 0.0) || (!above && off < 0.0) {
+        for j in 0..3 {
+            new.location[j] = single(own[j] + off * f64::from(t.matrix[k][j]));
+        }
+    }
+    Some(new)
+}
+
+fn pivot(o: &Place, t: &Place, c: &Pivot, order: usize) -> Place {
+    if c.when != ALWAYS {
+        let e = to_euler(&o.matrix, order)[(c.when - 1) % 3];
+        if (c.when < WHEN_X && e > 0.0) || (c.when >= WHEN_X && e < 0.0) {
+            return *o;
+        }
+    }
+    let mut about = c.offset;
+    if c.target {
+        about = add(t.location, c.offset);
+    } else if c.relative {
+        about = add(o.location, c.offset);
+    }
+    let mut turn = o.matrix;
+    for k in 0..3 {
+        turn[k] = direction(turn[k]).0;
+    }
+    let q = to_quaternion(&parts(&o.matrix).0);
+    let half = single(arc_cosine(f64::from(q[0].max(-1.0).min(1.0))));
+    if half != 0.0 {
+        let mut s = sine_of(half);
+        if s.abs() < f32::EPSILON {
+            s = 1.0;
+        }
+        let mut axis = [q[1] / s, q[2] / s, q[3] / s];
+        if axis == [0.0; 3] {
+            axis = [0.0, 1.0, 0.0];
+        }
+        let k = dot(minus(about, o.location), axis) / dot(axis, axis);
+        about = minus(about, scale(axis, k));
+    }
+    Place { matrix: o.matrix, location: carried(&turn, minus(o.location, about), about) }
+}
+
+fn wrong(o: &Place, t: &Place, c: &More, order: usize, influence: f32) -> usize {
+    let mut good = fits(o, MOST_SCALE, MOST_LENGTH) && fits(t, MOST_SCALE, MOST_LENGTH);
+    let mut known = influence >= 0.0 && influence <= 1.0;
+    let mut second = order;
+    match c {
+        More::ChildOf(c) => {
+            good = good && fits(&c.inverse, MOST_SCALE, MOST_LENGTH);
+            second = c.order;
+        }
+        More::Transformation(c) => {
+            let most = |what: usize| match what {
+                LOCATION => MOST_LENGTH,
+                ROTATION => MOST_ANGLE,
+                _ => MOST_SCALE,
+            };
+            for k in 0..3 {
+                good = good && within(&c.from_range[k], most(c.from)) && within(&c.to_range[k], most(c.to));
+                known = known && c.axes[k] <= AXIS_Z;
+            }
+            known = known && c.angles <= ANGLES_SWING_Z;
+            known = known && match c.to {
+                LOCATION => c.mix == MIX_REPLACE || c.mix == MIX_ADD,
+                ROTATION => c.mix <= MIX_AFTER,
+                SCALE => c.mix == MIX_REPLACE || c.mix == MIX_MULTIPLY,
+                _ => false,
+            };
+            known = known && c.from <= SCALE;
+            second = c.order.unwrap_or(order);
+        }
+        More::MaintainVolume(c) => {
+            good = good && c.volume >= 0.0 && c.volume <= MOST_LENGTH;
+            known = known && c.mode <= VOLUME_SINGLE && c.axis <= AXIS_Z;
+        }
+        More::Floor(c) => {
+            good = good && within(&[c.offset], MOST_LENGTH);
+            known = known && c.side <= AXIS_NEGATIVE_Z;
+        }
+        More::Pivot(c) => {
+            good = good && within(&c.offset, MOST_LENGTH);
+            known = known && c.when <= WHEN_Z;
+        }
+    }
+    if !good {
+        INVALID_NUMBER
+    } else if !known || order < MODE_XYZ || order > MODE_ZYX || second < MODE_XYZ || second > MODE_ZYX {
+        INVALID_SETTING
+    } else {
+        INVALID_NONE
+    }
+}
+
+// Where the constraint takes the owner. `order` is the owner's rotation
+// order (MODE_XYZ for quaternions and axis angles, as in Blender).
+// MaintainVolume and a Pivot without a target do not look at the target.
+pub fn solve(owner: &Place, target: &Place, c: &More, order: usize, influence: f32) -> Solved {
+    let why = wrong(owner, target, c, order, influence);
+    if why != INVALID_NONE {
+        return Solved { status: STATUS_INVALID, invalid: why, place: *owner };
+    }
+    let new = match c {
+        More::ChildOf(c) => Some(child_of(owner, target, c, order)),
+        More::Transformation(c) => transformation(owner, target, c, order),
+        More::MaintainVolume(c) => Some(maintain_volume(owner, c)),
+        More::Floor(c) => floor(owner, target, c, influence < 1.0),
+        More::Pivot(c) => Some(pivot(owner, target, c, order)),
+    };
+    match new {
+        Some(new) => settled(owner, new, influence),
+        None => Solved { status: STATUS_NEEDS_BLENDER, invalid: INVALID_NONE, place: *owner },
+    }
+}

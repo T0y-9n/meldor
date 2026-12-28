@@ -1,0 +1,345 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Constraints that turn an axis towards a target: Blender
+// 5.3.1's Damped Track, Track To, Locked Track and Stretch To, for objects
+// and bones.
+//
+//   let r = constraint_track::solve(&owner, &target, &Track::Damped(AXIS_Y), 1.0);
+//   // r.status STATUS_DONE: r.place, where the owner goes
+//
+// Places, statuses and limits are those of constraints.rt.
+//
+// Measured:
+// - Damped Track turns the owner by the shortest way. When the axis points
+//   straight away from the target, it turns half round, about the direction
+//   square to that axis and the next one (X, Y, Z, -X, -Y, -Z in a circle).
+// - Track To builds the rotation anew, from the target's direction and the
+//   world's Z axis or the target's; the scales stay (without their sign),
+//   shear goes.
+// - Locked Track turns about the locked axis only, and keeps shear.
+// - Track To with one axis both tracking and up, and Locked Track with one
+//   both tracking and locked, do nothing.
+// - Stretch To measures the distance in the owner's Y scale. With Swing it
+//   turns like Damped Track, after taking the shear out; otherwise it keeps
+//   the plane of the X or Z axis. A smooth limit of the bulge follows an
+//   arc tangent.
+// - An owner at the target keeps its rotation under Damped Track. Stretch
+//   To has no numbers there, in Blender too, when the bulge changes the
+//   volume without an upper limit: INVALID_RESULT.
+
+use crate::constraints::{arc_cosine, cosine_of, direction, dot, fits, power, scale, settled, sine_of, sized, unsheared, within, Place, Solved, INVALID_NONE, INVALID_NUMBER, INVALID_SETTING, MOST_LENGTH, MOST_POWER, MOST_SCALE, STATUS_INVALID};
+use crate::numeric::single;
+use crate::numeric::{angle, root, TAU};
+use crate::rotation::{determinant, length, times, Matrix};
+
+pub const AXIS_X: usize = 0;
+pub const AXIS_Y: usize = 1;
+pub const AXIS_Z: usize = 2;
+pub const AXIS_NEGATIVE_X: usize = 3;
+pub const AXIS_NEGATIVE_Y: usize = 4;
+pub const AXIS_NEGATIVE_Z: usize = 5;
+
+pub const VOLUME_XZ: usize = 0; // Stretch To: the axes that bulge
+pub const VOLUME_X: usize = 1;
+pub const VOLUME_Z: usize = 2;
+pub const VOLUME_NONE: usize = 3;
+
+pub const KEEP_X: usize = 0; // Stretch To, Rotation: XZ, by the X axis
+pub const KEEP_Z: usize = 1; // ZX
+pub const SWING: usize = 2;
+
+pub struct TrackTo {
+    pub axis: usize,     // AXIS_X to AXIS_NEGATIVE_Z
+    pub up: usize,       // AXIS_X to AXIS_Z
+    pub target_up: bool, // Target Z: the target's Z axis is up, not the world's
+}
+
+pub struct LockedTrack {
+    pub axis: usize,
+    pub lock: usize, // AXIS_X to AXIS_Z
+}
+
+pub struct StretchTo {
+    pub volume: usize,
+    pub keep: usize,
+    pub rest: f32,          // the length not stretched; 0: as far as it is (Blender then keeps that number)
+    pub bulge: f32,         // Volume Variation
+    pub least: Option<f32>, // Volume Min and Max
+    pub most: Option<f32>,
+    pub smooth: f32,        // 0 to 1
+}
+
+pub enum Track {
+    Damped(usize), // the axis
+    To(TrackTo),
+    Locked(LockedTrack),
+    Stretch(StretchTo),
+}
+
+pub fn minus(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn turned_over(a: [f32; 3]) -> [f32; 3] {
+    [-a[0], -a[1], -a[2]]
+}
+
+pub fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+// The same, rounded once: Damped Track needs it near 0 and half a turn.
+fn exact_cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    let mut out = a;
+    for i in 0..3 {
+        let (j, k) = ((i + 1) % 3, (i + 2) % 3);
+        out[i] = single(f64::from(a[j]) * f64::from(b[k]) - f64::from(a[k]) * f64::from(b[j]));
+    }
+    out
+}
+
+// The part of `a` square to `b`.
+fn square_to(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    let d = dot(b, b);
+    if d == 0.0 {
+        a
+    } else {
+        minus(a, scale(b, dot(a, b) / d))
+    }
+}
+
+fn axis_of(m: &Matrix, axis: usize) -> [f32; 3] {
+    if axis > AXIS_Z {
+        turned_over(m[axis - 3])
+    } else {
+        m[axis]
+    }
+}
+
+// The rotation about `n`, 1 long, by `a`.
+fn about(n: [f32; 3], a: f32) -> Matrix {
+    let (s, c) = (sine_of(a), cosine_of(a));
+    let i = 1.0 - c;
+    let t = scale(n, s);
+    let (xx, xy, xz) = (n[0] * n[0] * i, n[0] * n[1] * i, n[0] * n[2] * i);
+    let (yy, yz, zz) = (n[1] * n[1] * i, n[1] * n[2] * i, n[2] * n[2] * i);
+    [[xx + c, xy + t[2], xz - t[1]], [xy - t[2], yy + c, yz + t[0]], [xz + t[1], yz - t[0], zz + c]]
+}
+
+fn damped(m: &Matrix, to: [f32; 3], axis: usize) -> Matrix {
+    let unit = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let (mut from, l) = direction(axis_of(m, axis));
+    if l == 0.0 {
+        from = axis_of(&unit, axis);
+    }
+    let (mut goal, l) = direction(to);
+    if l == 0.0 {
+        goal = from;
+    }
+    let half = single(TAU * 0.5);
+    let c = dot(from, goal).min(1.0).max(-1.0);
+    let mut by = single(arc_cosine(f64::from(c)));
+    let (mut n, l) = direction(exact_cross(from, goal));
+    if l < f32::EPSILON {
+        if c > 0.0 {
+            return *m;
+        }
+        let (other, l) = direction(exact_cross(from, axis_of(m, (axis + 1) % 6)));
+        if l == 0.0 {
+            return *m;
+        }
+        n = other;
+        by = half;
+    } else if l < 0.1 {
+        let s = f64::from(l);
+        let small = single(angle(s, root(1.0 - s * s)));
+        by = if c < 0.0 { half - small } else { small };
+    }
+    times(&about(n, by), m)
+}
+
+fn track_to(o: &Place, t: &Place, c: &TrackTo) -> Matrix {
+    let axis = c.axis % 3;
+    let mut size = [0.0f32; 3];
+    for i in 0..3 {
+        size[i] = length(dot(o.matrix[i], o.matrix[i]));
+    }
+    let (mut away, l) = direction(minus(o.location, t.location));
+    if l == 0.0 {
+        away = [0.0, 0.0, 1.0];
+    }
+    if c.axis <= AXIS_Z {
+        away = turned_over(away);
+    }
+    let up = if c.target_up { t.matrix[2] } else { [0.0, 0.0, 1.0] };
+    let (mut up, l) = direction(square_to(up, away));
+    if l == 0.0 {
+        up = [0.0, 1.0, 0.0];
+    }
+    let side = direction(cross(up, away)).0;
+    let mut m = o.matrix;
+    m[axis] = away;
+    m[c.up] = up;
+    m[3 - axis - c.up] = if (axis + 1) % 3 == c.up { turned_over(side) } else { side };
+    sized(&m, size)
+}
+
+// The inverse; for a flat matrix its cofactors, as in Blender.
+fn inverse(a: &Matrix) -> Matrix {
+    let mut m = *a;
+    let d = determinant(a);
+    let k = if d == 0.0 { 1.0 } else { 1.0 / d };
+    for i in 0..3 {
+        let c = cross(a[(i + 1) % 3], a[(i + 2) % 3]);
+        for j in 0..3 {
+            m[j][i] = c[j] * k;
+        }
+    }
+    m
+}
+
+fn locked(o: &Place, t: &Place, c: &LockedTrack) -> Matrix {
+    let axis = c.axis % 3;
+    let mut goal = direction(square_to(minus(t.location, o.location), o.matrix[c.lock])).0;
+    if c.axis > AXIS_Z {
+        goal = turned_over(goal);
+    }
+    let mut own = o.matrix;
+    for i in 0..3 {
+        own[i] = direction(own[i]).0;
+    }
+    let third = 3 - axis - c.lock;
+    let mut m = own;
+    m[axis] = goal;
+    m[third] = cross(m[(third + 1) % 3], m[(third + 2) % 3]);
+    let turn = times(&m, &inverse(&own));
+    if determinant(&turn) == 0.0 {
+        return o.matrix;
+    }
+    times(&turn, &o.matrix)
+}
+
+// Of a number from 0; what is no number stays that.
+fn arc_tangent(a: f32) -> f32 {
+    if a > 1e10 {
+        single(TAU * 0.25)
+    } else if a >= 0.0 {
+        single(angle(f64::from(a), 1.0))
+    } else {
+        a
+    }
+}
+
+pub fn square_root(a: f32) -> f32 {
+    if a >= 0.0 && a < f32::INFINITY {
+        length(a)
+    } else {
+        a
+    }
+}
+
+// The bulge held at `limit`; smoothly, it comes near along an arc tangent.
+// `way` is 1 for an upper limit and -1 for a lower one.
+pub fn held(bulge: f32, limit: f32, smooth: f32, way: f32) -> f32 {
+    if !((bulge - 1.0) * way > 0.0) {
+        return bulge;
+    }
+    let hard = if (bulge - limit) * way > 0.0 { limit } else { bulge };
+    let range = (limit - 1.0) * way;
+    let k = if range > 0.0 { 1.0 / range } else { 0.0 };
+    let soft = 1.0 + way * (range * arc_tangent((bulge - 1.0) * way * k) / single(TAU * 0.25));
+    smooth * soft + (1.0 - smooth) * hard
+}
+
+fn stretch(o: &Place, t: &Place, c: &StretchTo) -> Matrix {
+    let mut m = if c.keep == SWING { unsheared(&o.matrix, false) } else { o.matrix };
+    let mut size = [0.0f32; 3];
+    for i in 0..3 {
+        let (d, l) = direction(m[i]);
+        m[i] = d;
+        size[i] = l;
+    }
+    let (to, far) = direction(minus(t.location, o.location));
+    let far = if size[1] == 0.0 { 0.0 } else { far / size[1] };
+    let rest = if c.rest == 0.0 { far } else { c.rest };
+    let mut bulge = 1.0;
+    if c.bulge != 0.0 {
+        bulge = if far > 0.0 { power(rest / far, c.bulge) } else { rest / far };
+    }
+    if let Some(most) = c.most {
+        bulge = held(bulge, most.max(1.0), c.smooth, 1.0);
+    }
+    if let Some(least) = c.least {
+        bulge = held(bulge, least.max(0.0).min(1.0), c.smooth, -1.0);
+    }
+    size[1] *= far / rest;
+    match c.volume {
+        VOLUME_XZ => {
+            size[0] *= square_root(bulge);
+            size[2] *= square_root(bulge);
+        }
+        VOLUME_X => size[0] *= bulge,
+        VOLUME_Z => size[2] *= bulge,
+        _ => {}
+    }
+    match c.keep {
+        KEEP_X => {
+            m[1] = to;
+            m[2] = direction(cross(m[0], to)).0;
+            m[0] = direction(cross(to, m[2])).0;
+        }
+        KEEP_Z => {
+            m[1] = to;
+            m[0] = direction(cross(to, m[2])).0;
+            m[2] = direction(cross(m[0], to)).0;
+        }
+        _ => m = damped(&m, to, AXIS_Y),
+    }
+    sized(&m, size)
+}
+
+fn wrong(o: &Place, t: &Place, c: &Track, influence: f32) -> usize {
+    let mut good = fits(o, MOST_SCALE, MOST_LENGTH) && fits(t, MOST_SCALE, MOST_LENGTH);
+    let mut known = influence >= 0.0 && influence <= 1.0;
+    match c {
+        Track::Damped(axis) => known = known && *axis <= AXIS_NEGATIVE_Z,
+        Track::To(c) => known = known && c.axis <= AXIS_NEGATIVE_Z && c.up <= AXIS_Z,
+        Track::Locked(c) => known = known && c.axis <= AXIS_NEGATIVE_Z && c.lock <= AXIS_Z,
+        Track::Stretch(c) => {
+            good = good && within(&[c.least.unwrap_or(0.0), c.most.unwrap_or(0.0)], MOST_SCALE);
+            good = good && c.rest >= 0.0 && c.rest <= MOST_LENGTH && c.bulge >= 0.0 && c.bulge <= MOST_POWER && c.smooth >= 0.0 && c.smooth <= 1.0;
+            known = known && c.volume <= VOLUME_NONE && c.keep <= SWING;
+        }
+    }
+    if !good {
+        INVALID_NUMBER
+    } else if !known {
+        INVALID_SETTING
+    } else {
+        INVALID_NONE
+    }
+}
+
+// Where the constraint takes the owner. Its location stays.
+pub fn solve(owner: &Place, target: &Place, c: &Track, influence: f32) -> Solved {
+    let why = wrong(owner, target, c, influence);
+    if why != INVALID_NONE {
+        return Solved { status: STATUS_INVALID, invalid: why, place: *owner };
+    }
+    // Blender switches these off.
+    let off = match c {
+        Track::To(c) => c.axis % 3 == c.up,
+        Track::Locked(c) => c.axis % 3 == c.lock,
+        _ => false,
+    };
+    if off {
+        return settled(owner, *owner, 0.0);
+    }
+    let matrix = match c {
+        Track::Damped(axis) => damped(&owner.matrix, minus(target.location, owner.location), *axis),
+        Track::To(c) => track_to(owner, target, c),
+        Track::Locked(c) => locked(owner, target, c),
+        Track::Stretch(c) => stretch(owner, target, c),
+    };
+    settled(owner, Place { matrix, location: owner.location }, influence)
+}

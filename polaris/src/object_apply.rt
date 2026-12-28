@@ -129,13 +129,18 @@ fn turn(m: &Matrix, p: [f32; 3]) -> [f32; 3] {
     out
 }
 
-// The inverse; its numerators alone when the determinant is 0.
-pub fn inverse(a: &Matrix) -> Matrix {
-    let mut m = [
+// The inverse times the determinant.
+pub fn numerators(a: &Matrix) -> Matrix {
+    [
         [a[1][1] * a[2][2] - a[1][2] * a[2][1], -a[0][1] * a[2][2] + a[0][2] * a[2][1], a[0][1] * a[1][2] - a[0][2] * a[1][1]],
         [-a[1][0] * a[2][2] + a[1][2] * a[2][0], a[0][0] * a[2][2] - a[0][2] * a[2][0], -a[0][0] * a[1][2] + a[0][2] * a[1][0]],
         [a[1][0] * a[2][1] - a[1][1] * a[2][0], -a[0][0] * a[2][1] + a[0][1] * a[2][0], a[0][0] * a[1][1] - a[0][1] * a[1][0]],
-    ];
+    ]
+}
+
+// The inverse; its numerators alone when the determinant is 0.
+pub fn inverse(a: &Matrix) -> Matrix {
+    let mut m = numerators(a);
     let d = determinant(a);
     if d != 0.0 {
         let k = 1.0 / d;
