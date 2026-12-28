@@ -280,6 +280,13 @@ extern "C" int meldor_stretch_points(float (*points)[3],
                                      float lower,
                                      float upper,
                                      float factor);
+extern "C" int meldor_taper_points(float (*points)[3],
+                                     int count,
+                                     int axis,
+                                     unsigned int locked,
+                                     float lower,
+                                     float upper,
+                                     float factor);
 #endif
 
 static void SimpleDeformModifier_do(SimpleDeformModifierData *smd,
@@ -394,18 +401,20 @@ static void SimpleDeformModifier_do(SimpleDeformModifierData *smd,
   deform_pool_data.limit_axis = limit_axis;
 
 #ifdef MELDOR_GEOMETRY_ACCEL
-  if (smd->mode == MOD_SIMPLEDEFORM_MODE_STRETCH && transf == nullptr && vgroup == -1 &&
-      smd->vgroup_name[0] == 0)
+  const bool taper = smd->mode == MOD_SIMPLEDEFORM_MODE_TAPER;
+  if ((taper || smd->mode == MOD_SIMPLEDEFORM_MODE_STRETCH) && transf == nullptr &&
+      vgroup == -1 && smd->vgroup_name[0] == 0)
   {
+    const auto deform = taper ? meldor_taper_points : meldor_stretch_points;
     /* Each range owns its vertices. A refused range is still untouched. */
     threading::parallel_for(IndexRange(verts_num), 8192, [&](const IndexRange range) {
-      if (!meldor_stretch_points(vertexCos + range.start(),
-                                 int(range.size()),
-                                 deform_axis,
-                                 lock_axis,
-                                 smd_limit[0],
-                                 smd_limit[1],
-                                 smd_factor))
+      if (!deform(vertexCos + range.start(),
+                  int(range.size()),
+                  deform_axis,
+                  lock_axis,
+                  smd_limit[0],
+                  smd_limit[1],
+                  smd_factor))
       {
         for (const int i : range) {
           simple_helper(&deform_pool_data, i, nullptr);

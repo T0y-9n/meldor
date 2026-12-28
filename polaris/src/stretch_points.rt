@@ -1,18 +1,11 @@
 #![dialect(Rust)]
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Simple Deform (Stretch). The modifier supplies
+// Simple Deform (Stretch and Taper). The modifier supplies
 // absolute limits and the factor already normalized to its deformation range.
 // Whole mesh, no origin transform, no vertex group.
 pub fn stretch(points: &mut [[f32; 3]], axis: usize, locked: u32,
                lower: f32, upper: f32, k: f32) -> bool {
-    if axis > 2 || locked > 7 || !lower.is_finite() || !upper.is_finite()
-        || upper < lower || !k.is_finite() {
-        return false;
-    }
-    // Validate once before touching the input. Bounds keep all products
-    // finite even with a very narrow interval.
-    if lower.abs().max(upper.abs()) > 1.0e6 || k.abs() > 1.0e13 ||
-        points.iter().any(|p| p.iter().any(|x| !(x.abs() <= 1.0e6))) {
+    if !valid(points, axis, locked, lower, upper, k) {
         return false;
     }
     match axis {
@@ -34,5 +27,48 @@ fn run(points: &mut [[f32; 3]], z: usize, x: usize, y: usize, locked: u32,
         p[z] = (h * (1.0 + k) + (p[z] - h)) + 0.0 * p[z];
         p[x] = if scale_x { p[x] * scale + 0.0 } else { 0.0 * scale + p[x] };
         p[y] = if scale_y { p[y] * scale + 0.0 } else { 0.0 * scale + p[y] };
+    }
+}
+
+fn valid(points: &[[f32; 3]], axis: usize, locked: u32,
+         lower: f32, upper: f32, k: f32) -> bool {
+    if axis > 2 || locked > 7 || !lower.is_finite() || !upper.is_finite()
+        || upper < lower || !k.is_finite() {
+        return false;
+    }
+    // Validate once before touching the input. Bounds keep all products
+    // finite even with a very narrow interval.
+    if lower.abs().max(upper.abs()) > 1.0e6 || k.abs() > 1.0e13 ||
+        points.iter().any(|p| p.iter().any(|x| !(x.abs() <= 1.0e6))) {
+        return false;
+    }
+    true
+}
+
+pub fn taper(points: &mut [[f32; 3]], axis: usize, locked: u32,
+             lower: f32, upper: f32, k: f32) -> bool {
+    if !valid(points, axis, locked, lower, upper, k) {
+        return false;
+    }
+    match axis {
+        0 => taper_axis(points, 0, 1, 2, locked, lower, upper, k),
+        1 => taper_axis(points, 1, 2, 0, locked, lower, upper, k),
+        _ => taper_axis(points, 2, 0, 1, locked, lower, upper, k),
+    }
+    true
+}
+
+#[inline(always)]
+fn taper_axis(points: &mut [[f32; 3]], z: usize, x: usize, y: usize, locked: u32,
+              lower: f32, upper: f32, k: f32) {
+    let scale_x = locked & (1 << x) == 0;
+    let scale_y = locked & (1 << y) == 0;
+    for p in points {
+        let h = p[z].max(lower).min(upper);
+        let scale = h * k;
+        // Preserve the offset and the order of single-precision operations.
+        p[z] = (h + (p[z] - h)) + 0.0 * p[z];
+        p[x] = if scale_x { (p[x] + p[x] * scale) + 0.0 } else { p[x] + 0.0 };
+        p[y] = if scale_y { (p[y] + p[y] * scale) + 0.0 } else { p[y] + 0.0 };
     }
 }
