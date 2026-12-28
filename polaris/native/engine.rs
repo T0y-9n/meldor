@@ -298,3 +298,21 @@ pub unsafe extern "C" fn meldor_uv_random_batch(p: *const u8, n: usize, out: *mu
     std::ptr::copy_nonoverlapping(values.as_ptr().cast::<u8>(), out, 40 * n);
     true
 }
+
+mod corner_order;
+
+// SAFETY: out must hold the three triangle and four quad indices, in that order.
+#[no_mangle]
+pub unsafe extern "C" fn meldor_corner_order(way: u32, out: *mut u8) -> bool {
+    if out.is_null() || way > 2 {
+        return false;
+    }
+    let r = corner_order::turn(&vec![vec![0u8, 1, 2], vec![0u8, 1, 2, 3]],
+                               &vec![true, true], way as usize);
+    if r.status != corner_order::STATUS_DONE {
+        return false;
+    }
+    std::ptr::copy_nonoverlapping(r.values[0].as_ptr(), out, 3);
+    std::ptr::copy_nonoverlapping(r.values[1].as_ptr(), out.add(3), 4);
+    true
+}

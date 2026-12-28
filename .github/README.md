@@ -1,15 +1,15 @@
-# Meldor 0.28.3
+# Meldor 0.28.4
 
 Meldor is a Blender 5.3.1 fork for modeling game assets. Build a part from a script, check how it fits, and edit the mesh in the 3D Viewport.
 
-[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.28.3)  
-[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.28.3/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.28.3/meldor/AI.en.md)
+[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.28.4)  
+[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.28.4/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.28.4/meldor/AI.en.md)
 
-## What's new in 0.28.3
+## What's new in 0.28.4
 
-**Randomize** now runs faster on large UV selections. With 10,000 of 13,334 islands selected, the median time fell from 270 ms in 0.28.2 to 185 ms in 0.28.3. We alternated between the two Windows builds for 40 runs each, excluding viewport redraws.
+To turn a texture on a square panel, select its face in Edit Mode and choose **Face → Face Data → Rotate UVs**. Enable **Counter Clockwise** to turn it the other way. The UVs move one corner at a time. Pinned corners keep their pins.
 
-To vary a repeating texture, select islands in the UV Editor and choose **UV → Transform → Randomize**. Adjust the rotation or scale, then change **Random Seed** to try another arrangement.
+Rotate and Reverse now use a faster path when the selected faces are triangles or quads. This works on the active UV map and on color attributes stored at face corners. If the selection includes a face with five or more sides, Meldor uses the previous method for that mesh.
 
 The Windows build compiles Meldor’s Rattle geometry modules in Rust compatibility mode.
 
@@ -19,14 +19,14 @@ The Windows build compiles Meldor’s Rattle geometry modules in Rust compatibil
 
 MeldorはBlender 5.3.1を基にしたゲーム素材向けの3D造形ソフトです。台本から部品を作り、組み合わせたときの収まりを調べ、3Dビューで形を調整できます。
 
-[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.28.3)  
-[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.28.3/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.28.3/meldor/AI.ja.md)
+[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.28.4)  
+[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.28.4/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.28.4/meldor/AI.ja.md)
 
-### 0.28.3 の変更点
+### 0.28.4 の変更点
 
-多数のUVアイランドをまとめてランダムに配置する処理を高速化しました。13,334個のうち1万個を選択し、同じWindows PCで両版を交互に各40回測りました。画面の再描画を除いた処理時間の中央値は、0.28.2の270ミリ秒から0.28.3の185ミリ秒に短縮しました。
+四角いパネルの模様の向きを変えるには、編集モードで面を選び、「面 → 面データ → UVを回転」を選びます。逆方向に回すには反時計回りを選びます。UV座標が角一つ分ずつ移動し、ピン留めは元の角に残ります。
 
-繰り返し模様に変化をつけるには、UVエディターでアイランドを選び、UVメニューのトランスフォームからランダム化を実行します。回転や拡大率を調整し、乱数のシードを変えると別の配置を試せます。
+選択した面が三角形と四角形だけのとき、UVと色の回転・反転を高速化しました。対象は使用中のUVマップと、面の角に保存したカラー属性です。五角形以上の面を含む場合は、そのメッシュを従来の方法で処理します。
 
 WindowsではRattleの形状計算モジュールをRust互換モードでビルドします。
 

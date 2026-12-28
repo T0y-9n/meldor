@@ -3094,6 +3094,90 @@ void MESH_OT_faces_shade_flat(wmOperatorType *ot)
 /** \name UV/Color Rotate/Reverse Operator
  * \{ */
 
+#ifdef WITH_MELDOR_CORNER_ORDER
+extern "C" bool meldor_corner_order(unsigned int way, unsigned char *order);
+
+/* Compute the source indices once. Loop data belongs to BMesh and stays in place. */
+struct MeldorCornerOrder {
+  unsigned char indices[7]{};
+  bool valid;
+
+  explicit MeldorCornerOrder(unsigned int way) : valid(meldor_corner_order(way, indices))
+  {
+    for (int i = 0; i < 7; i++) {
+      if (indices[i] >= (i < 3 ? 3 : 4)) {
+        valid = false;
+      }
+    }
+  }
+
+  template<int N, int Size> void apply(BMFace *face, int offset) const
+  {
+    const unsigned char *order = indices + (N == 4 ? 3 : 0);
+    void *dst[N];
+    unsigned char data[N][Size];
+    BMLoop *loop = BM_FACE_FIRST_LOOP(face);
+    for (int i = 0; i < N; i++, loop = loop->next) {
+      dst[i] = BM_ELEM_CD_GET_VOID_P(loop, offset);
+      memcpy(data[i], dst[i], Size);
+    }
+    for (int i = 0; i < N; i++) {
+      memcpy(dst[i], data[order[i]], Size);
+    }
+  }
+};
+
+static const MeldorCornerOrder &meldor_order(bool reverse, bool ccw)
+{
+  static const MeldorCornerOrder orders[] = {
+      MeldorCornerOrder(0), MeldorCornerOrder(1), MeldorCornerOrder(2)};
+  return orders[reverse ? 2 : int(ccw)];
+}
+
+/* Validate all selected faces before touching any loop data. N-gons still use BMO. */
+template<int Size>
+static bool meldor_turn_faces(BMesh *bm, const int offset, const MeldorCornerOrder &order)
+{
+  if (offset < 0 || !order.valid) {
+    return false;
+  }
+  Vector<BMFace *, 128> selected;
+  selected.reserve(bm->totfacesel);
+  BMIter iter;
+  BMFace *f;
+  BM_ITER_MESH (f, &iter, bm, BM_FACES_OF_MESH) {
+    if (BM_elem_flag_test(f, BM_ELEM_SELECT) && !BM_elem_flag_test(f, BM_ELEM_HIDDEN)) {
+      if (!ELEM(f->len, 3, 4)) {
+        return false;
+      }
+      selected.append(f);
+    }
+  }
+  for (BMFace *face : selected) {
+    if (face->len == 4) {
+      order.apply<4, Size>(face, offset);
+    }
+    else {
+      order.apply<3, Size>(face, offset);
+    }
+  }
+  return true;
+}
+
+static bool meldor_turn_colors(BMesh *bm, const char *name, const MeldorCornerOrder &order)
+{
+  if (name == nullptr) {
+    return false;
+  }
+  const int offset = CustomData_get_offset_named(&bm->ldata, CD_PROP_COLOR, name);
+  if (offset >= 0) {
+    return meldor_turn_faces<sizeof(MPropCol)>(bm, offset, order);
+  }
+  return meldor_turn_faces<sizeof(MLoopCol)>(
+      bm, CustomData_get_offset_named(&bm->ldata, CD_PROP_BYTE_COLOR, name), order);
+}
+#endif
+
 static wmOperatorStatus edbm_rotate_uvs_exec(bContext *C, wmOperator *op)
 {
   /* get the direction from RNA */
@@ -3112,12 +3196,18 @@ static wmOperatorStatus edbm_rotate_uvs_exec(bContext *C, wmOperator *op)
 
     BMOperator bmop;
 
-    EDBM_op_init(bm, &bmop, op, "rotate_uvs faces=%hf use_ccw=%b", BM_ELEM_SELECT, use_ccw);
+#ifdef WITH_MELDOR_CORNER_ORDER
+    if (!meldor_turn_faces<sizeof(float[2])>(
+            bm, CustomData_get_offset(&bm->ldata, CD_PROP_FLOAT2), meldor_order(false, use_ccw)))
+#endif
+    {
+      EDBM_op_init(bm, &bmop, op, "rotate_uvs faces=%hf use_ccw=%b", BM_ELEM_SELECT, use_ccw);
 
-    BMO_op_exec(bm, &bmop);
+      BMO_op_exec(bm, &bmop);
 
-    if (!EDBM_op_finish(bm, &bmop, op, true)) {
-      continue;
+      if (!EDBM_op_finish(bm, &bmop, op, true)) {
+        continue;
+      }
     }
 
     EDBMUpdate_Params params{};
@@ -3146,12 +3236,18 @@ static wmOperatorStatus edbm_reverse_uvs_exec(bContext *C, wmOperator *op)
 
     BMOperator bmop;
 
-    EDBM_op_init(bm, &bmop, op, "reverse_uvs faces=%hf", BM_ELEM_SELECT);
+#ifdef WITH_MELDOR_CORNER_ORDER
+    if (!meldor_turn_faces<sizeof(float[2])>(
+            bm, CustomData_get_offset(&bm->ldata, CD_PROP_FLOAT2), meldor_order(true, false)))
+#endif
+    {
+      EDBM_op_init(bm, &bmop, op, "reverse_uvs faces=%hf", BM_ELEM_SELECT);
 
-    BMO_op_exec(bm, &bmop);
+      BMO_op_exec(bm, &bmop);
 
-    if (!EDBM_op_finish(bm, &bmop, op, true)) {
-      continue;
+      if (!EDBM_op_finish(bm, &bmop, op, true)) {
+        continue;
+      }
     }
     EDBMUpdate_Params params{};
     params.calc_looptris = false;
@@ -3191,18 +3287,24 @@ static wmOperatorStatus edbm_rotate_colors_exec(bContext *C, wmOperator *op)
     if (color_index == -1) {
       continue;
     }
-    EDBM_op_init(bm,
-                 &bmop,
-                 op,
-                 "rotate_colors faces=%hf use_ccw=%b color_index=%i",
-                 BM_ELEM_SELECT,
-                 use_ccw,
-                 color_index);
+#ifdef WITH_MELDOR_CORNER_ORDER
+    if (!meldor_turn_colors(
+            bm, mesh->active_color_attribute, meldor_order(false, use_ccw)))
+#endif
+    {
+      EDBM_op_init(bm,
+                   &bmop,
+                   op,
+                   "rotate_colors faces=%hf use_ccw=%b color_index=%i",
+                   BM_ELEM_SELECT,
+                   use_ccw,
+                   color_index);
 
-    BMO_op_exec(bm, &bmop);
+      BMO_op_exec(bm, &bmop);
 
-    if (!EDBM_op_finish(bm, &bmop, op, true)) {
-      continue;
+      if (!EDBM_op_finish(bm, &bmop, op, true)) {
+        continue;
+      }
     }
 
     /* dependencies graph and notification stuff */
@@ -3241,13 +3343,19 @@ static wmOperatorStatus edbm_reverse_colors_exec(bContext *C, wmOperator *op)
     if (color_index == -1) {
       continue;
     }
-    EDBM_op_init(
-        bm, &bmop, op, "reverse_colors faces=%hf color_index=%i", BM_ELEM_SELECT, color_index);
+#ifdef WITH_MELDOR_CORNER_ORDER
+    if (!meldor_turn_colors(
+            bm, mesh->active_color_attribute, meldor_order(true, false)))
+#endif
+    {
+      EDBM_op_init(
+          bm, &bmop, op, "reverse_colors faces=%hf color_index=%i", BM_ELEM_SELECT, color_index);
 
-    BMO_op_exec(bm, &bmop);
+      BMO_op_exec(bm, &bmop);
 
-    if (!EDBM_op_finish(bm, &bmop, op, true)) {
-      continue;
+      if (!EDBM_op_finish(bm, &bmop, op, true)) {
+        continue;
+      }
     }
 
     EDBMUpdate_Params params{};
