@@ -1,15 +1,15 @@
-# Meldor 0.28.1
+# Meldor 0.28.2
 
 Meldor is a Blender 5.3.1 fork for modeling game assets. Build a part from a script, check how it fits, and edit the mesh in the 3D Viewport.
 
-[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.28.1)  
-[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.28.1/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.28.1/meldor/AI.en.md)
+[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.28.2)  
+[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.28.2/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.28.2/meldor/AI.en.md)
 
-## What's new in 0.28.1
+## What's new in 0.28.2
 
-**Vertex Group Levels** now visits only the groups each vertex belongs to when a mesh has 16 or more vertex groups. This helps when a rig has many bones but each vertex follows just a few of them.
+**Smooth** takes less time in Edit Mode and Weight Paint. On a grid of 25,600 vertices with four vertex groups, eight passes in Weight Paint took 6.89 ms in 0.28.2 and 10.66 ms in 0.28.1. These are medians of 30 runs on one Windows PC, with all groups selected and Expand/Contract set to zero.
 
-To try it, switch to Weight Paint, open **Weights → Levels**, and adjust **Offset** or **Gain**. Choose **All Groups** to adjust weights across groups. The controls and file format are unchanged.
+To soften a sharp transition between bone weights, switch to Weight Paint and choose **Weights → Smooth**. Adjust **Iterations** to control how many times the weights are averaged.
 
 The Windows build compiles Meldor’s Rattle geometry modules in Rust compatibility mode.
 
@@ -19,14 +19,14 @@ The Windows build compiles Meldor’s Rattle geometry modules in Rust compatibil
 
 MeldorはBlender 5.3.1を基にしたゲーム素材向けの3D造形ソフトです。台本から部品を作り、組み合わせたときの収まりを調べ、3Dビューで形を調整できます。
 
-[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.28.1)  
-[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.28.1/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.28.1/meldor/AI.ja.md)
+[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.28.2)  
+[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.28.2/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.28.2/meldor/AI.ja.md)
 
-### 0.28.1 の変更点
+### 0.28.2 の変更点
 
-頂点グループが16個以上あるとき、重みのレベル調整で各頂点に割り当てられたグループだけを調べるようにしました。ボーンの数が多くても、各頂点に影響するボーンが少ないモデルで効果があります。
+編集モードとウェイトペイントで、頂点の重みを滑らかにする処理を高速化しました。25,600頂点の格子で全4グループを対象に、膨張・収縮をゼロにして8回反復した場合、ウェイトペイントでの処理時間は0.28.1の10.66ミリ秒から6.89ミリ秒に短縮しました。同じWindows PCで各版を30回測った中央値です。
 
-ウェイトペイントで **「ウェイト」→「レベル」** を開き、オフセットやゲインを調整します。全体を一度に調整するには「全グループ」を選びます。操作方法と保存形式は従来どおりです。
+ボーンの影響が急に切り替わる部分をなだらかにするには、ウェイトペイントで **「ウェイト」→「スムーズ」** を選びます。反復回数を増やすと、周囲の頂点との重みの差が少しずつ小さくなります。
 
 WindowsではRattleの形状計算モジュールをRust互換モードでビルドします。
 
