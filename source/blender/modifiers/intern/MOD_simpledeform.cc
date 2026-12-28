@@ -10,6 +10,7 @@
 
 #include "BLI_math_matrix_c.hh"
 #include "BLI_math_vector_c.hh"
+#include "BLI_task.hh"
 #include "BLI_task_c.hh"
 #include "BLI_utildefines.hh"
 #include "BLT_translation.hh"
@@ -269,6 +270,18 @@ static void simple_helper(void *__restrict userdata,
 }
 
 /* simple deform modifier */
+#ifdef MELDOR_GEOMETRY_ACCEL
+static_assert(MOD_SIMPLEDEFORM_LOCK_AXIS_X == 1 && MOD_SIMPLEDEFORM_LOCK_AXIS_Y == 2 &&
+              MOD_SIMPLEDEFORM_LOCK_AXIS_Z == 4);
+extern "C" int meldor_stretch_points(float (*points)[3],
+                                     int count,
+                                     int axis,
+                                     unsigned int locked,
+                                     float lower,
+                                     float upper,
+                                     float factor);
+#endif
+
 static void SimpleDeformModifier_do(SimpleDeformModifierData *smd,
                                     const ModifierEvalContext * /*ctx*/,
                                     Object *ob,
@@ -379,6 +392,29 @@ static void SimpleDeformModifier_do(SimpleDeformModifierData *smd,
   deform_pool_data.smd_limit[1] = smd_limit[1];
   deform_pool_data.dvert = dvert;
   deform_pool_data.limit_axis = limit_axis;
+
+#ifdef MELDOR_GEOMETRY_ACCEL
+  if (smd->mode == MOD_SIMPLEDEFORM_MODE_STRETCH && transf == nullptr && vgroup == -1 &&
+      smd->vgroup_name[0] == 0)
+  {
+    /* Each range owns its vertices. A refused range is still untouched. */
+    threading::parallel_for(IndexRange(verts_num), 8192, [&](const IndexRange range) {
+      if (!meldor_stretch_points(vertexCos + range.start(),
+                                 int(range.size()),
+                                 deform_axis,
+                                 lock_axis,
+                                 smd_limit[0],
+                                 smd_limit[1],
+                                 smd_factor))
+      {
+        for (const int i : range) {
+          simple_helper(&deform_pool_data, i, nullptr);
+        }
+      }
+    });
+    return;
+  }
+#endif
 
   /* Do deformation. */
   TaskParallelSettings settings;

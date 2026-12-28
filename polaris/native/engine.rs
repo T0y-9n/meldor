@@ -502,3 +502,24 @@ pub unsafe extern "C" fn meldor_mask_group(
     }
     next
 }
+
+mod stretch_points;
+
+// SAFETY: the modifier supplies exclusive access to count contiguous
+// float[3] vertices. A refused call leaves the array untouched.
+#[no_mangle]
+pub unsafe extern "C" fn meldor_stretch_points(
+    xyz: *mut [f32; 3],
+    count: i32,
+    axis: i32,
+    locked: u32,
+    lower: f32,
+    upper: f32,
+    factor: f32,
+) -> i32 {
+    if count <= 0 || xyz.is_null() || count as usize > isize::MAX as usize / 12 {
+        return 0;
+    }
+    let points = std::slice::from_raw_parts_mut(xyz, count as usize);
+    stretch_points::stretch(points, axis as usize, locked, lower, upper, factor) as i32
+}

@@ -1,11 +1,17 @@
-# Meldor 0.29.3
+# Meldor 0.29.4
 
 Meldor is a Blender 5.3.1 fork for modeling game assets. Build a part from a script, check how it fits, and edit the mesh in the 3D Viewport.
 
-[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.3)  
-[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.3/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.3/meldor/AI.en.md)
+[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.4)  
+[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.4/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.4/meldor/AI.en.md)
 
-## What's new in 0.29.3
+## What's new in 0.29.4
+
+Add a **Simple Deform** modifier, choose **Stretch** and pick an axis. Drag **Factor** to stretch or squash the mesh. To limit the stretch along that axis to the middle half, set **Limits** to 0.25 and 0.75. The ends move along the axis with the stretched section.
+
+When you leave **Origin** and **Vertex Group** empty, Meldor now updates the vertices in parallel without making a second copy of their positions. Axis locks still work. Specifying an origin or vertex group keeps the previous calculation.
+
+### Mask by vertex group
 
 To isolate part of a mesh, add a **Mask** modifier, choose **Vertex Group** and select the group. Leave **Smooth** off. With **Threshold** set to 0.5, only vertices with weights above 0.5 remain visible. Click the double arrow to show the other side, including vertices at exactly 0.5.
 
@@ -39,10 +45,16 @@ The Windows build compiles Meldor’s Rattle geometry modules in Rust compatibil
 
 MeldorはBlender 5.3.1を基にしたゲーム素材向けの3D造形ソフトです。台本から部品を作り、組み合わせたときの収まりを調べ、3Dビューで形を調整できます。
 
-[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.3)  
-[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.3/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.3/meldor/AI.ja.md)
+[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.4)  
+[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.4/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.4/meldor/AI.ja.md)
 
-### 0.29.3 の変更点
+### 0.29.4 の変更点
+
+「シンプル変形」モディファイアーを追加し、「ストレッチ」と変形する軸を選びます。「係数」をドラッグしてメッシュを伸び縮みさせます。中央で伸び縮みさせたいときは「リミット」を0.25と0.75に設定します。両端は中央の伸び縮みに合わせて移動します。
+
+「原点」と「頂点グループ」が空欄のときは、頂点座標のコピーを作らずに並列で計算します。軸のロックも使えます。原点や頂点グループを指定した場合は従来の計算方法を使います。
+
+### 頂点グループでマスク
 
 メッシュの一部だけを表示するには、「マスク」モディファイアーを追加し、「頂点グループ」で対象のグループを選びます。「スムーズ」をオフにして「しきい値」を0.5にすると、ウェイトが0.5を超える頂点だけが残ります。左右の矢印を押すと表示が反転し、ちょうど0.5の頂点も含めて0.5以下が残ります。
 
