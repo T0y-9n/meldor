@@ -316,3 +316,63 @@ pub unsafe extern "C" fn meldor_corner_order(way: u32, out: *mut u8) -> bool {
     std::ptr::copy_nonoverlapping(r.values[1].as_ptr(), out.add(3), 4);
     true
 }
+
+mod bone_parent;
+
+#[repr(C)]
+pub struct ParentRow {
+    head: [f32; 3],
+    tail: [f32; 3],
+    head_radius: f32,
+    tail_radius: f32,
+    parent: i32,
+    flags: u32,
+}
+
+const CONNECTED: u32 = 1;
+const EDITABLE: u32 = 2;
+const TIP: u32 = 4;
+
+// SAFETY: the editor owns count contiguous, initialized, exclusive rows.
+// Only publish results once the entire tree has passed validation.
+#[no_mangle]
+pub unsafe extern "C" fn meldor_connect_parent(
+    data: *mut ParentRow, count: i32, active: i32,
+) -> bool {
+    if data.is_null() || count <= 0 || count as usize > bone_parent::MOST_BONES
+        || active < 0 || active >= count {
+        return false;
+    }
+    let rows = std::slice::from_raw_parts_mut(data, count as usize);
+    let mut bones = Vec::with_capacity(rows.len());
+    for (i, r) in rows.iter().enumerate() {
+        if r.parent < -1 || r.parent >= count || r.flags & !(CONNECTED | EDITABLE | TIP) != 0 {
+            return false;
+        }
+        let edit = r.flags & EDITABLE != 0;
+        // Blender uses BONE_SELECTED, which can differ from the endpoint bits.
+        // Preserve the actual tip separately unless the kernel clears it.
+        bones.push(bone_parent::Bone {
+            name: i.to_string(), head: r.head, tail: r.tail, roll: 0.0,
+            parent: (r.parent >= 0).then_some(r.parent as usize),
+            connected: r.flags & CONNECTED != 0, hidden: false, locked: false,
+            ends: [edit, edit || r.flags & TIP != 0],
+            head_radius: r.head_radius, tail_radius: r.tail_radius,
+        });
+    }
+    let result = bone_parent::make_parent(&bones, active as usize, true);
+    if result.status != bone_parent::STATUS_DONE || result.bones.len() != rows.len()
+        || result.bones.iter().any(|b| b.parent.is_some_and(|p| p >= rows.len())
+            || b.head.iter().chain(&b.tail).any(|x| !x.is_finite())) {
+        return false;
+    }
+    for (r, b) in rows.iter_mut().zip(&result.bones) {
+        r.head = b.head;
+        r.tail = b.tail;
+        r.head_radius = b.head_radius;
+        r.parent = b.parent.map_or(-1, |p| p as i32);
+        let tip = if b.ends[1] { r.flags & TIP } else { 0 };
+        r.flags = tip | (b.connected as u32);
+    }
+    true
+}

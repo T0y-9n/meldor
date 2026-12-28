@@ -1,15 +1,15 @@
-# Meldor 0.28.5
+# Meldor 0.28.6
 
 Meldor is a Blender 5.3.1 fork for modeling game assets. Build a part from a script, check how it fits, and edit the mesh in the 3D Viewport.
 
-[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.28.5)  
-[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.28.5/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.28.5/meldor/AI.en.md)
+[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.28.6)  
+[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.28.6/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.28.6/meldor/AI.en.md)
 
-## What's new in 0.28.5
+## What's new in 0.28.6
 
-In Armature Edit Mode, select the bones on one side of your rig and choose **Armature → Symmetrize**. If you already have matching bones such as hand.L and hand.R, check the direction before you run the command. It updates the bones on the opposite side.
+In Armature Edit Mode, select the child bones, then select the parent last. Press **Ctrl+P → Connected** to move the head of each child to the tip of the parent. Choose **Keep Offset** instead if the bones should stay in place.
 
-When you mirror many bones on a large rig, Meldor now builds a temporary index to find matching names and connected children. Small selections still use the previous lookup method.
+Connecting many bones in a long chain now takes less time. Meldor uses a Rattle routine to track which descendants move with each bone. It keeps the order of the individual moves so rounding stays consistent. X-Axis Mirror and Keep Offset use the same code as before.
 
 The Windows build compiles Meldor’s Rattle geometry modules in Rust compatibility mode.
 
@@ -19,14 +19,14 @@ The Windows build compiles Meldor’s Rattle geometry modules in Rust compatibil
 
 MeldorはBlender 5.3.1を基にしたゲーム素材向けの3D造形ソフトです。台本から部品を作り、組み合わせたときの収まりを調べ、3Dビューで形を調整できます。
 
-[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.28.5)  
-[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.28.5/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.28.5/meldor/AI.ja.md)
+[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.28.6)  
+[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.28.6/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.28.6/meldor/AI.ja.md)
 
-### 0.28.5 の変更点
+### 0.28.6 の変更点
 
-アーマチュアの編集モードで片側の骨を選び、「アーマチュア → 対称化」を実行します。すでに「hand.L」と「hand.R」のように対になる骨がある場合は、先に方向を確認してください。反対側の骨が更新されます。
+アーマチュアの編集モードで子にしたい骨を選び、最後に親にする骨を選びます。**Ctrl+P → 接続**で、子の骨の根元が親の先端に移動します。位置を変えずに親子関係を設定するには「オフセットを保持」を選びます。
 
-骨の多いリグで多数の骨をまとめて対称化するとき、反対側の骨の名前や、つながっている子の骨を一時的な索引から探すようにしました。少数の骨を選んだときは従来の方法で探します。
+長い鎖状の骨をまとめて接続する処理を高速化しました。各骨と一緒に動く子孫の骨をRattleで追跡します。丸め方が変わらないように、移動を加える順番を保っています。X軸ミラーと「オフセットを保持」の処理は従来どおりです。
 
 WindowsではRattleの形状計算モジュールをRust互換モードでビルドします。
 

@@ -18,6 +18,7 @@
 #include "BLI_ghash.hh"
 #include "BLI_listbase.hh"
 #include "BLI_map.hh"
+#include "BLI_vector.hh"
 #include "BLI_math_matrix_c.hh"
 #include "BLI_math_vector_c.hh"
 #include "BLI_string.hh"
@@ -935,6 +936,92 @@ static const EnumPropertyItem prop_editarm_make_parent_types[] = {
     {0, nullptr, 0, nullptr, nullptr},
 };
 
+#ifdef WITH_MELDOR_BONE_PARENT
+struct MeldorParentRow {
+  float head[3], tail[3];
+  float head_radius, tail_radius;
+  int parent;
+  uint32_t flags;
+};
+static_assert(sizeof(MeldorParentRow) == 40);
+extern "C" bool meldor_connect_parent(MeldorParentRow *rows, int count, int active);
+
+static bool meldor_connect_selected(bArmature *arm, EditBone *active)
+{
+  /* Avoid copying the rig for small edits. Mirroring uses the editor's own name resolution. */
+  int count = 0;
+  int selected = 0;
+  for (EditBone &bone : *arm->edbo) {
+    count++;
+    selected += (&bone != active && EBONE_EDITABLE(&bone));
+  }
+  if (count < 128 || count > 100000 || selected == 0) {
+    return false;
+  }
+
+  /* On a shallow tree with a sparse selection the editor can finish before a copy
+   * pays off. Sample a bounded number of links per block. Missing a deep branch
+   * only changes which implementation is used. */
+  if (selected < 128) {
+    int index = 0;
+    bool deep = false;
+    for (const EditBone &bone : *arm->edbo) {
+      if (index++ % 32 != 0) {
+        continue;
+      }
+      const EditBone *ancestor = &bone;
+      for (int level = 0; level < 32 && ancestor; level++) {
+        ancestor = ancestor->parent;
+      }
+      if (ancestor) {
+        deep = true;
+        break;
+      }
+    }
+    if (!deep) {
+      return false;
+    }
+  }
+
+  Vector<EditBone *> bones;
+  Map<EditBone *, int> indices;
+  bones.reserve(count);
+  indices.reserve(count);
+  for (EditBone &bone : *arm->edbo) {
+    indices.add_new(&bone, int(bones.size()));
+    bones.append(&bone);
+  }
+  constexpr uint32_t connected = 1, editable = 2, tip = 4;
+  Vector<MeldorParentRow> rows(count);
+  for (const int i : IndexRange(count)) {
+    EditBone *bone = bones[i];
+    MeldorParentRow &row = rows[i];
+    copy_v3_v3(row.head, bone->head);
+    copy_v3_v3(row.tail, bone->tail);
+    row.head_radius = bone->rad_head;
+    row.tail_radius = bone->rad_tail;
+    row.parent = bone->parent ? indices.lookup_default(bone->parent, -2) : -1;
+    row.flags = ((bone->flag & BONE_CONNECTED) ? connected : 0) |
+                (EBONE_EDITABLE(bone) ? editable : 0) |
+                ((bone->flag & BONE_TIPSEL) ? tip : 0);
+  }
+  if (!meldor_connect_parent(rows.data(), count, indices.lookup_default(active, -1))) {
+    return false;
+  }
+  for (const int i : IndexRange(count)) {
+    EditBone *bone = bones[i];
+    const MeldorParentRow &row = rows[i];
+    copy_v3_v3(bone->head, row.head);
+    copy_v3_v3(bone->tail, row.tail);
+    bone->rad_head = row.head_radius;
+    bone->parent = row.parent < 0 ? nullptr : bones[row.parent];
+    SET_FLAG_FROM_TEST(bone->flag, row.flags & connected, BONE_CONNECTED);
+    SET_FLAG_FROM_TEST(bone->flag, row.flags & tip, BONE_TIPSEL);
+  }
+  return true;
+}
+#endif
+
 static wmOperatorStatus armature_parent_set_exec(bContext *C, wmOperator *op)
 {
   Object *ob = CTX_data_edit_object(C);
@@ -989,6 +1076,13 @@ static wmOperatorStatus armature_parent_set_exec(bContext *C, wmOperator *op)
       }
     }
   }
+#ifdef WITH_MELDOR_BONE_PARENT
+  else if (val == ARM_PAR_CONNECT && !(arm->flag & ARM_MIRROR_EDIT) &&
+           meldor_connect_selected(arm, actbone))
+  {
+    /* Keep the standard notifier and dependency graph updates below. */
+  }
+#endif
   else {
     /* Parent 'selected' bones to the active one:
      * - The context iterator contains both selected bones and their mirrored copies,
