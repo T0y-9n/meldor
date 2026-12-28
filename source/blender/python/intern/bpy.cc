@@ -687,10 +687,41 @@ static PyObject *bpy_wm_capabilities(PyObject *self)
 #ifdef WITH_POLARIS_BOOLEAN
 #  include "polaris_panel.hh"
 #  include "polaris_design.hh"
+
+extern "C" bool meldor_uv_random_batch(const void *seeds, size_t count, void *values);
+
+static PyObject *bpy_meldor_uv_random_batch(PyObject * /*self*/, PyObject *data)
+{
+  if (!PyBytes_Check(data)) {
+    PyErr_SetString(PyExc_TypeError, "Expected packed UV island seeds");
+    return nullptr;
+  }
+  const Py_ssize_t size = PyBytes_GET_SIZE(data);
+  if (size <= 0 || size > 65536 * 4 || size % 4 != 0) {
+    PyErr_SetString(PyExc_ValueError, "Expected 1 to 65536 unsigned 32-bit seeds");
+    return nullptr;
+  }
+  const Py_ssize_t count = size / 4;
+  PyObject *out = PyBytes_FromStringAndSize(nullptr, count * 40);
+  if (!out) {
+    return nullptr;
+  }
+  if (!meldor_uv_random_batch(PyBytes_AS_STRING(data), size_t(count), PyBytes_AS_STRING(out))) {
+    Py_DECREF(out);
+    PyErr_SetString(PyExc_RuntimeError, "Unable to generate UV island transforms");
+    return nullptr;
+  }
+  return out;
+}
+
 #endif
 
 static PyMethodDef bpy_methods[] = {
 #ifdef WITH_POLARIS_BOOLEAN
+    {"meldor_uv_random_batch",
+     reinterpret_cast<PyCFunction>(bpy_meldor_uv_random_batch),
+     METH_O,
+     "Return five random doubles per packed UV island seed."},
     {"polaris_panel_plan",
      reinterpret_cast<PyCFunction>(bpy_polaris_panel_plan),
      METH_VARARGS,

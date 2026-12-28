@@ -375,21 +375,16 @@ class AlignUVRotation(Operator):
 # ------------------------------------------------------------------------------
 # Randomize UV Operator
 
-def get_random_transform(transform_params, entropy):
+def get_random_transform(transform_params, entropy, values=None):
     from random import uniform
     from random import seed as random_seed
 
     (seed, loc, rot, scale, scale_even) = transform_params
 
-    # First, seed the RNG.
-    random_seed(seed + entropy)
-
-    # Next, call uniform a known number of times.
-    offset_u = uniform(0.0, 1.0)
-    offset_v = uniform(0.0, 1.0)
-    angle = uniform(0.0, 1.0)
-    scale_u = uniform(0.0, 1.0)
-    scale_v = uniform(0.0, 1.0)
+    if values is None:
+        random_seed(seed + entropy)
+        values = (uniform(0.0, 1.0) for _ in range(5))
+    offset_u, offset_v, angle, scale_u, scale_v = values
 
     # Apply the transform_params.
     if loc:
@@ -419,11 +414,11 @@ def get_random_transform(transform_params, entropy):
             [scale_u * math.sin(angle), scale_v * math.cos(angle), offset_v]]
 
 
-def randomize_uv_transform_island(uv_layer, faces, transform_params):
+def randomize_uv_transform_island(uv_layer, faces, transform_params, values=None):
     # Ensure consistent random values for island, regardless of selection etc.
-    entropy = min(f.index for f in faces)
+    entropy = min(f.index for f in faces) if values is None else 0
 
-    transform = get_random_transform(transform_params, entropy)
+    transform = get_random_transform(transform_params, entropy, values)
 
     # Find bounding box center.
     mid_u, mid_v = island_uv_bounds_center(faces, uv_layer)
@@ -444,9 +439,33 @@ def randomize_uv_transform_bmesh(bm, transform_params, face_select_test_fn):
     import bpy_extras.bmesh_utils
     uv_layer = bm.loops.layers.uv.verify()
     islands = bpy_extras.bmesh_utils.bmesh_linked_uv_islands(bm, uv_layer)
-    for island in islands:
-        if is_island_uv_selected(island, False, face_select_test_fn):
+    import _bpy
+    batch = getattr(_bpy, "meldor_uv_random_batch", None)
+    if batch is None or len(islands) < 64:
+        for island in islands:
+            if is_island_uv_selected(island, False, face_select_test_fn):
+                randomize_uv_transform_island(uv_layer, island, transform_params)
+        return
+
+    selected = [g for g in islands if is_island_uv_selected(g, False, face_select_test_fn)]
+    if len(selected) < 64:
+        for island in selected:
             randomize_uv_transform_island(uv_layer, island, transform_params)
+        return
+
+    from array import array
+    from struct import iter_unpack
+
+    # Preserve the Python random state left by the last selected island.
+    last = selected.pop()
+    seed = transform_params[0]
+    for start in range(0, len(selected), 65536):
+        group = selected[start:start + 65536]
+        seeds = array('I', (seed + min(f.index for f in island) for island in group))
+        values = iter_unpack("=5d", batch(seeds.tobytes()))
+        for island, row in zip(group, values, strict=True):
+            randomize_uv_transform_island(uv_layer, island, transform_params, row)
+    randomize_uv_transform_island(uv_layer, last, transform_params)
 
 
 def randomize_uv_transform(context, transform_params):

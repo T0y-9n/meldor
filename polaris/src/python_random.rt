@@ -1,0 +1,170 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The numbers of Python's random module: several of Blender's
+// operators are Python scripts and take their random numbers from it. The
+// method is the published MT19937 of Makoto Matsumoto and Takuji Nishimura,
+// with the seeding that Python uses for a whole number.
+//
+//   let mut r = python_random::seeded(3); // random.seed(3)
+//   let x = r.random();                   // random.random()
+//   let y = r.uniform(-1.0, 1.0);         // random.uniform(-1, 1)
+//   let v = python_random::first_fives(&seeds); // the first five random() of each seed
+//
+// Seeding costs far more than a number, and one step of it waits for the
+// step before. For a few numbers from each of many seeds, first_fives works
+// four seeds side by side. The words of a round are worked out one at a
+// time as they are asked for, so that a few numbers do not pay for all 624.
+
+use crate::numeric::real;
+
+const WORDS: usize = 624;
+const AHEAD: usize = 397;
+
+pub struct Random {
+    state: [u32; WORDS],
+    at: usize, // the next word
+}
+
+// The state that every seeding starts from.
+fn start() -> [u32; WORDS] {
+    let mut first = [0u32; WORDS];
+    let mut before = 19650218u32;
+    first[0] = before;
+    for i in 1..WORDS {
+        before = (before ^ (before >> 30)).wrapping_mul(1812433253).wrapping_add(i as u32);
+        first[i] = before;
+    }
+    first
+}
+
+fn stirred(word: u32, before: u32, seed: u32) -> u32 {
+    (word ^ (before ^ (before >> 30)).wrapping_mul(1664525)).wrapping_add(seed)
+}
+
+fn settled(word: u32, before: u32, i: usize) -> u32 {
+    (word ^ (before ^ (before >> 30)).wrapping_mul(1566083941)).wrapping_sub(i as u32)
+}
+
+/// random.seed(seed), for a whole number below 2^32.
+pub fn seeded(seed: u32) -> Random {
+    let mut mt = start();
+    let mut before = mt[0];
+    for i in 1..WORDS {
+        before = stirred(mt[i], before, seed);
+        mt[i] = before;
+    }
+    // round again: word 0 holds the last one, and word 1 gets the 624th step
+    before = stirred(mt[1], before, seed);
+    mt[1] = before;
+    for i in 2..WORDS {
+        before = settled(mt[i], before, i);
+        mt[i] = before;
+    }
+    mt[1] = settled(mt[1], before, 1);
+    mt[0] = 0x80000000;
+    Random { state: mt, at: 0 }
+}
+
+/// For each seed, the first five random.random() after random.seed(seed).
+pub fn first_fives(seeds: &Vec<u32>) -> Vec<[f64; 5]> {
+    let mut out: Vec<[f64; 5]> = Vec::with_capacity(seeds.len());
+    if seeds.len() < 2 {
+        for &seed in seeds {
+            let mut r = seeded(seed);
+            let mut five = [0.0; 5];
+            for k in 0..5 {
+                five[k] = r.random();
+            }
+            out.push(five);
+        }
+        return out;
+    }
+    // as seeded, for four seeds at once; at the end some may be there twice
+    let first = start();
+    let mut mt = [[0u32; 4]; WORDS];
+    while out.len() < seeds.len() {
+        let mut four = [seeds[out.len()]; 4];
+        for k in 1..4 {
+            if out.len() + k < seeds.len() {
+                four[k] = seeds[out.len() + k];
+            }
+        }
+        let mut before = [first[0]; 4];
+        for i in 1..WORDS {
+            for k in 0..4 {
+                before[k] = stirred(first[i], before[k], four[k]);
+            }
+            mt[i] = before;
+        }
+        for k in 0..4 {
+            before[k] = stirred(mt[1][k], before[k], four[k]);
+        }
+        mt[1] = before;
+        for i in 2..WORDS {
+            for k in 0..4 {
+                before[k] = settled(mt[i][k], before[k], i);
+            }
+            mt[i] = before;
+        }
+        for k in 0..4 {
+            mt[1][k] = settled(mt[1][k], before[k], 1);
+            mt[0][k] = 0x80000000;
+        }
+        for k in 0..4 {
+            if out.len() == seeds.len() {
+                break;
+            }
+            let word = |w: usize| tempered(twisted(mt[w][k], mt[w + 1][k], mt[w + AHEAD][k]));
+            let mut five = [0.0; 5];
+            for n in 0..5 {
+                five[n] = fraction(word(2 * n), word(2 * n + 1));
+            }
+            out.push(five);
+        }
+    }
+    out
+}
+
+impl Random {
+    fn word(&mut self) -> u32 {
+        let k = self.at;
+        let next = if k + 1 == WORDS { 0 } else { k + 1 };
+        let far = if k + AHEAD < WORDS { k + AHEAD } else { k + AHEAD - WORDS };
+        let w = twisted(self.state[k], self.state[next], self.state[far]);
+        self.state[k] = w;
+        self.at = next;
+        tempered(w)
+    }
+
+    /// random.random(): from 0 up to but not including 1, in steps of 2^-53.
+    pub fn random(&mut self) -> f64 {
+        let a = self.word();
+        fraction(a, self.word())
+    }
+
+    /// random.uniform(from, to).
+    pub fn uniform(&mut self, from: f64, to: f64) -> f64 {
+        from + (to - from) * self.random()
+    }
+}
+
+// The word that comes a round after `here`.
+fn twisted(here: u32, next: u32, far: u32) -> u32 {
+    let y = (here & 0x80000000) | (next & 0x7fffffff);
+    far ^ (y >> 1) ^ (if y & 1 == 1 { 0x9908b0df } else { 0 })
+}
+
+fn tempered(mut w: u32) -> u32 {
+    w ^= w >> 11;
+    w ^= (w << 7) & 0x9d2c5680;
+    w ^= (w << 15) & 0xefc60000;
+    w ^ (w >> 18)
+}
+
+fn fraction(a: u32, b: u32) -> f64 {
+    let (a, b) = ((a >> 5) as usize, (b >> 6) as usize);
+    // 27 and 26 bits; real takes up to seven digits at a time
+    let high = real(a >> 13) * 8192.0 + real(a & 8191);
+    let low = real(b >> 13) * 8192.0 + real(b & 8191);
+    (high * 67108864.0 + low) / 9007199254740992.0
+}

@@ -277,3 +277,24 @@ pub unsafe extern "C" fn meldor_weight_levels(
     weight_levels::levels(from_raw_parts_mut(entries, count),
                           from_raw_parts(enabled, groups), offset, gain);
 }
+
+mod python_random;
+
+// SAFETY: the caller provides n native uint32s and space for n blocks of five
+// doubles. Python byte strings need not be aligned for either type.
+#[no_mangle]
+pub unsafe extern "C" fn meldor_uv_random_batch(p: *const u8, n: usize, out: *mut u8) -> bool {
+    if p.is_null() || out.is_null() || n == 0 || n > 65536 {
+        return false;
+    }
+    let mut seeds = Vec::with_capacity(n);
+    for i in 0..n {
+        seeds.push(std::ptr::read_unaligned(p.add(4 * i).cast::<u32>()));
+    }
+    let values = python_random::first_fives(&seeds);
+    if values.len() != n {
+        return false;
+    }
+    std::ptr::copy_nonoverlapping(values.as_ptr().cast::<u8>(), out, 40 * n);
+    true
+}
