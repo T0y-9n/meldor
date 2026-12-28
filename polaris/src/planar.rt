@@ -1,0 +1,94 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Use the edit mesh's original normals and edge-weighted centres.
+// The caller owns the scratch positions. Only commit them on success.
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+pub fn project_faces(
+    p: &mut [[f32; 3]],
+    starts: &[usize],
+    corners: &[usize],
+    normals: &[[f32; 3]],
+    centres: &[[f32; 3]],
+    factor: f32,
+    repeat: usize,
+) -> bool {
+    let nf = normals.len();
+    if centres.len() != nf
+        || starts.len() != nf + 1
+        || starts[0] != 0
+        || starts[nf] != corners.len()
+        || repeat == 0
+        || repeat > 10000
+        || !factor.is_finite()
+        || factor.abs() > 10.0
+    {
+        return false;
+    }
+    let mut planes = Vec::with_capacity(nf);
+    for f in 0..nf {
+        let n = normals[f];
+        let dist = dot(n, centres[f]);
+        let nn = dot(n, n);
+        if starts[f + 1] < starts[f]
+            || starts[f + 1] - starts[f] < 4
+            || !dist.is_finite()
+            || (nn - 1.0).abs() > 0.0001
+        {
+            return false;
+        }
+        planes.push(dist);
+    }
+    for &v in corners {
+        if v >= p.len() {
+            return false;
+        }
+    }
+    let mut sums = vec![[0.0_f32; 3]; p.len()];
+    let mut weights = vec![0usize; p.len()];
+    for _ in 0..repeat {
+        for f in 0..nf {
+            let n = normals[f];
+            for j in starts[f]..starts[f + 1] {
+                let v = corners[j];
+                let side = dot(n, p[v]) - planes[f];
+                weights[v] += 1;
+                let t = 1.0 / (weights[v] as f32);
+                for k in 0..3 {
+                    let q = p[v][k] - side * n[k];
+                    sums[v][k] = (1.0 - t) * sums[v][k] + t * q;
+                }
+            }
+        }
+        let mut changed = false;
+        for v in 0..p.len() {
+            if weights[v] == 0 {
+                continue;
+            }
+            let a = p[v];
+            let b = sums[v];
+            let d = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+            let sq = dot(d, d);
+            if !sq.is_finite() {
+                return false;
+            }
+            if sq > 0.00001_f32 * 0.00001_f32 {
+                for k in 0..3 {
+                    p[v][k] = (1.0 - factor) * a[k] + factor * b[k];
+                    if !p[v][k].is_finite() {
+                        return false;
+                    }
+                }
+                changed = true;
+            }
+            weights[v] = 0;
+            sums[v] = [0.0; 3];
+        }
+        if !changed {
+            break;
+        }
+    }
+    true
+}

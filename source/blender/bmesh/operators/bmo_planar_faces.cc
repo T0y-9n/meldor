@@ -11,6 +11,8 @@
 #include "MEM_guardedalloc.h"
 
 #include "BLI_ghash.hh"
+#include "BLI_map.hh"
+#include "BLI_vector.hh"
 #include "BLI_math_geom_c.hh"
 #include "BLI_math_vector_c.hh"
 
@@ -28,11 +30,99 @@ struct VertAccum {
   int co_tot = 0;
 };
 
+#ifdef WITH_MELDOR_PLANAR
+extern "C" int meldor_planar(float *xyz,
+                             size_t vertex_count,
+                             const size_t *starts,
+                             const size_t *corners,
+                             size_t corner_count,
+                             const float *normals,
+                             const float *centers,
+                             size_t face_count,
+                             float factor,
+                             size_t repeat);
+
+/* Pack only the selected faces. Keep the original loop order and edit-mode
+ * planes. Shared vertices get one slot even across disconnected selections. */
+static bool meldor_planar_selected(BMOperator *op,
+                                   const int faces_num,
+                                   const float factor,
+                                   const int iterations)
+{
+  static_assert(sizeof(float3) == sizeof(float) * 3);
+  if (faces_num < 64 || iterations < 1 || iterations > 10000) {
+    return false;
+  }
+  Map<BMVert *, size_t> slots;
+  Vector<BMVert *> vertices;
+  Vector<float3> positions, normals, centers;
+  Vector<size_t> starts, corners;
+  starts.reserve(int64_t(faces_num) + 1);
+  normals.reserve(faces_num);
+  centers.reserve(faces_num);
+  corners.reserve(int64_t(faces_num) * 4);
+  slots.reserve(faces_num);
+  vertices.reserve(faces_num);
+  positions.reserve(faces_num);
+  starts.append(0);
+  BMOIter iter;
+  BMFace *face;
+  BMO_ITER (face, &iter, op->slots_in, "faces", BM_FACE) {
+    if (face->len == 3) {
+      continue;
+    }
+    float3 center;
+    BM_face_calc_center_median_weighted(face, center);
+    centers.append(center);
+    normals.append(float3(face->no));
+    BMLoop *first = BM_FACE_FIRST_LOOP(face);
+    BMLoop *loop = first;
+    do {
+      BMVert *v = loop->v;
+      const size_t next = size_t(vertices.size());
+      const size_t index = slots.lookup_or_add(v, next);
+      if (index == next) {
+        vertices.append(v);
+        positions.append(float3(v->co));
+      }
+      corners.append(index);
+    } while ((loop = loop->next) != first);
+    starts.append(size_t(corners.size()));
+  }
+  if (normals.is_empty()) {
+    return true;
+  }
+  if (!meldor_planar(&positions[0].x,
+                     vertices.size(),
+                     starts.data(),
+                     corners.data(),
+                     corners.size(),
+                     &normals[0].x,
+                     &centers[0].x,
+                     normals.size(),
+                     factor,
+                     size_t(iterations)))
+  {
+    return false;
+  }
+  for (const int64_t i : vertices.index_range()) {
+    copy_v3_v3(vertices[i]->co, positions[i]);
+  }
+  return true;
+}
+#endif
+
 void bmo_planar_faces_exec(BMesh *bm, BMOperator *op)
 {
   const float fac = BMO_slot_float_get(op->slots_in, "factor");
   const int iterations = BMO_slot_int_get(op->slots_in, "iterations");
   const int faces_num = BMO_slot_buffer_len(op->slots_in, "faces");
+
+#ifdef WITH_MELDOR_PLANAR
+  if (meldor_planar_selected(op, faces_num, fac, iterations)) {
+    return;
+  }
+#endif
 
   const float eps = 0.00001f;
   const float eps_sq = square_f(eps);

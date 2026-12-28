@@ -1,11 +1,17 @@
-# Meldor 0.29.0
+# Meldor 0.29.1
 
 Meldor is a Blender 5.3.1 fork for modeling game assets. Build a part from a script, check how it fits, and edit the mesh in the 3D Viewport.
 
-[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.0)  
-[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.0/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.0/meldor/AI.en.md)
+[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.1)  
+[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.1/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.1/meldor/AI.en.md)
 
-## What's new in 0.29.0
+## What's new in 0.29.1
+
+To flatten a patch of uneven faces, select them in Edit Mode, press **F3** and choose **Make Planar Faces**. Press **F9** to adjust **Factor** and **Iterations**. A factor of 0.5 moves each vertex halfway toward its target on each pass.
+
+Meldor now batches the calculation for selections of 64 faces or more. Each face keeps its original plane across passes. Where faces share a vertex, their targets are averaged, so the result may still have a slight bend.
+
+### AI Live
 
 In Object Mode, select an object and press **N** in the 3D Viewport. Open **Meldor → AI Live**. Leave **Local** selected, type `move 1 0 0` and choose **Preview**. Check the object name and the proposed move before you click **Apply**. Watch the object move one unit along X. Press **Ctrl+Z** to undo.
 
@@ -21,10 +27,16 @@ The Windows build compiles Meldor’s Rattle geometry modules in Rust compatibil
 
 MeldorはBlender 5.3.1を基にしたゲーム素材向けの3D造形ソフトです。台本から部品を作り、組み合わせたときの収まりを調べ、3Dビューで形を調整できます。
 
-[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.0)  
-[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.0/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.0/meldor/AI.ja.md)
+[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.1)  
+[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.1/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.1/meldor/AI.ja.md)
 
-### 0.29.0 の変更点
+### 0.29.1 の変更点
+
+凹凸のある部分を平らにするには、編集モードで面を選択し、**F3** で「面を平坦化」を検索して実行します。**F9** で係数と繰り返し回数を調整できます。係数を0.5にすると、1回ごとに各頂点が目標までの半分だけ移動します。
+
+64面以上を選んだときの計算をまとめて処理するようにしました。繰り返す間も各面の基準平面は変わりません。隣り合う面で頂点を共有している場合は、移動先を平均するため、わずかに曲がりが残ることがあります。
+
+### AI Live
 
 オブジェクトモードで対象を選び、3Dビューで **N** キーを押して **Meldor → AI Live** を開きます。接続先を **Local** のまま「右に1動かして」と入力し、**確認** を押します。対象の名前と移動量を確認して **適用** を押すと、X方向に1移動します。**Ctrl+Z** で元に戻せます。
 

@@ -391,3 +391,45 @@ pub unsafe extern "C" fn meldor_transform_key(matrix: *const f32, data: *mut f32
     let points = std::slice::from_raw_parts_mut(data.cast::<[f32; 3]>(), count as usize);
     shape_transform::carry(&[xyz(m[0]), xyz(m[1]), xyz(m[2])], xyz(m[3]), points);
 }
+
+mod planar;
+use std::slice::{from_raw_parts, from_raw_parts_mut};
+// SAFETY: the scratch buffer holds nv writable packed positions and does
+// not alias the four read-only arrays. They contain nf+1, nc, nf, nf items.
+#[no_mangle]
+pub unsafe extern "C" fn meldor_planar(
+    p: *mut [f32; 3],
+    nv: usize,
+    starts: *const usize,
+    corners: *const usize,
+    nc: usize,
+    normals: *const [f32; 3],
+    centres: *const [f32; 3],
+    nf: usize,
+    factor: f32,
+    repeat: usize,
+) -> i32 {
+    if p.is_null()
+        || starts.is_null()
+        || corners.is_null()
+        || normals.is_null()
+        || centres.is_null()
+        || nf == 0
+        || nv == 0
+        || nc == 0
+        || nf > nc / 4
+        || nv > i32::MAX as usize
+        || nc > i32::MAX as usize
+    {
+        return 0;
+    }
+    planar::project_faces(
+        from_raw_parts_mut(p, nv),
+        from_raw_parts(starts, nf + 1),
+        from_raw_parts(corners, nc),
+        from_raw_parts(normals, nf),
+        from_raw_parts(centres, nf),
+        factor,
+        repeat,
+    ) as i32
+}
