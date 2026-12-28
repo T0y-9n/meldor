@@ -1,15 +1,15 @@
-# Meldor 0.28.4
+# Meldor 0.28.5
 
 Meldor is a Blender 5.3.1 fork for modeling game assets. Build a part from a script, check how it fits, and edit the mesh in the 3D Viewport.
 
-[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.28.4)  
-[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.28.4/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.28.4/meldor/AI.en.md)
+[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.28.5)  
+[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.28.5/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.28.5/meldor/AI.en.md)
 
-## What's new in 0.28.4
+## What's new in 0.28.5
 
-To turn a texture on a square panel, select its face in Edit Mode and choose **Face → Face Data → Rotate UVs**. Enable **Counter Clockwise** to turn it the other way. The UVs move one corner at a time. Pinned corners keep their pins.
+In Armature Edit Mode, select the bones on one side of your rig and choose **Armature → Symmetrize**. If you already have matching bones such as hand.L and hand.R, check the direction before you run the command. It updates the bones on the opposite side.
 
-Rotate and Reverse now use a faster path when the selected faces are triangles or quads. This works on the active UV map and on color attributes stored at face corners. If the selection includes a face with five or more sides, Meldor uses the previous method for that mesh.
+When you mirror many bones on a large rig, Meldor now builds a temporary index to find matching names and connected children. Small selections still use the previous lookup method.
 
 The Windows build compiles Meldor’s Rattle geometry modules in Rust compatibility mode.
 
@@ -19,14 +19,14 @@ The Windows build compiles Meldor’s Rattle geometry modules in Rust compatibil
 
 MeldorはBlender 5.3.1を基にしたゲーム素材向けの3D造形ソフトです。台本から部品を作り、組み合わせたときの収まりを調べ、3Dビューで形を調整できます。
 
-[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.28.4)  
-[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.28.4/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.28.4/meldor/AI.ja.md)
+[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.28.5)  
+[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.28.5/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.28.5/meldor/AI.ja.md)
 
-### 0.28.4 の変更点
+### 0.28.5 の変更点
 
-四角いパネルの模様の向きを変えるには、編集モードで面を選び、「面 → 面データ → UVを回転」を選びます。逆方向に回すには反時計回りを選びます。UV座標が角一つ分ずつ移動し、ピン留めは元の角に残ります。
+アーマチュアの編集モードで片側の骨を選び、「アーマチュア → 対称化」を実行します。すでに「hand.L」と「hand.R」のように対になる骨がある場合は、先に方向を確認してください。反対側の骨が更新されます。
 
-選択した面が三角形と四角形だけのとき、UVと色の回転・反転を高速化しました。対象は使用中のUVマップと、面の角に保存したカラー属性です。五角形以上の面を含む場合は、そのメッシュを従来の方法で処理します。
+骨の多いリグで多数の骨をまとめて対称化するとき、反対側の骨の名前や、つながっている子の骨を一時的な索引から探すようにしました。少数の骨を選んだときは従来の方法で探します。
 
 WindowsではRattleの形状計算モジュールをRust互換モードでビルドします。
 

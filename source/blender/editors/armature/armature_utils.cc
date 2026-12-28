@@ -6,12 +6,15 @@
  * \ingroup edarmature
  */
 
+#include <optional>
+
 #include "DNA_armature_types.h"
 #include "DNA_object_types.h"
 
 #include "MEM_guardedalloc.h"
 
 #include "BLI_listbase.hh"
+#include "BLI_multi_value_map.hh"
 #include "BLI_math_matrix_c.hh"
 #include "BLI_math_vector_c.hh"
 #include "BLI_string_utf8.hh"
@@ -258,7 +261,43 @@ EditBone *ED_armature_ebone_find_name(const ListBaseT<EditBone> *edbo, const cha
 /** \name Mirroring
  * \{ */
 
-EditBone *ED_armature_ebone_get_mirrored(const ListBaseT<EditBone> *edbo, EditBone *ebo)
+/* Count before the first lookup so medium selections never pay for both a long
+ * series of linear searches and an index. A false positive only affects cost. */
+bool armature_use_mirror_index(const bArmature *arm, const int selection_mask)
+{
+  constexpr int min_bones = 128;
+  constexpr int min_selected = 25;
+  int selected = 0;
+  for (const EditBone &bone : *arm->edbo) {
+    if ((bone.flag & selection_mask) && animrig::bone_is_visible(arm, &bone) &&
+        ++selected == min_selected)
+    {
+      return BLI_listbase_count_at_most(arm->edbo, min_bones) == min_bones;
+    }
+  }
+  return false;
+}
+
+/* Bone names and connected children stay fixed during a single transform update. */
+struct MirrorIndex {
+  Map<StringRefNull, EditBone *> names;
+  MultiValueMap<EditBone *, EditBone *> children;
+
+  explicit MirrorIndex(bArmature *arm)
+  {
+    names.reserve(BLI_listbase_count(arm->edbo));
+    for (EditBone &bone : *arm->edbo) {
+      names.add_as(bone.name, &bone);
+      if (bone.parent && (bone.flag & BONE_CONNECTED)) {
+        children.add(bone.parent, &bone);
+      }
+    }
+  }
+};
+
+static EditBone *mirrored_bone(const ListBaseT<EditBone> *edbo,
+                               EditBone *ebo,
+                               const MirrorIndex *index)
 {
   char name_flip[MAXBONENAME];
 
@@ -269,10 +308,16 @@ EditBone *ED_armature_ebone_get_mirrored(const ListBaseT<EditBone> *edbo, EditBo
   BLI_string_flip_side_name(name_flip, ebo->name, false, sizeof(name_flip));
 
   if (!STREQ(name_flip, ebo->name)) {
-    return ED_armature_ebone_find_name(edbo, name_flip);
+    return index ? index->names.lookup_default(name_flip, nullptr) :
+                   ED_armature_ebone_find_name(edbo, name_flip);
   }
 
   return nullptr;
+}
+
+EditBone *ED_armature_ebone_get_mirrored(const ListBaseT<EditBone> *edbo, EditBone *ebo)
+{
+  return mirrored_bone(edbo, ebo, nullptr);
 }
 
 /* ------------------------------------- */
@@ -340,7 +385,10 @@ void armature_tag_unselect(bArmature *arm)
 
 /* ------------------------------------- */
 
-void ED_armature_ebone_transform_mirror_update(bArmature *arm, EditBone *ebo, bool check_select)
+static void transform_mirror_update(bArmature *arm,
+                                    EditBone *ebo,
+                                    bool check_select,
+                                    const MirrorIndex *index)
 {
   /* TODO: When this function is called by property updates,
    * canceling the value change will not restore mirrored bone correctly. */
@@ -352,7 +400,7 @@ void ED_armature_ebone_transform_mirror_update(bArmature *arm, EditBone *ebo, bo
   if (!check_select ||
       (animrig::bone_is_visible(arm, ebo) && (ebo->flag & (BONE_TIPSEL | BONE_ROOTSEL))))
   {
-    EditBone *eboflip = ED_armature_ebone_get_mirrored(arm->edbo, ebo);
+    EditBone *eboflip = mirrored_bone(arm->edbo, ebo, index);
     if (eboflip) {
       /* We assume X-axis flipping for now. */
 
@@ -373,10 +421,20 @@ void ED_armature_ebone_transform_mirror_update(bArmature *arm, EditBone *ebo, bo
         eboflip->roll2 = -ebo->roll2;
 
         /* Also move connected children, in case children's name aren't mirrored properly. */
-        for (EditBone &children : *arm->edbo) {
-          if (children.parent == eboflip && children.flag & BONE_CONNECTED) {
-            copy_v3_v3(children.head, eboflip->tail);
-            children.rad_head = ebo->rad_tail;
+        const auto move_child = [&](EditBone &child) {
+          copy_v3_v3(child.head, eboflip->tail);
+          child.rad_head = ebo->rad_tail;
+        };
+        if (index) {
+          for (EditBone *child : index->children.lookup(eboflip)) {
+            move_child(*child);
+          }
+        }
+        else {
+          for (EditBone &child : *arm->edbo) {
+            if (child.parent == eboflip && (child.flag & BONE_CONNECTED)) {
+              move_child(child);
+            }
           }
         }
       }
@@ -417,11 +475,21 @@ void ED_armature_ebone_transform_mirror_update(bArmature *arm, EditBone *ebo, bo
   }
 }
 
+void ED_armature_ebone_transform_mirror_update(bArmature *arm, EditBone *ebo, bool check_select)
+{
+  transform_mirror_update(arm, ebo, check_select, nullptr);
+}
+
 void ED_armature_edit_transform_mirror_update(Object *obedit)
 {
   bArmature *arm = id_cast<bArmature *>(obedit->data);
+  /* Keep single-bone edits allocation-free. Build once when the selection is large. */
+  std::optional<MirrorIndex> index;
+  if (armature_use_mirror_index(arm, BONE_TIPSEL | BONE_ROOTSEL)) {
+    index.emplace(arm);
+  }
   for (EditBone &ebo : *arm->edbo) {
-    ED_armature_ebone_transform_mirror_update(arm, &ebo, true);
+    transform_mirror_update(arm, &ebo, true, index ? &*index : nullptr);
   }
 }
 

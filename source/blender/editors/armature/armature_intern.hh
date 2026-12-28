@@ -19,6 +19,8 @@
 
 namespace blender {
 
+bool armature_use_mirror_index(const bArmature *arm, int selection_mask);
+
 struct Base;
 struct Bone;
 struct EditBone;

@@ -1383,6 +1383,15 @@ static wmOperatorStatus armature_symmetrize_exec(bContext *C, wmOperator *op)
 
     pre_edit_bone_duplicate(arm->edbo);
 
+    Map<StringRefNull, EditBone *> by_name;
+    /* Names stay fixed until duplication. Keep the first match, including hidden bones. */
+    if (armature_use_mirror_index(arm, BONE_SELECTED)) {
+      by_name.reserve(BLI_listbase_count(arm->edbo));
+      for (EditBone &candidate : *arm->edbo) {
+        by_name.add_as(candidate.name, &candidate);
+      }
+    }
+
     /* Deselect ebones depending on input axis and direction.
      * A symmetrizable selection contains selected ebones of the input direction
      * and unique selected bones with an unique flippable name.
@@ -1403,7 +1412,9 @@ static wmOperatorStatus armature_symmetrize_exec(bContext *C, wmOperator *op)
         continue;
       }
 
-      EditBone *ebone = ED_armature_ebone_find_name(arm->edbo, name_flip);
+      EditBone *ebone = by_name.is_empty() ?
+                             ED_armature_ebone_find_name(arm->edbo, name_flip) :
+                             by_name.lookup_default(name_flip, nullptr);
 
       if (!ebone) {
         /* The ebone_iter is unique and mirror-able. */
