@@ -454,3 +454,51 @@ pub unsafe extern "C" fn meldor_weight_falloff(
         invert != 0,
     ) as i32
 }
+
+mod mask_group;
+
+#[repr(C)]
+pub struct MaskRow {
+    entries: *const weight_levels::Entry,
+    count: i32,
+    flag: std::mem::MaybeUninit<i32>,
+}
+
+// SAFETY: the host owns n read-only deform rows, and two separate writable
+// arrays of length n. A row with no entries may have a null data pointer.
+// Output arrays are uninitialized. A refusal makes the caller refill both.
+#[no_mangle]
+pub unsafe extern "C" fn meldor_mask_group(
+    rows: *const MaskRow,
+    n: i32,
+    group: i32,
+    threshold: f32,
+    invert: i32,
+    selected: *mut bool,
+    indices: *mut i32,
+) -> i32 {
+    if n <= 0 || group < 0 || rows.is_null() || selected.is_null() || indices.is_null()
+        || n as usize > isize::MAX as usize / std::mem::size_of::<MaskRow>()
+    {
+        return -1;
+    }
+    let mut next = 0;
+    for i in 0..n as usize {
+        let row = rows.add(i);
+        let count = (*row).count;
+        let entries = if count == 0 {
+            &[][..]
+        } else {
+            if count < 0 || (*row).entries.is_null()
+                || count as usize > isize::MAX as usize / std::mem::size_of::<weight_levels::Entry>()
+            {
+                return -1;
+            }
+            std::slice::from_raw_parts((*row).entries, count as usize)
+        };
+        let keep = mask_group::selected(entries, group as u32, threshold, invert != 0);
+        selected.add(i).write(keep);
+        indices.add(i).write(mask_group::index(keep, &mut next));
+    }
+    next
+}

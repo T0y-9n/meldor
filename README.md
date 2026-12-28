@@ -1,11 +1,17 @@
-# Meldor 0.29.2
+# Meldor 0.29.3
 
 Meldor is a Blender 5.3.1 fork for modeling game assets. Build a part from a script, check how it fits, and edit the mesh in the 3D Viewport.
 
-[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.2)  
-[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.2/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.2/meldor/AI.en.md)
+[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.3)  
+[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.3/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.3/meldor/AI.en.md)
 
-## What's new in 0.29.2
+## What's new in 0.29.3
+
+To isolate part of a mesh, add a **Mask** modifier, choose **Vertex Group** and select the group. Leave **Smooth** off. With **Threshold** set to 0.5, only vertices with weights above 0.5 remain visible. Click the double arrow to show the other side, including vertices at exactly 0.5.
+
+Meldor now copies runs of adjacent vertices together when it builds the masked mesh. Smooth masks and masks driven by an armature follow the same path as before.
+
+### Vertex Weight Edit
 
 To turn a soft weight gradient into a sharp cutoff, select a group in **Vertex Weight Edit**. In **Falloff**, set **Type** to **Median Step**. At full influence, weights below 0.5 become zero and weights at or above 0.5 become one. Click the double arrow to reverse the result.
 
@@ -33,10 +39,16 @@ The Windows build compiles Meldor’s Rattle geometry modules in Rust compatibil
 
 MeldorはBlender 5.3.1を基にしたゲーム素材向けの3D造形ソフトです。台本から部品を作り、組み合わせたときの収まりを調べ、3Dビューで形を調整できます。
 
-[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.2)  
-[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.2/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.2/meldor/AI.ja.md)
+[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.3)  
+[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.3/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.3/meldor/AI.ja.md)
 
-### 0.29.2 の変更点
+### 0.29.3 の変更点
+
+メッシュの一部だけを表示するには、「マスク」モディファイアーを追加し、「頂点グループ」で対象のグループを選びます。「スムーズ」をオフにして「しきい値」を0.5にすると、ウェイトが0.5を超える頂点だけが残ります。左右の矢印を押すと表示が反転し、ちょうど0.5の頂点も含めて0.5以下が残ります。
+
+残す頂点の番号が連続しているときは、属性をまとめてコピーするようにしました。「スムーズ」を使う場合とアーマチュアでマスクする場合は従来どおりです。
+
+### 頂点ウェイト編集
 
 ウェイトのグラデーションを途中でくっきり分けるには、「頂点ウェイト編集」でグループを選び、「減衰」のタイプを「中央値ごと」にします。影響が最大なら0.5未満が0、0.5以上が1になります。左右の矢印を押すと結果が反転します。
 

@@ -1,0 +1,22 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Mask by vertex group. Keep the original order and assign consecutive
+// indices to selected vertices. Missing membership contributes zero.
+use crate::weight_levels::Entry;
+
+pub fn selected(row: &[Entry], group: u32, threshold: f32, invert: bool) -> bool {
+    let mut weight = 0.0;
+    for entry in row {
+        if entry.group == group {
+            weight = entry.weight;
+            break;
+        }
+    }
+    (weight > threshold) != invert
+}
+
+pub fn index(keep: bool, next: &mut i32) -> i32 {
+    let current = *next;
+    *next += keep as i32;
+    if keep { current } else { -1 }
+}

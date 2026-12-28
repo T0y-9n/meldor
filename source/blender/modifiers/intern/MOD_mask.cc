@@ -44,6 +44,21 @@
 
 namespace blender {
 
+#ifdef MELDOR_GEOMETRY_ACCEL
+static_assert(sizeof(bool) == 1 && sizeof(int) == 4);
+static_assert(sizeof(MDeformWeight) == 8 && offsetof(MDeformWeight, def_nr) == 0 &&
+              offsetof(MDeformWeight, weight) == 4);
+static_assert(sizeof(MDeformVert) == sizeof(void *) + 8 && offsetof(MDeformVert, dw) == 0 &&
+              offsetof(MDeformVert, totweight) == sizeof(void *));
+extern "C" int meldor_mask_group(const MDeformVert *rows,
+                                 int count,
+                                 int group,
+                                 float threshold,
+                                 int invert,
+                                 bool *selected,
+                                 int *indices);
+#endif
+
 static void init_data(ModifierData *md)
 {
   MaskModifierData *mmd = reinterpret_cast<MaskModifierData *>(md);
@@ -314,17 +329,25 @@ static void compute_interpolated_faces(const Mesh *mesh,
 
 static void copy_masked_verts_to_new_mesh(const Mesh &src_mesh,
                                           Mesh &dst_mesh,
-                                          Span<int> vertex_map)
+                                          Span<int> vertex_map,
+                                          const bool batch)
 {
   bke::LegacyMeshInterpolator vert_interp(src_mesh, dst_mesh, bke::AttrDomain::Point);
   BLI_assert(src_mesh.verts_num == vertex_map.size());
-  for (const int i_src : vertex_map.index_range()) {
-    const int i_dst = vertex_map[i_src];
-    if (i_dst == -1) {
+  for (int i = 0; i < src_mesh.verts_num;) {
+    const int first = i++;
+    const int dst = vertex_map[first];
+    if (dst == -1) {
       continue;
     }
-
-    vert_interp.copy(i_src, i_dst, 1);
+    /* The group mask assigns consecutive slots in input order. Copy each
+     * uninterrupted run with all its attributes in a single call. */
+    if (batch) {
+      while (i < src_mesh.verts_num && vertex_map[i] != -1) {
+        ++i;
+      }
+    }
+    vert_interp.copy(first, dst, i - first);
   }
 }
 
@@ -610,6 +633,8 @@ static Mesh *modify_mesh(ModifierData *md, const ModifierEvalContext * /*ctx*/, 
   int defgrp_index = -1;
 
   Array<bool> vertex_mask;
+  Array<int> vertex_map;
+  int kept = -1;
   if (mmd->mode == MOD_MASK_MODE_ARM) {
     Object *armature_ob = mmd->ob_arm;
 
@@ -632,17 +657,37 @@ static Mesh *modify_mesh(ModifierData *md, const ModifierEvalContext * /*ctx*/, 
     }
 
     vertex_mask = Array<bool>(mesh->verts_num);
-    compute_vertex_mask__vertex_group_mode(
-        dverts.data(), defgrp_index, mmd->threshold, vertex_mask);
+    vertex_map = Array<int>(mesh->verts_num);
+#ifdef MELDOR_GEOMETRY_ACCEL
+    if (!use_interpolation) {
+      kept = meldor_mask_group(dverts.data(),
+                               mesh->verts_num,
+                               defgrp_index,
+                               mmd->threshold,
+                               invert_mask,
+                               vertex_mask.data(),
+                               vertex_map.data());
+    }
+#endif
+    if (kept < 0) {
+      compute_vertex_mask__vertex_group_mode(
+          dverts.data(), defgrp_index, mmd->threshold, vertex_mask);
+    }
   }
 
-  if (invert_mask) {
-    array_utils::invert_booleans(vertex_mask);
-  }
-
-  Array<int> vertex_map(mesh->verts_num);
   uint verts_masked_num;
-  compute_masked_verts(vertex_mask, vertex_map, &verts_masked_num);
+  if (kept < 0) {
+    if (invert_mask) {
+      array_utils::invert_booleans(vertex_mask);
+    }
+    if (vertex_map.is_empty()) {
+      vertex_map = Array<int>(mesh->verts_num);
+    }
+    compute_masked_verts(vertex_mask, vertex_map, &verts_masked_num);
+  }
+  else {
+    verts_masked_num = uint(kept);
+  }
 
   Array<int> edge_map(mesh->edges_num);
   uint edges_masked_num;
@@ -687,7 +732,7 @@ static Mesh *modify_mesh(ModifierData *md, const ModifierEvalContext * /*ctx*/, 
                                                    faces_masked_num + faces_add_num,
                                                    loops_masked_num + loops_add_num);
 
-  copy_masked_verts_to_new_mesh(*mesh, *result, vertex_map);
+  copy_masked_verts_to_new_mesh(*mesh, *result, vertex_map, kept >= 0);
   if (use_interpolation) {
     add_interp_verts_copy_edges_to_new_mesh(*mesh,
                                             *result,
