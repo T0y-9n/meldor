@@ -560,6 +560,26 @@ fn columns(p: &constraints::Place) -> [[f32; 4]; 4] {
     [col(m[0], 0.0), col(m[1], 0.0), col(m[2], 0.0), col(p.location, 1.0)]
 }
 
+// SAFETY: The caller lends a contiguous span of count float3 positions
+// for this call and reserves three writable floats for the result.
+// Use one deterministic chunk only. Larger meshes retain parallel evaluation.
+#[no_mangle]
+pub unsafe extern "C" fn meldor_origin_median(positions: *const [f32; 3],
+                                              count: i32,
+                                              output: *mut [f32; 3]) -> i32 {
+    if positions.is_null() || output.is_null() || count <= 0 ||
+        count as usize > origin_set::RUN || !positions.is_aligned() {
+        return 0;
+    }
+    let points = unsafe { std::slice::from_raw_parts(positions, count as usize) };
+    let center = origin_set::median(points);
+    if !center.iter().all(|x| x.is_finite()) {
+        return 0;
+    }
+    unsafe { output.write_unaligned(center); }
+    1
+}
+
 // SAFETY: Non-null pointers address four columns of four floats for this call.
 // Inputs are copied before writing. A zero return leaves the output untouched.
 #[no_mangle]

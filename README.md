@@ -1,11 +1,17 @@
-# Meldor 0.29.7
+# Meldor 0.29.8
 
 Meldor is a Blender 5.3.1 fork for modeling game assets. Build a part from a script, check how it fits, and edit the mesh in the 3D Viewport.
 
-[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.7)  
-[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.7/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.7/meldor/AI.en.md)
+[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.8)  
+[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.8/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.8/meldor/AI.en.md)
 
-## What's new in 0.29.7
+## What's new in 0.29.8
+
+If a part spins around a point far from the mesh, select it in Object Mode and choose **Object → Set Origin → Origin to Geometry**. Set **Center** to **Median Center** in the last operation panel. The orange dot moves to the average position of the vertices. The mesh stays in place.
+
+Meldor now uses Rattle for this calculation on meshes with up to 1,024 vertices. Larger meshes keep Blender’s parallel calculation.
+
+### Child Of constraints
 
 Use **Set Inverse** in a **Child Of** constraint to keep a prop in place as you attach it to a moving target. For example, you can attach a cup to a hand without first moving the cup to the hand’s origin.
 
@@ -67,10 +73,16 @@ The Windows build compiles Meldor’s Rattle geometry modules in Rust compatibil
 
 MeldorはBlender 5.3.1を基にしたゲーム素材向けの3D造形ソフトです。台本から部品を作り、組み合わせたときの収まりを調べ、3Dビューで形を調整できます。
 
-[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.7)  
-[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.7/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.7/meldor/AI.ja.md)
+[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.8)  
+[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.8/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.8/meldor/AI.ja.md)
 
-### 0.29.7 の変更点
+### 0.29.8 の変更点
+
+部品が離れた場所を中心に回転するときは、オブジェクトモードで部品を選び、**オブジェクト → 原点を設定 → 原点をジオメトリへ移動** を実行します。直後に F9 を押し、中心を **中点** にすると、形状はその場に残り、原点を示すオレンジの点が頂点の平均位置に移ります。
+
+頂点数が1,024以下のメッシュでは、この計算にRattleを使うようにしました。これを超えるメッシュでは、引き続きBlenderの並列計算を使います。
+
+### チャイルドコンストレイント
 
 動く手にカップを持たせるときは、カップに「チャイルド」コンストレイントを追加して手をターゲットに指定し、「逆補正を設定」を押します。カップを手の原点に移さず、今の位置から手の動きに追従させられます。
 

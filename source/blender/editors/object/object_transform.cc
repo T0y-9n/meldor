@@ -1294,6 +1294,10 @@ static void translate_positions(MutableSpan<float3> positions, const float3 &tra
   });
 }
 
+#ifdef WITH_MELDOR_ORIGIN_MEDIAN
+extern "C" int meldor_origin_median(const float3 *positions, int count, float output[3]);
+#endif
+
 static wmOperatorStatus object_origin_set_exec(bContext *C, wmOperator *op)
 {
   Main *bmain = CTX_data_main(C);
@@ -1473,7 +1477,13 @@ static wmOperatorStatus object_origin_set_exec(bContext *C, wmOperator *op)
           }
         }
         else { /* #V3D_AROUND_CENTER_MEDIAN. */
-          BKE_mesh_center_median(mesh, cent);
+#ifdef WITH_MELDOR_ORIGIN_MEDIAN
+          static_assert(sizeof(float3) == sizeof(float[3]));
+          if (!meldor_origin_median(mesh->vert_positions().data(), mesh->verts_num, cent))
+#endif
+          {
+            BKE_mesh_center_median(mesh, cent);
+          }
         }
 
         negate_v3_v3(cent_neg, cent);

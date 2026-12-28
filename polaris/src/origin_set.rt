@@ -1,0 +1,415 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Set Origin for meshes: Blender 5.3.1's Object > Set Origin
+// (object.origin_set) moves a mesh to its object's origin or the origin to
+// the mesh, by the vertices' median, their bounds, the surface, the volume
+// or the 3D cursor.
+//
+//   let r = origin_set::set(&points, &faces, &keys, &settings);
+//   // r.status STATUS_DONE: r.points, r.keys, r.location, and r.center,
+//   // the place that the origin now has in the mesh's old coordinates
+//   let c = origin_set::center(&points, &faces, WAY_SURFACE, false);
+//
+// Measured (every step is rounded to single precision, in the order
+// written here; that order is what makes the bits agree):
+// - Median: the vertices' sum over their number, summed in runs of 1024
+//   vertices whose sums are then added up. Bounds: the middle of the
+//   lowest and highest coordinates.
+// - Surface: each face is cut into triangles from its first corner. A
+//   triangle counts with its area and its middle, and against the others
+//   when it faces away from the face's normal (folded or concave faces);
+//   a face whose own normal comes to nothing is measured against Z.
+//   When the areas add up to nothing, or any face has no area, the median
+//   is taken instead.
+// - Volume: the same triangles, each with a fourth corner at the mean of
+//   all face corners (a vertex counts once for each of its faces). When the
+//   volumes add up to exactly 0, the sum of volumes times places is added
+//   to that mean without a division (a flat mesh gives the mean itself).
+// - A mesh without faces stays as it is with Surface and Volume, and so
+//   does its object.
+// - The cursor is taken into the object's space by its world matrix.
+// - Every vertex, in every shape key too, moves by the center. Except for
+//   Geometry to Origin, the object's location moves by the center turned
+//   and scaled by its own matrix, delta transforms included, parents left
+//   out. Locks on the location have no effect.
+
+use crate::numeric::single;
+use crate::numeric::{real, root};
+
+pub const KIND_GEOMETRY_TO_ORIGIN: usize = 0; // GEOMETRY_ORIGIN
+pub const KIND_ORIGIN_TO_GEOMETRY: usize = 1; // ORIGIN_GEOMETRY
+pub const KIND_ORIGIN_TO_CURSOR: usize = 2;   // ORIGIN_CURSOR
+pub const KIND_ORIGIN_TO_SURFACE: usize = 3;  // ORIGIN_CENTER_OF_MASS
+pub const KIND_ORIGIN_TO_VOLUME: usize = 4;   // ORIGIN_CENTER_OF_VOLUME
+
+pub const WAY_GEOMETRY: usize = 0; // the median, or the bounds
+pub const WAY_SURFACE: usize = 1;
+pub const WAY_VOLUME: usize = 2;
+
+pub const STATUS_DONE: usize = 0;
+pub const STATUS_INVALID: usize = 1;
+
+pub const INVALID_NONE: usize = 0;
+pub const INVALID_COUNT: usize = 1;   // more than MOST_POINTS vertices or face corners, a face with fewer than 3 corners, a corner out of range, or a shape key of another length
+pub const INVALID_NUMBER: usize = 2;  // a value not finite or past MOST_LENGTH
+pub const INVALID_SETTING: usize = 3; // an unknown kind or way
+pub const INVALID_MATRIX: usize = 4;  // a world matrix without an inverse, for the cursor
+
+pub const MOST_POINTS: usize = 9999999;
+pub const MOST_LENGTH: f32 = 1e8;
+
+pub(crate) const RUN: usize = 1024; // vertices summed at a time
+const FLAT: f32 = 1e-35; // a face whose normal is shorter (squared) has none, and Z stands in
+
+#[derive(Clone, Copy)]
+pub struct Settings {
+    pub kind: usize,
+    pub bounds: bool,          // Center: Bounds Center, else Median Center (the two GEOMETRY kinds)
+    pub cursor: [f32; 3],      // in the world
+    pub world: [[f32; 4]; 3],  // the object's world matrix, by rows (the cursor only)
+    pub own: [[f32; 3]; 3],    // the object's own rotation and scale, delta included, without its parent
+    pub location: [f32; 3],
+}
+
+pub struct Moved {
+    pub status: usize,
+    pub invalid: usize,
+    pub points: Vec<[f32; 3]>,    // empty unless done
+    pub keys: Vec<Vec<[f32; 3]>>, // empty unless done
+    pub location: [f32; 3],
+    pub center: [f32; 3],
+}
+
+pub struct Center {
+    pub status: usize,
+    pub invalid: usize,
+    pub center: [f32; 3],
+}
+
+fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn times(a: [f32; 3], k: f32) -> [f32; 3] {
+    [a[0] * k, a[1] * k, a[2] * k]
+}
+
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn finite(a: [f32; 3]) -> bool {
+    a[0] - a[0] == 0.0 && a[1] - a[1] == 0.0 && a[2] - a[2] == 0.0
+}
+
+fn fine(a: [f32; 3]) -> bool {
+    let mut ok = true;
+    for x in a {
+        ok = ok && x <= MOST_LENGTH && x >= -MOST_LENGTH;
+    }
+    ok
+}
+
+fn one_over(n: usize) -> f32 {
+    1.0 / single(real(n))
+}
+
+fn check(points: &Vec<[f32; 3]>, faces: &Vec<Vec<usize>>) -> usize {
+    if points.len() > MOST_POINTS {
+        return INVALID_COUNT;
+    }
+    let mut corners = 0;
+    for face in faces {
+        corners += face.len();
+        if face.len() < 3 || corners > MOST_POINTS {
+            return INVALID_COUNT;
+        }
+        for &v in face {
+            if v >= points.len() {
+                return INVALID_COUNT;
+            }
+        }
+    }
+    for &p in points {
+        if !fine(p) {
+            return INVALID_NUMBER;
+        }
+    }
+    INVALID_NONE
+}
+
+pub(crate) fn median(points: &[[f32; 3]]) -> [f32; 3] {
+    let mut sum = [0.0f32; 3];
+    let mut start = 0;
+    while start < points.len() {
+        let end = if points.len() - start > RUN { start + RUN } else { points.len() };
+        let mut run = [0.0f32; 3];
+        for i in start..end {
+            run = add(run, points[i]);
+        }
+        sum = add(sum, run);
+        start = end;
+    }
+    times(sum, one_over(points.len()))
+}
+
+fn middle(points: &Vec<[f32; 3]>) -> [f32; 3] {
+    let (mut low, mut high) = (points[0], points[0]);
+    for p in points {
+        for k in 0..3 {
+            if p[k] < low[k] {
+                low[k] = p[k];
+            }
+            if p[k] > high[k] {
+                high[k] = p[k];
+            }
+        }
+    }
+    times(add(low, high), 0.5)
+}
+
+// A vector along the face's normal; its length does not matter here.
+fn normal(points: &Vec<[f32; 3]>, face: &Vec<usize>) -> [f32; 3] {
+    let p = |i: usize| points[face[i]];
+    if face.len() == 3 {
+        return cross(sub(p(0), p(1)), sub(p(1), p(2)));
+    }
+    if face.len() == 4 {
+        return cross(sub(p(0), p(2)), sub(p(1), p(3)));
+    }
+    let mut n = [0.0f32; 3];
+    let mut a = p(face.len() - 1);
+    for i in 0..face.len() {
+        let b = p(i);
+        n = add(n, [(a[1] - b[1]) * (a[2] + b[2]), (a[2] - b[2]) * (a[0] + b[0]), (a[0] - b[0]) * (a[1] + b[1])]);
+        a = b;
+    }
+    n
+}
+
+fn surface(points: &Vec<[f32; 3]>, faces: &Vec<Vec<usize>>) -> [f32; 3] {
+    let (mut sum, mut whole) = ([0.0f32; 3], 0.0f32);
+    for face in faces {
+        let mut n = normal(points, face);
+        if dot(n, n) < FLAT {
+            n = [0.0, 0.0, 1.0];
+        }
+        let (mut part, mut size) = ([0.0f32; 3], 0.0f32);
+        let a = points[face[0]];
+        for i in 1..face.len() - 1 {
+            let (b, c) = (points[face[i]], points[face[i + 1]]);
+            let m = cross(sub(a, b), sub(b, c));
+            let mut area = single(root(f64::from(dot(m, m)))) * 0.5;
+            if dot(m, n) < 0.0 {
+                area = -area;
+            }
+            let mid = add(add(a, b), c);
+            part = add(part, times([mid[0] / 3.0, mid[1] / 3.0, mid[2] / 3.0], area));
+            size += area;
+        }
+        // the face's middle, which then counts with its area
+        sum = add(sum, times(times(part, 1.0 / size), size));
+        whole += size;
+    }
+    times(sum, 1.0 / whole)
+}
+
+// The mean of the faces' corners, and the middle of the volume.
+fn volume(points: &Vec<[f32; 3]>, faces: &Vec<Vec<usize>>) -> [[f32; 3]; 2] {
+    let (mut from, mut corners) = ([0.0f32; 3], 0);
+    for face in faces {
+        for &v in face {
+            from = add(from, points[v]);
+        }
+        corners += face.len();
+    }
+    let from = times(from, one_over(corners));
+    let (mut sum, mut whole) = ([0.0f32; 3], 0.0f32);
+    for face in faces {
+        let (mut part, mut size) = ([0.0f32; 3], 0.0f32);
+        let a = sub(points[face[0]], from);
+        for i in 1..face.len() - 1 {
+            let (b, c) = (sub(points[face[i]], from), sub(points[face[i + 1]], from));
+            let six = dot(c, cross(a, b)); // six times the volume
+            part = add(part, times(add(add(a, b), c), six));
+            size += six;
+        }
+        sum = add(sum, part);
+        whole += size;
+    }
+    // nothing in all: what is left of the sum counts as it is
+    let by = if whole == 0.0 { sum } else { times(times(sum, 1.0 / whole), 0.25) };
+    [from, add(by, from)]
+}
+
+fn found(points: &Vec<[f32; 3]>, faces: &Vec<Vec<usize>>, way: usize, bounds: bool) -> [f32; 3] {
+    if points.is_empty() || (faces.is_empty() && way != WAY_GEOMETRY) {
+        return [0.0; 3];
+    }
+    if way == WAY_SURFACE {
+        let c = surface(points, faces);
+        return if finite(c) { c } else { median(points) };
+    }
+    if way == WAY_VOLUME {
+        let [from, c] = volume(points, faces);
+        return if finite(c) { c } else { from };
+    }
+    if bounds { middle(points) } else { median(points) }
+}
+
+/// The center of a mesh as Set Origin finds it. `bounds` is for
+/// WAY_GEOMETRY. [0, 0, 0] without vertices, or without faces for the
+/// other two ways.
+pub fn center(points: &Vec<[f32; 3]>, faces: &Vec<Vec<usize>>, way: usize, bounds: bool) -> Center {
+    let mut why = check(points, faces);
+    if why == INVALID_NONE && way > WAY_VOLUME {
+        why = INVALID_SETTING;
+    }
+    if why != INVALID_NONE {
+        return Center { status: STATUS_INVALID, invalid: why, center: [0.0; 3] };
+    }
+    Center { status: STATUS_DONE, invalid: INVALID_NONE, center: found(points, faces, way, bounds) }
+}
+
+type Block = [[f32; 2]; 2];
+
+fn block(m: &[[f32; 4]; 4], r: usize, c: usize) -> Block {
+    [[m[r][c], m[r][c + 1]], [m[r + 1][c], m[r + 1][c + 1]]]
+}
+
+fn of(a: Block, b: Block) -> Block {
+    let mut out = [[0.0f32; 2]; 2];
+    for i in 0..2 {
+        for j in 0..2 {
+            out[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j];
+        }
+    }
+    out
+}
+
+// The adjugate: a block's inverse but for its determinant.
+fn turned(a: Block) -> Block {
+    [[a[1][1], -a[0][1]], [-a[1][0], a[0][0]]]
+}
+
+fn det(a: Block) -> f32 {
+    a[0][0] * a[1][1] - a[0][1] * a[1][0]
+}
+
+// a k - b
+fn less(a: Block, k: f32, b: Block) -> Block {
+    [[a[0][0] * k - b[0][0], a[0][1] * k - b[0][1]], [a[1][0] * k - b[1][0], a[1][1] * k - b[1][1]]]
+}
+
+/// The inverse of the matrix m, by rows. It is worked out in 2 x 2 blocks, on
+/// the columns, as Blender's is: another way gives other last bits. A flat
+/// matrix gives values that are not finite.
+pub fn block_inverse(m: &[[f32; 4]; 3]) -> [[f32; 4]; 4] {
+    let mut t = [[0.0f32; 4]; 4];
+    for i in 0..3 {
+        for k in 0..4 {
+            t[k][i] = m[i][k];
+        }
+    }
+    t[3][3] = 1.0;
+    let (a, b, c, d) = (block(&t, 0, 0), block(&t, 0, 2), block(&t, 2, 0), block(&t, 2, 2));
+    let (ab, dc) = (of(turned(a), b), of(turned(d), c));
+    let (da, db, dg, dd) = (det(a), det(b), det(c), det(d));
+    let trace = (ab[0][0] * dc[0][0] + ab[0][1] * dc[1][0]) + (ab[1][0] * dc[0][1] + ab[1][1] * dc[1][1]);
+    let over = 1.0 / ((da * dd + db * dg) - trace);
+    let parts = [
+        turned(less(a, dd, of(b, dc))),
+        turned(less(c, db, of(d, turned(ab)))),
+        turned(less(b, dg, of(a, turned(dc)))),
+        turned(less(d, da, of(c, ab))),
+    ];
+    let mut inverse = [[0.0f32; 4]; 4]; // by rows again
+    for q in 0..4 {
+        for i in 0..2 {
+            for j in 0..2 {
+                inverse[2 * (q % 2) + j][2 * (q / 2) + i] = parts[q][i][j] * over;
+            }
+        }
+    }
+    inverse
+}
+
+// The point p of the world in the space of the matrix m.
+fn into(m: &[[f32; 4]; 3], p: [f32; 3]) -> [f32; 3] {
+    let inverse = block_inverse(m);
+    let mut out = [0.0f32; 3];
+    for i in 0..3 {
+        let r = inverse[i];
+        out[i] = r[0] * p[0] + r[1] * p[1] + r[2] * p[2] + r[3];
+    }
+    out
+}
+
+/// Set Origin on one mesh object. `keys` holds the coordinates of each
+/// shape key (the basis too), or nothing.
+pub fn set(points: &Vec<[f32; 3]>, faces: &Vec<Vec<usize>>, keys: &Vec<Vec<[f32; 3]>>, s: &Settings) -> Moved {
+    let no = |why: usize| Moved { status: STATUS_INVALID, invalid: why, points: Vec::new(), keys: Vec::new(), location: [0.0; 3], center: [0.0; 3] };
+    let why = check(points, faces);
+    if why != INVALID_NONE {
+        return no(why);
+    }
+    if s.kind > KIND_ORIGIN_TO_VOLUME {
+        return no(INVALID_SETTING);
+    }
+    for key in keys {
+        if key.len() != points.len() {
+            return no(INVALID_COUNT);
+        }
+        for &p in key {
+            if !fine(p) {
+                return no(INVALID_NUMBER);
+            }
+        }
+    }
+    let mut ok = fine(s.location);
+    for i in 0..3 {
+        ok = ok && fine(s.own[i]);
+    }
+    if s.kind == KIND_ORIGIN_TO_CURSOR {
+        ok = ok && fine(s.cursor);
+        for r in s.world {
+            ok = ok && fine([r[0], r[1], r[2]]) && fine([r[3], 0.0, 0.0]);
+        }
+    }
+    if !ok {
+        return no(INVALID_NUMBER);
+    }
+    let c = if s.kind == KIND_ORIGIN_TO_CURSOR {
+        into(&s.world, s.cursor)
+    } else {
+        let way = if s.kind == KIND_ORIGIN_TO_SURFACE { WAY_SURFACE } else if s.kind == KIND_ORIGIN_TO_VOLUME { WAY_VOLUME } else { WAY_GEOMETRY };
+        found(points, faces, way, s.bounds)
+    };
+    if !finite(c) {
+        return no(INVALID_MATRIX);
+    }
+    let shifted = |all: &Vec<[f32; 3]>| {
+        let mut out: Vec<[f32; 3]> = Vec::with_capacity(all.len());
+        for &p in all {
+            out.push(sub(p, c));
+        }
+        out
+    };
+    let mut new_keys: Vec<Vec<[f32; 3]>> = Vec::with_capacity(keys.len());
+    for key in keys {
+        new_keys.push(shifted(key));
+    }
+    let mut location = s.location;
+    if s.kind != KIND_GEOMETRY_TO_ORIGIN {
+        location = add(location, [dot(s.own[0], c), dot(s.own[1], c), dot(s.own[2], c)]);
+    }
+    Moved { status: STATUS_DONE, invalid: INVALID_NONE, points: shifted(points), keys: new_keys, location: location, center: c }
+}

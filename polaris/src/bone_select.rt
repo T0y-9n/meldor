@@ -1,0 +1,708 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Selecting bones: Blender 5.3.1's tools of the Select menus of
+// Armature Edit Mode (armature.select_*) and Pose Mode (pose.select_*).
+//
+//   let now = bone_select::Now { active: Some(3), pose: false };
+//   let r = bone_select::all(&bones, &now, INVERT);
+//   let r = bone_select::hierarchy(&bones, &now, CHILD, extend);
+//   let r = bone_select::linked(&bones, &now, all_forks);
+//   let r = bone_select::more(&bones, &now);      // Edit Mode only
+//   let r = bone_select::less(&bones, &now);      // Edit Mode only
+//   let r = bone_select::mirror(&bones, &now, only_active, extend);
+//   let r = bone_select::parent(&bones, &now);    // Pose Mode only
+//   let r = bone_select::grouped(&bones, &now, kind, extend); // Pose Mode only
+//   let r = bone_select::similar(&bones, &now, kind, threshold, &world); // Edit Mode only
+//   // r.status STATUS_DONE: r.ends[i], whether the head and the tail of bone
+//   // i are selected, and r.active
+//
+// In Pose Mode a bone has no ends: both flags say whether it is selected, and
+// one alone counts as not selected. "Able" below is neither hidden nor
+// locked.
+//
+// Measured, in Edit Mode:
+// - Turning a bone on turns on the tail of the parent it is connected to.
+//   After most tools the head of a connected bone takes over its parent's
+//   tail, except on a locked bone.
+// - Hierarchy goes from the active bone to its parent, or to a child: the
+//   first able one that is connected, else the first able one.
+// - Linked goes from each visible bone with a selected end up through
+//   connected parents while they are able, with all forks also down from each
+//   of those. Only then it goes down through connected children, a hidden or
+//   locked one being the last, and stops at bones it has been to: a fork
+//   between two selected bones may stay out.
+// - More turns on the able bones with a selected end, or with one at the
+//   other side of their connection.
+// - Less leaves the bones with both ends selected whose connected neighbours
+//   have both selected too; of the others the end that is shared goes. A
+//   connected child that stays keeps its parent's tail.
+// - Mirror gives each able bone the ends of the visible bone with the name of
+//   the other side; the active bone goes there too.
+// - Similar compares squared lengths, and angles as a part of half a turn,
+//   both in the world. A prefix ends at the first of "._- ", a suffix starts
+//   at the last.
+// In Pose Mode:
+// - Hierarchy goes from every selected bone, to parents that may be hidden,
+//   and to all able children. If a child is able, the active bone moves to
+//   the first connected child, else to the first child, able or not.
+// - Linked goes past hidden bones and turns them on; Grouped turns hidden
+//   parents on.
+// - Mirror leaves bones without another side alone.
+
+use crate::bone_tree::{check, Bone, INVALID_NONE, INVALID_SETTING};
+use crate::numeric::{angle, root, TAU};
+use crate::side_name::flip_name;
+use std::collections::BTreeMap;
+
+pub const STATUS_DONE: usize = 0; // also when the selection stays as it was
+pub const STATUS_INVALID: usize = 1;
+pub const STATUS_NOTHING: usize = 2; // no active bone: Blender refuses to run Similar
+
+// all()
+pub const TOGGLE: usize = 0;
+pub const SELECT: usize = 1;
+pub const DESELECT: usize = 2;
+pub const INVERT: usize = 3;
+
+// hierarchy()
+pub const PARENT: usize = 0;
+pub const CHILD: usize = 1;
+
+// grouped() and similar(); grouped() takes the first four, similar() all but
+// BY_PARENT
+pub const BY_CHILDREN: usize = 0;
+pub const BY_CHILDREN_IMMEDIATE: usize = 1;
+pub const BY_SIBLINGS: usize = 2;
+pub const BY_PARENT: usize = 3;
+pub const BY_LENGTH: usize = 4;
+pub const BY_DIRECTION: usize = 5;
+pub const BY_PREFIX: usize = 6;
+pub const BY_SUFFIX: usize = 7;
+
+pub const MOST_WORLD: f32 = 1e6; // largest number of the object's matrix
+
+const NONE: usize = usize::MAX;
+
+pub struct Now {
+    pub active: Option<usize>,
+    pub pose: bool, // Pose Mode, else Edit Mode
+}
+
+pub struct Picked {
+    pub status: usize,
+    pub reason: usize,         // STATUS_INVALID: one of bone_tree.rt's INVALID_ values
+    pub bad: usize,            // the bone it is about
+    pub ends: Vec<[bool; 2]>,  // empty unless done
+    pub active: Option<usize>,
+}
+
+fn without(status: usize, why: usize, bad: usize) -> Picked {
+    Picked { status: status, reason: why, bad: bad, ends: Vec::new(), active: None }
+}
+
+// The bones as the tools go over them.
+struct Work {
+    n: usize,
+    pose: bool,
+    up: Vec<usize>, // the parent or NONE
+    joined: Vec<bool>,
+    seen: Vec<bool>,
+    free: Vec<bool>, // not locked
+    kids: Vec<Vec<usize>>,
+    ends: Vec<[bool; 2]>,
+    active: usize,
+}
+
+fn work(bones: &Vec<Bone>, now: &Now, setting: bool) -> Result<Work, Picked> {
+    let [why, bad] = check(bones);
+    if why != INVALID_NONE {
+        return Err(without(STATUS_INVALID, why, bad));
+    }
+    let n = bones.len();
+    let active = match now.active {
+        Some(a) => a,
+        None => NONE,
+    };
+    if !setting || (active != NONE && active >= n) {
+        return Err(without(STATUS_INVALID, INVALID_SETTING, 0));
+    }
+    let mut w = Work { n: n, pose: now.pose, up: Vec::with_capacity(n), joined: Vec::with_capacity(n), seen: Vec::with_capacity(n), free: Vec::with_capacity(n), kids: vec![Vec::new(); n], ends: Vec::with_capacity(n), active: active };
+    for i in 0..n {
+        let b = &bones[i];
+        let p = match b.parent {
+            Some(p) => p,
+            None => NONE,
+        };
+        if p != NONE {
+            w.kids[p].push(i);
+        }
+        w.up.push(p);
+        w.joined.push(b.connected);
+        w.seen.push(!b.hidden);
+        w.free.push(!b.locked);
+        let both = b.ends[0] && b.ends[1];
+        w.ends.push(if now.pose { [both, both] } else { b.ends });
+    }
+    Ok(w)
+}
+
+fn finish(w: Work) -> Picked {
+    let active = if w.active == NONE { None } else { Some(w.active) };
+    Picked { status: STATUS_DONE, reason: INVALID_NONE, bad: 0, ends: w.ends, active: active }
+}
+
+fn able(w: &Work, i: usize) -> bool {
+    w.seen[i] && w.free[i]
+}
+
+fn both(w: &Work, i: usize) -> bool {
+    w.ends[i][0] && w.ends[i][1]
+}
+
+fn turn(w: &mut Work, i: usize, on: bool) {
+    w.ends[i] = [on, on];
+    if on && w.joined[i] && !w.pose {
+        w.ends[w.up[i]][1] = true;
+    }
+}
+
+// Heads of connected bones take over the parent's tail.
+fn share(w: &mut Work) {
+    for i in 0..w.n {
+        if w.joined[i] && w.free[i] {
+            w.ends[i][0] = w.ends[w.up[i]][1];
+        }
+    }
+}
+
+// Marks every bone below `from`. A marked one had its own looked at already.
+fn below(w: &Work, from: usize, mark: &mut Vec<bool>) {
+    let mut open = vec![from];
+    while let Some(q) = open.pop() {
+        for &c in &w.kids[q] {
+            if !mark[c] {
+                mark[c] = true;
+                open.push(c);
+            }
+        }
+    }
+}
+
+pub fn all(bones: &Vec<Bone>, now: &Now, action: usize) -> Picked {
+    let mut w = match work(bones, now, action <= INVERT) {
+        Ok(w) => w,
+        Err(no) => return no,
+    };
+    let mut how = action;
+    if action == TOGGLE {
+        how = SELECT;
+        for i in 0..w.n {
+            if w.seen[i] && (w.ends[i][0] || w.ends[i][1]) {
+                how = DESELECT;
+            }
+        }
+    }
+    let mut want = Vec::with_capacity(w.n);
+    for i in 0..w.n {
+        want.push(how == SELECT || (how == INVERT && !both(&w, i)));
+    }
+    // off first: a bone turned on also turns on its parent's tail
+    for i in 0..w.n {
+        if w.seen[i] && !want[i] {
+            turn(&mut w, i, false);
+        }
+    }
+    for i in 0..w.n {
+        if able(&w, i) && want[i] {
+            turn(&mut w, i, true);
+        }
+    }
+    finish(w)
+}
+
+fn climb_pose(w: &mut Work, direction: usize, extend: bool) {
+    let mut from = Vec::new();
+    let mut related = false;
+    for i in 0..w.n {
+        if w.seen[i] && both(w, i) {
+            from.push(i);
+            related = related || if direction == PARENT { w.up[i] != NONE } else { !w.kids[i].is_empty() };
+        }
+    }
+    let was_on = w.active != NONE && w.seen[w.active] && both(w, w.active);
+    if related && !extend {
+        for &i in &from {
+            turn(w, i, false);
+        }
+    }
+    for &i in &from {
+        if direction == PARENT {
+            let p = w.up[i];
+            if p != NONE && w.free[p] {
+                turn(w, p, true);
+            }
+        } else {
+            for k in 0..w.kids[i].len() {
+                let c = w.kids[i][k];
+                if able(w, c) {
+                    turn(w, c, true);
+                }
+            }
+        }
+    }
+    if !was_on {
+        return;
+    }
+    let a = w.active;
+    if direction == PARENT {
+        if w.up[a] != NONE && w.free[w.up[a]] {
+            w.active = w.up[a];
+        }
+        return;
+    }
+    let mut any = false;
+    let mut joined = NONE;
+    for &c in &w.kids[a] {
+        any = any || able(w, c);
+        if joined == NONE && w.joined[c] {
+            joined = c;
+        }
+    }
+    if any {
+        w.active = if joined != NONE { joined } else { w.kids[a][0] };
+    }
+}
+
+pub fn hierarchy(bones: &Vec<Bone>, now: &Now, direction: usize, extend: bool) -> Picked {
+    let mut w = match work(bones, now, direction <= CHILD) {
+        Ok(w) => w,
+        Err(no) => return no,
+    };
+    if w.pose {
+        climb_pose(&mut w, direction, extend);
+        return finish(w);
+    }
+    if w.active == NONE {
+        return finish(w);
+    }
+    let a = w.active;
+    let mut to = NONE;
+    if direction == PARENT {
+        if w.up[a] != NONE && able(&w, w.up[a]) {
+            to = w.up[a];
+        }
+    } else {
+        for &c in &w.kids[a] {
+            if able(&w, c) && (to == NONE || (w.joined[c] && !w.joined[to])) {
+                to = c;
+            }
+        }
+    }
+    if to == NONE {
+        return finish(w);
+    }
+    if !extend {
+        turn(&mut w, a, false);
+        if w.joined[a] {
+            let p = w.up[a];
+            w.ends[p][1] = false;
+        }
+    }
+    w.active = to;
+    turn(&mut w, to, true);
+    share(&mut w);
+    finish(w)
+}
+
+// Marks the connected bones below `from`. `opened` are those whose children
+// have been looked at. In Edit Mode the walk ends at a bone that is marked.
+fn spread(w: &Work, from: usize, first: bool, mark: &mut Vec<bool>, opened: &mut Vec<bool>) {
+    let mut open: Vec<usize> = Vec::new();
+    if !opened[from] && (w.free[from] || (first && w.pose)) {
+        opened[from] = true;
+        open.push(from);
+    }
+    while let Some(q) = open.pop() {
+        for &c in &w.kids[q] {
+            if !w.joined[c] || (mark[c] && !w.pose) {
+                continue;
+            }
+            mark[c] = true;
+            if !opened[c] && w.free[c] && (w.pose || w.seen[c]) {
+                opened[c] = true;
+                open.push(c);
+            }
+        }
+    }
+}
+
+pub fn linked(bones: &Vec<Bone>, now: &Now, all_forks: bool) -> Picked {
+    let mut w = match work(bones, now, true) {
+        Ok(w) => w,
+        Err(no) => return no,
+    };
+    let forks = all_forks && !w.pose;
+    let mut mark = vec![false; w.n];
+    let mut opened = vec![false; w.n];
+    let mut climbed = vec![false; w.n];
+    let mut from: Vec<usize> = Vec::new();
+    for i in 0..w.n {
+        if !w.seen[i] || !(w.ends[i][0] || w.ends[i][1]) {
+            continue;
+        }
+        from.push(i);
+        mark[i] = true;
+        let mut at = i;
+        while w.joined[at] && !climbed[at] {
+            climbed[at] = true;
+            at = w.up[at];
+            if !able(&w, at) {
+                break;
+            }
+            mark[at] = true;
+            if forks {
+                spread(&w, at, false, &mut mark, &mut opened);
+            }
+        }
+    }
+    for &i in &from {
+        spread(&w, i, true, &mut mark, &mut opened);
+    }
+    for i in 0..w.n {
+        if mark[i] && (w.free[i] || !w.pose) {
+            turn(&mut w, i, true);
+        }
+    }
+    if !from.is_empty() && !w.pose {
+        share(&mut w);
+    }
+    finish(w)
+}
+
+pub fn more(bones: &Vec<Bone>, now: &Now) -> Picked {
+    let mut w = match work(bones, now, !now.pose) {
+        Ok(w) => w,
+        Err(no) => return no,
+    };
+    let old = w.ends.clone();
+    let mut on = vec![false; w.n];
+    for i in 0..w.n {
+        on[i] = on[i] || old[i][0] || old[i][1];
+        if w.joined[i] {
+            let p = w.up[i];
+            on[i] = on[i] || old[p][1];
+            on[p] = on[p] || old[i][0];
+        }
+    }
+    for i in 0..w.n {
+        if on[i] && able(&w, i) {
+            turn(&mut w, i, true);
+        }
+    }
+    share(&mut w);
+    finish(w)
+}
+
+// Sets both ends of a bone, the head with the tail it is connected to.
+fn put(w: &mut Work, i: usize, ends: [bool; 2]) {
+    w.ends[i] = ends;
+    if w.joined[i] {
+        let p = w.up[i];
+        w.ends[p][1] = ends[0];
+    }
+}
+
+pub fn less(bones: &Vec<Bone>, now: &Now) -> Picked {
+    let mut w = match work(bones, now, !now.pose) {
+        Ok(w) => w,
+        Err(no) => return no,
+    };
+    share(&mut w);
+    // `old`: selected before. `whole`: the same, with a locked bone's head
+    // taken from its parent's tail as well.
+    let mut old = Vec::with_capacity(w.n);
+    let mut whole = Vec::with_capacity(w.n);
+    for i in 0..w.n {
+        old.push(both(&w, i));
+        let head = if w.joined[i] { w.ends[w.up[i]][1] } else { w.ends[i][0] };
+        whole.push(head && w.ends[i][1]);
+    }
+    // `stays`: whether the bone as a whole is still selected
+    let mut stays = old.clone();
+    for i in 0..w.n {
+        if !w.seen[i] {
+            continue;
+        }
+        if !whole[i] {
+            put(&mut w, i, [false, false]);
+            stays[i] = false;
+        }
+        if w.joined[i] {
+            let p = w.up[i];
+            if !old[p] {
+                let tail = w.ends[i][1];
+                put(&mut w, i, [false, tail]);
+                stays[i] = false;
+                }
+            if !old[i] {
+                let head = w.ends[p][0];
+                put(&mut w, p, [head, false]);
+                stays[p] = false;
+            }
+        }
+    }
+    for i in 0..w.n {
+        if stays[i] && w.seen[i] {
+            put(&mut w, i, [true, true]);
+        }
+    }
+    share(&mut w);
+    finish(w)
+}
+
+pub fn mirror(bones: &Vec<Bone>, now: &Now, only_active: bool, extend: bool) -> Picked {
+    let mut w = match work(bones, now, true) {
+        Ok(w) => w,
+        Err(no) => return no,
+    };
+    let mut at: BTreeMap<String, usize> = BTreeMap::new();
+    for i in 0..w.n {
+        at.insert(bones[i].name.clone(), i);
+    }
+    let mut other = vec![NONE; w.n]; // the bone of the other side
+    for i in 0..w.n {
+        let name = flip_name(&bones[i].name);
+        if name != bones[i].name {
+            if let Some(&j) = at.get(&name) {
+                if w.pose || w.seen[j] {
+                    other[i] = j;
+                }
+            }
+        }
+    }
+    let a = w.active;
+    if w.pose {
+        let old = w.ends.clone();
+        for i in 0..w.n {
+            let j = other[i];
+            if !w.seen[i] || j == NONE || (only_active && i != a && j != a) {
+                continue;
+            }
+            if old[j][0] {
+                if w.free[i] {
+                    turn(&mut w, i, true);
+                }
+            } else if !extend {
+                turn(&mut w, i, false);
+            }
+        }
+    } else {
+        // here locked bones too have the head of their parent's tail
+        let mut old = w.ends.clone();
+        for i in 0..w.n {
+            if w.joined[i] {
+                old[i][0] = w.ends[w.up[i]][1];
+            }
+        }
+        let mut next: Vec<(usize, [bool; 2])> = Vec::new();
+        for i in 0..w.n {
+            let j = other[i];
+            if !able(&w, i) || (j != NONE && only_active && i != a && j != a) {
+                continue;
+            }
+            let mut ends = [false, false];
+            for k in 0..2 {
+                ends[k] = (j != NONE && old[j][k]) || (extend && old[i][k]);
+            }
+            next.push((i, ends));
+        }
+        for &(i, ends) in &next {
+            w.ends[i] = ends;
+        }
+        for &(i, ends) in &next {
+            if w.joined[i] {
+                let p = w.up[i];
+                w.ends[p][1] = ends[0];
+            }
+        }
+        share(&mut w);
+    }
+    if a != NONE && other[a] != NONE && able(&w, a) {
+        w.active = other[a];
+    }
+    finish(w)
+}
+
+pub fn parent(bones: &Vec<Bone>, now: &Now) -> Picked {
+    let mut w = match work(bones, now, now.pose) {
+        Ok(w) => w,
+        Err(no) => return no,
+    };
+    if w.active != NONE && w.free[w.active] {
+        let p = w.up[w.active];
+        if p != NONE && w.seen[p] {
+            turn(&mut w, p, true);
+        }
+    }
+    finish(w)
+}
+
+pub fn grouped(bones: &Vec<Bone>, now: &Now, kind: usize, extend: bool) -> Picked {
+    let mut w = match work(bones, now, now.pose && kind <= BY_PARENT) {
+        Ok(w) => w,
+        Err(no) => return no,
+    };
+    let mut mark = vec![false; w.n];
+    let mut above = Vec::new(); // parents of selected bones
+    for i in 0..w.n {
+        if !w.seen[i] || !both(&w, i) {
+            continue;
+        }
+        let p = w.up[i];
+        if p != NONE {
+            above.push(p);
+        }
+        if kind == BY_PARENT && p != NONE {
+            mark[p] = true;
+        } else if kind == BY_SIBLINGS && p != NONE && !mark[i] {
+            for &c in &w.kids[p] {
+                mark[c] = true;
+            }
+        } else if kind == BY_CHILDREN_IMMEDIATE {
+            for &c in &w.kids[i] {
+                mark[c] = true;
+            }
+        } else if kind == BY_CHILDREN {
+            below(&w, i, &mut mark);
+        }
+    }
+    if !extend {
+        if kind == BY_SIBLINGS {
+            // Blender clears only the parents here
+            for &p in &above {
+                if w.seen[p] {
+                    turn(&mut w, p, false);
+                }
+            }
+        } else {
+            for i in 0..w.n {
+                if w.seen[i] {
+                    turn(&mut w, i, false);
+                }
+            }
+        }
+    }
+    for i in 0..w.n {
+        if mark[i] && w.free[i] && (w.seen[i] || kind == BY_PARENT) {
+            turn(&mut w, i, true);
+        }
+    }
+    finish(w)
+}
+
+// From the head to the tail in the world.
+fn along(b: &Bone, world: &[[f32; 3]; 3]) -> [f32; 3] {
+    let mut out = [0.0f32; 3];
+    for k in 0..3 {
+        let m = &world[k];
+        let h = m[0] * b.head[0] + m[1] * b.head[1] + m[2] * b.head[2];
+        let t = m[0] * b.tail[0] + m[1] * b.tail[1] + m[2] * b.tail[2];
+        out[k] = t - h;
+    }
+    out
+}
+
+fn squared(v: &[f32; 3]) -> f64 {
+    f64::from(v[0]) * f64::from(v[0]) + f64::from(v[1]) * f64::from(v[1]) + f64::from(v[2]) * f64::from(v[2])
+}
+
+// How far two bones are apart in what Similar compares, less the threshold:
+// zero or below is similar.
+pub fn apart(a: &Bone, b: &Bone, kind: usize, threshold: f32, world: &[[f32; 3]; 3]) -> f64 {
+    let (u, v) = (along(a, world), along(b, world));
+    if kind == BY_LENGTH {
+        let (x, y) = (squared(&u), squared(&v));
+        let (small, big) = if x < y { (x, y) } else { (y, x) };
+        if big == 0.0 {
+            return -f64::from(threshold);
+        }
+        if small == 0.0 {
+            return 1e30;
+        }
+        return big / small - 1.0 - f64::from(threshold);
+    }
+    let mut dot = 0.0;
+    let mut across = 0.0;
+    for k in 0..3 {
+        let (i, j) = ((k + 1) % 3, (k + 2) % 3);
+        dot += f64::from(u[k]) * f64::from(v[k]);
+        let c = f64::from(u[i]) * f64::from(v[j]) - f64::from(u[j]) * f64::from(v[i]);
+        across += c * c;
+    }
+    angle(root(across), dot) / (TAU * 0.5) - f64::from(threshold)
+}
+
+// The part of a name that Similar compares; empty when it has none.
+fn part(name: &str, kind: usize) -> &[u8] {
+    let b = name.as_bytes();
+    let mut at = NONE;
+    for k in 0..b.len() {
+        if b[k] == b'.' || b[k] == b'_' || b[k] == b'-' || b[k] == b' ' {
+            if kind == BY_SUFFIX {
+                at = k;
+            } else if at == NONE && k > 0 {
+                at = k + 1;
+            }
+        }
+    }
+    if at == NONE {
+        &b[..0]
+    } else if kind == BY_SUFFIX {
+        &b[at..]
+    } else {
+        &b[..at]
+    }
+}
+
+pub fn similar(bones: &Vec<Bone>, now: &Now, kind: usize, threshold: f32, world: &[[f32; 3]; 3]) -> Picked {
+    let mut good = !now.pose && kind <= BY_SUFFIX && kind != BY_PARENT && threshold >= 0.0 && threshold <= 1.0;
+    for m in world {
+        for &x in m {
+            good = good && x <= MOST_WORLD && x >= -MOST_WORLD;
+        }
+    }
+    let mut w = match work(bones, now, good) {
+        Ok(w) => w,
+        Err(no) => return no,
+    };
+    if w.active == NONE {
+        return without(STATUS_NOTHING, INVALID_NONE, 0);
+    }
+    let a = w.active;
+    let mut mark = vec![false; w.n];
+    if kind == BY_CHILDREN {
+        below(&w, a, &mut mark);
+    } else if kind == BY_CHILDREN_IMMEDIATE || kind == BY_SIBLINGS {
+        let from = if kind == BY_SIBLINGS { w.up[a] } else { a };
+        if from != NONE {
+            for &c in &w.kids[from] {
+                mark[c] = true;
+            }
+        }
+    } else if kind == BY_PREFIX || kind == BY_SUFFIX {
+        let wanted = part(&bones[a].name, kind);
+        for i in 0..w.n {
+            mark[i] = !wanted.is_empty() && part(&bones[i].name, kind) == wanted;
+        }
+    } else {
+        for i in 0..w.n {
+            mark[i] = i == a || apart(&bones[a], &bones[i], kind, threshold, world) <= 0.0;
+        }
+    }
+    for i in 0..w.n {
+        if mark[i] && able(&w, i) {
+            turn(&mut w, i, true);
+        }
+    }
+    finish(w)
+}
