@@ -6,6 +6,7 @@
  * \ingroup modifiers
  */
 
+#include <algorithm>
 #include <cstring>
 
 #include "BLI_utildefines.hh"
@@ -55,6 +56,12 @@ namespace blender {
 /* -------------------------------------------------------------------- */
 /** \name Modifiers Functions
  * \{ */
+
+#ifdef MELDOR_GEOMETRY_ACCEL
+static_assert(MOD_WVG_MAPPING_NONE == 0 && MOD_WVG_MAPPING_SHARP == 2 &&
+              MOD_WVG_MAPPING_SMOOTH == 3 && MOD_WVG_MAPPING_STEP == 9);
+extern "C" int meldor_weight_falloff(float *weights, int count, int mode, int invert);
+#endif
 
 static void init_data(ModifierData *md)
 {
@@ -201,6 +208,51 @@ static Mesh *modify_mesh(ModifierData *md, const ModifierEvalContext *ctx, Mesh 
     return mesh;
   }
 
+  const bool do_invert_mapping = (wmd->edit_flags & MOD_WVG_INVERT_FALLOFF) != 0;
+  const bool do_normalize = (wmd->edit_flags & MOD_WVG_EDIT_WEIGHTS_NORMALIZE) != 0;
+
+#ifdef MELDOR_GEOMETRY_ACCEL
+  /* Without membership changes, masks or normalization, each result is
+   * independent. Only gather existing weights, in small batches. */
+  const int mode = wmd->falloff_type;
+  if (!do_add && !do_rem && !do_normalize && !wmd->mask_texture &&
+      !wmd->mask_defgrp_name[0] &&
+      ((mode == MOD_WVG_MAPPING_NONE && do_invert_mapping) ||
+       ELEM(mode, MOD_WVG_MAPPING_SHARP, MOD_WVG_MAPPING_SMOOTH, MOD_WVG_MAPPING_STEP)))
+  {
+    constexpr int batch_size = 512;
+    MDeformWeight *entries[batch_size];
+    float values[batch_size];
+    const float influence = wmd->mask_constant;
+    for (int start = 0; start < verts_num;) {
+      const int count = std::min(batch_size, verts_num - start);
+      int used = 0;
+      for (int j = 0; j < count; ++j) {
+        if (MDeformWeight *entry = BKE_defvert_find_index(&dvert[start + j], defgrp_index)) {
+          entries[used] = entry;
+          values[used++] = entry->weight;
+        }
+      }
+      start += count;
+      if (used == 0) {
+        continue;
+      }
+      if (!meldor_weight_falloff(values, used, mode, do_invert_mapping)) {
+        weightvg_do_map(used, values, mode, do_invert_mapping, nullptr, nullptr);
+      }
+      for (int j = 0; j < used; ++j) {
+        float &weight = entries[j]->weight;
+        if (influence != 0.0f) {
+          weight = values[j] * influence + weight * (1.0f - influence);
+        }
+        CLAMP(weight, 0.0f, 1.0f);
+      }
+    }
+    mesh->runtime->is_original_bmesh = false;
+    return mesh;
+  }
+#endif
+
   /* Get org weights, assuming 0.0 for vertices not in given vgroup. */
   org_w = MEM_new_array_uninitialized<float>(size_t(verts_num), __func__);
   new_w = MEM_new_array_uninitialized<float>(size_t(verts_num), __func__);
@@ -216,19 +268,22 @@ static Mesh *modify_mesh(ModifierData *md, const ModifierEvalContext *ctx, Mesh 
   }
 
   /* Do mapping. */
-  const bool do_invert_mapping = (wmd->edit_flags & MOD_WVG_INVERT_FALLOFF) != 0;
-  const bool do_normalize = (wmd->edit_flags & MOD_WVG_EDIT_WEIGHTS_NORMALIZE) != 0;
   if (do_invert_mapping || wmd->falloff_type != MOD_WVG_MAPPING_NONE) {
-    RNG *rng = nullptr;
+#ifdef MELDOR_GEOMETRY_ACCEL
+    if (!meldor_weight_falloff(new_w, verts_num, wmd->falloff_type, do_invert_mapping))
+#endif
+    {
+      RNG *rng = nullptr;
 
-    if (wmd->falloff_type == MOD_WVG_MAPPING_RANDOM) {
-      rng = BLI_rng_new_srandom(BLI_ghashutil_strhash(ctx->object->id.name + 2));
-    }
+      if (wmd->falloff_type == MOD_WVG_MAPPING_RANDOM) {
+        rng = BLI_rng_new_srandom(BLI_ghashutil_strhash(ctx->object->id.name + 2));
+      }
 
-    weightvg_do_map(verts_num, new_w, wmd->falloff_type, do_invert_mapping, wmd->cmap_curve, rng);
+      weightvg_do_map(verts_num, new_w, wmd->falloff_type, do_invert_mapping, wmd->cmap_curve, rng);
 
-    if (rng) {
-      BLI_rng_free(rng);
+      if (rng) {
+        BLI_rng_free(rng);
+      }
     }
   }
 

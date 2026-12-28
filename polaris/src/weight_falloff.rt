@@ -1,0 +1,34 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Vertex Weight Edit. Keep each intermediate at single precision: rounding
+// before inversion can change group membership at the add/remove thresholds.
+pub fn map(weights: &mut [f32], mode: i32, invert: bool) -> bool {
+    match mode {
+        0 if invert => {
+            for x in weights {
+                *x = 1.0 - *x;
+            }
+        }
+        2 => {
+            for x in weights {
+                let y = *x * *x;
+                *x = if invert { 1.0 - y } else { y };
+            }
+        }
+        3 => {
+            for weight in weights {
+                let x = *weight;
+                let y = 3.0 * x * x - 2.0 * x * x * x;
+                *weight = if invert { 1.0 - y } else { y };
+            }
+        }
+        9 => {
+            for x in weights {
+                let high = *x >= 0.5;
+                *x = if high != invert { 1.0 } else { 0.0 };
+            }
+        }
+        _ => return false,
+    }
+    true
+}

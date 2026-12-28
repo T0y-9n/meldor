@@ -433,3 +433,24 @@ pub unsafe extern "C" fn meldor_planar(
         repeat,
     ) as i32
 }
+
+mod weight_falloff;
+
+// SAFETY: the modifier owns the initialized scratch array exclusively for
+// this call. Unsupported modes leave every element untouched.
+#[no_mangle]
+pub unsafe extern "C" fn meldor_weight_falloff(
+    weights: *mut f32,
+    count: i32,
+    mode: i32,
+    invert: i32,
+) -> i32 {
+    if weights.is_null() || count <= 0 || count as usize > isize::MAX as usize / 4 {
+        return 0;
+    }
+    weight_falloff::map(
+        from_raw_parts_mut(weights, count as usize),
+        mode,
+        invert != 0,
+    ) as i32
+}

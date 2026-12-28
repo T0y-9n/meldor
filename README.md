@@ -1,11 +1,17 @@
-# Meldor 0.29.1
+# Meldor 0.29.2
 
 Meldor is a Blender 5.3.1 fork for modeling game assets. Build a part from a script, check how it fits, and edit the mesh in the 3D Viewport.
 
-[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.1)  
-[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.1/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.1/meldor/AI.en.md)
+[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.2)  
+[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.2/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.2/meldor/AI.en.md)
 
-## What's new in 0.29.1
+## What's new in 0.29.2
+
+To turn a soft weight gradient into a sharp cutoff, select a group in **Vertex Weight Edit**. In **Falloff**, set **Type** to **Median Step**. At full influence, weights below 0.5 become zero and weights at or above 0.5 become one. Click the double arrow to reverse the result.
+
+Inverted Linear, Sharp, Smooth and Median Step now process weights in batches. With no mask, normalization or group membership changes, the modifier uses scratch space for at most 512 vertices. On a mesh with 500,000 vertices, this saves about 8 MB of temporary storage on Windows x64.
+
+### Make Planar Faces
 
 To flatten a patch of uneven faces, select them in Edit Mode, press **F3** and choose **Make Planar Faces**. Press **F9** to adjust **Factor** and **Iterations**. A factor of 0.5 moves each vertex halfway toward its target on each pass.
 
@@ -27,10 +33,16 @@ The Windows build compiles Meldor’s Rattle geometry modules in Rust compatibil
 
 MeldorはBlender 5.3.1を基にしたゲーム素材向けの3D造形ソフトです。台本から部品を作り、組み合わせたときの収まりを調べ、3Dビューで形を調整できます。
 
-[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.1)  
-[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.1/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.1/meldor/AI.ja.md)
+[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.2)  
+[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.2/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.2/meldor/AI.ja.md)
 
-### 0.29.1 の変更点
+### 0.29.2 の変更点
+
+ウェイトのグラデーションを途中でくっきり分けるには、「頂点ウェイト編集」でグループを選び、「減衰」のタイプを「中央値ごと」にします。影響が最大なら0.5未満が0、0.5以上が1になります。左右の矢印を押すと結果が反転します。
+
+線形の反転、シャープ、スムーズ、中央値ごとの4方式で、ウェイトをまとめて計算するようにしました。マスク、正規化、グループへの追加・削除を使わない場合、作業用の領域は最大512頂点分です。Windows x64版では50万頂点のメッシュで一時メモリを約8 MB節約できます。
+
+### 面を平坦化
 
 凹凸のある部分を平らにするには、編集モードで面を選択し、**F3** で「面を平坦化」を検索して実行します。**F9** で係数と繰り返し回数を調整できます。係数を0.5にすると、1回ごとに各頂点が目標までの半分だけ移動します。
 
