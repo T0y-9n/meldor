@@ -678,3 +678,15 @@ pub unsafe extern "C" fn meldor_child_of_inverse(parent: *const [[f32; 4]; 4],
     unsafe { output.write_unaligned(columns(&inv)) };
     1
 }
+
+// SAFETY: knots is an immutable array of count initialized knot values.
+// previous is -1 for the first sample, then the last result for this array.
+#[no_mangle]
+pub unsafe extern "C" fn meldor_curve_span(
+    knots: *const f32, count: i32, t: f32, previous: i32,
+) -> i32 {
+    if knots.is_null() || count < 2 || count as usize > isize::MAX as usize / 4 {
+        return -1;
+    }
+    curve_edit::curve_span(std::slice::from_raw_parts(knots, count as usize), t, previous)
+}

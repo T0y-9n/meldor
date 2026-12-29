@@ -13,3 +13,37 @@ pub fn smooth_delta32(a: [f32; 3], p: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     }
     delta
 }
+
+// Curve samples arrive in order. At an exact knot the first non-empty
+// interval wins, including when several control points share that knot.
+pub fn curve_span(knots: &[f32], t: f32, previous: i32) -> i32 {
+    if !t.is_finite() || knots.len() < 2 {
+        return -1;
+    }
+    let mut i = 0usize;
+    if previous < 0 {
+        if !knots[0].is_finite() {
+            return -1;
+        }
+        for k in 1..knots.len() {
+            if !knots[k].is_finite() || knots[k] < knots[k - 1] {
+                return -1;
+            }
+        }
+    } else {
+        i = previous as usize;
+        if i >= knots.len() - 1 {
+            return -1;
+        }
+        if t <= knots[i] {
+            i = 0;
+        }
+    }
+    while i + 1 < knots.len() {
+        if knots[i] < knots[i + 1] && t >= knots[i] && t <= knots[i + 1] {
+            return i as i32;
+        }
+        i += 1;
+    }
+    -1
+}

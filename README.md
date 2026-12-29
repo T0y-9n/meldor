@@ -1,11 +1,17 @@
-# Meldor 0.29.10
+# Meldor 0.29.11
 
 Meldor is a Blender 5.3.1 fork for modeling game assets. Build a part from a script, check how it fits, and edit the mesh in the 3D Viewport.
 
-[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.10)  
-[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.10/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.10/meldor/AI.en.md)
+[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.11)  
+[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.11/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.11/meldor/AI.en.md)
 
-## What's new in 0.29.10
+## What's new in 0.29.11
+
+Moving a control point on a long NURBS curve now takes less time to recalculate. For splines with 128 or more control points, Meldor uses Rattle to look for the next curve segment starting where the previous sample ended.
+
+To try it, select a long NURBS curve, enter Edit Mode with **Tab**, select a control point and press **G** to move it. The optimization runs automatically.
+
+### Bend mode in Simple Deform
 
 When bending a pipe, the vertices around a cross-section often turn through the same angle. Meldor now reuses that rotation in **Simple Deform → Bend**.
 
@@ -87,10 +93,16 @@ The Windows build compiles Meldor’s Rattle geometry modules in Rust compatibil
 
 MeldorはBlender 5.3.1を基にしたゲーム素材向けの3D造形ソフトです。台本から部品を作り、組み合わせたときの収まりを調べ、3Dビューで形を調整できます。
 
-[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.10)  
-[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.10/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.10/meldor/AI.ja.md)
+[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.11)  
+[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.11/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.11/meldor/AI.ja.md)
 
-### 0.29.10 の変更点
+### 0.29.11 の変更点
+
+長い NURBS カーブで制御点を動かしたときの再計算を速くしました。制御点が 128 個以上のスプラインでは、直前の計算で見つけた区間を起点に、Rattle で次の区間を探します。
+
+長い NURBS カーブを選び、**Tab** で編集モードに入ります。制御点を選び、**G** で移動してみてください。設定の変更は不要です。
+
+### シンプル変形の「曲げ」
 
 パイプを曲げるとき、同じ断面にある頂点には同じ角度の回転がかかります。「シンプル変形」の「曲げ」で、この回転の計算結果を再利用するようにしました。
 

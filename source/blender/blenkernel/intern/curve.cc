@@ -1221,8 +1221,19 @@ void BKE_nurb_knot_calc_v(Nurb *nu)
   makeknots(nu, 2);
 }
 
+#ifdef WITH_MELDOR_CURVE_SPAN
+extern "C" int meldor_curve_span(const float *knots, int count, float t, int previous);
+#endif
+
 static void basisNurb(
-    float t, short order, int pnts, const float *knots, float *basis, int *start, int *end)
+    float t,
+    short order,
+    int pnts,
+    const float *knots,
+    float *basis,
+    int *start,
+    int *end,
+    [[maybe_unused]] int *cursor = nullptr)
 {
   float d, e;
   int i, i1 = 0, i2 = 0, j, orderpluspnts, opp2, o2;
@@ -1240,23 +1251,42 @@ static void basisNurb(
 
   /* this part is order '1' */
   o2 = order + 1;
-  for (i = 0; i < opp2; i++) {
-    if (knots[i] != knots[i + 1] && t >= knots[i] && t <= knots[i + 1]) {
-      basis[i] = 1.0;
-      i1 = i - o2;
-      i1 = std::max(i1, 0);
-      i2 = i;
-      i++;
-      while (i < opp2) {
-        basis[i] = 0.0;
-        i++;
-      }
-      break;
+#ifdef WITH_MELDOR_CURVE_SPAN
+  if (cursor != nullptr && *cursor >= -1) {
+    *cursor = meldor_curve_span(knots, orderpluspnts, t, *cursor);
+    if (*cursor < 0) {
+      *cursor = -2; /* Keep the original search for the remaining samples. */
     }
+  }
+  if (cursor != nullptr && *cursor >= 0) {
+    i2 = *cursor;
+    i1 = std::max(i2 - o2, 0);
+    /* Only these coefficients and the right neighbor are read below. */
+    std::fill(basis + i1, basis + i2, 0.0f);
+    basis[i2] = 1.0f;
+    basis[i2 + 1] = 0.0f;
+  }
+  else
+#endif
+  {
+    for (i = 0; i < opp2; i++) {
+      if (knots[i] != knots[i + 1] && t >= knots[i] && t <= knots[i + 1]) {
+        basis[i] = 1.0;
+        i1 = i - o2;
+        i1 = std::max(i1, 0);
+        i2 = i;
+        i++;
+        while (i < opp2) {
+          basis[i] = 0.0;
+          i++;
+        }
+        break;
+      }
 
+      basis[i] = 0.0;
+    }
     basis[i] = 0.0;
   }
-  basis[i] = 0.0;
 
   /* this is order 2, 3, ... */
   for (j = 2; j <= order; j++) {
@@ -1549,9 +1579,11 @@ void BKE_nurb_makeCurve(const Nurb *nu,
     cycl = 0;
   }
 
+  int span = -1;
+  int *cursor = nu->pntsu >= 128 ? &span : nullptr;
   u = ustart;
   while (resolu--) {
-    basisNurb(u, nu->orderu, nu->pntsu + cycl, nu->knotsu, basisu, &istart, &iend);
+    basisNurb(u, nu->orderu, nu->pntsu + cycl, nu->knotsu, basisu, &istart, &iend, cursor);
 
     /* calc sum */
     sumdiv = 0.0;
