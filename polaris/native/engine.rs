@@ -543,6 +543,25 @@ pub unsafe extern "C" fn meldor_taper_points(
     stretch_points::taper(points, axis as usize, locked, lower, upper, factor) as i32
 }
 
+// SAFETY: the modifier supplies exclusive access to count contiguous
+// float[3] vertices. A refused call leaves the array untouched.
+#[no_mangle]
+pub unsafe extern "C" fn meldor_bend_points(
+    xyz: *mut [f32; 3],
+    count: i32,
+    axis: i32,
+    locked: u32,
+    lower: f32,
+    upper: f32,
+    factor: f32,
+) -> i32 {
+    if count <= 0 || xyz.is_null() || count as usize > isize::MAX as usize / 12 {
+        return 0;
+    }
+    let points = std::slice::from_raw_parts_mut(xyz, count as usize);
+    stretch_points::bend(points, axis as usize, locked, lower, upper, factor) as i32
+}
+
 fn affine(a: [[f32; 4]; 4]) -> Option<constraints::Place> {
     if a[0][3] != 0.0 || a[1][3] != 0.0 || a[2][3] != 0.0 || a[3][3] != 1.0 {
         return None;

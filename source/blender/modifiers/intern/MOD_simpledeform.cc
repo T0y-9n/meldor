@@ -287,6 +287,13 @@ extern "C" int meldor_taper_points(float (*points)[3],
                                      float lower,
                                      float upper,
                                      float factor);
+extern "C" int meldor_bend_points(float (*points)[3],
+                                   int count,
+                                   int axis,
+                                   unsigned int locked,
+                                   float lower,
+                                   float upper,
+                                   float factor);
 #endif
 
 static void SimpleDeformModifier_do(SimpleDeformModifierData *smd,
@@ -402,10 +409,13 @@ static void SimpleDeformModifier_do(SimpleDeformModifierData *smd,
 
 #ifdef MELDOR_GEOMETRY_ACCEL
   const bool taper = smd->mode == MOD_SIMPLEDEFORM_MODE_TAPER;
-  if ((taper || smd->mode == MOD_SIMPLEDEFORM_MODE_STRETCH) && transf == nullptr &&
+  const bool bend = smd->mode == MOD_SIMPLEDEFORM_MODE_BEND;
+  if ((bend || taper || smd->mode == MOD_SIMPLEDEFORM_MODE_STRETCH) && transf == nullptr &&
       vgroup == -1 && smd->vgroup_name[0] == 0)
   {
-    const auto deform = taper ? meldor_taper_points : meldor_stretch_points;
+    const auto deform = bend  ? meldor_bend_points :
+                        taper ? meldor_taper_points :
+                                meldor_stretch_points;
     /* Each range owns its vertices. A refused range is still untouched. */
     threading::parallel_for(IndexRange(verts_num), 8192, [&](const IndexRange range) {
       if (!deform(vertexCos + range.start(),

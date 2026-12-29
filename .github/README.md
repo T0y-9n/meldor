@@ -1,11 +1,17 @@
-# Meldor 0.29.9
+# Meldor 0.29.10
 
 Meldor is a Blender 5.3.1 fork for modeling game assets. Build a part from a script, check how it fits, and edit the mesh in the 3D Viewport.
 
-[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.9)  
-[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.9/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.9/meldor/AI.en.md)
+[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.10)  
+[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.10/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.10/meldor/AI.en.md)
 
-## What's new in 0.29.9
+## What's new in 0.29.10
+
+When bending a pipe, the vertices around a cross-section often turn through the same angle. Meldor now reuses that rotation in **Simple Deform → Bend**.
+
+Select a mesh with several cuts along its length, add **Simple Deform**, and choose **Bend**. Adjust **Angle** and **Axis**. Leave **Origin** and **Vertex Group** empty to use the Rattle calculation. If you set either field, Meldor uses Blender’s existing calculation.
+
+### AI Live and the Build modifier
 
 Select an object in Object Mode, press **N** in the 3D Viewport and open **Meldor → AI Live**. Choose **Local**, type `scale x 2` and click **Preview**. Check the object name and choose **Apply**. The object doubles in size along its local X axis. Its Y and Z scales stay the same.
 
@@ -81,10 +87,16 @@ The Windows build compiles Meldor’s Rattle geometry modules in Rust compatibil
 
 MeldorはBlender 5.3.1を基にしたゲーム素材向けの3D造形ソフトです。台本から部品を作り、組み合わせたときの収まりを調べ、3Dビューで形を調整できます。
 
-[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.9)  
-[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.9/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.9/meldor/AI.ja.md)
+[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.10)  
+[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.10/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.10/meldor/AI.ja.md)
 
-### 0.29.9 の変更点
+### 0.29.10 の変更点
+
+パイプを曲げるとき、同じ断面にある頂点には同じ角度の回転がかかります。「シンプル変形」の「曲げ」で、この回転の計算結果を再利用するようにしました。
+
+長さ方向に何度か分割したメッシュを選び、「シンプル変形」モディファイアーを追加します。「曲げ」を選び、角度と軸を調整してください。原点のオブジェクトと頂点グループがどちらも未指定なら、Rattle で計算します。どちらかを指定した場合は Blender の従来の計算を使います。
+
+### AI Live と Build モディファイア
 
 オブジェクトモードで部品を選び、3Dビューで **N** を押して **Meldor → AI Live** を開きます。接続先を **Local** にして「幅だけ2倍にして」と入力し、**確認** を押します。部品名を確かめて **適用** を押すと、部品のローカル X 軸方向だけが2倍に伸び、Y 軸と Z 軸の倍率は変わりません。
 

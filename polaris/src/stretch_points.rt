@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Simple Deform (Stretch and Taper). The modifier supplies
+// Simple Deform (Stretch, Taper and Bend). The modifier supplies
 // absolute limits and the factor already normalized to its deformation range.
 // Whole mesh, no origin transform, no vertex group.
 pub fn stretch(points: &mut [[f32; 3]], axis: usize, locked: u32,
@@ -70,5 +70,43 @@ fn taper_axis(points: &mut [[f32; 3]], z: usize, x: usize, y: usize, locked: u32
         p[z] = (h + (p[z] - h)) + 0.0 * p[z];
         p[x] = if scale_x { (p[x] + p[x] * scale) + 0.0 } else { p[x] + 0.0 };
         p[y] = if scale_y { (p[y] + p[y] * scale) + 0.0 } else { p[y] + 0.0 };
+    }
+}
+
+// Bend uses Z as its limiting axis for X and Y, and X for Z.
+pub fn bend(points: &mut [[f32; 3]], axis: usize, locked: u32,
+            lower: f32, upper: f32, k: f32) -> bool {
+    if !valid(points, axis, locked, lower, upper, k) || locked != 0 || k.abs() < 1.0e-6 {
+        return false;
+    }
+    match axis {
+        0 => bend_axis(points, 2, 1, 0, lower, upper, k),
+        1 => bend_axis(points, 2, 0, 1, lower, upper, k),
+        _ => bend_axis(points, 0, 1, 2, lower, upper, k),
+    }
+    true
+}
+
+#[inline(always)]
+fn bend_axis(points: &mut [[f32; 3]], along: usize, radial: usize, fixed: usize,
+             lower: f32, upper: f32, k: f32) {
+    let radius = 1.0 / k;
+    // Rings and clipped points often share the exact same angle.
+    let mut last = f32::NAN;
+    let mut trig = (0.0, 1.0);
+    for p in points {
+        let h = p[along].max(lower).min(upper);
+        let angle = h * k;
+        if angle.to_bits() != last.to_bits() {
+            trig = angle.sin_cos();
+            last = angle;
+        }
+        let (s, c) = trig;
+        let a = p[along];
+        let b = p[radial];
+        let extra = a - h;
+        p[along] = (-(b - radius) * s + c * extra) + 0.0 * a;
+        p[radial] = (b * c + (1.0 - c) / k + s * extra) + 0.0 * b;
+        p[fixed] += 0.0;
     }
 }
