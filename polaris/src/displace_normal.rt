@@ -1,0 +1,15 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Blender supplies the true or custom vertex normals and the clamped step.
+// Normal vectors must retain their original lengths, including zero.
+pub fn normal_offset(points: &mut [[f32; 3]], normals: &[[f32; 3]], distance: f32) -> bool {
+    if points.len() != normals.len() || !distance.is_finite() {
+        return false;
+    }
+    for (p, n) in points.iter_mut().zip(normals) {
+        p[0] += n[0] * distance;
+        p[1] += n[1] * distance;
+        p[2] += n[2] * distance;
+    }
+    true
+}

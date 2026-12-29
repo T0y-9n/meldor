@@ -1,11 +1,17 @@
-# Meldor 0.29.12
+# Meldor 0.29.13
 
 Meldor is a Blender 5.3.1 fork for modeling game assets. Build a part from a script, check how it fits, and edit the mesh in the 3D Viewport.
 
-[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.12)  
-[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.12/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.12/meldor/AI.en.md)
+[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.13)  
+[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.13/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.13/meldor/AI.en.md)
 
-## What's new in 0.29.12
+## What's new in 0.29.13
+
+To thicken a ring, add a **Displace** modifier and choose **Normal**. Set **Midlevel** to 0.5 and **Strength** to 0.5. With no texture or vertex group, each vertex moves 0.25 units along its normal. The outside of the ring expands and the hole gets smaller.
+
+Meldor now uses Rattle for **Normal** and **Custom Normal** when both the texture and vertex group are empty. Blender supplies the normal vectors, including any custom normals stored on the mesh.
+
+### Axis offsets in the Displace modifier
 
 To lift a panel above its frame without moving the object origin, add a **Displace** modifier and set **Direction** to **Z**. With **Midlevel** at 0.5 and **Strength** at 2, the mesh moves one unit along its local Z axis. Set **Strength** to −2 to move it the other way.
 
@@ -99,10 +105,16 @@ The Windows build compiles Meldor’s Rattle geometry modules in Rust compatibil
 
 MeldorはBlender 5.3.1を基にしたゲーム素材向けの3D造形ソフトです。台本から部品を作り、組み合わせたときの収まりを調べ、3Dビューで形を調整できます。
 
-[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.12)  
-[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.12/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.12/meldor/AI.ja.md)
+[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.13)  
+[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.13/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.13/meldor/AI.ja.md)
 
-### 0.29.12 の変更点
+### 0.29.13 の変更点
+
+リングを太くするには、「ディスプレイス」モディファイアーを追加し、「方向」を「法線」にします。テクスチャと頂点グループを空欄にして、「中間レベル」と「強さ」をどちらも 0.5 にすると、各頂点が法線に沿って 0.25 単位動きます。リングの外周が広がり、内側の穴は小さくなります。
+
+テクスチャと頂点グループが空欄のとき、「法線」と「カスタム法線」での移動に Rattle を使います。メッシュに保存したカスタム法線も含め、法線の向きは Blender の計算結果を使います。
+
+### ディスプレイスの軸方向の移動
 
 パネルの原点をそのままにして、板だけを枠から浮かせるには、「ディスプレイス」モディファイアーを追加し、「方向」を「Z」にします。「中間レベル」が 0.5 で「強さ」が 2 なら、板はローカル Z 軸に沿って 1 単位上がります。「強さ」を −2 にすると逆向きに動きます。
 

@@ -58,6 +58,10 @@ extern "C" int meldor_displace_axis(float (*points)[3],
                                     float midlevel,
                                     float strength,
                                     const float *world_row);
+extern "C" int meldor_displace_normal(float (*points)[3],
+                                      const float (*normals)[3],
+                                      int count,
+                                      float distance);
 #endif
 
 static void init_data(ModifierData *md)
@@ -341,6 +345,28 @@ static void displaceModifier_do(DisplaceModifierData *dmd,
                                 use_global_direction ? row : nullptr))
       {
         /* The kernel leaves a rejected range untouched. */
+        for (const int64_t i : range) {
+          displaceModifier_do_task(&data, int(i), nullptr);
+        }
+      }
+    });
+    return;
+  }
+  if (!tex_target && !dvert && positions.size() > 0 &&
+      ELEM(direction, MOD_DISP_DIR_NOR, MOD_DISP_DIR_CLNOR) &&
+      data.vert_normals.size() == positions.size())
+  {
+    /* Both modes use the mesh's existing normal cache, independent of the displacement space. */
+    float delta = (1.0f - dmd->midlevel) * dmd->strength;
+    CLAMP(delta, -10000, 10000);
+    threading::parallel_for(positions.index_range(), 8192, [&](const IndexRange range) {
+      if (!meldor_displace_normal(
+              reinterpret_cast<float (*)[3]>(positions.data() + range.start()),
+              reinterpret_cast<const float (*)[3]>(data.vert_normals.data() + range.start()),
+              int(range.size()),
+              delta))
+      {
+        /* No positions were modified on rejection. */
         for (const int64_t i : range) {
           displaceModifier_do_task(&data, int(i), nullptr);
         }

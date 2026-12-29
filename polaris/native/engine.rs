@@ -707,3 +707,19 @@ pub unsafe extern "C" fn meldor_displace_axis(
     let points = std::slice::from_raw_parts_mut(xyz, count as usize);
     displace_axis::axis_offset(points, axis as usize, midlevel, strength, row) as i32
 }
+
+mod displace_normal;
+
+// SAFETY: xyz is exclusively writable for count triples. normals is a
+// separate, read-only span of count triples provided by the mesh.
+#[no_mangle]
+pub unsafe extern "C" fn meldor_displace_normal(
+    xyz: *mut [f32; 3], normals: *const [f32; 3], count: i32, distance: f32,
+) -> i32 {
+    if count <= 0 || xyz.is_null() || normals.is_null() || count as usize > isize::MAX as usize / 12 {
+        return 0;
+    }
+    let points = std::slice::from_raw_parts_mut(xyz, count as usize);
+    let vectors = std::slice::from_raw_parts(normals, count as usize);
+    displace_normal::normal_offset(points, vectors, distance) as i32
+}
