@@ -1,0 +1,147 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The Build modifier of Blender 5.3.1: a mesh whose faces
+// appear one after the other.
+//
+//   let r = build::build(points, &edges, &faces, frame, &build_settings());
+//   // r.invalid INVALID_NONE: what is there at that frame, by the old numbers
+//
+// While there is a face, the faces decide: their vertices, in the order in which
+// the faces meet them, and all edges between those. With no face yet, or none at
+// all, the edges do the same; without an edge the vertices appear by themselves.
+
+use crate::material_hash::{floor_i, signed_real};
+use crate::numeric::single;
+
+pub const INVALID_NONE: usize = 0;
+pub const INVALID_SETTINGS: usize = 1; // a setting out of Blender's range, or a frame that isn't finite
+pub const INVALID_MESH: usize = 2; // an edge or a face with a vertex that isn't there
+
+pub const MOST_FRAME: f32 = 1048574.0;
+const NONE: usize = usize::MAX;
+
+#[derive(Clone)]
+pub struct BuildSettings {
+    pub start: f32,       // Start Frame
+    pub length: f32,      // 1 or more
+    pub reverse: bool,    // the mesh goes away instead
+    pub random: bool,     // Randomize
+    pub seed: u32,        // 1 to 1048574
+}
+
+pub fn build_settings() -> BuildSettings {
+    BuildSettings { start: 1.0, length: 100.0, reverse: false, random: false, seed: 1 }
+}
+
+pub struct Built {
+    pub invalid: usize,
+    pub bad: usize,                // the edge, or the edges and then the face, that is wrong
+    pub vertex_source: Vec<usize>, // for each vertex that is there: its number in the input
+    pub edge_source: Vec<usize>,
+    pub face_source: Vec<usize>,
+    pub edges: Vec<[usize; 2]>,    // by the new numbers
+    pub faces: Vec<Vec<usize>>,
+}
+
+fn refuse(why: usize, bad: usize) -> Built {
+    Built { invalid: why, bad: bad, vertex_source: Vec::new(), edge_source: Vec::new(), face_source: Vec::new(), edges: Vec::new(), faces: Vec::new() }
+}
+
+// How much is there, 0 to 1.
+pub(crate) fn share(frame: f32, s: &BuildSettings) -> f32 {
+    let x = ((frame - s.start) / s.length).max(0.0).min(1.0);
+    if s.reverse { 1.0 - x } else { x }
+}
+
+pub(crate) fn part(count: usize, share: f32) -> usize {
+    let n = floor_i(f64::from(single(signed_real(count as i64)) * share));
+    if n < 0 { 0 } else { (n as usize).min(count) }
+}
+
+// The first `most` of `count` numbers, which Randomize first mixes: from the last
+// place down each changes with one drawn by a 48 bit generator.
+fn first(count: usize, most: usize, s: &BuildSettings) -> Vec<usize> {
+    let mut order = Vec::with_capacity(count);
+    for i in 0..count {
+        order.push(i);
+    }
+    if s.random && most > 0 {
+        let mask: u64 = 0xFFFFFFFFFFFF;
+        let mut state: u64 = (u64::from(s.seed) << 16) | 0x330E;
+        let whole = count as u64;
+        for i in (0..count).rev() {
+            state = state.wrapping_mul(0x5DEECE66D).wrapping_add(11) & mask;
+            let j = ((state >> 17) % whole) as usize;
+            order.swap(i, j);
+        }
+    }
+    order.truncate(most);
+    order
+}
+
+fn meet(v: usize, new: &mut Vec<usize>, source: &mut Vec<usize>) {
+    if new[v] == NONE {
+        new[v] = source.len();
+        source.push(v);
+    }
+}
+
+/// What Build leaves of a mesh with `points` vertices at `frame`. `edges` are all
+/// edges of the mesh, those of the faces too, in the mesh's order.
+pub fn build(points: usize, edges: &Vec<[usize; 2]>, faces: &Vec<Vec<usize>>, frame: f32, s: &BuildSettings) -> Built {
+    let fits = |x: f32| -> bool { x.abs() <= MOST_FRAME };
+    if !(fits(frame) && fits(s.start) && s.length >= 1.0 && fits(s.length)) || s.seed < 1 || s.seed > 1048574 {
+        return refuse(INVALID_SETTINGS, 0);
+    }
+    for i in 0..edges.len() {
+        if edges[i][0] >= points || edges[i][1] >= points {
+            return refuse(INVALID_MESH, i);
+        }
+    }
+    for i in 0..faces.len() {
+        for v in &faces[i] {
+            if *v >= points {
+                return refuse(INVALID_MESH, edges.len() + i);
+            }
+        }
+    }
+    let mut out = refuse(INVALID_NONE, 0);
+    let there = share(frame, s);
+    let mut new = vec![NONE; points];
+    let (some_faces, some_edges) = (part(faces.len(), there), part(edges.len(), there));
+    if some_faces > 0 {
+        out.face_source = first(faces.len(), some_faces, s);
+        for i in 0..some_faces {
+            for v in &faces[out.face_source[i]] {
+                meet(*v, &mut new, &mut out.vertex_source);
+            }
+        }
+        for i in 0..edges.len() {
+            if new[edges[i][0]] != NONE && new[edges[i][1]] != NONE {
+                out.edge_source.push(i);
+            }
+        }
+    } else if some_edges > 0 {
+        out.edge_source = first(edges.len(), some_edges, s);
+        for i in 0..some_edges {
+            for v in edges[out.edge_source[i]] {
+                meet(v, &mut new, &mut out.vertex_source);
+            }
+        }
+    } else {
+        out.vertex_source = first(points, part(points, there), s);
+    }
+    for k in 0..out.edge_source.len() {
+        let e = edges[out.edge_source[k]];
+        out.edges.push([new[e[0]], new[e[1]]]);
+    }
+    for k in 0..out.face_source.len() {
+        let i = out.face_source[k];
+        let mut corners = Vec::with_capacity(faces[i].len());
+        for v in &faces[i] {
+            corners.push(new[*v]);
+        }
+        out.faces.push(corners);
+    }
+    out
+}

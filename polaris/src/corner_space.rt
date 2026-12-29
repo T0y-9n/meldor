@@ -1,0 +1,330 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Normals kept in the corners' own space. Blender 5.3.1 keeps a
+// normal set by hand as two numbers per corner (custom_normal, INT16_2D),
+// measured from the automatic normal and an edge. A tool that takes a mesh
+// apart reads the normals off and works the numbers out again:
+//
+//   let before = corner_space::fans(&points, &sizes, &corners, &sides, edges, &sharp_edge, &sharp_face);
+//   let normals = corner_space::normals(&before, &numbers);
+//   // ... the fans of the mesh after, and its corners' normals ...
+//   let numbers = corner_space::numbers(&after, &normals);
+//
+// All in single precision and in Blender's order.
+// - The corners of a point fall into fans, faces joined by edges that are
+//   not sharp, have two faces that run along them in opposite ways, and
+//   none of these with a sharp face.
+// - The automatic normal of a fan is the sum of its faces' normals, each
+//   times Blender's own angle of its corner; for a single face, the face's.
+// - `along` is the way to the fan's first edge and `beside` that to the left
+//   of it, both level to the normal. A fan that goes all the way round starts
+//   at its first corner in the mesh.
+// - The first number is the angle from the automatic normal, in parts of
+//   the mean angle of the fan's edges (`tilt`), or below 0 in parts of what is
+//   left to a full turn. The second is the way round from `along`, in parts
+//   of the way to the fan's last edge (`turn`), or below 0 of the rest.
+// - A fan has no space when one of its two outer edges is within 1e-4 of
+//   the normal (the cosine): its corners get 0, 0, the automatic normal. A
+//   normal that near to the first edge's way round gets 0 as second number.
+
+use crate::numeric::single;
+use crate::numeric::{cosine, real, root, sine};
+
+const ALONG: f32 = 0.9999;
+const NONE: usize = usize::MAX;
+const TURN: f32 = 6.2831855;
+const HALF: f32 = 3.1415927;
+
+pub struct Fan {
+    pub corners: Vec<usize>, // from the first edge on
+    pub normal: [f32; 3],    // the automatic one
+    pub space: Option<Space>,
+}
+
+pub struct Space {
+    pub along: [f32; 3],
+    pub beside: [f32; 3],
+    pub tilt: f32,
+    pub turn: f32,
+}
+
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn less(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn root_of(x: f32) -> f32 {
+    single(root(f64::from(x)))
+}
+
+// Blender has two ways to bring a vector to length 1, which round differently.
+fn unit(a: [f32; 3]) -> [f32; 3] {
+    let d = dot(a, a);
+    if !(d > 1.0e-35) {
+        return [0.0; 3];
+    }
+    let l = 1.0 / root_of(d);
+    [a[0] * l, a[1] * l, a[2] * l]
+}
+
+fn divided(a: [f32; 3]) -> [f32; 3] {
+    let d = dot(a, a);
+    if !(d > 1.0e-35) {
+        return [0.0; 3];
+    }
+    let l = root_of(d);
+    [a[0] / l, a[1] / l, a[2] / l]
+}
+
+// Blender's quick arc cosine, as measured in shape_key_ops.rt.
+fn angle(c: f32) -> f32 {
+    let m = c.abs().min(1.0);
+    if m >= 1.0 {
+        return if c < 0.0 { HALF } else { 0.0 };
+    }
+    let a = root_of(1.0 - m) * (1.5707964 + m * (-0.21330099 + m * (0.077980478 + m * -0.02164095)));
+    if c < 0.0 {
+        HALF - a
+    } else {
+        a
+    }
+}
+
+fn face_normal(points: &Vec<[f32; 3]>, corners: &Vec<usize>, start: usize, size: usize) -> [f32; 3] {
+    let at = |i: usize| points[corners[start + i]];
+    if size == 3 {
+        return unit(cross(less(at(0), at(1)), less(at(1), at(2))));
+    }
+    if size == 4 {
+        return unit(cross(less(at(0), at(2)), less(at(1), at(3))));
+    }
+    let mut n = [0.0f32; 3];
+    for i in 0..size {
+        let (a, b) = (at(if i == 0 { size - 1 } else { i - 1 }), at(i));
+        n[0] += (a[1] - b[1]) * (a[2] + b[2]);
+        n[1] += (a[2] - b[2]) * (a[0] + b[0]);
+        n[2] += (a[0] - b[0]) * (a[1] + b[1]);
+    }
+    unit(n)
+}
+
+fn space_of(normal: [f32; 3], first: [f32; 3], last: [f32; 3], ways: &Vec<[f32; 3]>) -> Option<Space> {
+    let (a, b) = (dot(first, normal), dot(last, normal));
+    if a.abs() >= ALONG || b.abs() >= ALONG {
+        return None;
+    }
+    let (mut tilt, mut n) = (0.0f32, 0.0f32);
+    for w in ways {
+        tilt += angle(dot(*w, normal));
+        n += 1.0;
+    }
+    tilt /= n;
+    let level = |v: [f32; 3], d: f32| divided([v[0] - d * normal[0], v[1] - d * normal[1], v[2] - d * normal[2]]);
+    let (along, end) = (level(first, a), level(last, b));
+    let beside = divided(cross(normal, along));
+    let c = dot(along, end);
+    let turn = if c < ALONG {
+        round_to(c, dot(beside, end))
+    } else {
+        TURN
+    };
+    Some(Space { along: along, beside: beside, tilt: tilt, turn: turn })
+}
+
+// The way round from 0 to a full turn, from the cosine and the side.
+fn round_to(c: f32, side: f32) -> f32 {
+    if side < 0.0 {
+        TURN - angle(c)
+    } else {
+        angle(c)
+    }
+}
+
+/// The mesh as in mesh_join.rt's Part, checked: `sides[c]` is the edge from
+/// corner c to the next. Empty lists of sharp edges or faces mean none.
+pub fn fans(points: &Vec<[f32; 3]>, sizes: &Vec<usize>, corners: &Vec<usize>, sides: &Vec<usize>, edges: usize, sharp_edge: &Vec<bool>, sharp_face: &Vec<bool>) -> Vec<Fan> {
+    let n = corners.len();
+    let (mut next, mut prev, mut face) = (vec![0usize; n], vec![0usize; n], vec![0usize; n]);
+    let mut normals = Vec::with_capacity(sizes.len());
+    let mut start = 0;
+    for f in 0..sizes.len() {
+        for k in 0..sizes[f] {
+            let c = start + k;
+            next[c] = if k + 1 == sizes[f] { start } else { c + 1 };
+            prev[next[c]] = c;
+            face[c] = f;
+        }
+        normals.push(face_normal(points, corners, start, sizes[f]));
+        start += sizes[f];
+    }
+    // the corner at the other side of the edge that starts at a corner, where
+    // the edge does not part the fans
+    let (mut first, mut many) = (vec![NONE; edges], vec![0usize; edges]);
+    let mut across = vec![NONE; n];
+    for c in 0..n {
+        let e = sides[c];
+        many[e] += 1;
+        if many[e] == 1 {
+            first[e] = c;
+        } else {
+            across[c] = first[e];
+        }
+    }
+    for c in 0..n {
+        let d = across[c];
+        if d == NONE {
+            continue;
+        }
+        let e = sides[c];
+        let hard = many[e] != 2 || corners[c] == corners[d] || (!sharp_edge.is_empty() && sharp_edge[e]) || (!sharp_face.is_empty() && (sharp_face[face[c]] || sharp_face[face[d]]));
+        if hard {
+            across[c] = NONE;
+        } else {
+            across[d] = c;
+        }
+    }
+    let toward = |c: usize, d: usize| unit(less(points[corners[d]], points[corners[c]]));
+    let mut out = Vec::new();
+    let mut seen = vec![false; n];
+    for c in 0..n {
+        if seen[c] {
+            continue;
+        }
+        // back to the outer edge, or once round
+        let mut at = c;
+        while across[at] != NONE {
+            at = next[across[at]];
+            if at == c {
+                break;
+            }
+        }
+        let from = at;
+        let round = across[from] != NONE;
+        let first = toward(from, next[from]);
+        let (mut fan, mut ways) = (Vec::new(), vec![first]);
+        let mut last: [f32; 3];
+        let mut sum = [0.0f32; 3];
+        loop {
+            fan.push(at);
+            seen[at] = true;
+            last = toward(at, prev[at]);
+            let part = angle(dot(toward(at, next[at]), last));
+            for k in 0..3 {
+                sum[k] += normals[face[at]][k] * part;
+            }
+            let over = across[prev[at]];
+            // the edge that the fan started with counts once
+            if corners[prev[at]] != corners[next[from]] || fan.len() == 1 {
+                ways.push(last);
+            }
+            if over == NONE || over == from {
+                break;
+            }
+            at = over;
+        }
+        let normal = if fan.len() == 1 { normals[face[at]] } else { unit(sum) };
+        out.push(Fan { space: space_of(normal, first, if round { first } else { last }, &ways), corners: fan, normal: normal });
+    }
+    out
+}
+
+// The angle that a number stands for: n parts of 32767 of `whole`, or below 0
+// of the rest to a full turn.
+fn opened(n: i16, whole: f32) -> f32 {
+    let part = single(real(n.unsigned_abs() as usize) / 32767.0);
+    if n > 0 {
+        part * whole
+    } else {
+        -(part * (TURN - whole))
+    }
+}
+
+// What is below the point of a number from 0 to 2^31 is cut off.
+fn whole(x: f32) -> i32 {
+    if !(x >= 1.0) {
+        return 0;
+    }
+    let b = f64::from(x).to_bits();
+    let e = (b >> 52) - 1023;
+    (((b & 0x000f_ffff_ffff_ffff) | 0x0010_0000_0000_0000) >> (52 - e)) as i32
+}
+
+fn closed(a: f32, all: f32) -> i16 {
+    let steps = |x: f32| whole(x * 32767.0 + 0.5) as i16;
+    if a > all {
+        -steps((TURN - a) / (TURN - all))
+    } else {
+        steps(a / all)
+    }
+}
+
+/// The normal of each corner that its numbers stand for. A fan whose corners
+/// hold different numbers takes their mean, cut to whole numbers.
+pub fn normals(fans: &Vec<Fan>, numbers: &Vec<[i16; 2]>) -> Vec<[f32; 3]> {
+    let mut out = vec![[0.0f32; 3]; numbers.len()];
+    for f in fans {
+        let mut sum = [0i64; 2];
+        for c in &f.corners {
+            sum = [sum[0] + i64::from(numbers[*c][0]), sum[1] + i64::from(numbers[*c][1])];
+        }
+        let n = f.corners.len() as i64;
+        let mean = [(sum[0] / n) as i16, (sum[1] / n) as i16];
+        let mut v = f.normal;
+        if let (Some(s), true) = (&f.space, mean != [0, 0]) {
+            let (a, b) = (f64::from(opened(mean[0], s.tilt)), f64::from(opened(mean[1], s.turn)));
+            let (up, out) = (single(cosine(a)), single(sine(a)));
+            let (x, y) = (out * single(cosine(b)), out * single(sine(b)));
+            for k in 0..3 {
+                v[k] = f.normal[k] * up + s.along[k] * x + s.beside[k] * y;
+            }
+            v = unit(v);
+        }
+        for c in &f.corners {
+            out[*c] = v;
+        }
+    }
+    out
+}
+
+/// The numbers for the normals of the corners. A fan takes the mean of its
+/// corners' normals.
+pub fn numbers(fans: &Vec<Fan>, normals: &Vec<[f32; 3]>) -> Vec<[i16; 2]> {
+    let mut out = vec![[0i16; 2]; normals.len()];
+    for f in fans {
+        let s = match &f.space {
+            Some(s) => s,
+            None => continue,
+        };
+        let mut v = normals[f.corners[0]];
+        if f.corners.len() > 1 {
+            let (mut sum, mut n) = ([0.0f32; 3], 0.0f32);
+            for c in &f.corners {
+                n += 1.0;
+                for k in 0..3 {
+                    sum[k] += normals[*c][k];
+                }
+            }
+            v = [sum[0] * (1.0 / n), sum[1] * (1.0 / n), sum[2] * (1.0 / n)];
+        }
+        let off = less(v, f.normal);
+        if off[0].abs() < 0.0001 && off[1].abs() < 0.0001 && off[2].abs() < 0.0001 {
+            continue;
+        }
+        let c = dot(f.normal, v);
+        let flat = divided([v[0] - c * f.normal[0], v[1] - c * f.normal[1], v[2] - c * f.normal[2]]);
+        let near = dot(s.along, flat);
+        let second = if near < ALONG { closed(round_to(near, dot(s.beside, flat)), s.turn) } else { 0 };
+        let two = [closed(angle(c), s.tilt), second];
+        for c in &f.corners {
+            out[*c] = two;
+        }
+    }
+    out
+}

@@ -560,6 +560,27 @@ fn columns(p: &constraints::Place) -> [[f32; 4]; 4] {
     [col(m[0], 0.0), col(m[1], 0.0), col(m[2], 0.0), col(p.location, 1.0)]
 }
 
+// SAFETY: output points to three writable ints, in vertex, edge, face order.
+// The original evaluator handles settings outside the supported frame range.
+#[no_mangle]
+pub unsafe extern "C" fn meldor_build_counts(
+    points: i32, edges: i32, faces: i32, frame: f32, start: f32, length: f32,
+    reverse: i32, output: *mut [i32; 3],
+) -> i32 {
+    if output.is_null() || points < 0 || edges < 0 || faces < 0 ||
+        !(frame.abs() <= build::MOST_FRAME && start.abs() <= build::MOST_FRAME &&
+          length >= 1.0 && length <= build::MOST_FRAME) {
+        return 0;
+    }
+    let settings = build::BuildSettings {
+        start, length, reverse: reverse != 0, ..build::build_settings()
+    };
+    let fraction = build::share(frame, &settings);
+    let counts = [points, edges, faces].map(|n| build::part(n as usize, fraction) as i32);
+    unsafe { output.write_unaligned(counts); }
+    1
+}
+
 // SAFETY: The caller lends a contiguous span of count float3 positions
 // for this call and reserves three writable floats for the result.
 // Use one deterministic chunk only. Larger meshes retain parallel evaluation.

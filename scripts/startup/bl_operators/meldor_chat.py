@@ -62,6 +62,23 @@ def local(prompt):
         v=[0,0,0]
         v['xyz'.index(match[1])]=float(match[2])
         return valid(dict(op='rotate' if turn else 'move',value=v,reply=''))
+    # Dimensions refer to the object's local axes. Require an explicit
+    # factor so an absolute length is never mistaken for a multiplier.
+    dim=re.fullmatch(r'(幅|奥行き|高さ|[xyz]軸?(?:方向)?)(?:だけ)?(?:を|に)?(?:'+number+r'倍|半分)(?:に)?(して|伸ばして|広げて|縮めて|拡大して|縮小して)?',s)
+    english=re.fullmatch(r'scale\s+([xyz])\s+(?:by\s+)?'+number,unicodedata.normalize('NFKC',prompt).strip().lower())
+    if dim or english:
+        if dim:
+            axis={'幅':'x','奥行き':'y','高さ':'z'}.get(dim[1],dim[1][0])
+            factor=float(dim[2]) if dim[2] else .5
+            if ((dim[3] in ('伸ばして','広げて','拡大して') and factor<=1)
+                    or (dim[3] in ('縮めて','縮小して') and factor>=1)):
+                raise ValueError('ambiguous')
+        else:
+            axis=english[1]
+            factor=float(english[2])
+        v=[1,1,1]
+        v['xyz'.index(axis)]=factor
+        return valid(dict(op='scale',value=v,reply=''))
     match=re.fullmatch(number+r'倍(?:に)?(?:して|拡大して|縮小して)?',s)
     if match:
         return valid(dict(op='scale',value=[float(match[1])]*3,reply=''))

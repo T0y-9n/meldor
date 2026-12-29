@@ -1,5 +1,15 @@
 # Meldor
 
+## Stretch one axis in AI Live
+
+1. Select an object in Object Mode. In the 3D Viewport, press **N** to open the sidebar and choose **Meldor → AI Live**.
+2. Set **Connect** to **Local**. Type `scale x 2` and choose **Preview**. Check the object name, local axis and scale factor before you choose **Apply**.
+3. Watch the object stretch along its own X axis. Press **Esc** during the motion to cancel, or **Ctrl+Z** afterwards to undo it.
+
+Try `scale y by 1.5` for depth or `scale z by 0.5` for half the height. These factors multiply the current local scale. A rotated object keeps its own axes.
+
+Chat actions start at **2×**. Choose **1×** through **4×** in the panel or press **↑** or **↓** in the same viewport during a move, rotation or scale. Playback speed changes how long the motion takes. The final size stays the same. External agents set their own duration.
+
 ## Convert Bézier curves to NURBS
 
 Select Bézier curves and change the spline type to NURBS. When converting all splines with at least 4,096 control points in total, Meldor can write positions and attributes directly to the destination if the only extra point attributes to transfer are radius and tilt. Partial selections and custom point attributes use the standard conversion. No extra controls are required.

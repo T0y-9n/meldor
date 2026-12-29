@@ -185,6 +185,8 @@ def _poll():
             p = _point(reg, area.spaces.active, obj)
             if p is None or not (0 <= p.x < reg.width and 0 <= p.y < reg.height):
                 raise ValueError(text('Frame the object first', '対象を画面内に表示してください'))
+            if s.get('local') and _scale_axis(job) is not None:
+                dur=2.4
             s.update(job=job, obj=obj, duration=dur)
             result = bpy.ops.meldor.live_action('INVOKE_DEFAULT')
             if 'RUNNING_MODAL' not in result:
@@ -247,6 +249,25 @@ def _paint(action):
     old=gpu.state.blend_get()
     gpu.state.blend_set('ALPHA')
     try:
+        if action.axis is not None and action.obj.type=='MESH':
+            i=action.axis
+            bounds=action.obj.bound_box
+            lo,hi=Vector(bounds[0]),Vector(bounds[6])
+            ends=[]
+            for side in (lo,hi):
+                p=(lo+hi)*.5
+                p[i]=side[i]
+                ends.append(location_3d_to_region_2d(ctx.region,ctx.region_data,action.obj.matrix_world @ p))
+            if None not in ends and (ends[1]-ends[0]).length>6:
+                a,b=ends
+                normal=Vector((a.y-b.y,b.x-a.x)).normalized()
+                tint=((1.,.32,.32,1.),(.46,.95,.31,1.),(.35,.68,1.,1.))[i]
+                for w,c in ((2.3,ink),(1.1,tint)):
+                    n=normal*w
+                    polygon((a+n,a-n,b-n,b+n),c)
+                for p in ends:
+                    disc(p.x,p.y,5.,ink)
+                    disc(p.x,p.y,3.4,tint)
         arm=min(23,(x1-x0)*.28,(y1-y0)*.28)
         for x,sx in ((x0,1),(x1,-1)):
             for y,sy in ((y0,1),(y1,-1)):
@@ -273,6 +294,19 @@ def _paint(action):
         gpu.state.blend_set(old)
 
 
+def _pace(context):
+    return int(context.window_manager.meldor_live_speed)
+
+
+def _speed_key(context,event):
+    if event.type not in {'UP_ARROW','DOWN_ARROW'} or event.value!='PRESS':
+        return
+    if not event.is_repeat:
+        step=1 if event.type=='UP_ARROW' else -1
+        context.window_manager.meldor_live_speed=str(max(1,min(4,_pace(context)+step)))
+        context.area.tag_redraw()
+
+
 class MELDOR_OT_live_action(bpy.types.Operator):
     bl_idname='meldor.live_action'
     bl_label='AI Live Edit'
@@ -287,7 +321,8 @@ class MELDOR_OT_live_action(bpy.types.Operator):
         self.region=context.region
         self.area=context.area
         self.op=s['job']['op']
-        self.title=text(*_labels[self.op])
+        self.axis=_scale_axis(s['job']) if s.get('local') else None
+        self.title=_axis_title(self.axis,1) if self.axis is not None else text(*_labels[self.op])
         if self.op!='select':
             self.field,self.locks=_transform_fields[self.op]
             self.original=getattr(self.obj,self.field).copy()
@@ -347,6 +382,8 @@ class MELDOR_OT_live_action(bpy.types.Operator):
         if event.type=='ESC' or self.s.pop('cancel',False):
             return self.finish(context,False,text('Cancelled','取り消しました'))
         if event.type!='TIMER':
+            if self.s.get('local') and context.area==self.area:
+                _speed_key(context,event)
             return {'RUNNING_MODAL'}
         try:
             if context.area!=self.area or not _same_view(self.s) or context.mode!='OBJECT':
@@ -355,7 +392,17 @@ class MELDOR_OT_live_action(bpy.types.Operator):
                                       or any(getattr(self.obj,self.locks))):
                 return self.finish(context,False,text('Edit interrupted. Other changes kept.',
                                                       '別の変更を残して操作を中止しました'))
-            self.phase=min(1.,(time.perf_counter()-self.start)/self.s['duration'])
+            now=time.perf_counter()
+            if self.s.get('local'):
+                # Accumulate progress across speed changes. Keep a redraw stall
+                # from skipping the entire motion in a single frame.
+                delta=(now-self.start)*_pace(context)/self.s['duration']
+                limit=.075 if self.axis is not None else .125
+                self.phase=min(1.,self.phase+min(limit,max(0.,delta)))
+                self.start=now
+            else:
+                # External agents supply their own duration in seconds.
+                self.phase=min(1.,(now-self.start)/self.s['duration'])
             def ease(t):
                 t=min(1.,max(0.,t))
                 return t*t*(3-2*t)
@@ -372,6 +419,9 @@ class MELDOR_OT_live_action(bpy.types.Operator):
                     if self.op=='rotate':
                         self.obj.rotation_euler=[a+math.radians(b)*t for a,b in zip(self.original,v)]
                     if self.op=='scale':
+                        if self.axis is not None:
+                            self.title=_axis_title(self.axis,1+(self.s['job']['value'][self.axis]-1)*t)
+                            self.s['status']=self.title+' · '+self.obj.name
                         self.obj.scale=[a*(1+(b-1)*t) for a,b in zip(self.original,v)]
                     self.last_written=tuple(getattr(self.obj,self.field))
                 context.view_layer.update()
@@ -427,7 +477,7 @@ from bpy.app.handlers import persistent
 
 _dialog = {}
 _secret = ''
-_fields = ('meldor_prompt','meldor_provider','meldor_model','meldor_password')
+_fields = ('meldor_prompt','meldor_provider','meldor_model','meldor_password','meldor_live_speed')
 
 def _set_password(self,value):
     global _secret
@@ -444,6 +494,9 @@ def _invalidate(self,context):
 
 def register():
     wm=bpy.types.WindowManager
+    wm.meldor_live_speed=bpy.props.EnumProperty(
+        name='Playback speed',items=[(str(n),f'{n}×','') for n in range(1,5)],
+        default='2',options={'SKIP_SAVE'})
     wm.meldor_prompt=bpy.props.StringProperty(name='Message',maxlen=401,options={'SKIP_SAVE'})
     wm.meldor_provider=bpy.props.EnumProperty(name='Connection',items=[
         ('LOCAL','Local','Offline commands · オフラインの定型指示'),
@@ -573,7 +626,7 @@ def _reset_chat_fields(*args):
     # Loading without the file's UI reuses the previous window manager.
     # Reset only after a successful load, including any restored UI fields.
     for wm in bpy.data.window_managers:
-        for name in ('meldor_prompt', 'meldor_model', 'meldor_provider'):
+        for name in ('meldor_prompt', 'meldor_model', 'meldor_provider', 'meldor_live_speed'):
             wm.property_unset(name)
 
 
@@ -588,7 +641,21 @@ def _reset_chat(*args):
     if bpy.app.timers.is_registered(_receive):
         bpy.app.timers.unregister(_receive)
 
+def _scale_axis(job):
+    if job['op']!='scale':
+        return None
+    changed=[i for i,k in enumerate(job['value']) if k!=1]
+    return changed[0] if len(changed)==1 else None
+
+
+def _axis_title(i,ratio):
+    return text('Local ','ローカル ')+f"{'XYZ'[i]}  ×{ratio:.3g}"
+
+
 def _describe(job):
+    axis=_scale_axis(job)
+    if axis is not None:
+        return text('Scale · ','拡縮 · ')+_axis_title(axis,job['value'][axis])
     title=text(*_labels[job['op']])
     if job['op']=='select':
         return title
@@ -865,6 +932,7 @@ def _chat_ui(layout,ctx):
             col.label(text='OPENAI_API_KEY',icon='CHECKMARK')
     else:
         col.label(text=text('Offline · move 1 0 0','通信なし・例　右に1動かして'))
+        col.label(text=text('Scale one axis · scale x 2','一軸だけ拡縮・例　幅だけ2倍にして'))
     if _dialog:
         box=layout.box().column(align=True)
         if _dialog.get('message'):
@@ -909,6 +977,8 @@ class MELDOR_PT_ai_live(bpy.types.Panel):
     def draw(self,context):
         layout=self.layout
         if not _session:
+            layout.label(text=text('Chat speed · Default 2×','チャットの動作速度 · 標準 2×'))
+            layout.row(align=True).prop(context.window_manager,'meldor_live_speed',expand=True)
             _chat_ui(layout,context)
             if _dialog.get('plan') or _dialog.get('process'):
                 return
@@ -920,6 +990,8 @@ class MELDOR_PT_ai_live(bpy.types.Panel):
                 layout.label(text=text('AI Live is active in another view','別のビューでライブ操作中です'))
                 return
             layout.label(text=_session['status'],icon='REC')
+            if _session.get('local'):
+                layout.label(text=text('Speed','速度')+f'  {_pace(context)}×    ↑ / ↓')
             if _session.get('dir'):
                 layout.label(text=_session['dir'].name)
             layout.label(text=text('Esc cancels the current step','Esc で現在の操作を中止'))

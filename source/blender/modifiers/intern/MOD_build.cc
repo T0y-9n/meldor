@@ -7,7 +7,7 @@
  */
 
 #include "BLI_array_utils.hh"
-#include "MEM_guardedalloc.h"
+#include "BLI_array.hh"
 
 #include "BLI_utildefines.hh"
 
@@ -48,58 +48,83 @@ static bool depends_on_time(Scene * /*scene*/, ModifierData * /*md*/)
   return true;
 }
 
+#ifdef MELDOR_GEOMETRY_ACCEL
+extern "C" int meldor_build_counts(int points,
+                                   int edges,
+                                   int faces,
+                                   float frame,
+                                   float start,
+                                   float length,
+                                   int reverse,
+                                   int output[3]);
+#endif
+
 static Mesh *modify_mesh(ModifierData *md, const ModifierEvalContext *ctx, Mesh *mesh)
 {
   Mesh *result;
   BuildModifierData *bmd = reinterpret_cast<BuildModifierData *>(md);
   int i, j, k;
-  int faces_dst_num, edges_dst_num, loops_dst_num = 0;
-  float frac;
+  int loops_dst_num = 0;
   /* maps vert indices in old mesh to indices in new mesh */
   Map<int, int> vertHash;
-  /* maps edge indices in new mesh to indices in old mesh */
-  Map<int, int> edgeHash;
-  /* maps edge indices in old mesh to indices in new mesh */
-  Map<int, int> edgeHash2;
-
   const int vert_src_num = mesh->verts_num;
   const Span<int2> edges_src = mesh->edges();
   const OffsetIndices faces_src = mesh->faces();
   const Span<int> corner_verts_src = mesh->corner_verts();
   const Span<int> corner_edges_src = mesh->corner_edges();
 
-  int *vertMap = MEM_new_array_uninitialized<int>(size_t(vert_src_num), __func__);
-  int *edgeMap = MEM_new_array_uninitialized<int>(size_t(edges_src.size()), __func__);
-  int *faceMap = MEM_new_array_uninitialized<int>(size_t(faces_src.size()), __func__);
-
-  array_utils::fill_index_range<int>({vertMap, vert_src_num});
-  array_utils::fill_index_range<int>({edgeMap, edges_src.size()});
-  array_utils::fill_index_range<int>({faceMap, faces_src.size()});
-
-  Scene *scene = DEG_get_input_scene(ctx->depsgraph);
-  frac = (BKE_scene_ctime_get(scene) - bmd->start) / bmd->length;
-  CLAMP(frac, 0.0f, 1.0f);
-  if (bmd->flag & MOD_BUILD_FLAG_REVERSE) {
-    frac = 1.0f - frac;
+  const Scene *scene = DEG_get_input_scene(ctx->depsgraph);
+  const float frame = BKE_scene_ctime_get(scene);
+  const bool reverse = (bmd->flag & MOD_BUILD_FLAG_REVERSE) != 0;
+  int counts[3];
+#ifdef MELDOR_GEOMETRY_ACCEL
+  if (!meldor_build_counts(vert_src_num,
+                           int(edges_src.size()),
+                           int(faces_src.size()),
+                           frame,
+                           bmd->start,
+                           bmd->length,
+                           reverse,
+                           counts))
+#endif
+  {
+    float frac = (frame - bmd->start) / bmd->length;
+    CLAMP(frac, 0.0f, 1.0f);
+    if (reverse) {
+      frac = 1.0f - frac;
+    }
+    counts[0] = int(vert_src_num * frac);
+    counts[1] = int(edges_src.size() * frac);
+    counts[2] = int(faces_src.size() * frac);
   }
+  const int faces_dst_num = counts[2];
+  int edges_dst_num = counts[1];
 
-  faces_dst_num = faces_src.size() * frac;
-  edges_dst_num = edges_src.size() * frac;
+  /* Only one domain determines the order. The natural order needs no index buffer. */
+  Array<int> order;
+  if ((bmd->flag & MOD_BUILD_FLAG_RANDOMIZE) && (faces_dst_num || edges_dst_num || counts[0])) {
+    const int size = faces_dst_num ? int(faces_src.size()) :
+                     edges_dst_num ? int(edges_src.size()) : vert_src_num;
+    order.reinitialize(size);
+    array_utils::fill_index_range<int>(order);
+    BLI_array_randomize(order.data(), sizeof(int), size, bmd->seed);
+  }
+  const auto source_index = [&](const int index) { return order.is_empty() ? index : order[index]; };
 
+  /* In face mode the visible edges are a subset in source order. The reverse
+   * map is only needed to remap corners. In edge mode the order is already known. */
+  Array<int> edge_sources;
+  Array<int> edge_destinations;
   /* if there's at least one face, build based on faces */
   if (faces_dst_num) {
-    uintptr_t hash_num, hash_num_alt;
-
-    if (bmd->flag & MOD_BUILD_FLAG_RANDOMIZE) {
-      BLI_array_randomize(faceMap, sizeof(*faceMap), faces_src.size(), bmd->seed);
-    }
+    uintptr_t hash_num;
 
     /* get the set of all vert indices that will be in the final mesh,
      * mapped to the new indices
      */
     hash_num = 0;
     for (i = 0; i < faces_dst_num; i++) {
-      const IndexRange face = faces_src[faceMap[i]];
+      const IndexRange face = faces_src[source_index(i)];
       for (j = 0; j < face.size(); j++) {
         const int vert_i = corner_verts_src[face[j]];
         if (vertHash.add(vert_i, hash_num)) {
@@ -114,25 +139,22 @@ static Mesh *modify_mesh(ModifierData *md, const ModifierEvalContext *ctx, Mesh 
     /* get the set of edges that will be in the new mesh (i.e. all edges
      * that have both verts in the new mesh)
      */
-    hash_num = 0;
-    hash_num_alt = 0;
-    for (i = 0; i < edges_src.size(); i++, hash_num_alt++) {
-      const int2 &edge = edges_src[i];
-
+    edge_sources.reinitialize(edges_src.size());
+    edge_destinations.reinitialize(edges_src.size());
+    edges_dst_num = 0;
+    for (const int edge_i : edges_src.index_range()) {
+      const int2 &edge = edges_src[edge_i];
       if (vertHash.contains(edge[0]) && vertHash.contains(edge[1])) {
-        edgeHash.add(hash_num, hash_num_alt);
-        edgeHash2.add(hash_num_alt, hash_num);
-        hash_num++;
+        edge_sources[edges_dst_num] = edge_i;
+        edge_destinations[edge_i] = edges_dst_num++;
+      }
+      else {
+        edge_destinations[edge_i] = -1;
       }
     }
-    BLI_assert(hash_num == edgeHash.size());
   }
   else if (edges_dst_num) {
     uintptr_t hash_num;
-
-    if (bmd->flag & MOD_BUILD_FLAG_RANDOMIZE) {
-      BLI_array_randomize(edgeMap, sizeof(*edgeMap), edges_src.size(), bmd->seed);
-    }
 
     /* get the set of all vert indices that will be in the final mesh,
      * mapped to the new indices
@@ -141,7 +163,7 @@ static Mesh *modify_mesh(ModifierData *md, const ModifierEvalContext *ctx, Mesh 
     hash_num = 0;
     BLI_assert(hash_num == vertHash.size());
     for (i = 0; i < edges_dst_num; i++) {
-      const int2 &edge = edges[edgeMap[i]];
+      const int2 &edge = edges[source_index(i)];
       if (vertHash.add(edge[0], hash_num)) {
         hash_num++;
       }
@@ -150,33 +172,25 @@ static Mesh *modify_mesh(ModifierData *md, const ModifierEvalContext *ctx, Mesh 
       }
     }
     BLI_assert(hash_num == vertHash.size());
-
-    /* get the set of edges that will be in the new mesh */
-    for (i = 0; i < edges_dst_num; i++) {
-      j = edgeHash.size();
-
-      edgeHash.add(j, edgeMap[i]);
-      edgeHash2.add(edgeMap[i], j);
-    }
   }
   else {
-    int verts_num = vert_src_num * frac;
-
-    if (bmd->flag & MOD_BUILD_FLAG_RANDOMIZE) {
-      BLI_array_randomize(vertMap, sizeof(*vertMap), vert_src_num, bmd->seed);
-    }
+    const int verts_num = counts[0];
 
     /* get the set of all vert indices that will be in the final mesh,
      * mapped to the new indices
      */
     for (i = 0; i < verts_num; i++) {
-      vertHash.add(vertMap[i], i);
+      vertHash.add(source_index(i), i);
     }
   }
 
+  const auto source_edge = [&](const int index) {
+    return faces_dst_num ? edge_sources[index] : source_index(index);
+  };
+
   /* now we know the number of verts, edges and faces, we can create the mesh. */
   result = BKE_mesh_new_nomain_from_template(
-      mesh, vertHash.size(), edgeHash.size(), faces_dst_num, loops_dst_num);
+      mesh, vertHash.size(), edges_dst_num, faces_dst_num, loops_dst_num);
   MutableSpan<int2> result_edges = result->edges_for_write();
   MutableSpan<int> result_face_offsets = result->face_offsets_for_write();
   MutableSpan<int> result_corner_verts = result->corner_verts_for_write();
@@ -195,10 +209,10 @@ static Mesh *modify_mesh(ModifierData *md, const ModifierEvalContext *ctx, Mesh 
   }
 
   /* copy the edges across, remapping indices */
-  for (i = 0; i < edgeHash.size(); i++) {
+  for (i = 0; i < edges_dst_num; i++) {
     int2 source;
     int2 *dest;
-    int oldIndex = edgeHash.lookup(i);
+    int oldIndex = source_edge(i);
 
     source = edges_src[oldIndex];
     dest = &result_edges[i];
@@ -213,10 +227,10 @@ static Mesh *modify_mesh(ModifierData *md, const ModifierEvalContext *ctx, Mesh 
   /* copy the faces across, remapping indices */
   k = 0;
   for (i = 0; i < faces_dst_num; i++) {
-    const IndexRange src_face = faces_src[faceMap[i]];
+    const IndexRange src_face = faces_src[source_index(i)];
     result_face_offsets[i] = k;
 
-    face_interp.copy(faceMap[i], i, 1);
+    face_interp.copy(source_index(i), i, 1);
 
     corner_interp.copy(src_face.start(), k, src_face.size());
 
@@ -224,13 +238,10 @@ static Mesh *modify_mesh(ModifierData *md, const ModifierEvalContext *ctx, Mesh 
       const int vert_src = corner_verts_src[src_face[j]];
       const int edge_src = corner_edges_src[src_face[j]];
       result_corner_verts[k] = vertHash.lookup(vert_src);
-      result_corner_edges[k] = edgeHash2.lookup(edge_src);
+      BLI_assert(edge_destinations[edge_src] >= 0);
+      result_corner_edges[k] = edge_destinations[edge_src];
     }
   }
-
-  MEM_delete(vertMap);
-  MEM_delete(edgeMap);
-  MEM_delete(faceMap);
 
   /* TODO(sybren): also copy flags & tags? */
   return result;

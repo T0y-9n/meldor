@@ -1,0 +1,479 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// One mesh taken apart: Blender 5.3.1's Separate on meshes
+// (mesh.separate) with its three ways.
+//
+//   let r = mesh_separate::separate(&part, BY_LOOSE, &chosen);
+//   // r.status STATUS_DONE: r.parts, the first the mesh that stays, and
+//   // r.from, the elements of `part` that each one's come from
+//
+// Measured:
+// - By selection, the chosen elements go and leave copies of the points and
+//   edges that the rest still uses. The rest stays, also when it is empty.
+// - By material, the faces of each slot number go with the points and edges
+//   they use, in the order the numbers are met. The last number stays, with
+//   the loose points and edges. Each mesh keeps its one slot, also when
+//   there is one number only and nothing is taken apart.
+// - Normals kept in the corners' own space (corner_space.rt) are read off the
+//   mesh before and worked out again for each mesh after. By loose parts the
+//   part that stays keeps its numbers.
+// - By loose parts, the part with the first point stays. The elements of the
+//   others are in the order a walk meets them: from the point met last,
+//   along its edges in their order.
+
+use crate::corner_space;
+use crate::mesh_join::{check, Attribute, Key, Part, Values, DOMAIN_EDGE, DOMAIN_FACE, DOMAIN_POINT, INVALID_COUNT, INVALID_NONE, INVALID_SETTING, NORMALS, STATUS_DONE, STATUS_INVALID, STATUS_NOTHING};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub const BY_SELECTION: usize = 0;
+pub const BY_MATERIAL: usize = 1;
+pub const BY_LOOSE: usize = 2;
+
+/// What is selected. A chosen face or edge takes its points and sides along.
+/// Only BY_SELECTION reads it; the others take empty lists.
+pub struct Chosen {
+    pub points: Vec<bool>,
+    pub edges: Vec<bool>,
+    pub faces: Vec<bool>,
+}
+
+/// The elements of the mesh before that one mesh after consists of.
+#[derive(Clone, Debug, PartialEq)]
+pub struct From {
+    pub points: Vec<usize>,
+    pub edges: Vec<usize>,
+    pub faces: Vec<usize>,
+}
+
+pub struct Separated {
+    pub status: usize,
+    pub reason: usize,
+    pub parts: Vec<Part>, // the mesh that stays, then those taken from it
+    pub from: Vec<From>,
+}
+
+fn listed(on: &Vec<bool>) -> Vec<usize> {
+    let mut out = Vec::new();
+    for i in 0..on.len() {
+        if on[i] {
+            out.push(i);
+        }
+    }
+    out
+}
+
+fn starts(sizes: &Vec<usize>) -> Vec<usize> {
+    let mut out = Vec::with_capacity(sizes.len() + 1);
+    let mut at = 0;
+    out.push(at);
+    for s in sizes {
+        at += *s;
+        out.push(at);
+    }
+    out
+}
+
+fn by_selection(p: &Part, start: &Vec<usize>, chosen: &Chosen) -> Vec<From> {
+    let (mut points, mut edges) = (chosen.points.clone(), chosen.edges.clone());
+    // what a face that stays uses stays, too
+    let mut edge_stays = vec![false; edges.len()];
+    for f in 0..p.sizes.len() {
+        for c in start[f]..start[f + 1] {
+            if chosen.faces[f] {
+                edges[p.sides[c]] = true;
+            } else {
+                edge_stays[p.sides[c]] = true;
+            }
+        }
+    }
+    let mut point_stays = vec![false; points.len()];
+    for e in 0..edges.len() {
+        edge_stays[e] = edge_stays[e] || !edges[e];
+        for q in p.edges[e] {
+            points[q] = points[q] || edges[e];
+            point_stays[q] = point_stays[q] || edge_stays[e];
+        }
+    }
+    let mut face_stays = Vec::with_capacity(p.sizes.len());
+    for f in &chosen.faces {
+        face_stays.push(!*f);
+    }
+    for q in 0..points.len() {
+        point_stays[q] = point_stays[q] || !points[q];
+    }
+    let gone = listed(&points);
+    if gone.is_empty() {
+        return Vec::new();
+    }
+    vec![
+        From { points: listed(&point_stays), edges: listed(&edge_stays), faces: listed(&face_stays) },
+        From { points: gone, edges: listed(&edges), faces: listed(&chosen.faces) },
+    ]
+}
+
+// The slot numbers in the order they are met go with the meshes 1, 2, ... and
+// 0. The answer holds them in the order of the meshes.
+fn by_material(p: &Part, start: &Vec<usize>, numbers: &Vec<usize>) -> (Vec<From>, Vec<usize>) {
+    let mut at: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut met: Vec<usize> = Vec::new();
+    let mut faces: Vec<Vec<usize>> = Vec::new();
+    for f in 0..numbers.len() {
+        let k = match at.get(&numbers[f]) {
+            Some(k) => *k,
+            None => {
+                at.insert(numbers[f], met.len());
+                met.push(numbers[f]);
+                faces.push(Vec::new());
+                met.len() - 1
+            }
+        };
+        faces[k].push(f);
+    }
+    if met.is_empty() {
+        return (Vec::new(), met);
+    }
+    let last = met.len() - 1;
+    met.insert(0, met[last]);
+    met.pop();
+    let kept = match faces.pop() {
+        Some(v) => v,
+        None => Vec::new(),
+    };
+    faces.insert(0, kept);
+    // edges and points of each number's faces, each once
+    let mut seen_edge = vec![usize::MAX; p.edges.len()];
+    let mut seen_point = vec![usize::MAX; p.points.len()];
+    let mut out = Vec::with_capacity(faces.len());
+    for k in (0..faces.len()).rev() {
+        let (mut points, mut edges) = (Vec::new(), Vec::new());
+        if k == 0 {
+            // the loose ones stay
+            for e in 0..p.edges.len() {
+                if seen_edge[e] == usize::MAX {
+                    seen_edge[e] = 0;
+                    edges.push(e);
+                    for q in p.edges[e] {
+                        if seen_point[q] != 0 {
+                            seen_point[q] = 0;
+                            points.push(q);
+                        }
+                    }
+                }
+            }
+            for q in 0..p.points.len() {
+                if seen_point[q] == usize::MAX {
+                    points.push(q);
+                }
+            }
+        }
+        for f in &faces[k] {
+            for c in start[*f]..start[*f + 1] {
+                if seen_edge[p.sides[c]] != k {
+                    seen_edge[p.sides[c]] = k;
+                    edges.push(p.sides[c]);
+                }
+                if seen_point[p.corners[c]] != k {
+                    seen_point[p.corners[c]] = k;
+                    points.push(p.corners[c]);
+                }
+            }
+        }
+        out.push(From { points: in_order(points), edges: in_order(edges), faces: faces[k].clone() });
+    }
+    out.reverse();
+    (out, met)
+}
+
+// Numbers put in order, each there once.
+fn in_order(v: Vec<usize>) -> Vec<usize> {
+    let set: BTreeSet<usize> = v.into_iter().collect();
+    set.into_iter().collect()
+}
+
+// For each target the numbers that name it, in order.
+fn lists(n: usize, pairs: &Vec<[usize; 2]>) -> (Vec<usize>, Vec<usize>) {
+    let mut start = vec![0usize; n + 1];
+    for q in pairs {
+        start[q[0] + 1] += 1;
+    }
+    for i in 0..n {
+        start[i + 1] += start[i];
+    }
+    let mut at = start.clone();
+    let mut list = vec![0usize; pairs.len()];
+    for q in pairs {
+        list[at[q[0]]] = q[1];
+        at[q[0]] += 1;
+    }
+    (start, list)
+}
+
+fn by_loose(p: &Part, start: &Vec<usize>) -> Vec<From> {
+    let n = p.points.len();
+    let mut pairs = Vec::with_capacity(p.edges.len() * 2);
+    for e in 0..p.edges.len() {
+        pairs.push([p.edges[e][0], e]);
+        pairs.push([p.edges[e][1], e]);
+    }
+    let (at_point, edges_of) = lists(n, &pairs);
+    let mut pairs = Vec::with_capacity(p.sides.len());
+    for f in 0..p.sizes.len() {
+        for c in start[f]..start[f + 1] {
+            pairs.push([p.sides[c], f]);
+        }
+    }
+    let (at_edge, faces_of) = lists(p.edges.len(), &pairs);
+    let mut point_met = vec![false; n];
+    let mut edge_met = vec![false; p.edges.len()];
+    let mut face_met = vec![false; p.sizes.len()];
+    let mut out: Vec<From> = Vec::new();
+    let mut left: Vec<usize> = Vec::new();
+    for first in 0..n {
+        if point_met[first] {
+            continue;
+        }
+        point_met[first] = true;
+        let mut one = From { points: vec![first], edges: Vec::new(), faces: Vec::new() };
+        left.push(first);
+        while let Some(q) = left.pop() {
+            for k in at_point[q]..at_point[q + 1] {
+                let e = edges_of[k];
+                if edge_met[e] {
+                    continue;
+                }
+                edge_met[e] = true;
+                one.edges.push(e);
+                for other in p.edges[e] {
+                    if !point_met[other] {
+                        point_met[other] = true;
+                        one.points.push(other);
+                        left.push(other);
+                    }
+                }
+            }
+        }
+        for e in &one.edges {
+            // the edge's last face comes first
+            let (a, b) = (at_edge[*e], at_edge[*e + 1]);
+            for k in a..b {
+                let f = faces_of[if k == a { b - 1 } else { k - 1 }];
+                if !face_met[f] {
+                    face_met[f] = true;
+                    one.faces.push(f);
+                }
+            }
+        }
+        if out.is_empty() {
+            // the mesh that stays keeps its order
+            one = From { points: in_order(one.points), edges: in_order(one.edges), faces: in_order(one.faces) };
+        }
+        out.push(one);
+    }
+    out
+}
+
+fn picked<T: Copy>(v: &Vec<T>, from: &Vec<usize>) -> Vec<T> {
+    let mut out = Vec::with_capacity(from.len());
+    for i in from {
+        out.push(v[*i]);
+    }
+    out
+}
+
+fn taken(v: &Values, from: &Vec<usize>) -> Values {
+    match v {
+        Values::Bool(v) => Values::Bool(picked(v, from)),
+        Values::Int8(v) => Values::Int8(picked(v, from)),
+        Values::Int(v) => Values::Int(picked(v, from)),
+        Values::Float(v) => Values::Float(picked(v, from)),
+        Values::Short2(v) => Values::Short2(picked(v, from)),
+        Values::Int2(v) => Values::Int2(picked(v, from)),
+        Values::Float2(v) => Values::Float2(picked(v, from)),
+        Values::Vector(v) => Values::Vector(picked(v, from)),
+        Values::ByteColor(v) => Values::ByteColor(picked(v, from)),
+        Values::Color(v) => Values::Color(picked(v, from)),
+    }
+}
+
+// Whether the mesh has normals of its own that are kept in the corners'
+// space, which another edge around a corner changes.
+fn in_corners(p: &Part) -> bool {
+    let mut any = false;
+    for a in &p.attributes {
+        if let Values::Short2(_) = &a.values {
+            any = any || a.name == NORMALS;
+        }
+    }
+    any
+}
+
+fn any_on(v: &Values) -> bool {
+    let mut any = false;
+    if let Values::Bool(v) = v {
+        for x in v {
+            any = any || *x;
+        }
+    }
+    any
+}
+
+fn flags_of(p: &Part, domain: usize, name: &str) -> Vec<bool> {
+    for a in &p.attributes {
+        if let (true, Values::Bool(v)) = (a.name == name && a.domain == domain, &a.values) {
+            return v.clone();
+        }
+    }
+    Vec::new()
+}
+
+fn fans_of(p: &Part) -> Vec<corner_space::Fan> {
+    corner_space::fans(&p.points, &p.sizes, &p.corners, &p.sides, p.edges.len(), &flags_of(p, DOMAIN_EDGE, "sharp_edge"), &flags_of(p, DOMAIN_FACE, "sharp_face"))
+}
+
+// The normals that numbers in the corners' own space stand for.
+fn normals_of(p: &Part) -> Vec<[f32; 3]> {
+    for a in &p.attributes {
+        if let (true, Values::Short2(v)) = (a.name == NORMALS, &a.values) {
+            return corner_space::normals(&fans_of(p), v);
+        }
+    }
+    Vec::new()
+}
+
+// `new_point` and `new_edge` are lists to work with, as long as the points
+// and the edges.
+fn part_of(p: &Part, start: &Vec<usize>, from: &From, new_point: &mut Vec<usize>, new_edge: &mut Vec<usize>) -> Part {
+    for i in 0..from.points.len() {
+        new_point[from.points[i]] = i;
+    }
+    for i in 0..from.edges.len() {
+        new_edge[from.edges[i]] = i;
+    }
+    let mut edges = Vec::with_capacity(from.edges.len());
+    for e in &from.edges {
+        edges.push([new_point[p.edges[*e][0]], new_point[p.edges[*e][1]]]);
+    }
+    let mut corner_from = Vec::new();
+    for f in &from.faces {
+        for c in start[*f]..start[*f + 1] {
+            corner_from.push(c);
+        }
+    }
+    let (mut corners, mut sides) = (Vec::with_capacity(corner_from.len()), Vec::with_capacity(corner_from.len()));
+    for c in &corner_from {
+        corners.push(new_point[p.corners[*c]]);
+        sides.push(new_edge[p.sides[*c]]);
+    }
+    let mut materials = None;
+    if let Some(m) = &p.materials {
+        let m = picked(m, &from.faces);
+        let mut any = false;
+        for x in &m {
+            any = any || *x > 0;
+        }
+        if any {
+            materials = Some(m);
+        }
+    }
+    let mut weights = Vec::with_capacity(from.points.len());
+    for q in &from.points {
+        weights.push(p.weights[*q].clone());
+    }
+    let mut keys = Vec::with_capacity(p.keys.len());
+    for k in &p.keys {
+        keys.push(Key { name: k.name.clone(), relative: k.relative, points: picked(&k.points, &from.points), value: k.value, least: k.least, most: k.most, muted: k.muted });
+    }
+    let mut attributes = Vec::with_capacity(p.attributes.len());
+    for a in &p.attributes {
+        let from = match a.domain {
+            DOMAIN_FACE => &from.faces,
+            DOMAIN_EDGE => &from.edges,
+            DOMAIN_POINT => &from.points,
+            _ => &corner_from,
+        };
+        let values = taken(&a.values, from);
+        // the marks that Blender holds as flags are written only when one is on
+        let mark = a.name == "sharp_face" || a.name == "sharp_edge" || a.name == ".hide_vert" || a.name == ".hide_edge" || a.name == ".hide_poly";
+        if !mark || any_on(&values) {
+            attributes.push(Attribute { name: a.name.clone(), domain: a.domain, values: values });
+        }
+    }
+    Part {
+        world: p.world,
+        points: picked(&p.points, &from.points),
+        edges: edges,
+        sizes: picked(&p.sizes, &from.faces),
+        corners: corners,
+        sides: sides,
+        slots: p.slots.clone(),
+        materials: materials,
+        groups: p.groups.clone(),
+        weights: weights,
+        keys: keys,
+        attributes: attributes,
+    }
+}
+
+/// Separate: `way` is one of BY_SELECTION, BY_MATERIAL and BY_LOOSE.
+/// STATUS_NOTHING when there is nothing to take apart. By material it can
+/// still hold the mesh, then with the one slot that its faces use.
+pub fn separate(p: &Part, way: usize, chosen: &Chosen) -> Separated {
+    let no = |status: usize, why: usize| Separated { status: status, reason: why, parts: Vec::new(), from: Vec::new() };
+    if way > BY_LOOSE {
+        return no(STATUS_INVALID, INVALID_SETTING);
+    }
+    let why = check(p);
+    if why != INVALID_NONE {
+        return no(STATUS_INVALID, why);
+    }
+    if way == BY_SELECTION && !(chosen.points.len() == p.points.len() && chosen.edges.len() == p.edges.len() && chosen.faces.len() == p.sizes.len()) {
+        return no(STATUS_INVALID, INVALID_COUNT);
+    }
+    let start = starts(&p.sizes);
+    let mut numbers = Vec::new();
+    let from = if way == BY_SELECTION {
+        by_selection(p, &start, chosen)
+    } else if way == BY_LOOSE {
+        by_loose(p, &start)
+    } else {
+        let met = match &p.materials {
+            Some(m) => by_material(p, &start, m),
+            None => by_material(p, &start, &vec![0usize; p.sizes.len()]),
+        };
+        numbers = met.1;
+        met.0
+    };
+    if from.len() < 2 && way != BY_MATERIAL {
+        return no(STATUS_NOTHING, INVALID_NONE);
+    }
+    let own = in_corners(p);
+    let normals = if own { normals_of(p) } else { Vec::new() };
+    let mut parts = Vec::with_capacity(from.len());
+    let (mut new_point, mut new_edge) = (vec![0usize; p.points.len()], vec![0usize; p.edges.len()]);
+    for i in 0..from.len() {
+        let mut one = part_of(p, &start, &from[i], &mut new_point, &mut new_edge);
+        if way == BY_MATERIAL {
+            // the one slot it uses; a number past the last has none
+            one.materials = None;
+            if !p.slots.is_empty() {
+                one.slots = vec![if numbers[i] < p.slots.len() { p.slots[numbers[i]] } else { None }];
+            }
+        }
+        if own && (way != BY_LOOSE || i > 0) {
+            let mut of = Vec::new();
+            for f in &from[i].faces {
+                for c in start[*f]..start[*f + 1] {
+                    of.push(normals[c]);
+                }
+            }
+            let new = corner_space::numbers(&fans_of(&one), &of);
+            for a in &mut one.attributes {
+                if a.name == NORMALS {
+                    a.values = Values::Short2(new.clone());
+                }
+            }
+        }
+        parts.push(one);
+    }
+    Separated { status: if from.len() < 2 { STATUS_NOTHING } else { STATUS_DONE }, reason: INVALID_NONE, parts: parts, from: from }
+}

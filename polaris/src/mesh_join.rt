@@ -1,0 +1,1091 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Meshes put together: Blender 5.3.1's Join on mesh objects
+// (object.join).
+//
+//   let r = mesh_join::join(&parts, active, false);
+//   // r.status STATUS_DONE: r.mesh; its elements are those of the active
+//   // mesh, then those of the others in their order
+//
+// Measured:
+// - Points stay where they were in the world. A mesh within 1e-6 of the
+//   active one's matrix keeps its numbers. The active mesh's own points go
+//   through the product of its matrix and the inverse, too, when rounding
+//   puts that more than 1e-6 off from no change; its shape keys do not.
+// - Material slots: each material once, in the order they are met. A mesh
+//   without slots counts as one with an empty slot, unless no mesh has a
+//   material. A number past the last slot goes to the last one.
+// - Vertex groups, shape keys and attributes go by name, the active mesh's
+//   first. A mesh without a shape key has its points there; one without an
+//   attribute has zeros.
+// - An attribute on two domains goes to the finer one of face, edge, point
+//   and corner; one of two kinds to the later of KIND_BOOL to KIND_COLOR.
+//   Values are carried to the domain first and then to the kind.
+// - Free normals (a vector attribute "custom_normal") are turned by the
+//   active mesh's matrix alone, those of every mesh alike, as if each were
+//   in world space already. So they lean when a mesh was turned against the
+//   others. keep_normals turns each by its own mesh's way instead.
+// - Normals kept in the corners' own space (KIND_SHORT2) stay as they are.
+
+use crate::armature_join::{carried, fine, times, undone, World};
+use crate::bevel_shape::pow;
+use crate::bone_tree::MOST_LENGTH;
+use crate::numeric::single;
+use crate::numeric::{real, root};
+use std::collections::BTreeMap;
+
+pub const STATUS_DONE: usize = 0;
+pub const STATUS_INVALID: usize = 1;
+pub const STATUS_NOTHING: usize = 2; // a single mesh: Blender changes nothing
+
+pub const INVALID_NONE: usize = 0;
+pub const INVALID_SETTING: usize = 1; // no such active mesh
+pub const INVALID_COUNT: usize = 2;   // lists of the wrong length, or more than MOST_ELEMENTS of one kind
+pub const INVALID_INDEX: usize = 3;   // a point, side, group or key out of range
+pub const INVALID_NUMBER: usize = 4;  // a place not finite or past 1e8, before or after
+pub const INVALID_NAME: usize = 5;    // an empty name, or one used twice in one mesh
+pub const INVALID_MATRIX: usize = 6;  // a flat, too large or not finite matrix
+pub const INVALID_NORMALS: usize = 7; // no free normals beside a mesh that has them, or "custom_normal" of another kind or domain
+pub const INVALID_SHORT2: usize = 8; // a number past 16 bits to become a pair of them: Blender's result depends on the machine, so leave it to Blender
+
+pub const DOMAIN_FACE: usize = 0;
+pub const DOMAIN_EDGE: usize = 1;
+pub const DOMAIN_POINT: usize = 2;
+pub const DOMAIN_CORNER: usize = 3;
+
+pub const KIND_BOOL: usize = 0;
+pub const KIND_INT8: usize = 1;
+pub const KIND_INT: usize = 2;
+pub const KIND_FLOAT: usize = 3;
+pub const KIND_SHORT2: usize = 4;
+pub const KIND_INT2: usize = 5;
+pub const KIND_FLOAT2: usize = 6;
+pub const KIND_VECTOR: usize = 7;
+pub const KIND_BYTE_COLOR: usize = 8;
+pub const KIND_COLOR: usize = 9;
+
+/// Whether `join` keeps the look of free normals unless its user chooses: as
+/// Blender.
+pub const KEEP_NORMALS: bool = false;
+
+/// The name of the attribute that holds a mesh's own normals.
+pub const NORMALS: &str = "custom_normal";
+
+pub const MOST_ELEMENTS: usize = 20_000_000;
+const NEAR: f32 = 1e-6;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Values {
+    Bool(Vec<bool>),
+    Int8(Vec<i8>),
+    Int(Vec<i32>),
+    Float(Vec<f32>),
+    Short2(Vec<[i16; 2]>),
+    Int2(Vec<[i32; 2]>),
+    Float2(Vec<[f32; 2]>),
+    Vector(Vec<[f32; 3]>),
+    ByteColor(Vec<[u8; 4]>), // as stored: sRGB steps, straight alpha
+    Color(Vec<[f32; 4]>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Attribute {
+    pub name: String,
+    pub domain: usize,
+    pub values: Values,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Key {
+    pub name: String,
+    pub relative: usize, // the key it is relative to
+    pub points: Vec<[f32; 3]>,
+    pub value: f32,
+    pub least: f32,
+    pub most: f32,
+    pub muted: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Group {
+    pub name: String,
+    pub locked: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Part {
+    pub world: World, // the object's matrix_world
+    pub points: Vec<[f32; 3]>,
+    pub edges: Vec<[usize; 2]>,
+    pub sizes: Vec<usize>,   // corners per face
+    pub corners: Vec<usize>, // each corner's point
+    pub sides: Vec<usize>,   // and the edge that starts there
+    pub slots: Vec<Option<usize>>, // the materials, by any number of the caller's
+    pub materials: Option<Vec<usize>>, // the slot per face; None is Blender's missing material_index
+    pub groups: Vec<Group>,
+    pub weights: Vec<Vec<(usize, f32)>>, // per point
+    pub keys: Vec<Key>,
+    pub attributes: Vec<Attribute>, // UV maps and colours among them
+}
+
+pub struct Joined {
+    pub status: usize,
+    pub reason: usize,
+    pub bad: usize, // the mesh an INVALID_ answer is about
+    pub mesh: Option<Part>,
+}
+
+pub fn length_of(v: &Values) -> usize {
+    match v {
+        Values::Bool(v) => v.len(),
+        Values::Int8(v) => v.len(),
+        Values::Int(v) => v.len(),
+        Values::Float(v) => v.len(),
+        Values::Short2(v) => v.len(),
+        Values::Int2(v) => v.len(),
+        Values::Float2(v) => v.len(),
+        Values::Vector(v) => v.len(),
+        Values::ByteColor(v) => v.len(),
+        Values::Color(v) => v.len(),
+    }
+}
+
+pub fn kind_of(v: &Values) -> usize {
+    match v {
+        Values::Bool(_) => KIND_BOOL,
+        Values::Int8(_) => KIND_INT8,
+        Values::Int(_) => KIND_INT,
+        Values::Float(_) => KIND_FLOAT,
+        Values::Short2(_) => KIND_SHORT2,
+        Values::Int2(_) => KIND_INT2,
+        Values::Float2(_) => KIND_FLOAT2,
+        Values::Vector(_) => KIND_VECTOR,
+        Values::ByteColor(_) => KIND_BYTE_COLOR,
+        Values::Color(_) => KIND_COLOR,
+    }
+}
+
+fn zeros(kind: usize, n: usize) -> Values {
+    match kind {
+        KIND_BOOL => Values::Bool(vec![false; n]),
+        KIND_INT8 => Values::Int8(vec![0; n]),
+        KIND_INT => Values::Int(vec![0; n]),
+        KIND_FLOAT => Values::Float(vec![0.0; n]),
+        KIND_SHORT2 => Values::Short2(vec![[0; 2]; n]),
+        KIND_INT2 => Values::Int2(vec![[0; 2]; n]),
+        KIND_FLOAT2 => Values::Float2(vec![[0.0; 2]; n]),
+        KIND_VECTOR => Values::Vector(vec![[0.0; 3]; n]),
+        KIND_BYTE_COLOR => Values::ByteColor(vec![[0; 4]; n]),
+        _ => Values::Color(vec![[0.0; 4]; n]),
+    }
+}
+
+fn append(to: &mut Values, more: Values) {
+    match (to, more) {
+        (Values::Bool(a), Values::Bool(b)) => a.extend(b),
+        (Values::Int8(a), Values::Int8(b)) => a.extend(b),
+        (Values::Int(a), Values::Int(b)) => a.extend(b),
+        (Values::Float(a), Values::Float(b)) => a.extend(b),
+        (Values::Short2(a), Values::Short2(b)) => a.extend(b),
+        (Values::Int2(a), Values::Int2(b)) => a.extend(b),
+        (Values::Float2(a), Values::Float2(b)) => a.extend(b),
+        (Values::Vector(a), Values::Vector(b)) => a.extend(b),
+        (Values::ByteColor(a), Values::ByteColor(b)) => a.extend(b),
+        (Values::Color(a), Values::Color(b)) => a.extend(b),
+        _ => {}
+    }
+}
+
+fn count(p: &Part, domain: usize) -> usize {
+    match domain {
+        DOMAIN_FACE => p.sizes.len(),
+        DOMAIN_EDGE => p.edges.len(),
+        DOMAIN_POINT => p.points.len(),
+        _ => p.corners.len(),
+    }
+}
+
+// The whole part of x, from 0 to below 2^53.
+fn whole(x: f64) -> usize {
+    let b = x.to_bits();
+    let e = ((b >> 52) & 0x7ff) as usize;
+    if e < 1023 {
+        return 0;
+    }
+    (((b & 0x000f_ffff_ffff_ffff) | 0x0010_0000_0000_0000) >> (1075 - e)) as usize
+}
+
+// The number as f64, exact below 2^53; numeric.rt's real takes small ones.
+fn wide(n: i64) -> f64 {
+    let m = (if n < 0 { -n } else { n }) as usize;
+    let part = 1usize << 23;
+    let x = (real(m / part / part) * 8388608.0 + real(m / part % part)) * 8388608.0 + real(m % part);
+    if n < 0 { -x } else { x }
+}
+
+// The nearest whole number, halves away from 0.
+fn nearest(x: f64) -> i64 {
+    if x < 0.0 { -(whole(0.5 - x) as i64) } else { whole(x + 0.5) as i64 }
+}
+
+// The whole number in 32 bits; the least one stands for all that do not fit.
+fn narrow(n: i64) -> i32 {
+    if n > 2147483647 || n < -2147483648 { -2147483648 } else { n as i32 }
+}
+
+// The part of x before the point, in 32 bits.
+fn cut(x: f32) -> i32 {
+    let x = f64::from(x);
+    if !(x < 4e9 && x > -4e9) {
+        return -2147483648;
+    }
+    narrow(if x < 0.0 { -(whole(-x) as i64) } else { whole(x) as i64 })
+}
+
+// An sRGB step to the light it stands for, in single precision steps.
+fn light(step: u8) -> f32 {
+    let c = single(real(step as usize)) * (1.0 / 255.0);
+    if c < 0.04045 {
+        return c * (1.0 / 12.92);
+    }
+    let x = (c + 0.055) * (1.0 / 1.055);
+    single(pow(f64::from(x), f64::from(2.4f32)))
+}
+
+fn step_of(x: f64) -> u8 {
+    if !(x > 0.0) {
+        0
+    } else if x >= 1.0 {
+        255
+    } else {
+        whole(x * 255.0 + 0.5) as u8
+    }
+}
+
+// The nearest sRGB step. Blender's own is up to 0.03 of a step off.
+fn step(light: f32) -> u8 {
+    let c = f64::from(light);
+    if c < 0.0031308 {
+        return step_of(c * 12.92);
+    }
+    if c >= 1.0 || c.is_nan() {
+        return step_of(c);
+    }
+    step_of(1.055 * pow(c, 1.0 / 2.4) - 0.055)
+}
+
+// Per element of the finer domain, the elements of the coarser one whose
+// values it gets: where they start in the list, and the list.
+fn sources(p: &Part, from: usize, to: usize) -> (Vec<usize>, Vec<usize>) {
+    let mut faces: Vec<usize> = Vec::new(); // of each corner
+    if from == DOMAIN_FACE {
+        for f in 0..p.sizes.len() {
+            for _ in 0..p.sizes[f] {
+                faces.push(f);
+            }
+        }
+    }
+    let n = count(p, to);
+    if to == DOMAIN_CORNER {
+        let mut start = Vec::with_capacity(n + 1);
+        let mut list = Vec::new();
+        if from == DOMAIN_EDGE {
+            // the edge before the corner and the one after it
+            let mut at = 0;
+            for &size in &p.sizes {
+                for k in 0..size {
+                    start.push(list.len());
+                    list.push(p.sides[at + if k == 0 { size - 1 } else { k - 1 }]);
+                    list.push(p.sides[at + k]);
+                }
+                at += size;
+            }
+            start.push(list.len());
+        } else {
+            for c in 0..n + 1 {
+                start.push(c);
+            }
+            list = if from == DOMAIN_FACE { faces } else { p.corners.clone() };
+        }
+        return (start, list);
+    }
+    // pairs of a target and a source, in the order of the corners or edges
+    let mut pairs: Vec<[usize; 2]> = Vec::new();
+    if from == DOMAIN_EDGE {
+        for e in 0..p.edges.len() {
+            pairs.push([p.edges[e][0], e]);
+            pairs.push([p.edges[e][1], e]);
+        }
+    } else {
+        let targets = if to == DOMAIN_POINT { &p.corners } else { &p.sides };
+        for c in 0..targets.len() {
+            pairs.push([targets[c], faces[c]]);
+        }
+    }
+    let mut start = vec![0usize; n + 1];
+    for q in &pairs {
+        start[q[0] + 1] += 1;
+    }
+    for i in 0..n {
+        start[i + 1] += start[i];
+    }
+    let mut at = start.clone();
+    let mut list = vec![0usize; pairs.len()];
+    for q in &pairs {
+        list[at[q[0]]] = q[1];
+        at[q[0]] += 1;
+    }
+    (start, list)
+}
+
+fn over(n: usize) -> f32 {
+    1.0 / single(real(n))
+}
+
+// The numbers of a kind made of f32, four to an element, and back.
+fn padded(v: &Values) -> Vec<[f32; 4]> {
+    let mut out = Vec::with_capacity(length_of(v));
+    match v {
+        Values::Float(v) => {
+            for x in v {
+                out.push([*x, 0.0, 0.0, 0.0]);
+            }
+        }
+        Values::Float2(v) => {
+            for x in v {
+                out.push([x[0], x[1], 0.0, 0.0]);
+            }
+        }
+        Values::Vector(v) => {
+            for x in v {
+                out.push([x[0], x[1], x[2], 0.0]);
+            }
+        }
+        Values::Color(v) => {
+            for x in v {
+                out.push(*x);
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn unpadded(kind: usize, v: Vec<[f32; 4]>) -> Values {
+    if kind == KIND_COLOR {
+        return Values::Color(v);
+    }
+    if kind == KIND_BYTE_COLOR {
+        let mut out = Vec::with_capacity(v.len());
+        for x in v {
+            out.push([step(x[0]), step(x[1]), step(x[2]), step_of(f64::from(x[3]))]);
+        }
+        return Values::ByteColor(out);
+    }
+    if kind == KIND_VECTOR {
+        let mut out = Vec::with_capacity(v.len());
+        for x in v {
+            out.push([x[0], x[1], x[2]]);
+        }
+        return Values::Vector(out);
+    }
+    if kind == KIND_FLOAT2 {
+        let mut out = Vec::with_capacity(v.len());
+        for x in v {
+            out.push([x[0], x[1]]);
+        }
+        return Values::Float2(out);
+    }
+    let mut out = Vec::with_capacity(v.len());
+    for x in v {
+        out.push(x[0]);
+    }
+    Values::Float(out)
+}
+
+// The mean per element, halves of whole numbers away from 0.
+fn whole_means(v: &Vec<i64>, start: &Vec<usize>, list: &Vec<usize>) -> Vec<i64> {
+    let mut out = Vec::with_capacity(start.len() - 1);
+    for i in 0..start.len() - 1 {
+        let n = start[i + 1] - start[i];
+        let mut sum = 0i64;
+        for q in start[i]..start[i + 1] {
+            sum += v[list[q]];
+        }
+        out.push(if n == 0 { 0 } else { nearest(wide(sum) * f64::from(over(n))) });
+    }
+    out
+}
+
+fn pair_means(v: &Vec<[i32; 2]>, start: &Vec<usize>, list: &Vec<usize>) -> Vec<[i32; 2]> {
+    let mut out = vec![[0i32; 2]; start.len() - 1];
+    for c in 0..2 {
+        let mut w = Vec::with_capacity(v.len());
+        for x in v {
+            w.push(x[c] as i64);
+        }
+        let means = whole_means(&w, start, list);
+        for i in 0..means.len() {
+            out[i][c] = narrow(means[i]);
+        }
+    }
+    out
+}
+
+// The values on another, finer domain. True where the sources are: for an
+// edge's or point's any of them, for a corner's both edges.
+fn moved(v: &Values, p: &Part, from: usize, to: usize) -> Values {
+    if from == to {
+        return v.clone();
+    }
+    let (start, list) = sources(p, from, to);
+    let n = start.len() - 1;
+    match v {
+        Values::Bool(v) => {
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let all = to == DOMAIN_CORNER;
+                let mut on = all;
+                for q in start[i]..start[i + 1] {
+                    on = if all { on && v[list[q]] } else { on || v[list[q]] };
+                }
+                out.push(on);
+            }
+            Values::Bool(out)
+        }
+        Values::Int8(v) => {
+            let mut w = Vec::with_capacity(v.len());
+            for x in v {
+                w.push(*x as i64);
+            }
+            let mut out = Vec::with_capacity(n);
+            for x in whole_means(&w, &start, &list) {
+                out.push(x as i8);
+            }
+            Values::Int8(out)
+        }
+        Values::Int(v) => {
+            let mut w = Vec::with_capacity(v.len());
+            for x in v {
+                w.push(*x as i64);
+            }
+            let mut out = Vec::with_capacity(n);
+            for x in whole_means(&w, &start, &list) {
+                out.push(narrow(x));
+            }
+            Values::Int(out)
+        }
+        Values::Short2(v) => {
+            let mut w = Vec::with_capacity(v.len());
+            for x in v {
+                w.push([x[0] as i32, x[1] as i32]);
+            }
+            let mut out = Vec::with_capacity(n);
+            for x in pair_means(&w, &start, &list) {
+                out.push([x[0] as i16, x[1] as i16]);
+            }
+            Values::Short2(out)
+        }
+        Values::Int2(v) => Values::Int2(pair_means(v, &start, &list)),
+        Values::ByteColor(v) => {
+            // the mean of the steps themselves, cut to a whole one
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let k = start[i + 1] - start[i];
+                let mut sum = [0usize; 4];
+                for q in start[i]..start[i + 1] {
+                    for c in 0..4 {
+                        sum[c] += v[list[q]][c] as usize;
+                    }
+                }
+                let mut x = [0u8, 0, 0, 255];
+                if k > 0 {
+                    for c in 0..4 {
+                        x[c] = whole(f64::from(single(real(sum[c])) * over(k))) as u8;
+                    }
+                }
+                out.push(x);
+            }
+            Values::ByteColor(out)
+        }
+        _ => {
+            let kind = kind_of(v);
+            let four = padded(v);
+            let mut none = [0.0f32; 4];
+            if kind == KIND_COLOR {
+                none[3] = 1.0;
+            }
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let k = start[i + 1] - start[i];
+                if k == 0 {
+                    out.push(none);
+                    continue;
+                }
+                if to == DOMAIN_CORNER && from != DOMAIN_EDGE {
+                    out.push(four[list[start[i]]]);
+                    continue;
+                }
+                let mut sum = [0.0f32; 4];
+                for q in start[i]..start[i + 1] {
+                    for c in 0..4 {
+                        sum[c] += four[list[q]][c];
+                    }
+                }
+                for c in 0..4 {
+                    sum[c] *= over(k);
+                }
+                out.push(sum);
+            }
+            unpadded(kind, out)
+        }
+    }
+}
+
+// A value of the later kind for each: one number goes to every place, a
+// colour gets an alpha of 1.
+fn changed(v: Values, kind: usize) -> Values {
+    if kind_of(&v) == kind {
+        return v;
+    }
+    let mut whole_ones: Vec<i32> = Vec::new();
+    match &v {
+        Values::Bool(v) => {
+            for x in v {
+                whole_ones.push(if *x { 1 } else { 0 });
+            }
+        }
+        Values::Int8(v) => {
+            for x in v {
+                whole_ones.push(*x as i32);
+            }
+        }
+        Values::Int(v) => whole_ones = v.clone(),
+        _ => {}
+    }
+    if kind == KIND_INT8 {
+        let mut out = Vec::with_capacity(whole_ones.len());
+        for x in whole_ones {
+            out.push(x as i8);
+        }
+        return Values::Int8(out);
+    }
+    if kind == KIND_INT {
+        return Values::Int(whole_ones);
+    }
+    if kind == KIND_SHORT2 || kind == KIND_INT2 {
+        let mut pairs = Vec::with_capacity(length_of(&v));
+        match &v {
+            Values::Short2(v) => {
+                for x in v {
+                    pairs.push([x[0] as i32, x[1] as i32]);
+                }
+            }
+            Values::Float(v) => {
+                for x in v {
+                    pairs.push([cut(*x); 2]);
+                }
+            }
+            _ => {
+                for x in whole_ones {
+                    pairs.push([x; 2]);
+                }
+            }
+        }
+        if kind == KIND_INT2 {
+            return Values::Int2(pairs);
+        }
+        let mut out = Vec::with_capacity(pairs.len());
+        for x in pairs {
+            out.push([x[0] as i16, x[1] as i16]); // the lower bits
+        }
+        return Values::Short2(out);
+    }
+    let mut four = Vec::with_capacity(length_of(&v));
+    match &v {
+        Values::Short2(v) => {
+            for x in v {
+                four.push([single(wide(x[0] as i64)), single(wide(x[1] as i64)), 0.0, 1.0]);
+            }
+        }
+        Values::Int2(v) => {
+            for x in v {
+                four.push([single(wide(x[0] as i64)), single(wide(x[1] as i64)), 0.0, 1.0]);
+            }
+        }
+        Values::Float(v) => {
+            for x in v {
+                four.push([*x, *x, *x, 1.0]);
+            }
+        }
+        Values::Float2(v) => {
+            for x in v {
+                four.push([x[0], x[1], 0.0, 1.0]);
+            }
+        }
+        Values::Vector(v) => {
+            for x in v {
+                four.push([x[0], x[1], x[2], 1.0]);
+            }
+        }
+        Values::ByteColor(v) => {
+            let mut table = Vec::with_capacity(256);
+            for i in 0..256usize {
+                table.push(light(i as u8));
+            }
+            for x in v {
+                four.push([table[x[0] as usize], table[x[1] as usize], table[x[2] as usize], single(real(x[3] as usize)) * (1.0 / 255.0)]);
+            }
+        }
+        _ => {
+            for x in whole_ones {
+                let x = single(wide(x as i64));
+                four.push([x, x, x, 1.0]);
+            }
+        }
+    }
+    unpadded(kind, four)
+}
+
+type Turn = [[f32; 3]; 3];
+
+fn minor(m: &Turn, i: usize, j: usize) -> f32 {
+    let (a, b, c, d) = ((i + 1) % 3, (i + 2) % 3, (j + 1) % 3, (j + 2) % 3);
+    m[a][c] * m[b][d] - m[a][d] * m[b][c]
+}
+
+fn length(square: f32) -> f32 {
+    single(root(f64::from(square)))
+}
+
+fn columns(m: &Turn, i: usize, j: usize) -> f32 {
+    (m[0][i] * m[0][j] + m[1][i] * m[1][j]) + m[2][i] * m[2][j]
+}
+
+// Free normals through the matrix m of their points: by its inverse, the
+// other way round. A matrix that only turns and scales evenly keeps their
+// lengths; any other makes them 1 long.
+fn turned(v: Vec<[f32; 3]>, m: &World) -> Vec<[f32; 3]> {
+    if nearly_still(m) {
+        return v;
+    }
+    let t = [[m[0][0], m[0][1], m[0][2]], [m[1][0], m[1][1], m[1][2]], [m[2][0], m[2][1], m[2][2]]];
+    let over = 1.0 / (minor(&t, 0, 0) * t[0][0] + (minor(&t, 1, 0) * t[1][0] + minor(&t, 2, 0) * t[2][0]));
+    let mut q = [[0.0f32; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            q[i][j] = minor(&t, i, j) * over;
+        }
+    }
+    let long = [columns(&q, 0, 0), columns(&q, 1, 1), columns(&q, 2, 2)];
+    let mut even = true;
+    for x in [long[0] - long[1], long[1] - long[2], long[0] - long[2], columns(&q, 0, 1), columns(&q, 1, 2), columns(&q, 0, 2)] {
+        even = even && x <= NEAR && x >= -NEAR;
+    }
+    if even {
+        for j in 0..3 {
+            let size = length(long[j]);
+            for i in 0..3 {
+                q[i][j] /= size;
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(v.len());
+    for p in v {
+        let mut n = [0.0f32; 3];
+        for i in 0..3 {
+            n[i] = ((0.0 + q[i][0] * p[0]) + q[i][1] * p[1]) + q[i][2] * p[2]; // no -0
+        }
+        if !even {
+            let size = length((n[0] * n[0] + n[1] * n[1]) + n[2] * n[2]);
+            n = if size > 0.0 { [n[0] / size, n[1] / size, n[2] / size] } else { [0.0; 3] };
+        }
+        out.push(n);
+    }
+    out
+}
+
+fn point_fits(p: &[f32; 3]) -> bool {
+    let mut ok = true;
+    for x in p {
+        ok = ok && *x <= MOST_LENGTH && *x >= -MOST_LENGTH;
+    }
+    ok
+}
+
+fn named(names: Vec<&String>) -> bool {
+    let mut seen = BTreeMap::new();
+    for n in names {
+        if n.is_empty() || seen.insert(n, 0).is_some() {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn check(p: &Part) -> usize {
+    let n = p.points.len();
+    for d in 0..4 {
+        if count(p, d) > MOST_ELEMENTS {
+            return INVALID_COUNT;
+        }
+    }
+    let mut sum = 0usize;
+    for size in &p.sizes {
+        if *size > p.corners.len() {
+            return INVALID_COUNT;
+        }
+        sum += *size;
+    }
+    let mut ok = sum == p.corners.len() && p.sides.len() == p.corners.len() && p.weights.len() == n;
+    if let Some(m) = &p.materials {
+        ok = ok && m.len() == p.sizes.len();
+    }
+    for k in &p.keys {
+        ok = ok && k.points.len() == n;
+    }
+    for a in &p.attributes {
+        ok = ok && a.domain <= DOMAIN_CORNER && length_of(&a.values) == count(p, a.domain);
+    }
+    if !ok {
+        return INVALID_COUNT;
+    }
+    for e in &p.edges {
+        ok = ok && e[0] < n && e[1] < n;
+    }
+    for c in 0..p.corners.len() {
+        ok = ok && p.corners[c] < n && p.sides[c] < p.edges.len();
+    }
+    for w in &p.weights {
+        for g in w {
+            ok = ok && g.0 < p.groups.len();
+        }
+    }
+    for k in &p.keys {
+        ok = ok && k.relative < p.keys.len();
+    }
+    if !ok {
+        return INVALID_INDEX;
+    }
+    for q in &p.points {
+        ok = ok && point_fits(q);
+    }
+    for k in &p.keys {
+        for q in &k.points {
+            ok = ok && point_fits(q);
+        }
+    }
+    if !ok {
+        return INVALID_NUMBER;
+    }
+    let mut groups = Vec::new();
+    for g in &p.groups {
+        groups.push(&g.name);
+    }
+    let mut keys = Vec::new();
+    for k in &p.keys {
+        keys.push(&k.name);
+    }
+    let mut attributes = Vec::new();
+    for a in &p.attributes {
+        attributes.push(&a.name);
+    }
+    if !(named(groups) && named(keys) && named(attributes)) {
+        return INVALID_NAME;
+    }
+    if !fine(&p.world) {
+        return INVALID_MATRIX;
+    }
+    for a in &p.attributes {
+        let kind = kind_of(&a.values);
+        if a.name == NORMALS && !(kind == KIND_VECTOR && a.domain != DOMAIN_EDGE || kind == KIND_SHORT2 && a.domain == DOMAIN_CORNER) {
+            return INVALID_NORMALS;
+        }
+    }
+    INVALID_NONE
+}
+
+// The slots of the result, and per mesh the new number of each of its slots.
+fn slots(parts: &Vec<&Part>) -> (Vec<Option<usize>>, Vec<Vec<usize>>) {
+    let mut any = false;
+    for p in parts {
+        for s in &p.slots {
+            any = any || s.is_some();
+        }
+    }
+    let mut out: Vec<Option<usize>> = Vec::new();
+    let mut at: BTreeMap<Option<usize>, usize> = BTreeMap::new();
+    let mut new = Vec::new();
+    for p in parts {
+        let own = if p.slots.is_empty() && any { vec![None] } else { p.slots.clone() };
+        let mut numbers = Vec::with_capacity(own.len());
+        for s in own {
+            let k = match at.get(&s) {
+                Some(k) => *k,
+                None => {
+                    at.insert(s, out.len());
+                    out.push(s);
+                    out.len() - 1
+                }
+            };
+            numbers.push(k);
+        }
+        new.push(numbers);
+    }
+    if !any && parts[0].slots.is_empty() {
+        out = Vec::new(); // empty slots alone are not taken over
+    }
+    (out, new)
+}
+
+fn is_free(p: &Part) -> bool {
+    let mut free = false;
+    for a in &p.attributes {
+        free = free || a.name == NORMALS && kind_of(&a.values) == KIND_VECTOR;
+    }
+    free
+}
+
+/// Join: `parts` in the order of the view layer, the active one among them.
+/// Free normals lean as Blender's do, or with keep_normals stay as they look.
+/// When one mesh has them, the others must bring theirs as free ones too.
+pub fn join(parts: &Vec<Part>, active: usize, keep_normals: bool) -> Joined {
+    let no = |status: usize, why: usize, bad: usize| Joined { status: status, reason: why, bad: bad, mesh: None };
+    if active >= parts.len() {
+        return no(STATUS_INVALID, INVALID_SETTING, 0);
+    }
+    let mut totals = [0usize; 4];
+    for i in 0..parts.len() {
+        let why = check(&parts[i]);
+        if why != INVALID_NONE {
+            return no(STATUS_INVALID, why, i);
+        }
+        for d in 0..4 {
+            totals[d] += count(&parts[i], d);
+            if totals[d] > MOST_ELEMENTS {
+                return no(STATUS_INVALID, INVALID_COUNT, i);
+            }
+        }
+    }
+    let mut free = false;
+    for p in parts {
+        free = free || is_free(p);
+    }
+    for i in 0..parts.len() {
+        if free && !is_free(&parts[i]) {
+            return no(STATUS_INVALID, INVALID_NORMALS, i);
+        }
+    }
+    if parts.len() < 2 {
+        return no(STATUS_NOTHING, INVALID_NONE, 0);
+    }
+    let into = undone(&parts[active].world);
+    if !fine(&into) {
+        return no(STATUS_INVALID, INVALID_MATRIX, active);
+    }
+    let mut order = vec![active];
+    for i in 0..parts.len() {
+        if i != active {
+            order.push(i);
+        }
+    }
+    let mut from: Vec<&Part> = Vec::new();
+    for i in &order {
+        from.push(&parts[*i]);
+    }
+    let (slots, numbers) = slots(&from);
+    let mut out = Part {
+        world: parts[active].world,
+        points: Vec::with_capacity(totals[DOMAIN_POINT]),
+        edges: Vec::with_capacity(totals[DOMAIN_EDGE]),
+        sizes: Vec::with_capacity(totals[DOMAIN_FACE]),
+        corners: Vec::with_capacity(totals[DOMAIN_CORNER]),
+        sides: Vec::with_capacity(totals[DOMAIN_CORNER]),
+        slots: slots,
+        materials: None,
+        groups: Vec::new(),
+        weights: Vec::with_capacity(totals[DOMAIN_POINT]),
+        keys: Vec::new(),
+        attributes: Vec::new(),
+    };
+    let many = out.slots.len() > 1;
+    let mut materials = Vec::new();
+    let mut group_at: BTreeMap<&String, usize> = BTreeMap::new();
+    // which mesh gives each shape key, and the key there
+    let mut key_at: BTreeMap<&String, usize> = BTreeMap::new();
+    let mut key_from: Vec<[usize; 2]> = Vec::new();
+    // name to place, and the domain and kind so far
+    let mut attribute_at: BTreeMap<&String, usize> = BTreeMap::new();
+    let mut attribute_to: Vec<(&String, usize, usize)> = Vec::new();
+    let mut moves: Vec<World> = Vec::new();
+    for i in 0..from.len() {
+        let p = from[i];
+        let m = times(&into, &p.world);
+        if !fine(&m) {
+            return no(STATUS_INVALID, INVALID_MATRIX, order[i]);
+        }
+        moves.push(m);
+        let still = nearly_still(&m);
+        let (first_point, first_edge) = (out.points.len(), out.edges.len());
+        for q in &p.points {
+            let at = if still { *q } else { carried(&m, *q) };
+            if !point_fits(&at) {
+                return no(STATUS_INVALID, INVALID_NUMBER, order[i]);
+            }
+            out.points.push(at);
+        }
+        for e in &p.edges {
+            out.edges.push([e[0] + first_point, e[1] + first_point]);
+        }
+        out.sizes.extend(p.sizes.clone());
+        for c in 0..p.corners.len() {
+            out.corners.push(p.corners[c] + first_point);
+            out.sides.push(p.sides[c] + first_edge);
+        }
+        if many {
+            let slot = &numbers[i];
+            for f in 0..p.sizes.len() {
+                let old = match &p.materials {
+                    Some(v) => v[f],
+                    None => 0,
+                };
+                // a mesh without slots keeps the numbers it has
+                let kept = p.slots.is_empty() && p.materials.is_some();
+                materials.push(if kept { old } else { slot[if old < slot.len() { old } else { slot.len() - 1 }] });
+            }
+        }
+        let mut new = Vec::with_capacity(p.groups.len());
+        for g in &p.groups {
+            let k = match group_at.get(&g.name) {
+                Some(k) => *k,
+                None => {
+                    group_at.insert(&g.name, out.groups.len());
+                    out.groups.push(g.clone());
+                    out.groups.len() - 1
+                }
+            };
+            new.push(k);
+        }
+        for w in &p.weights {
+            let mut v = Vec::with_capacity(w.len());
+            for g in w {
+                v.push((new[g.0], g.1));
+            }
+            out.weights.push(v);
+        }
+        for k in 0..p.keys.len() {
+            if !key_at.contains_key(&p.keys[k].name) {
+                key_at.insert(&p.keys[k].name, key_from.len());
+                key_from.push([i, k]);
+            }
+        }
+        for a in &p.attributes {
+            let kind = kind_of(&a.values);
+            match attribute_at.get(&a.name) {
+                Some(k) => {
+                    let to = &mut attribute_to[*k];
+                    if a.name == NORMALS && a.domain != to.1 {
+                        to.1 = DOMAIN_CORNER;
+                    } else if a.domain > to.1 {
+                        to.1 = a.domain;
+                    }
+                    if kind > to.2 {
+                        to.2 = kind;
+                    }
+                }
+                None => {
+                    attribute_at.insert(&a.name, attribute_to.len());
+                    attribute_to.push((&a.name, a.domain, kind));
+                }
+            }
+        }
+    }
+    if many {
+        out.materials = Some(materials);
+    }
+    for k in &key_from {
+        let own = &from[k[0]].keys[k[1]];
+        let mut points = Vec::with_capacity(totals[DOMAIN_POINT]);
+        for i in 0..from.len() {
+            let mut own_points = &from[i].points;
+            for q in &from[i].keys {
+                if q.name == own.name {
+                    own_points = &q.points;
+                }
+            }
+            for q in own_points {
+                let at = if i == 0 || nearly_still(&moves[i]) { *q } else { carried(&moves[i], *q) };
+                if !point_fits(&at) {
+                    return no(STATUS_INVALID, INVALID_NUMBER, order[i]);
+                }
+                points.push(at);
+            }
+        }
+        let relative = match key_at.get(&from[k[0]].keys[own.relative].name) {
+            Some(r) => *r,
+            None => 0,
+        };
+        out.keys.push(Key {
+            name: own.name.clone(),
+            relative: relative,
+            points: points,
+            value: own.value,
+            least: own.least,
+            most: own.most,
+            muted: own.muted && k[0] == 0, // the other meshes' keys are switched on
+        });
+    }
+    for (name, domain, kind) in attribute_to {
+        let mut values = zeros(kind, 0);
+        for i in 0..from.len() {
+            let p = from[i];
+            let mut more = None;
+            for a in &p.attributes {
+                // values on faces of a mesh without any are none at all
+                if a.name == *name && length_of(&a.values) > 0 {
+                    let there = moved(&a.values, p, a.domain, domain);
+                    if kind == KIND_SHORT2 && !short_enough(&there) {
+                        return no(STATUS_INVALID, INVALID_SHORT2, order[i]);
+                    }
+                    more = Some(changed(there, kind));
+                }
+            }
+            let more = match more {
+                Some(Values::Vector(v)) => Values::Vector(if name == NORMALS { turned(v, if keep_normals { &moves[i] } else { &into }) } else { v }),
+                Some(v) => v,
+                None => zeros(kind, count(p, domain)),
+            };
+            append(&mut values, more);
+        }
+        let joined = Attribute { name: name.clone(), domain: domain, values: values };
+        if name == NORMALS {
+            out.attributes.insert(0, joined); // Blender writes them first
+        } else {
+            out.attributes.push(joined);
+        }
+    }
+    Joined { status: STATUS_DONE, reason: INVALID_NONE, bad: 0, mesh: Some(out) }
+}
+
+// Whether numbers with a point keep within 16 bits when that is cut off.
+fn short_enough(v: &Values) -> bool {
+    let mut ok = true;
+    if let Values::Float(v) = v {
+        for x in v {
+            ok = ok && *x > -32769.0 && *x < 32768.0;
+        }
+    }
+    ok
+}
+
+// Whether the matrix is within 1e-6 of moving nothing.
+fn nearly_still(m: &World) -> bool {
+    let mut ok = true;
+    for i in 0..3 {
+        for j in 0..4 {
+            let off = m[i][j] - if i == j { 1.0 } else { 0.0 };
+            ok = ok && off <= NEAR && off >= -NEAR;
+        }
+    }
+    ok
+}

@@ -74,7 +74,7 @@ pub struct Separated {
 }
 
 // a times b, the four products added in pairs.
-fn times(a: &World, b: &World) -> World {
+pub fn times(a: &World, b: &World) -> World {
     let mut m = [[0.0f32; 4]; 3];
     for i in 0..3 {
         for j in 0..4 {
@@ -85,12 +85,12 @@ fn times(a: &World, b: &World) -> World {
     m
 }
 
-fn undone(m: &World) -> World {
+pub fn undone(m: &World) -> World {
     let r = block_inverse(m);
     [r[0], r[1], r[2]]
 }
 
-fn carried(m: &World, p: [f32; 3]) -> [f32; 3] {
+pub fn carried(m: &World, p: [f32; 3]) -> [f32; 3] {
     let mut out = [0.0f32; 3];
     for i in 0..3 {
         out[i] = m[i][0] * p[0] + m[i][1] * p[1] + m[i][2] * p[2] + m[i][3];
@@ -108,7 +108,7 @@ fn finite(m: &World) -> bool {
     ok
 }
 
-fn fine(m: &World) -> bool {
+pub fn fine(m: &World) -> bool {
     let mut ok = true;
     for r in m {
         for x in r {
@@ -231,6 +231,9 @@ fn free(names: &mut Names, wanted: &String) -> String {
     names.taken.insert(out.clone());
     out
 }
+
+/// Whether `join` keeps the bones' axes unless its user chooses: as Blender.
+pub const KEEP_AXES: bool = false;
 
 /// Join: `rigs` in the order of the view layer, the active one among them.
 /// The rolls are Blender's; with `keep_axes` each bone's Z axis goes on
