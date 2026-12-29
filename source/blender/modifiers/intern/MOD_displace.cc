@@ -10,6 +10,7 @@
 
 #include "BLI_math_matrix_c.hh"
 #include "BLI_math_vector_c.hh"
+#include "BLI_task.hh"
 #include "BLI_task_c.hh"
 
 #include "BLT_translation.hh"
@@ -47,6 +48,17 @@
 namespace blender {
 
 /* Displace */
+
+#ifdef MELDOR_GEOMETRY_ACCEL
+static_assert(MOD_DISP_DIR_X == 0 && MOD_DISP_DIR_Y == 1 && MOD_DISP_DIR_Z == 2);
+static_assert(sizeof(float3) == sizeof(float[3]));
+extern "C" int meldor_displace_axis(float (*points)[3],
+                                    int count,
+                                    int axis,
+                                    float midlevel,
+                                    float strength,
+                                    const float *world_row);
+#endif
 
 static void init_data(ModifierData *md)
 {
@@ -309,6 +321,34 @@ static void displaceModifier_do(DisplaceModifierData *dmd,
     data.pool = BKE_image_pool_new();
     BKE_texture_fetch_images_for_pool(tex_target, data.pool);
   }
+#ifdef MELDOR_GEOMETRY_ACCEL
+  if (!tex_target && !dvert && positions.size() > 0 &&
+      ELEM(direction, MOD_DISP_DIR_X, MOD_DISP_DIR_Y, MOD_DISP_DIR_Z))
+  {
+    /* Global displacement uses a row of the object matrix, including scale. */
+    float row[3] = {};
+    if (use_global_direction) {
+      for (int i = 0; i < 3; i++) {
+        row[i] = data.local_mat[i][direction];
+      }
+    }
+    threading::parallel_for(positions.index_range(), 8192, [&](const IndexRange range) {
+      if (!meldor_displace_axis(reinterpret_cast<float (*)[3]>(positions.data() + range.start()),
+                                int(range.size()),
+                                direction,
+                                dmd->midlevel,
+                                dmd->strength,
+                                use_global_direction ? row : nullptr))
+      {
+        /* The kernel leaves a rejected range untouched. */
+        for (const int64_t i : range) {
+          displaceModifier_do_task(&data, int(i), nullptr);
+        }
+      }
+    });
+    return;
+  }
+#endif
   TaskParallelSettings settings;
   BLI_parallel_range_settings_defaults(&settings);
   settings.use_threading = (positions.size() > 512);

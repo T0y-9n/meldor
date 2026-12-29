@@ -690,3 +690,20 @@ pub unsafe extern "C" fn meldor_curve_span(
     }
     curve_edit::curve_span(std::slice::from_raw_parts(knots, count as usize), t, previous)
 }
+
+mod displace_axis;
+
+// SAFETY: points is writable and exclusive for count triples. A non-null
+// matrix row contains three readable floats. Copy it before borrowing points.
+#[no_mangle]
+pub unsafe extern "C" fn meldor_displace_axis(
+    xyz: *mut [f32; 3], count: i32, axis: i32, midlevel: f32, strength: f32,
+    world_row: *const [f32; 3],
+) -> i32 {
+    if count <= 0 || xyz.is_null() || count as usize > isize::MAX as usize / 12 {
+        return 0;
+    }
+    let row = if world_row.is_null() { None } else { Some(*world_row) };
+    let points = std::slice::from_raw_parts_mut(xyz, count as usize);
+    displace_axis::axis_offset(points, axis as usize, midlevel, strength, row) as i32
+}

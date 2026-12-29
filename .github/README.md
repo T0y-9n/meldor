@@ -1,11 +1,17 @@
-# Meldor 0.29.11
+# Meldor 0.29.12
 
 Meldor is a Blender 5.3.1 fork for modeling game assets. Build a part from a script, check how it fits, and edit the mesh in the 3D Viewport.
 
-[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.11)  
-[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.11/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.11/meldor/AI.en.md)
+[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.12)  
+[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.12/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.12/meldor/AI.en.md)
 
-## What's new in 0.29.11
+## What's new in 0.29.12
+
+To lift a panel above its frame without moving the object origin, add a **Displace** modifier and set **Direction** to **Z**. With **Midlevel** at 0.5 and **Strength** at 2, the mesh moves one unit along its local Z axis. Set **Strength** to −2 to move it the other way.
+
+Meldor now uses Rattle for X, Y and Z offsets in both local and global space. Leave the texture and vertex group empty to use this calculation.
+
+### Editing long NURBS curves
 
 Moving a control point on a long NURBS curve now takes less time to recalculate. For splines with 128 or more control points, Meldor uses Rattle to look for the next curve segment starting where the previous sample ended.
 
@@ -93,10 +99,16 @@ The Windows build compiles Meldor’s Rattle geometry modules in Rust compatibil
 
 MeldorはBlender 5.3.1を基にしたゲーム素材向けの3D造形ソフトです。台本から部品を作り、組み合わせたときの収まりを調べ、3Dビューで形を調整できます。
 
-[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.11)  
-[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.11/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.11/meldor/AI.ja.md)
+[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.12)  
+[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.12/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.12/meldor/AI.ja.md)
 
-### 0.29.11 の変更点
+### 0.29.12 の変更点
+
+パネルの原点をそのままにして、板だけを枠から浮かせるには、「ディスプレイス」モディファイアーを追加し、「方向」を「Z」にします。「中間レベル」が 0.5 で「強さ」が 2 なら、板はローカル Z 軸に沿って 1 単位上がります。「強さ」を −2 にすると逆向きに動きます。
+
+ローカルとグローバルのどちらでも、X・Y・Z 軸方向の移動に Rattle を使うようにしました。テクスチャと頂点グループを両方とも空欄にすると、この計算が使われます。
+
+### 長い NURBS カーブの編集
 
 長い NURBS カーブで制御点を動かしたときの再計算を速くしました。制御点が 128 個以上のスプラインでは、直前の計算で見つけた区間を起点に、Rattle で次の区間を探します。
 

@@ -1,0 +1,32 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Constant displacement on a whole mesh. The caller handles textures,
+// vertex groups and normal directions in the host modifier.
+pub fn axis_offset(points: &mut [[f32; 3]], axis: usize, midlevel: f32,
+                   strength: f32, world_row: Option<[f32; 3]>) -> bool {
+    if axis >= 3 || !midlevel.is_finite() || !strength.is_finite() {
+        return false;
+    }
+    if strength == 0.0 {
+        return true;
+    }
+    let distance = ((1.0 - midlevel) * strength).max(-10000.0).min(10000.0);
+    if let Some(row) = world_row {
+        let step = [row[0] * distance, row[1] * distance, row[2] * distance];
+        if step.iter().any(|v| !v.is_finite()) {
+            return false;
+        }
+        for p in points {
+            p[0] += step[0];
+            p[1] += step[1];
+            p[2] += step[2];
+        }
+    } else {
+        match axis {
+            0 => for p in points { p[0] += distance; },
+            1 => for p in points { p[1] += distance; },
+            _ => for p in points { p[2] += distance; },
+        }
+    }
+    true
+}
