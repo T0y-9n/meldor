@@ -109,6 +109,8 @@ static bool return_editmesh_vgroup(Object *obedit, Mesh &mesh, char *r_name, flo
     BMVert *eve;
     BMIter iter;
 
+    zero_v3(r_cent);
+
     /* find the vertices */
     BM_ITER_MESH (eve, &iter, bm, BM_VERTS_OF_MESH) {
       dvert = static_cast<MDeformVert *>(BM_ELEM_CD_GET_VOID_P(eve, cd_dvert_offset));

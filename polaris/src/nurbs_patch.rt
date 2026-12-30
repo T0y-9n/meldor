@@ -1,0 +1,133 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Sample NURBS surface positions. The knots are the actual parameters of
+// the edited surface. Each sample has at most six active basis functions.
+struct Way<'a> {
+    points: usize,
+    order: usize,
+    closed: bool,
+    knots: &'a [f32],
+}
+
+impl Way<'_> {
+    // How many points take part, those that come again included.
+    fn reach(&self) -> usize {
+        if self.closed { self.points + self.order - 1 } else { self.points }
+    }
+
+    fn samples(&self, count: usize) -> Vec<f32> {
+        let from = self.knots[self.order - 1];
+        let to = self.knots[self.reach()];
+        let step = (to - from) / (if self.closed { count } else { count - 1 }) as f32;
+        let mut out = Vec::with_capacity(count);
+        let mut t = from;
+        for _ in 0..count {
+            out.push(t);
+            t += step;
+        }
+        out
+    }
+
+    // The points' shares at t: the first point and the shares from there on.
+    fn shares(&self, t: f32) -> (usize, usize, [f32; 7]) {
+        let k = self.knots;
+        let last = self.reach() + self.order - 1;
+        let t = if t < k[0] { k[0] } else if t > k[last] { k[last] } else { t };
+        let mut span = 0;
+        while span < last && !(k[span] != k[span + 1] && k[span] <= t && t <= k[span + 1]) { span += 1; }
+        if span == last { return (0, 0, [0.0; 7]); }
+        let first = if span + 1 > self.order { span + 1 - self.order } else { 0 };
+        let mut scratch = [0.0f32; 7];
+        scratch[span - first] = 1.0;
+        for j in 2..self.order + 1 {
+            let mut i = first;
+            while i <= span && i + j <= last {
+                let a = scratch[i - first];
+                let b = scratch[i + 1 - first];
+                let rising = if a != 0.0 { (t - k[i]) * a / (k[i + j - 1] - k[i]) } else { 0.0 };
+                let falling = if b != 0.0 { (k[i + j] - t) * b / (k[i + j] - k[i + 1]) } else { 0.0 };
+                scratch[i - first] = rising + falling;
+                i += 1;
+            }
+        }
+        let mut from = first;
+        while from <= span && !(scratch[from - first] > 0.0) { from += 1; }
+        let mut to = if span < self.reach() { span + 1 } else { self.reach() };
+        while to > from && !(scratch[to - 1 - first] > 0.0) { to -= 1; }
+        let len = to.saturating_sub(from);
+        if len != 0 { scratch.copy_within(from - first..to - first, 0); }
+        (from, len, scratch)
+    }
+}
+
+
+pub fn sample(points: &[[f32; 4]], knots: [&[f32]; 2], size: [usize; 2],
+              order: [usize; 2], closed: [bool; 2], samples: [usize; 2],
+              out: &mut [[f32; 3]]) -> bool {
+    if size[0].checked_mul(size[1]) != Some(points.len()) ||
+       samples[0].checked_mul(samples[1]) != Some(out.len()) || out.len() > 16_000_000 {
+        return false;
+    }
+    for i in 0..2 {
+        if order[i] < 2 || order[i] > 6 || order[i] > size[i] ||
+           size[i] > 999 || samples[i] < size[i] || samples[i] > 65536 {
+            return false;
+        }
+        let extra = if closed[i] { order[i] - 1 } else { 0 };
+        let k = knots[i];
+        if k.len() != size[i] + order[i] + extra || k.iter().any(|x| !x.is_finite()) ||
+           k.windows(2).any(|x| x[0] > x[1]) || k[order[i]-1] >= k[size[i]+extra] {
+            return false;
+        }
+    }
+    let u = Way { points:size[0], order:order[0], closed:closed[0], knots:knots[0] };
+    let v = Way { points:size[1], order:order[1], closed:closed[1], knots:knots[1] };
+    let rational = points.iter().any(|p| p[3] != 1.0);
+    let side: Vec<_> = v.samples(samples[1]).iter().map(|&t| v.shares(t)).collect();
+    let mut parts = [0.0f32; 36];
+    for (row, &t) in out.chunks_exact_mut(samples[1]).zip(u.samples(samples[0]).iter()) {
+        let (from, len, us) = u.shares(t);
+        if len == 0 { return false; }
+        let mut column = [0; 6];
+        for i in 0..len { column[i] = (from + i) % size[0]; }
+        for (dst, &(start, height, vs)) in row.iter_mut().zip(&side) {
+            if height == 0 { return false; }
+            let mut p = [0.0f32; 3];
+            if !rational {
+                for j in 0..height {
+                    let offset = ((start + j) % size[1]) * size[0];
+                    for i in 0..len {
+                        let q = &points[offset + column[i]];
+                        let y = vs[j] * us[i];
+                        for k in 0..3 { p[k] += y * q[k]; }
+                    }
+                }
+            } else {
+                let mut sum = 0.0f32;
+                let mut count = 0;
+                for j in 0..height {
+                    let offset = ((start + j) % size[1]) * size[0];
+                    for i in 0..len {
+                        let y = vs[j] * us[i] * points[offset + column[i]][3];
+                        sum += y;
+                        parts[count] = y;
+                        count += 1;
+                    }
+                }
+                if sum == 0.0 || !sum.is_finite() { return false; }
+                let mut n = 0;
+                for j in 0..height {
+                    let offset = ((start + j) % size[1]) * size[0];
+                    for i in 0..len {
+                        let q = &points[offset + column[i]];
+                        let y = parts[n] / sum;
+                        for k in 0..3 { p[k] += y * q[k]; }
+                        n += 1;
+                    }
+                }
+            }
+            *dst = p;
+        }
+    }
+    true
+}

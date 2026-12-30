@@ -743,3 +743,29 @@ pub unsafe extern "C" fn meldor_smooth_modifier(
         std::slice::from_raw_parts_mut(counts, n as usize), axes, factor, repeat as u32,
     ) as i32
 }
+
+mod nurbs_patch;
+
+// SAFETY: host supplies packed control points, active knots and a separate
+// output of rows * cols positions. On rejection it recomputes all positions.
+#[no_mangle]
+pub unsafe extern "C" fn meldor_nurbs_patch(
+    points: *const [f32; 4], ku: *const f32, kv: *const f32,
+    nu: i32, nv: i32, ou: i32, ov: i32, cyclic: i32,
+    rows: i32, cols: i32, out: *mut [f32; 3],
+) -> i32 {
+    if points.is_null() || ku.is_null() || kv.is_null() || out.is_null() ||
+       nu < 2 || nv < 2 || nu > 999 || nv > 999 || ou < 2 || ov < 2 ||
+       ou > 6 || ov > 6 || rows < nu || cols < nv || rows as i64 * cols as i64 > 16_000_000 {
+        return 0;
+    }
+    let closed = [cyclic & 1 != 0, cyclic & 2 != 0];
+    let knots = |n, o, c| (n + o + if c { o - 1 } else { 0 }) as usize;
+    nurbs_patch::sample(
+        std::slice::from_raw_parts(points, (nu * nv) as usize),
+        [std::slice::from_raw_parts(ku, knots(nu, ou, closed[0])),
+         std::slice::from_raw_parts(kv, knots(nv, ov, closed[1]))],
+        [nu as usize, nv as usize], [ou as usize, ov as usize], closed,
+        [rows as usize, cols as usize], std::slice::from_raw_parts_mut(out, (rows * cols) as usize),
+    ) as i32
+}

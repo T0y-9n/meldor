@@ -14,6 +14,12 @@ Chat actions start at **2×**. Choose **1×** through **4×** in the panel or pr
 
 Select Bézier curves and change the spline type to NURBS. When converting all splines with at least 4,096 control points in total, Meldor can write positions and attributes directly to the destination if the only extra point attributes to transfer are radius and tilt. Partial selections and custom point attributes use the standard conversion. No extra controls are required.
 
+## Edit a NURBS surface
+
+Move a control point in Edit Mode or change its weight. Meldor uses the existing knots and weights to recalculate the surface as you work. The new calculation also handles surfaces that close in either direction. It runs automatically and leaves the control points editable.
+
+For a mesh copy, duplicate the surface in Object Mode with **Shift+D**, then right-click to leave the copy in place. With the copy selected, choose **Object → Convert → Mesh**. Hide the original to inspect the mesh.
+
 ## Turn surface relief into editable geometry
 
 Use displacement to cut a pattern into a panel or give a landscape real contours. Keep the source object so you can change the pattern or depth and try again.

@@ -1327,6 +1327,12 @@ static void basisNurb(
   }
 }
 
+#ifdef WITH_MELDOR_NURBS_PATCH
+extern "C" int meldor_nurbs_patch(const float (*points)[4], const float *ku, const float *kv,
+                                  int nu, int nv, int ou, int ov, int cyclic,
+                                  int rows, int cols, float (*out)[3]);
+#endif
+
 void BKE_nurb_makeFaces(const Nurb *nu, float *coord_array, int rowstride, int resolu, int resolv)
 {
   BPoint *bp;
@@ -1355,6 +1361,25 @@ void BKE_nurb_makeFaces(const Nurb *nu, float *coord_array, int rowstride, int r
   if (len == 0) {
     return;
   }
+
+#ifdef WITH_MELDOR_NURBS_PATCH
+  if (rowstride == 0 && nu->bp && nu->pntsu >= 2 && nu->pntsu <= 999 &&
+      nu->pntsv >= 2 && nu->pntsv <= 999 && totu >= 2 && totv >= 2 &&
+      int64_t(totu) * totv <= 16000000) {
+    Array<float4> points(nu->pntsu * nu->pntsv);
+    for (int index = 0; index < points.size(); index++) {
+      points[index] = float4(nu->bp[index].vec);
+    }
+    const int cyclic = (nu->flagu & CU_NURB_CYCLIC ? 1 : 0) |
+                       (nu->flagv & CU_NURB_CYCLIC ? 2 : 0);
+    if (meldor_nurbs_patch(reinterpret_cast<const float (*)[4]>(points.data()),
+                            nu->knotsu, nu->knotsv, nu->pntsu, nu->pntsv, nu->orderu,
+                            nu->orderv, cyclic, totu, totv,
+                            reinterpret_cast<float (*)[3]>(coord_array))) {
+      return;
+    }
+  }
+#endif
 
   sum = MEM_new_array_zeroed<float>(len, "makeNurbfaces1");
 

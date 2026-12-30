@@ -1,11 +1,21 @@
-# Meldor 0.29.14
+# Meldor 0.29.15
 
 Meldor is a Blender 5.3.1 fork for modeling game assets. Build a part from a script, check how it fits, and edit the mesh in the 3D Viewport.
 
-[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.14)  
-[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.14/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.14/meldor/AI.en.md)
+[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.15)  
+[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.15/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.15/meldor/AI.en.md)
 
-## What's new in 0.29.14
+## What's new in 0.29.15
+
+Meldor now uses Rattle to recalculate NURBS surfaces as you edit them. This includes surfaces that wrap around a seam, such as the side of a bottle.
+
+Select a NURBS surface, press **Tab** to enter Edit Mode and select a control point. Press **G** to move it. To change how strongly the point pulls on the surface, adjust its weight. The control points stay editable.
+
+### Hook to New Object
+
+With no vertices selected, **Hook to New Object** now places the new Empty at the center of the active vertex group. Previously, the Empty could appear far from the mesh.
+
+### Smooth a terraced hillside
 
 Meldor now uses Rattle for the **Smooth** modifier when the **Vertex Group** field is empty.
 
@@ -115,10 +125,20 @@ The Windows build compiles Meldor’s Rattle geometry modules in Rust compatibil
 
 MeldorはBlender 5.3.1を基にしたゲーム素材向けの3D造形ソフトです。台本から部品を作り、組み合わせたときの収まりを調べ、3Dビューで形を調整できます。
 
-[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.14)  
-[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.14/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.14/meldor/AI.ja.md)
+[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.15)  
+[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.15/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.15/meldor/AI.ja.md)
 
-### 0.29.14 の変更点
+### 0.29.15 の変更点
+
+NURBS 曲面の編集中に、曲面の形を Rattle で計算し直すようになりました。ボトルの側面のように、端と端がつながった曲面にも対応しています。
+
+NURBS 曲面を選び、**Tab** で編集モードに入ります。制御点を選んで **G** で動かすと、周囲の曲面も一緒に変わります。制御点が曲面を引き寄せる強さは、重みで調整できます。
+
+### 新規オブジェクトにフック
+
+頂点を選択せずに「新規オブジェクトにフック」を使うと、エンプティがメッシュから遠く離れた場所にできることがありました。使用中の頂点グループの中心に配置するよう修正しました。
+
+### 地形の段差をなだらかにする
 
 「スムーズ」モディファイアーの「頂点グループ」が空欄のとき、Rattle で計算するようになりました。
 
