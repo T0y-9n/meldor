@@ -723,3 +723,23 @@ pub unsafe extern "C" fn meldor_displace_normal(
     let vectors = std::slice::from_raw_parts(normals, count as usize);
     displace_normal::normal_offset(points, vectors, distance) as i32
 }
+
+mod smooth_modifier;
+
+// SAFETY: positions and the two zeroed scratch arrays have n exclusive elements.
+// The m edges are read-only and separate. The host frees both arrays immediately.
+#[no_mangle]
+pub unsafe extern "C" fn meldor_smooth_modifier(
+    xyz: *mut [f32; 3], n: i32, edges: *const [i32; 2], m: i32,
+    sums: *mut [f32; 3], counts: *mut u32, axes: u32, factor: f32, repeat: i32,
+) -> i32 {
+    if n <= 0 || m < 0 || repeat < 0 || xyz.is_null() || sums.is_null() || counts.is_null()
+        || (m > 0 && edges.is_null()) || n as usize > isize::MAX as usize / 12
+        || m as usize > isize::MAX as usize / 8 { return 0; }
+    let pairs = if m == 0 { &[] } else { std::slice::from_raw_parts(edges, m as usize) };
+    smooth_modifier::smooth(
+        std::slice::from_raw_parts_mut(xyz, n as usize), pairs,
+        std::slice::from_raw_parts_mut(sums, n as usize),
+        std::slice::from_raw_parts_mut(counts, n as usize), axes, factor, repeat as u32,
+    ) as i32
+}

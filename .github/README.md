@@ -1,11 +1,21 @@
-# Meldor 0.29.13
+# Meldor 0.29.14
 
 Meldor is a Blender 5.3.1 fork for modeling game assets. Build a part from a script, check how it fits, and edit the mesh in the 3D Viewport.
 
-[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.13)  
-[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.13/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.13/meldor/AI.en.md)
+[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.14)  
+[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.14/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.14/meldor/AI.en.md)
 
-## What's new in 0.29.13
+## What's new in 0.29.14
+
+Meldor now uses Rattle for the **Smooth** modifier when the **Vertex Group** field is empty.
+
+To soften the steps on a terrain mesh while keeping its outline in plan view, use **Alt+D** to make a linked copy and move it beside the original. Add **Smooth** to the copy. Leave only **Z** enabled, set **Repeat** to 24 and drag **Factor** from 0 to 1. The slopes on the copy soften while the original keeps its terraces.
+
+### Weight Paint
+
+Fixed a problem with **Weight Gradient** when **Auto Normalize** was on. Weights could change on unselected vertices or shift when you released the mouse button.
+
+### Displace along surface normals
 
 To thicken a ring, add a **Displace** modifier and choose **Normal**. Set **Midlevel** to 0.5 and **Strength** to 0.5. With no texture or vertex group, each vertex moves 0.25 units along its normal. The outside of the ring expands and the hole gets smaller.
 
@@ -105,10 +115,20 @@ The Windows build compiles Meldor’s Rattle geometry modules in Rust compatibil
 
 MeldorはBlender 5.3.1を基にしたゲーム素材向けの3D造形ソフトです。台本から部品を作り、組み合わせたときの収まりを調べ、3Dビューで形を調整できます。
 
-[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.13)  
-[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.13/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.13/meldor/AI.ja.md)
+[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.14)  
+[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.14/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.14/meldor/AI.ja.md)
 
-### 0.29.13 の変更点
+### 0.29.14 の変更点
+
+「スムーズ」モディファイアーの「頂点グループ」が空欄のとき、Rattle で計算するようになりました。
+
+段差のある地形を真上から見た形を保ちながら、斜面をなだらかにできます。**Alt+D** でリンク複製し、元の地形の横に置きます。複製した方に「スムーズ」を追加し、軸は **Z** だけを有効にします。「リピート」を 24 にして「係数」を 0 から 1 に動かすと、元の地形には段差が残り、複製した方だけがなだらかになります。
+
+### ウェイトペイント
+
+「自動正規化」を有効にしてグラデーションをかけると、選択していない頂点のウェイトまで変わったり、マウスのボタンを離したときにウェイトがプレビューとずれたりする問題を修正しました。
+
+### 法線に沿ったディスプレイス
 
 リングを太くするには、「ディスプレイス」モディファイアーを追加し、「方向」を「法線」にします。テクスチャと頂点グループを空欄にして、「中間レベル」と「強さ」をどちらも 0.5 にすると、各頂点が法線に沿って 0.25 単位動きます。リングの外周が広がり、内側の穴は小さくなります。
 

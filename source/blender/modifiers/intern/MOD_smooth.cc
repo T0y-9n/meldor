@@ -31,6 +31,20 @@
 
 namespace blender {
 
+#ifdef MELDOR_GEOMETRY_ACCEL
+static_assert(sizeof(int2) == sizeof(int[2]));
+static_assert(sizeof(uint) == 4 && sizeof(int) == 4);
+extern "C" int meldor_smooth_modifier(float (*points)[3],
+                                       int count,
+                                       const int (*edges)[2],
+                                       int edge_count,
+                                       float (*sums)[3],
+                                       unsigned int *counts,
+                                       unsigned int axes,
+                                       float factor,
+                                       int iterations);
+#endif
+
 static void init_data(ModifierData *md)
 {
   SmoothModifierData *smd = reinterpret_cast<SmoothModifierData *>(md);
@@ -88,6 +102,29 @@ static void smoothModifier_do(
   const MDeformVert *dvert;
   int defgrp_index;
   MOD_get_vgroup(ob, mesh, smd->defgrp_name, &dvert, &defgrp_index);
+
+#ifdef MELDOR_GEOMETRY_ACCEL
+  /* Reuse the zeroed scratch buffers. The modifier still handles weights. */
+  if (!dvert && verts_num > 0 && edges.size() <= INT_MAX) {
+    const unsigned int axes = ((smd->flag & MOD_SMOOTH_X) ? 1u : 0u) |
+                              ((smd->flag & MOD_SMOOTH_Y) ? 2u : 0u) |
+                              ((smd->flag & MOD_SMOOTH_Z) ? 4u : 0u);
+    if (meldor_smooth_modifier(vertexCos,
+                               verts_num,
+                               reinterpret_cast<const int (*)[2]>(edges.data()),
+                               int(edges.size()),
+                               accumulated_vecs,
+                               accumulated_vecs_count,
+                               axes,
+                               fac_new,
+                               smd->repeat))
+    {
+      MEM_delete(accumulated_vecs);
+      MEM_delete(accumulated_vecs_count);
+      return;
+    }
+  }
+#endif
 
   for (int j = 0; j < smd->repeat; j++) {
     if (j != 0) {

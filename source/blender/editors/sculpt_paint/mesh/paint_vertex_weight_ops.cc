@@ -655,6 +655,17 @@ static void gradientVertUpdate__mapFunc(void *user_data,
     return;
   }
 
+  /* Normalization changes other groups too. Rebuild each preview from the
+   * stroke's initial weights, including when confirming at the same position. */
+  if ((vs->flag & WPGradient_vertStore::VGRAD_STORE_IS_MODIFIED) != 0 &&
+      grad_data->scene->toolsettings->auto_normalize)
+  {
+    const WPaintPrev &prev = grad_data->vert_cache->wpp;
+    if (prev.wpaint_prev && index < prev.tot) {
+      BKE_defvert_copy(&grad_data->dvert[index], &prev.wpaint_prev[index]);
+    }
+  }
+
   gradientVert_update(grad_data, index);
 }
 
@@ -778,7 +789,7 @@ static wmOperatorStatus paint_weight_gradient_exec(bContext *C, wmOperator *op)
 
   if (is_interactive) {
     if (gesture->user_data.data == nullptr) {
-      gesture->user_data.data = MEM_new_uninitialized(
+      gesture->user_data.data = MEM_new_zeroed(
           sizeof(WPGradient_vertStoreBase) + (sizeof(WPGradient_vertStore) * mesh->verts_num),
           __func__);
       gesture->user_data.use_free = false;
@@ -802,7 +813,7 @@ static wmOperatorStatus paint_weight_gradient_exec(bContext *C, wmOperator *op)
     }
 
     data.is_init = true;
-    vert_cache = static_cast<WPGradient_vertStoreBase *>(MEM_new_uninitialized(
+    vert_cache = static_cast<WPGradient_vertStoreBase *>(MEM_new_zeroed(
         sizeof(WPGradient_vertStoreBase) + (sizeof(WPGradient_vertStore) * mesh->verts_num),
         __func__));
   }
@@ -856,10 +867,6 @@ static wmOperatorStatus paint_weight_gradient_exec(bContext *C, wmOperator *op)
   DEG_id_tag_update(&ob->id, ID_RECALC_GEOMETRY);
   WM_event_add_notifier(C, NC_OBJECT | ND_DRAW, ob);
 
-  if (is_interactive == false) {
-    MEM_delete(vert_cache);
-  }
-
   if (scene->toolsettings->auto_normalize) {
     const int vgroup_num = mesh->vertex_group_names.count();
     bool *lock_flags = BKE_object_defgroup_lock_flags_get(ob, vgroup_num);
@@ -879,9 +886,13 @@ static wmOperatorStatus paint_weight_gradient_exec(bContext *C, wmOperator *op)
           BKE_defvert_normalize_lock_map(dvert[i], subset_flags_span, lock_flags_span);
         }
       }
-      MEM_SAFE_DELETE(lock_flags);
       MEM_delete(vgroup_validmap);
     }
+    MEM_SAFE_DELETE(lock_flags);
+  }
+
+  if (is_interactive == false) {
+    MEM_delete(vert_cache);
   }
 
   return OPERATOR_FINISHED;

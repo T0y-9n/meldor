@@ -1,0 +1,52 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Unweighted Smooth modifier. Accumulate edge midpoints in mesh order, using
+// the host's zeroed work arrays. Counts remain constant across iterations.
+pub fn smooth(
+    points: &mut [[f32; 3]], edges: &[[i32; 2]],
+    sums: &mut [[f32; 3]], counts: &mut [u32],
+    axes: u32, factor: f32, iterations: u32,
+) -> bool {
+    if sums.len() != points.len() || counts.len() != points.len() ||
+       axes > 7 || !factor.is_finite() || edges.len() > i32::MAX as usize {
+        return false;
+    }
+    if factor == 0.0 || axes == 0 || iterations == 0 { return true; }
+    let keep = 1.0 - factor;
+    for pass in 0..iterations {
+        for &[a, b] in edges {
+            let i = a as usize;
+            let j = b as usize;
+            if i >= points.len() || j >= points.len() {
+                // All indices are read before the first position update.
+                sums.fill([0.0; 3]);
+                counts.fill(0);
+                return false;
+            }
+            if pass == 0 {
+                counts[i] += 1;
+                counts[j] += 1;
+            }
+            for k in 0..3 {
+                let mid = (points[i][k] + points[j][k]) * 0.5;
+                sums[i][k] += mid;
+                sums[j][k] += mid;
+            }
+        }
+        for ((p, sum), count) in points.iter_mut().zip(sums.iter_mut()).zip(counts.iter_mut()) {
+            // Cache the rounded reciprocal in the same four bytes as the count.
+            // Loose vertices use a zero target in this modifier.
+            if pass == 0 && *count != 0 {
+                *count = (1.0f32 / (*count as f32)).to_bits();
+            }
+            let scale = f32::from_bits(*count);
+            for k in 0..3 {
+                if axes & (1 << k) != 0 {
+                    p[k] = keep * p[k] + factor * (sum[k] * scale);
+                }
+            }
+            if pass + 1 < iterations { *sum = [0.0; 3]; }
+        }
+    }
+    true
+}
