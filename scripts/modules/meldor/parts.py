@@ -199,8 +199,26 @@ def _make_mesh(name, raw, mat, created, *, database=None):
                               raw.get("uv", mesh_support._NO_EXPLICIT_UV))
     if "uv_offset" in raw:
         du, dv = raw["uv_offset"]
-        for loop in mesh.uv_layers.active.data:
-            loop.uv = (loop.uv.x + du, loop.uv.y + dv)
+        from struct import pack
+        import sys
+        from .dispatch import UV_BATCH_CORNERS, uv_vectors
+
+        layer = mesh.uv_layers.active.uv
+        coords = array("f", [0.0]) * (2 * len(layer))
+        if coords:
+            layer.foreach_get("vector", coords)
+            if sys.byteorder != "little":
+                coords.byteswap()
+            header = pack("<dd", du, dv)
+            if len(layer) <= UV_BATCH_CORNERS:
+                coords = uv_vectors("uv_offset 1", header + coords.tobytes(), len(layer))
+            else:
+                # Only the scratch buffer changes if a later request fails.
+                for start in range(0, len(layer), UV_BATCH_CORNERS):
+                    end = min(start + UV_BATCH_CORNERS, len(layer))
+                    block = memoryview(coords)[2 * start:2 * end].tobytes()
+                    coords[2 * start:2 * end] = uv_vectors("uv_offset 1", header + block, end - start)
+            layer.foreach_set("vector", coords)
     return mesh
 
 

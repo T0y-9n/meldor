@@ -39,3 +39,23 @@ def run(kernel, *, input, **_):
     if kernel is not KERNEL:
         raise ValueError("Only the built-in geometry kernel is supported")
     return SimpleNamespace(returncode=0, stderr="", stdout=_call(input))
+
+
+def uv_vectors(command, payload, corners):
+    """Decode one little-endian float pair per requested corner."""
+    from array import array
+    import sys
+
+    response = binary_query(command, bytes(payload))
+    if len(response) != corners * 16:
+        raise RuntimeError("Unexpected number of UV coordinates")
+    values = array('f')
+    values.frombytes(bytes.fromhex(response))
+    if sys.byteorder != 'little':
+        values.byteswap()
+    if len(values) != corners * 2:
+        raise RuntimeError("Incomplete UV coordinates")
+    return values
+
+# Maximum input or output corner count in one UV request to the engine.
+UV_BATCH_CORNERS = 4_194_304

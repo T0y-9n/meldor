@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import math
+from array import array
+from struct import pack
 
 import bmesh
 import bpy
@@ -58,18 +60,27 @@ def uv_and_edges(mesh, faces, explicit_uv=_NO_EXPLICIT_UV):
     if angular:
         angles = [math.atan2(v.co.y, v.co.x) for v in mesh.vertices]
         span = max(angles) - min(angles)
-    layer = mesh.uv_layers.new(name="UVMap")
     axes = list(zip(*[tuple(v.co) for v in mesh.vertices]))
     low = list(map(min, axes))
     size = [max(vals) - mn for vals, mn in zip(axes, low)]
+    from .dispatch import UV_BATCH_CORNERS, uv_vectors
+
+    values = array('f', [0.0]) * (2 * len(mesh.loops))
+    smoothing = []
+    planar = bytearray(pack("<6d", *low, *size)) if low else bytearray()
+    indices = array('I')
+
+    def project_batch():
+        result = uv_vectors("uv_planar 1", planar, len(indices))
+        for j, i in enumerate(indices):
+            values[2 * i], values[2 * i + 1] = result[2 * j], result[2 * j + 1]
+
     for f, smooth in zip(mesh.polygons, faces):
-        f.use_smooth = smooth
+        smoothing.append(smooth)
         if use_explicit_uv:
             for i in f.loop_indices:
-                layer.data[i].uv = corner_uv[i]
+                values[2 * i], values[2 * i + 1] = corner_uv[i]
             continue
-        axis = max(range(3), key=lambda i: abs(f.normal[i]))
-        u, v = (axis + 1) % 3, (axis + 2) % 3
         wrap = angular and (
             finish == "radome"
             or (finish == "dock" and abs(f.normal.z) < 0.5)
@@ -80,6 +91,27 @@ def uv_and_edges(mesh, faces, explicit_uv=_NO_EXPLICIT_UV):
             if finish == "armor":
                 # Use one fixed repeat count across every row of a tapered plate.
                 repeats = max(1, round(max(axes[0]) * span / size[2]))
+        else:
+            if indices and len(indices) + f.loop_total > UV_BATCH_CORNERS:
+                project_batch()
+                del planar[48:]  # Keep the global origin and size for the next batch.
+                del indices[:]
+            if f.loop_total > UV_BATCH_CORNERS:
+                # Planar mapping depends on the original face normal and global
+                # bounds only. Balance pieces so each has at least three corners.
+                pieces = (f.loop_total + UV_BATCH_CORNERS - 1) // UV_BATCH_CORNERS
+                for piece in range(pieces):
+                    begin = f.loop_start + piece * f.loop_total // pieces
+                    end = f.loop_start + (piece + 1) * f.loop_total // pieces
+                    planar.extend(pack("<3fI", *f.normal, end - begin))
+                    for i in range(begin, end):
+                        planar.extend(pack("<3f", *mesh.vertices[mesh.loops[i].vertex_index].co))
+                        indices.append(i)
+                    project_batch()
+                    del planar[48:]
+                    del indices[:]
+                continue
+            planar.extend(pack("<3fI", *f.normal, f.loop_total))
         for i in f.loop_indices:
             p = mesh.vertices[mesh.loops[i].vertex_index].co
             if wrap:
@@ -105,11 +137,23 @@ def uv_and_edges(mesh, faces, explicit_uv=_NO_EXPLICIT_UV):
                 elif finish == "panorama":
                     a = 0.38 + 0.24 * a
                     b = 0.758 + 0.23 * b
-                layer.data[i].uv = (a, b)
-                continue
-            a = (p[u] - low[u]) / max(1e-8, size[u])
-            b = (p[v] - low[v]) / max(1e-8, size[v])
-            layer.data[i].uv = (a if f.normal[axis] >= 0 else 1 - a, b)
+                values[2 * i], values[2 * i + 1] = a, b
+            else:
+                planar.extend(pack("<3f", *p))
+                indices.append(i)
+    if indices:
+        project_batch()
+    # Defer mesh changes until every planar face has been accepted.
+    layer = mesh.uv_layers.new(name="UVMap")
+    if values:
+        if len(smoothing) < len(mesh.polygons):
+            first = 2 * mesh.polygons[len(smoothing)].loop_start
+            initial = array('f', [0.0]) * len(values)
+            layer.uv.foreach_get("vector", initial)
+            values[first:] = initial[first:]
+        layer.uv.foreach_set("vector", values)
+    for f, smooth in zip(mesh.polygons, smoothing):
+        f.use_smooth = smooth
     bm = bmesh.new()
     bm.from_mesh(mesh)
     bm.normal_update()

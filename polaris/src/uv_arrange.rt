@@ -1,0 +1,561 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// UV island arrangement and winding selection for triangular and polygonal meshes.
+
+//   let chosen = uv_arrange::by_faces(&faces, &uvs, &hidden, &on);
+//   let r = uv_arrange::arrange(&vec![Sheet { faces: &faces, uvs: &uvs, chosen: &chosen, sides: &none }], &uv_arrange::plain());
+//
+// Measured:
+// - Only chosen corners move. With UV Sync Selection a corner counts as chosen when its
+//   point is (by points), or when a chosen edge or face has a corner at the same point
+//   with the very same UV (by edges, by faces). Without it, the corners' own flags count.
+//   Corners of hidden faces never do.
+// - Corners at one point are one UV vertex when a row of faces around the point links
+//   them, each two over a common edge with alike UVs: less than 0.0001 apart in u and
+//   in v. At the edge's other end the two faces are compared with each other; at the
+//   point itself every corner on the way is compared with the one that looks for its UV
+//   vertex. That is a chosen corner, and it looks for the last chosen corner of the
+//   point; those that do not get there look for the last one of them, and so on.
+//   Faces that are not chosen or hidden link, too.
+// - An island is what hangs together by chosen corners: those of one UV vertex, and those
+//   of one face. Where edges are chosen, a face links only the ends of its chosen sides.
+//   So a part of an island that is chosen on its own, down to one corner, goes on its own.
+// - Each island goes by the box around its chosen corners. They are placed one after the
+//   other from the start, `margin` apart: by the area of the box, or by where the box
+//   starts (Fixed). Equal ones stay in the order of their first corners.
+// - With several meshes in Edit Mode, each one's islands are ordered on their own, one
+//   mesh after the other. The box to start from is that of all.
+// - Across the line, islands are aligned to the start's box: the box of all chosen
+//   corners, the square from 0 to 1, or a point.
+// - All sums are in single precision, in the order below.
+// - By Winding: a face is positive when its UVs' signed area is above 0 and negative
+//   when it is below. A face without area is neither. Hidden faces are left out.
+
+pub const STATUS_DONE: usize = 0;
+pub const STATUS_INVALID: usize = 1;
+
+pub const INVALID_NONE: usize = 0;
+pub const INVALID_COUNT: usize = 1;  // lists that don't belong together
+pub const INVALID_NUMBER: usize = 2; // a UV, point or margin that is not finite, or too large
+pub const INVALID_HOW: usize = 3;    // a setting that doesn't exist
+
+pub const START_BOX: usize = 0;    // Bounding Box
+pub const START_SQUARE: usize = 1; // UV Grid, and Active UDIM at the first tile
+pub const START_POINT: usize = 2;  // Cursor
+
+pub const ALIGN_MIN: usize = 0;
+pub const ALIGN_MAX: usize = 1;
+pub const ALIGN_CENTER: usize = 2;
+pub const ALIGN_NONE: usize = 3;
+
+pub const ORDER_LARGE_FIRST: usize = 0;
+pub const ORDER_SMALL_FIRST: usize = 1;
+pub const ORDER_FIXED: usize = 2;
+
+const CLOSE: f32 = 0.0001;
+const WIDE: f32 = 0.0003; // more than two corners can be apart that are both close to a third
+const MOST: f32 = 1.0e15;
+
+/// A mesh's faces as points, their UVs, and which corners are chosen. `sides` is empty, or
+/// where edges are what is chosen it tells whether the side from each corner to the next is.
+pub struct Sheet<'a> {
+    pub faces: &'a Vec<Vec<usize>>,
+    pub uvs: &'a Vec<Vec<[f32; 2]>>,
+    pub chosen: &'a Vec<Vec<bool>>,
+    pub sides: &'a Vec<Vec<bool>>,
+}
+
+#[derive(Clone, Copy)]
+pub struct How {
+    pub start: usize,
+    pub point: [f32; 2], // for START_POINT
+    pub axis: usize,     // 0 along u, 1 along v
+    pub align: usize,
+    pub order: usize,
+    pub margin: f32,
+}
+
+/// The operator's own settings.
+pub fn plain() -> How {
+    How { start: START_BOX, point: [0.0, 0.0], axis: 1, align: ALIGN_MIN, order: ORDER_LARGE_FIRST, margin: 0.05 }
+}
+
+pub struct Arranged {
+    pub status: usize,
+    pub invalid: usize,
+    pub uvs: Vec<Vec<Vec<[f32; 2]>>>, // by mesh and face
+    pub islands: usize,
+}
+
+fn refused(invalid: usize) -> Arranged {
+    Arranged { status: STATUS_INVALID, invalid, uvs: Vec::new(), islands: 0 }
+}
+
+/// The chosen corners where points are chosen in the mesh.
+pub fn by_points(faces: &Vec<Vec<usize>>, hidden: &Vec<bool>, on: &Vec<bool>) -> Vec<Vec<bool>> {
+    let mut out = Vec::with_capacity(faces.len());
+    for f in 0..faces.len() {
+        let mut row = Vec::with_capacity(faces[f].len());
+        for v in &faces[f] {
+            row.push(on[*v] && !hidden[f]);
+        }
+        out.push(row);
+    }
+    out
+}
+
+/// The same where faces are chosen.
+pub fn by_faces(faces: &Vec<Vec<usize>>, uvs: &Vec<Vec<[f32; 2]>>, hidden: &Vec<bool>, on: &Vec<bool>) -> Vec<Vec<bool>> {
+    let mut marked = Vec::with_capacity(faces.len());
+    for f in 0..faces.len() {
+        marked.push(vec![on[f]; faces[f].len()]);
+    }
+    alike(faces, uvs, hidden, &marked)
+}
+
+/// The same where edges are: `on` tells of the side from each corner to the next.
+pub fn by_sides(faces: &Vec<Vec<usize>>, uvs: &Vec<Vec<[f32; 2]>>, hidden: &Vec<bool>, on: &Vec<Vec<bool>>) -> Vec<Vec<bool>> {
+    let mut marked = Vec::with_capacity(faces.len());
+    for f in 0..faces.len() {
+        let n = faces[f].len();
+        let mut row = Vec::with_capacity(n);
+        for k in 0..n {
+            row.push(on[f][k] || on[f][(k + n - 1) % n]);
+        }
+        marked.push(row);
+    }
+    alike(faces, uvs, hidden, &marked)
+}
+
+// One number for both zeros.
+fn key(x: f32) -> u32 {
+    (x + 0.0).to_bits()
+}
+
+// All corners at the point of a marked one with the same UV.
+fn alike(faces: &Vec<Vec<usize>>, uvs: &Vec<Vec<[f32; 2]>>, hidden: &Vec<bool>, marked: &Vec<Vec<bool>>) -> Vec<Vec<bool>> {
+    let mut list = Vec::new();
+    for f in 0..faces.len() {
+        for k in 0..faces[f].len() {
+            if marked[f][k] && !hidden[f] {
+                list.push((faces[f][k], key(uvs[f][k][0]), key(uvs[f][k][1])));
+            }
+        }
+    }
+    list.sort_unstable();
+    let mut out = Vec::with_capacity(faces.len());
+    for f in 0..faces.len() {
+        let mut row = Vec::with_capacity(faces[f].len());
+        for k in 0..faces[f].len() {
+            let one = (faces[f][k], key(uvs[f][k][0]), key(uvs[f][k][1]));
+            row.push(!hidden[f] && list.binary_search(&one).is_ok());
+        }
+        out.push(row);
+    }
+    out
+}
+
+fn apart(a: [f32; 2], b: [f32; 2]) -> f32 {
+    (a[0] - b[0]).abs().max((a[1] - b[1]).abs())
+}
+
+fn close(a: [f32; 2], b: [f32; 2]) -> bool {
+    apart(a, b) < CLOSE
+}
+
+fn root(up: &mut Vec<usize>, mut i: usize) -> usize {
+    while up[i] != i {
+        up[i] = up[up[i]];
+        i = up[i];
+    }
+    i
+}
+
+// The lower one stays, so that a root is its group's first corner.
+fn join(up: &mut Vec<usize>, a: usize, b: usize) {
+    let (a, b) = (root(up, a), root(up, b));
+    if a < b {
+        up[b] = a;
+    } else {
+        up[a] = b;
+    }
+}
+
+// The UV vertex of every chosen corner, where linked corners are not at the very same
+// place. The last chosen corner of a point stands for its UV vertex. An earlier one
+// belongs to it when it gets there over the links with every corner on the way close to
+// itself. The rest goes on with the last one that is left. `fans` holds what may be
+// linked at all; where all of that is close together, nothing has to be searched.
+fn sorted_out(s: &Sheet, starts: &Vec<usize>, sides: &Vec<(usize, usize, usize, usize, usize)>, fans: &mut Vec<usize>) -> Vec<usize> {
+    let count = fans.len();
+    let mut at = Vec::with_capacity(count);
+    let mut wanted = Vec::with_capacity(count);
+    let mut label = Vec::with_capacity(count);
+    for f in 0..s.faces.len() {
+        for k in 0..s.faces[f].len() {
+            label.push(root(fans, at.len()));
+            at.push(s.uvs[f][k]);
+            wanted.push(s.chosen[f][k]);
+        }
+    }
+    let mut low = at.clone();
+    let mut high = at.clone();
+    for i in 0..count {
+        let r = label[i];
+        for x in 0..2 {
+            low[r][x] = low[r][x].min(at[i][x]);
+            high[r][x] = high[r][x].max(at[i][x]);
+        }
+    }
+    let mut spread = vec![false; count];
+    let mut any = false;
+    for i in 0..count {
+        if label[i] == i && !close(low[i], high[i]) {
+            spread[i] = true;
+            any = true;
+        }
+    }
+    if !any {
+        return label;
+    }
+    // corners at the very same place that are linked count as one
+    let mut same: Vec<usize> = Vec::with_capacity(count);
+    for i in 0..count {
+        same.push(i);
+    }
+    let mut links: Vec<[usize; 2]> = Vec::new();
+    let mut from = 0;
+    while from < sides.len() {
+        let mut to = from + 1;
+        while to < sides.len() && sides[to].0 == sides[from].0 && sides[to].1 == sides[from].1 {
+            to += 1;
+        }
+        for i in from..to {
+            for j in i + 1..to {
+                let (_, _, f, a, b) = sides[i];
+                let (_, _, g, c, d) = sides[j];
+                if f == g {
+                    continue;
+                }
+                for (p, q, r, t) in [(starts[f] + a, starts[g] + c, starts[f] + b, starts[g] + d), (starts[f] + b, starts[g] + d, starts[f] + a, starts[g] + c)] {
+                    if !spread[label[p]] || !close(at[r], at[t]) {
+                        continue;
+                    }
+                    let x = apart(at[p], at[q]);
+                    if x == 0.0 {
+                        join(&mut same, p, q);
+                    } else if x < WIDE {
+                        links.push([p, q]);
+                    }
+                }
+            }
+        }
+        from = to;
+    }
+    let mut next: Vec<Vec<usize>> = vec![Vec::new(); count];
+    for l in &links {
+        let (a, b) = (root(&mut same, l[0]), root(&mut same, l[1]));
+        next[a].push(b);
+        next[b].push(a);
+    }
+    // the places that hold chosen corners, by what may be linked, the last corner first
+    let mut lists: Vec<Vec<usize>> = vec![Vec::new(); count];
+    let mut listed = vec![false; count];
+    for i in (0..count).rev() {
+        if wanted[i] && spread[label[i]] {
+            let r = root(&mut same, i);
+            if !listed[r] {
+                listed[r] = true;
+                lists[label[i]].push(r);
+            }
+        }
+    }
+    let mut stands = vec![count; count]; // by place
+    let mut seen = vec![0; count]; // by place: the last search that came by
+    let mut search = 0;
+    let mut stack = Vec::new();
+    for l in &lists {
+        let mut left = l.clone();
+        while !left.is_empty() {
+            let first = left[0];
+            stands[first] = first;
+            let mut rest = Vec::new();
+            for &i in &left[1..] {
+                let mut found = false;
+                if close(at[i], at[first]) {
+                    search += 1;
+                    seen[i] = search;
+                    stack.push(i);
+                    while let Some(j) = stack.pop() {
+                        if j == first {
+                            found = true;
+                            stack.clear();
+                            break;
+                        }
+                        for &k in &next[j] {
+                            if seen[k] != search && close(at[i], at[k]) {
+                                seen[k] = search;
+                                stack.push(k);
+                            }
+                        }
+                    }
+                }
+                if found {
+                    stands[i] = first;
+                } else {
+                    rest.push(i);
+                }
+            }
+            left = rest;
+        }
+    }
+    for i in 0..count {
+        if spread[label[i]] && wanted[i] {
+            label[i] = stands[root(&mut same, i)];
+        }
+    }
+    label
+}
+
+// The islands of a mesh, each as its chosen corners.
+fn islands(s: &Sheet) -> Vec<Vec<[usize; 2]>> {
+    let mut starts = Vec::with_capacity(s.faces.len());
+    let mut count = 0;
+    for f in s.faces {
+        starts.push(count);
+        count += f.len();
+    }
+    // the UV vertices
+    let mut fans = Vec::with_capacity(count);
+    for i in 0..count {
+        fans.push(i);
+    }
+    let mut sides = Vec::with_capacity(count);
+    for f in 0..s.faces.len() {
+        let n = s.faces[f].len();
+        for k in 0..n {
+            let next = (k + 1) % n;
+            let (a, b) = (s.faces[f][k], s.faces[f][next]);
+            if a < b {
+                sides.push((a, b, f, k, next));
+            } else {
+                sides.push((b, a, f, next, k));
+            }
+        }
+    }
+    sides.sort_unstable();
+    let mut loose = false; // are there linked corners that are not at the very same place?
+    let mut from = 0;
+    while from < sides.len() {
+        let mut to = from + 1;
+        while to < sides.len() && sides[to].0 == sides[from].0 && sides[to].1 == sides[from].1 {
+            to += 1;
+        }
+        for i in from..to {
+            for j in i + 1..to {
+                let (_, _, f, a, b) = sides[i];
+                let (_, _, g, c, d) = sides[j];
+                if f == g {
+                    continue;
+                }
+                let (p, q) = (apart(s.uvs[f][a], s.uvs[g][c]), apart(s.uvs[f][b], s.uvs[g][d]));
+                if q < CLOSE && p < WIDE {
+                    join(&mut fans, starts[f] + a, starts[g] + c);
+                    if p > 0.0 {
+                        loose = true;
+                    }
+                }
+                if p < CLOSE && q < WIDE {
+                    join(&mut fans, starts[f] + b, starts[g] + d);
+                    if q > 0.0 {
+                        loose = true;
+                    }
+                }
+            }
+        }
+        from = to;
+    }
+    let label = if loose { sorted_out(s, &starts, &sides, &mut fans) } else { Vec::new() };
+    // what hangs together
+    let mut up = Vec::with_capacity(count);
+    for i in 0..count {
+        up.push(i);
+    }
+    let mut met = vec![count; count]; // by UV vertex: its first chosen corner
+    for f in 0..s.faces.len() {
+        let n = s.faces[f].len();
+        let mut last = count;
+        for k in 0..n {
+            if !s.chosen[f][k] {
+                continue;
+            }
+            let i = starts[f] + k;
+            let fan = if loose { label[i] } else { root(&mut fans, i) };
+            if met[fan] == count {
+                met[fan] = i;
+            } else {
+                join(&mut up, met[fan], i);
+            }
+            if s.sides.is_empty() {
+                if last != count {
+                    join(&mut up, last, i);
+                }
+                last = i;
+            } else if s.sides[f][k] && s.chosen[f][(k + 1) % n] {
+                join(&mut up, i, starts[f] + (k + 1) % n);
+            }
+        }
+    }
+    let mut out: Vec<Vec<[usize; 2]>> = Vec::new();
+    let mut place = vec![count; count];
+    for f in 0..s.faces.len() {
+        for k in 0..s.faces[f].len() {
+            if s.chosen[f][k] {
+                let r = root(&mut up, starts[f] + k);
+                if place[r] == count {
+                    place[r] = out.len();
+                    out.push(Vec::new());
+                }
+                out[place[r]].push([f, k]);
+            }
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy)]
+struct Rect {
+    low: [f32; 2],
+    high: [f32; 2],
+}
+
+fn wider(a: Rect, low: [f32; 2], high: [f32; 2]) -> Rect {
+    Rect { low: [a.low[0].min(low[0]), a.low[1].min(low[1])], high: [a.high[0].max(high[0]), a.high[1].max(high[1])] }
+}
+
+// Numbers in the order of x, which is finite.
+fn rising(x: f32) -> u32 {
+    let bits = key(x);
+    if bits >= 0x8000_0000 { !bits } else { bits + 0x8000_0000 }
+}
+
+fn wrong(sheets: &Vec<Sheet>, how: &How) -> usize {
+    if how.start > START_POINT || how.axis > 1 || how.align > ALIGN_NONE || how.order > ORDER_FIXED {
+        return INVALID_HOW;
+    }
+    for x in [how.point[0], how.point[1], how.margin] {
+        if !(x.abs() <= MOST) {
+            return INVALID_NUMBER;
+        }
+    }
+    for s in sheets {
+        let n = s.faces.len();
+        if s.uvs.len() != n || s.chosen.len() != n || !s.sides.is_empty() && s.sides.len() != n {
+            return INVALID_COUNT;
+        }
+        for f in 0..n {
+            let k = s.faces[f].len();
+            if k < 3 || s.uvs[f].len() != k || s.chosen[f].len() != k || !s.sides.is_empty() && s.sides[f].len() != k {
+                return INVALID_COUNT;
+            }
+            for uv in &s.uvs[f] {
+                if !(uv[0].abs() <= MOST && uv[1].abs() <= MOST) {
+                    return INVALID_NUMBER;
+                }
+            }
+        }
+    }
+    INVALID_NONE
+}
+
+/// Puts the chosen islands of the meshes in Edit Mode in a line, the active mesh first.
+pub fn arrange(sheets: &Vec<Sheet>, how: &How) -> Arranged {
+    let why = wrong(sheets, how);
+    if why != INVALID_NONE {
+        return refused(why);
+    }
+    let mut uvs = Vec::with_capacity(sheets.len());
+    let mut all: Vec<(usize, Vec<[usize; 2]>, Rect)> = Vec::new();
+    let mut row: Vec<(usize, u32, usize)> = Vec::new(); // the order: the mesh, the rank, the place in `all`
+    for m in 0..sheets.len() {
+        uvs.push(sheets[m].uvs.clone());
+        for part in islands(&sheets[m]) {
+            let first = sheets[m].uvs[part[0][0]][part[0][1]];
+            let mut around = Rect { low: first, high: first };
+            for c in &part {
+                let uv = sheets[m].uvs[c[0]][c[1]];
+                around = wider(around, uv, uv);
+            }
+            let area = (around.high[0] - around.low[0]) * (around.high[1] - around.low[1]);
+            let rank = if how.order == ORDER_FIXED {
+                rising(around.low[how.axis])
+            } else if how.order == ORDER_SMALL_FIRST {
+                rising(area)
+            } else {
+                !rising(area)
+            };
+            row.push((m, rank, all.len()));
+            all.push((m, part, around));
+        }
+    }
+    let count = all.len();
+    if count == 0 {
+        return Arranged { status: STATUS_DONE, invalid: INVALID_NONE, uvs, islands: 0 };
+    }
+    row.sort_unstable();
+    let mut start = Rect { low: [0.0, 0.0], high: [1.0, 1.0] };
+    if how.start == START_POINT {
+        start = Rect { low: how.point, high: how.point };
+    }
+    if how.start == START_BOX {
+        start = all[0].2;
+        for one in &all {
+            start = wider(start, one.2.low, one.2.high);
+        }
+    }
+    let (along, across) = (how.axis, 1 - how.axis);
+    let mut at = start.low[along];
+    for (_, _, i) in row {
+        let (m, part, around) = &all[i];
+        let mut by = [0.0f32; 2];
+        by[along] = at - around.low[along];
+        at += (around.high[along] - around.low[along]) + how.margin;
+        if how.align == ALIGN_MIN {
+            by[across] = start.low[across] - around.low[across];
+        }
+        if how.align == ALIGN_MAX {
+            by[across] = start.high[across] - around.high[across];
+        }
+        if how.align == ALIGN_CENTER {
+            by[across] = (start.low[across] + start.high[across]) * 0.5 - (around.low[across] + around.high[across]) * 0.5;
+        }
+        for c in part {
+            let uv: &mut [f32; 2] = &mut uvs[*m][c[0]][c[1]];
+            uv[0] += by[0];
+            uv[1] += by[1];
+        }
+    }
+    Arranged { status: STATUS_DONE, invalid: INVALID_NONE, uvs, islands: count }
+}
+
+// Twice the signed area, summed as Blender does: that decides for thin faces.
+fn winding(uvs: &Vec<[f32; 2]>) -> f32 {
+    let mut sum = 0.0f32;
+    for k in 0..uvs.len() {
+        let (a, b) = (uvs[k], uvs[(k + 1) % uvs.len()]);
+        sum += (a[0] - b[0]) * (b[1] + a[1]);
+    }
+    sum
+}
+
+/// Select by Winding: the faces that are chosen afterwards. `on` holds those before, which
+/// stay with `extend`.
+pub fn by_winding(uvs: &Vec<Vec<[f32; 2]>>, hidden: &Vec<bool>, on: &Vec<bool>, positive: bool, extend: bool) -> Vec<bool> {
+    let mut out = Vec::with_capacity(uvs.len());
+    for f in 0..uvs.len() {
+        let area = winding(&uvs[f]);
+        let fits = if positive { area > 0.0 } else { area < 0.0 };
+        out.push(!hidden[f] && (fits || extend && on[f]));
+    }
+    out
+}

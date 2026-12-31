@@ -158,7 +158,7 @@ def _build_mesh(name, raw, meshes, mats, materials):
     mesh.polygons.foreach_set("use_smooth", array("b", raw["smooth"]))
     if raw["uvs"]:
         layer = mesh.uv_layers.new(name="UVMap", do_init=False)
-        layer.data.foreach_set("uv", array("f", (v for pair in raw["uvs"] for v in pair)))
+        layer.uv.foreach_set("vector", array("f", (v for pair in raw["uvs"] for v in pair)))
     for field, prop in (("sharp", "use_edge_sharp"), ("seams", "use_seam")):
         if raw[field]:
             pairs = {tuple(sorted(x)) for x in raw[field]}

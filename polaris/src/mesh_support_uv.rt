@@ -1,0 +1,78 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Planar, bounding-box UV projection from Meldor's mesh_support.py.
+// Curved angle projection is intentionally outside this module.
+
+const MIN_UV_EXTENT: f64 = 1e-8;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProjectionError {
+    NonFiniteInput,
+    NegativeExtent,
+    NonFiniteResult,
+}
+
+fn finite3(value: [f64; 3]) -> bool {
+    value[0].is_finite() && value[1].is_finite() && value[2].is_finite()
+}
+
+// Project ordered face corners using the same dominant-normal axis, cyclic
+// coordinate order, sign flip, and global-bounds normalization as Meldor.
+pub fn project_planar_uv(
+    face_corners: &[[f64; 3]],
+    face_normal: [f64; 3],
+    bounds_origin: [f64; 3],
+    bounds_extent: [f64; 3],
+) -> Result<Vec<[f64; 2]>, ProjectionError> {
+    if !finite3(face_normal) || !finite3(bounds_origin) || !finite3(bounds_extent) {
+        return Err(ProjectionError::NonFiniteInput);
+    }
+    if bounds_extent[0] < 0.0 || bounds_extent[1] < 0.0 || bounds_extent[2] < 0.0 {
+        return Err(ProjectionError::NegativeExtent);
+    }
+    for corner in face_corners {
+        if !finite3(*corner) {
+            return Err(ProjectionError::NonFiniteInput);
+        }
+    }
+
+    // Match max(range(3), key=abs(normal[i])) tie behavior: first axis wins.
+    let ax = face_normal[0].abs();
+    let ay = face_normal[1].abs();
+    let az = face_normal[2].abs();
+    let axis = if ax >= ay && ax >= az {
+        0
+    } else if ay >= az {
+        1
+    } else {
+        2
+    };
+    let u = (axis + 1) % 3;
+    let v = (axis + 2) % 3;
+    let u_extent = if bounds_extent[u] < MIN_UV_EXTENT {
+        MIN_UV_EXTENT
+    } else {
+        bounds_extent[u]
+    };
+    let v_extent = if bounds_extent[v] < MIN_UV_EXTENT {
+        MIN_UV_EXTENT
+    } else {
+        bounds_extent[v]
+    };
+
+    let mut uv = Vec::new();
+    for point in face_corners {
+        let projected_u = (point[u] - bounds_origin[u]) / u_extent;
+        let projected_v = (point[v] - bounds_origin[v]) / v_extent;
+        let projected_u = if face_normal[axis] >= 0.0 {
+            projected_u
+        } else {
+            1.0 - projected_u
+        };
+        if !projected_u.is_finite() || !projected_v.is_finite() {
+            return Err(ProjectionError::NonFiniteResult);
+        }
+        uv.push([projected_u, projected_v]);
+    }
+    Ok(uv)
+}

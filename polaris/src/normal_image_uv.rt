@@ -1,0 +1,34 @@
+#![dialect(Rust)]
+
+/// Gather UV pairs in each triangle's loop order.
+///
+/// UV entries are per loop, so separate loop indices at a shared mesh vertex
+/// retain their distinct seam coordinates. Invalid flat-array lengths and
+/// out-of-range loop indices are rejected before the result is allocated.
+pub fn corners_by_triangle(
+    flat_uv: &[f64],
+    triangle_loops: &[[usize; 3]],
+) -> Option<Vec<[[f64; 2]; 3]>> {
+    if flat_uv.len() % 2 != 0 {
+        return None;
+    }
+    let loop_count = flat_uv.len() / 2;
+    for triangle in triangle_loops {
+        for loop_index in triangle {
+            if *loop_index >= loop_count {
+                return None;
+            }
+        }
+    }
+
+    let mut result = Vec::with_capacity(triangle_loops.len());
+    for triangle in triangle_loops {
+        let mut corners = [[0.0; 2]; 3];
+        for corner in 0..3 {
+            let offset = triangle[corner] * 2;
+            corners[corner] = [flat_uv[offset], flat_uv[offset + 1]];
+        }
+        result.push(corners);
+    }
+    Some(result)
+}

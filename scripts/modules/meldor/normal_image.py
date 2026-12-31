@@ -27,7 +27,20 @@ def _surface(obj, graph, uv_name=None, *, target=False):
         layer = mesh.uv_layers.get(uv_name) if uv_name else mesh.uv_layers.active
         if not layer:
             raise ValueError("The active target needs a UV map")
-        uv = [[tuple(layer.uv[i].vector) for i in f.loops] for f in mesh.loop_triangles]
+        from struct import pack
+        import sys
+        from .dispatch import uv_vectors
+
+        coords = array("f", [0.0]) * (len(layer.uv) * 2)
+        if coords:
+            layer.uv.foreach_get("vector", coords)
+        loops = array("I", (i for tri in mesh.loop_triangles for i in tri.loops))
+        if sys.byteorder != "little":
+            coords.byteswap()
+            loops.byteswap()
+        request = pack("<I", len(layer.uv)) + coords.tobytes() + loops.tobytes()
+        ordered = iter(uv_vectors("uv_triangles 1", request, len(loops)))
+        uv = [[(next(ordered), next(ordered)) for _ in range(3)] for _ in faces]
         return points, faces, uv, layer.name
     finally:
         evaluated.to_mesh_clear()

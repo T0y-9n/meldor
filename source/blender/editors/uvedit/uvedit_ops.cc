@@ -20,6 +20,7 @@
 #include "DNA_scene_types.h"
 #include "DNA_space_types.h"
 
+#include "BLI_array.hh"
 #include "BLI_bounds.hh"
 #include "BLI_enum_flags.hh"
 #include "BLI_kdtree.hh"
@@ -710,6 +711,121 @@ static bool uvedit_uv_islands_arrange(const Scene *scene,
   return changed;
 }
 
+#ifdef WITH_MELDOR_UV_ARRANGE
+extern "C" bool meldor_uv_arrange_triangles(const int *vertices,
+                                             float *uv,
+                                             int face_count,
+                                             int axis,
+                                             int align,
+                                             int order,
+                                             float margin,
+                                             const float *position);
+
+/* The native UV map traces connections repeatedly around a dense pole. Test a
+ * single triangle before allocating anything. Mixed topology, partial selection
+ * and multiple objects keep the editor's existing placement rules. */
+static bool meldor_arrange_pole(const Scene *scene,
+                                BMesh *bm,
+                                const UVAlignIslandAxis axis,
+                                const UVAlignIslandMode align,
+                                const UVAlignIslandOrder order,
+                                const float margin,
+                                const float2 &position)
+{
+  if (bm->totfacesel != bm->totface || bm->totface < 512 || bm->totface > 65536 ||
+      bm->totloop != 3 * bm->totface)
+  {
+    return false;
+  }
+  BMIter faces;
+  BMFace *face = static_cast<BMFace *>(BM_iter_new(&faces, bm, BM_FACES_OF_MESH, (void *)nullptr));
+  if (!face || face->len != 3) {
+    return false;
+  }
+  const int threshold = max_ii(512, bm->totface / 4);
+  bool pole = false;
+  BMIter corners;
+  BMLoop *loop;
+  BM_ITER_ELEM (loop, &corners, face, BM_LOOPS_OF_FACE) {
+    if (BM_vert_face_count_at_most(loop->v, threshold) == threshold) {
+      pole = true;
+      break;
+    }
+  }
+  if (!pole) {
+    return false;
+  }
+  const BMUVOffsets offsets = BM_uv_map_offsets_get(bm);
+  if (offsets.uv < 0) {
+    return false;
+  }
+  BM_mesh_elem_index_ensure(bm, BM_VERT);
+  Array<int> vertices(bm->totloop);
+  Array<float> coords(2 * bm->totloop);
+  Array<float *> destinations(bm->totloop);
+  int i = 0;
+  BM_ITER_MESH (face, &faces, bm, BM_FACES_OF_MESH) {
+    if (face->len != 3 || !uvedit_face_visible_test(scene, face)) {
+      return false;
+    }
+    BM_ITER_ELEM (loop, &corners, face, BM_LOOPS_OF_FACE) {
+      if (!uvedit_uv_select_test(scene, bm, loop, offsets) ||
+          !uvedit_edge_select_test(scene, bm, loop, offsets) ||
+          !(BM_edge_is_manifold(loop->e) || BM_edge_is_boundary(loop->e)))
+      {
+        return false;
+      }
+      /* The triangle interface has no explicit seam flags. Keep the editor's
+       * traversal for seams and for near-coincident UVs, where a chain of
+       * pairwise matches may span more than the anchor's tolerance. */
+      if (loop == loop->e->l && loop->radial_next != loop) {
+        if (BM_elem_flag_test(loop->e, BM_ELEM_SEAM)) {
+          return false;
+        }
+        const auto ambiguous = [&](BMLoop *a, BMLoop *b) {
+          const float *u = BM_ELEM_CD_GET_FLOAT_P(a, offsets.uv);
+          const float *v = BM_ELEM_CD_GET_FLOAT_P(b, offsets.uv);
+          const float gap = max_ff(std::abs(u[0] - v[0]), std::abs(u[1] - v[1]));
+          /* Cover the entire neighborhood used by the UV fan search. */
+          return gap > 0.0f && gap <= 3.0f * STD_UV_CONNECT_LIMIT;
+        };
+        BMLoop *other = loop->radial_next;
+        const bool same_direction = other->v == loop->v;
+        if (ambiguous(loop, same_direction ? other : other->next) ||
+            ambiguous(loop->next, same_direction ? other->next : other))
+        {
+          return false;
+        }
+      }
+      vertices[i] = BM_elem_index_get(loop->v);
+      float *uv = BM_ELEM_CD_GET_FLOAT_P(loop, offsets.uv);
+      destinations[i] = uv;
+      copy_v2_v2(&coords[2 * i], uv);
+      i++;
+    }
+  }
+  const int mode = align == UVAlignIslandMode::Min ? 0 :
+                   align == UVAlignIslandMode::Max ? 1 : int(align);
+  const float start[2] = {position[0], position[1]};
+  if (i != bm->totloop ||
+      !meldor_uv_arrange_triangles(vertices.data(),
+                                   coords.data(),
+                                   bm->totface,
+                                   int(axis),
+                                   mode,
+                                   int(order),
+                                   margin,
+                                   start))
+  {
+    return false;
+  }
+  for (int j = 0; j < i; j++) {
+    copy_v2_v2(destinations[j], &coords[2 * j]);
+  }
+  return true;
+}
+#endif
+
 static wmOperatorStatus uv_arrange_islands_exec(bContext *C, wmOperator *op)
 {
   const Main *bmain = CTX_data_main(C);
@@ -782,7 +898,13 @@ static wmOperatorStatus uv_arrange_islands_exec(bContext *C, wmOperator *op)
     if (bm->totvertsel == 0) {
       continue;
     }
-    if (uvedit_uv_islands_arrange(scene, bm, axis, align, order, margin, position)) {
+    bool changed = false;
+#ifdef WITH_MELDOR_UV_ARRANGE
+    if (objects.size() == 1) {
+      changed = meldor_arrange_pole(scene, bm, axis, align, order, margin, position);
+    }
+#endif
+    if (changed || uvedit_uv_islands_arrange(scene, bm, axis, align, order, margin, position)) {
       uvedit_live_unwrap_update(sima, scene, obedit);
       DEG_id_tag_update(obedit->data, 0);
       WM_event_add_notifier(C, NC_GEOM | ND_DATA, obedit->data);

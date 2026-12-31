@@ -14,6 +14,12 @@ Chat actions start at **2×**. Choose **1×** through **4×** in the panel or pr
 
 Select Bézier curves and change the spline type to NURBS. When converting all splines with at least 4,096 control points in total, Meldor can write positions and attributes directly to the destination if the only extra point attributes to transfer are radius and tilt. Partial selections and custom point attributes use the standard conversion. No extra controls are required.
 
+## Arrange UV islands
+
+In the UV Editor, **Arrange/Align Islands** can now use Rattle on triangulated meshes where many faces meet at a vertex. One example is the cap of a cone with hundreds of sides.
+
+In Edit Mode, select all faces of one mesh and all its UVs. With the pointer over the UV Editor, press **F3** and search for **Arrange/Align Islands**. Meldor uses the existing calculation for partial selections, marked seams between faces and tiny gaps between neighboring UVs.
+
 ## Edit a NURBS surface
 
 Move a control point in Edit Mode or change its weight. Meldor uses the existing knots and weights to recalculate the surface as you work. The new calculation also handles surfaces that close in either direction. It runs automatically and leaves the control points editable.

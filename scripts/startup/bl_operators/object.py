@@ -566,7 +566,7 @@ class JoinUVs(Operator):
 
             # seems to be the fastest way to create an array
             uv_array = array.array("f", [0.0] * 2) * nbr_loops
-            mesh.uv_layers.active.data.foreach_get("uv", uv_array)
+            mesh.uv_layers.active.uv.foreach_get("vector", uv_array)
 
             objects = context.selected_editable_objects[:]
 
@@ -614,7 +614,7 @@ class JoinUVs(Operator):
                             )
 
                     # finally do the copy
-                    uv_other.data.foreach_set("uv", uv_array)
+                    uv_other.uv.foreach_set("vector", uv_array)
                     mesh_other.update()
 
         if is_editmode:

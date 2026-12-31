@@ -1,11 +1,17 @@
-# Meldor 0.29.15
+# Meldor 0.29.16
 
 Meldor is a Blender 5.3.1 fork for modeling game assets. Build a part from a script, check how it fits, and edit the mesh in the 3D Viewport.
 
-[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.15)  
-[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.15/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.15/meldor/AI.en.md)
+[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.16)  
+[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.16/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.16/meldor/AI.en.md)
 
-## What's new in 0.29.15
+## What's new in 0.29.16
+
+In the UV Editor, **Arrange/Align Islands** can now use Rattle on triangulated meshes where many faces meet at a vertex. One example is the cap of a cone with hundreds of sides.
+
+In Edit Mode, select all faces of one mesh and all its UVs. With the pointer over the UV Editor, press **F3** and search for **Arrange/Align Islands**. Meldor uses the existing calculation for partial selections, marked seams between faces and tiny gaps between neighboring UVs.
+
+### Edit a NURBS surface
 
 Meldor now uses Rattle to recalculate NURBS surfaces as you edit them. This includes surfaces that wrap around a seam, such as the side of a bottle.
 
@@ -125,10 +131,16 @@ The Windows build compiles Meldor’s Rattle geometry modules in Rust compatibil
 
 MeldorはBlender 5.3.1を基にしたゲーム素材向けの3D造形ソフトです。台本から部品を作り、組み合わせたときの収まりを調べ、3Dビューで形を調整できます。
 
-[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.15)  
-[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.15/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.15/meldor/AI.ja.md)
+[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.16)  
+[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.16/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.16/meldor/AI.ja.md)
 
-### 0.29.15 の変更点
+### 0.29.16 の変更点
+
+UV エディターの「アイランドを整列/揃える」で、多数の三角形が1点に集まるメッシュの処理に Rattle を使えるようになりました。円すいの底を細かく分割した形状などが対象です。
+
+編集モードで1つのメッシュの面と UV をすべて選択し、UV エディター上で **F3** を押して「アイランドを整列/揃える」を検索します。一部だけを選択した場合、面の間にシームを付けた場合、隣り合う UV にごく小さなずれがある場合は、従来の処理を使います。
+
+### NURBS 曲面の編集
 
 NURBS 曲面の編集中に、曲面の形を Rattle で計算し直すようになりました。ボトルの側面のように、端と端がつながった曲面にも対応しています。
 

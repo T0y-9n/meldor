@@ -1,0 +1,27 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Shift flat per-corner UV coordinates atomically, with the same f64 addition
+// and f32 storage rounding as the Blender mesh loop assignment.
+pub fn offset_uv(coords: &mut [f32], du: f64, dv: f64) -> bool {
+    if coords.len() % 2 != 0 || !du.is_finite() || !dv.is_finite() {
+        return false;
+    }
+
+    let limit = f64::from(f32::MAX);
+    let mut shifted = Vec::with_capacity(coords.len());
+    for pair in coords.chunks_exact(2) {
+        let u = f64::from(pair[0]) + du;
+        let v = f64::from(pair[1]) + dv;
+        if !pair[0].is_finite() || !pair[1].is_finite()
+            || !u.is_finite() || !v.is_finite()
+            || u < -limit || u > limit || v < -limit || v > limit
+        {
+            return false;
+        }
+        shifted.push(u as f32);
+        shifted.push(v as f32);
+    }
+
+    coords.copy_from_slice(&shifted);
+    true
+}

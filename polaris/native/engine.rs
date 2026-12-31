@@ -86,6 +86,15 @@ pub unsafe extern "C" fn polaris_evaluate_binary(
     if !command.bytes().all(|c| (32..=126).contains(&c)) {
         return std::ptr::null_mut();
     }
+    if matches!(command, "uv_offset 1" | "uv_triangles 1" | "uv_planar 1") {
+        let input = std::slice::from_raw_parts(data, len);
+        return run_checked_reply(reply, || {
+            let result = uv_reply(command, input).ok_or("Invalid UV batch")?;
+            println!("{}", result);
+            println!("end");
+            Ok(())
+        });
+    }
     if command == "commands 1" {
         let input = std::slice::from_raw_parts(data, len);
         return run_reply(reply, || {
@@ -128,11 +137,22 @@ pub unsafe extern "C" fn polaris_evaluate_binary(
 }
 
 unsafe fn run_reply<F: FnOnce() + std::panic::UnwindSafe>(reply: *mut Reply, job: F) -> *mut String {
+    run_checked_reply(reply, || {
+        job();
+        Ok(())
+    })
+}
+
+unsafe fn run_checked_reply<F>(reply: *mut Reply, job: F) -> *mut String
+where
+    F: FnOnce() -> Result<(), &'static str> + std::panic::UnwindSafe,
+{
     let result = std::panic::catch_unwind(job);
     OUTPUT_LIMIT.set(MAX_OUTPUT);
     let output = RESPONSE.with(|slot| slot.take());
     let (result, rejected) = match result {
-        Ok(_) if output.ends_with("end\n") => (Box::new(output), 0),
+        Ok(Err(reason)) => (Box::new(reason.to_owned()), 1),
+        Ok(Ok(())) if output.ends_with("end\n") => (Box::new(output), 0),
         Err(payload) => {
             // Preserve domain errors. Do not expose a source path or a partial stream.
             let reason = payload.downcast_ref::<&str>().copied()
@@ -768,4 +788,154 @@ pub unsafe extern "C" fn meldor_nurbs_patch(
         [nu as usize, nv as usize], [ou as usize, ov as usize], closed,
         [rows as usize, cols as usize], std::slice::from_raw_parts_mut(out, (rows * cols) as usize),
     ) as i32
+}
+
+mod uv_arrange;
+
+// SAFETY: the editor passes separate contiguous buffers with three entries per
+// triangle, and a two-float placement point. Only the temporary UVs are writable.
+#[no_mangle]
+pub unsafe extern "C" fn meldor_uv_arrange_triangles(
+    vertices: *const i32, uv: *mut [f32; 2], face_count: i32,
+    axis: i32, align: i32, order: i32, margin: f32, position: *const f32,
+) -> bool {
+    use uv_arrange as ua;
+    if vertices.is_null() || uv.is_null() || position.is_null() ||
+       !(1..=65536).contains(&face_count) {
+        return false;
+    }
+    let n = face_count as usize;
+    let vertices = std::slice::from_raw_parts(vertices, n * 3);
+    let uv = std::slice::from_raw_parts_mut(uv, n * 3);
+    let mut faces = Vec::with_capacity(n);
+    let mut coords = Vec::with_capacity(n);
+    let mut chosen = Vec::with_capacity(n);
+    for (f, t) in vertices.chunks_exact(3).zip(uv.chunks_exact(3)) {
+        if f.iter().any(|&v| v < 0) || f[0] == f[1] || f[1] == f[2] || f[2] == f[0] {
+            return false;
+        }
+        faces.push(vec![f[0] as usize, f[1] as usize, f[2] as usize]);
+        coords.push(t.to_vec());
+        chosen.push(vec![true; 3]);
+    }
+    let how = ua::How {
+        start: ua::START_POINT, point: [*position, *position.add(1)],
+        axis: axis as usize, align: align as usize, order: order as usize, margin,
+    };
+    let sheet = ua::Sheet {faces: &faces, uvs: &coords, chosen: &chosen, sides: &Vec::new()};
+    let result = ua::arrange(&vec![sheet], &how);
+    if result.status != ua::STATUS_DONE || result.islands == 0 ||
+       result.uvs.len() != 1 || result.uvs[0].len() != n ||
+       result.uvs[0].iter().any(|row| row.len() != 3 || row.iter().flatten().any(|x| !x.is_finite())) {
+        return false;
+    }
+    for (dest, row) in uv.chunks_exact_mut(3).zip(&result.uvs[0]) {
+        dest.copy_from_slice(row);
+    }
+    true
+}
+
+mod mesh_support_uv;
+mod normal_image_uv;
+mod parts_uv_read;
+
+// Wire conversion only. All three UV calculations live in the Rattle sources.
+fn uv_reply(command: &str, mut data: &[u8]) -> Option<String> {
+    const MAX_CORNERS: usize = 4_194_304;
+    fn take<const N: usize>(s: &mut &[u8]) -> Option<[u8; N]> {
+        let value = s.get(..N)?.try_into().ok()?;
+        *s = &s[N..];
+        Some(value)
+    }
+    fn point(s: &mut &[u8]) -> Option<[f64; 3]> {
+        let mut value = [0.0; 3];
+        for x in &mut value {
+            *x = f32::from_le_bytes(take(s)?) as f64;
+        }
+        Some(value)
+    }
+    fn append(out: &mut String, value: f32) {
+        const DIGIT: &[u8] = b"0123456789abcdef";
+        for byte in value.to_le_bytes() {
+            out.push(DIGIT[(byte >> 4) as usize] as char);
+            out.push(DIGIT[(byte & 15) as usize] as char);
+        }
+    }
+    let mut out = String::new();
+    match command {
+        "uv_offset 1" => {
+            let du = f64::from_le_bytes(take(&mut data)?);
+            let dv = f64::from_le_bytes(take(&mut data)?);
+            if data.len() % 8 != 0 || data.len() / 8 > MAX_CORNERS {
+                return None;
+            }
+            let mut values = Vec::with_capacity(data.len() / 4);
+            while !data.is_empty() {
+                values.push(f32::from_le_bytes(take(&mut data)?));
+            }
+            if !parts_uv_read::offset_uv(&mut values, du, dv) {
+                return None;
+            }
+            out.reserve(values.len() * 8);
+            for v in values {
+                append(&mut out, v);
+            }
+        }
+        "uv_triangles 1" => {
+            let count = u32::from_le_bytes(take(&mut data)?) as usize;
+            if count > MAX_CORNERS || data.len() < count * 8 {
+                return None;
+            }
+            let n = data.len() - count * 8;
+            if n % 12 != 0 || n / 4 > MAX_CORNERS {
+                return None;
+            }
+            let mut uv = Vec::with_capacity(count * 2);
+            for _ in 0..count * 2 {
+                uv.push(f32::from_le_bytes(take(&mut data)?) as f64);
+            }
+            let mut triangles = Vec::with_capacity(n / 12);
+            while !data.is_empty() {
+                let mut loops = [0; 3];
+                for i in &mut loops {
+                    *i = u32::from_le_bytes(take(&mut data)?) as usize;
+                }
+                triangles.push(loops);
+            }
+            out.reserve(triangles.len() * 48);
+            for tri in normal_image_uv::corners_by_triangle(&uv, &triangles)? {
+                for pair in tri {
+                    append(&mut out, pair[0] as f32);
+                    append(&mut out, pair[1] as f32);
+                }
+            }
+        }
+        "uv_planar 1" => {
+            let mut low = [0.0; 3];
+            let mut size = [0.0; 3];
+            for x in low.iter_mut().chain(size.iter_mut()) {
+                *x = f64::from_le_bytes(take(&mut data)?);
+            }
+            let mut total = 0;
+            let mut corners = Vec::new();
+            while !data.is_empty() {
+                let normal = point(&mut data)?;
+                let count = u32::from_le_bytes(take(&mut data)?) as usize;
+                if count < 3 || count > MAX_CORNERS - total || count > data.len() / 12 {
+                    return None;
+                }
+                total += count;
+                corners.clear();
+                for _ in 0..count {
+                    corners.push(point(&mut data)?);
+                }
+                for pair in mesh_support_uv::project_planar_uv(&corners, normal, low, size).ok()? {
+                    append(&mut out, pair[0] as f32);
+                    append(&mut out, pair[1] as f32);
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some(out)
 }

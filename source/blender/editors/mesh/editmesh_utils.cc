@@ -19,6 +19,7 @@
 #include "BLI_listbase.hh"
 #include "BLI_math_matrix_c.hh"
 #include "BLI_math_vector_c.hh"
+#include "BLI_vector.hh"
 
 #include "BKE_attribute.h"
 #include "BKE_context.hh"
@@ -939,67 +940,62 @@ static bool loop_uv_match(BMLoop *loop,
  * which is being stepped over. Even though every connected face may have a different UV,
  * loops are only stepped onto which match the initial `luv_anchor`.
  *
- * \param edge: Search for `needle` in all loops connected to `edge` (recursively).
+ * \param edge: Search for `needle` in all loops connected to `edge`.
  * \param luv_anchor: The UV of the anchor (vertex that's being stepped around).
  * \param luv_fan: The UV of the outer edge, this changes as the fan is stepped over.
  * \param needle: Search for this loop, also defines the vertex at the center of the face-fan.
- * \param visited: A set of edges to prevent recursing down the same edge multiple times.
+ * \param visited: A set of edges to prevent revisiting the same edge.
  * \param cd_loop_uv_offset: The UV layer.
  * \return true if there are edges that fan between them that are seam-free.
  */
-static bool seam_connected_recursive(BMEdge *edge,
-                                     const float luv_anchor[2],
-                                     const float luv_fan[2],
-                                     const BMLoop *needle,
-                                     Set<const BMEdge *> &visited,
-                                     const int cd_loop_uv_offset)
+static bool seam_connected_walk(BMEdge *edge,
+                                const float luv_anchor[2],
+                                const float luv_fan[2],
+                                const BMLoop *needle,
+                                Set<const BMEdge *> &visited,
+                                const int cd_loop_uv_offset)
 {
   BMVert *anchor = needle->v;
-  BLI_assert(edge->v1 == anchor || edge->v2 == anchor);
+  /* A fan can have thousands of faces. Resume each radial loop in depth-first order
+   * without growing the call stack. Keep the outer UV with its pending loop. */
+  struct Step {
+    BMLoop *loop;
+    const float *fan;
+  };
+  Vector<Step, 16> pending;
+  const auto enter_edge = [&](BMEdge *e, const float *fan) {
+    BLI_assert(e->v1 == anchor || e->v2 == anchor);
+    if (!BM_elem_flag_test(e, BM_ELEM_SEAM) && visited.add(e) && e->l) {
+      pending.append({e->l, fan});
+    }
+  };
 
-  if (BM_elem_flag_test(edge, BM_ELEM_SEAM)) {
-    return false; /* Edge is a seam, don't traverse. */
-  }
+  enter_edge(edge, luv_fan);
+  while (!pending.is_empty()) {
+    const Step step = pending.pop_last();
+    BMLoop *loop = step.loop;
+    if (loop->radial_next != loop->e->l) {
+      pending.append({loop->radial_next, step.fan});
+    }
 
-  if (!visited.add(edge)) {
-    return false; /* Already visited. */
-  }
-
-  BMLoop *loop;
-  BMIter liter;
-  BM_ITER_ELEM (loop, &liter, edge, BM_LOOPS_OF_EDGE) {
     if (loop->v == anchor) {
-      if (!loop_uv_match(loop, luv_anchor, luv_fan, cd_loop_uv_offset)) {
+      if (!loop_uv_match(loop, luv_anchor, step.fan, cd_loop_uv_offset)) {
         continue; /* `loop` is disjoint in UV space. */
       }
-
       if (loop == needle) {
-        return true; /* Success. */
-      }
-
-      const float *luv_far = BM_ELEM_CD_GET_FLOAT_P(loop->prev, cd_loop_uv_offset);
-      if (seam_connected_recursive(
-              loop->prev->e, luv_anchor, luv_far, needle, visited, cd_loop_uv_offset))
-      {
         return true;
       }
+      enter_edge(loop->prev->e, BM_ELEM_CD_GET_FLOAT_P(loop->prev, cd_loop_uv_offset));
     }
     else {
       BLI_assert(loop->next->v == anchor);
-      if (!loop_uv_match(loop, luv_fan, luv_anchor, cd_loop_uv_offset)) {
+      if (!loop_uv_match(loop, step.fan, luv_anchor, cd_loop_uv_offset)) {
         continue; /* `loop` is disjoint in UV space. */
       }
-
       if (loop->next == needle) {
-        return true; /* Success. */
-      }
-
-      const float *luv_far = BM_ELEM_CD_GET_FLOAT_P(loop->next->next, cd_loop_uv_offset);
-      if (seam_connected_recursive(
-              loop->next->e, luv_anchor, luv_far, needle, visited, cd_loop_uv_offset))
-      {
         return true;
       }
+      enter_edge(loop->next->e, BM_ELEM_CD_GET_FLOAT_P(loop->next->next, cd_loop_uv_offset));
     }
   }
 
@@ -1025,13 +1021,13 @@ static bool seam_connected(BMLoop *loop_a,
 
   const float *luv_anchor = BM_ELEM_CD_GET_FLOAT_P(loop_a, cd_loop_uv_offset);
   const float *luv_next_fan = BM_ELEM_CD_GET_FLOAT_P(loop_a->next, cd_loop_uv_offset);
-  bool result = seam_connected_recursive(
+  bool result = seam_connected_walk(
       loop_a->e, luv_anchor, luv_next_fan, loop_b, visited, cd_loop_uv_offset);
   if (!result) {
     /* Search around `loop_a` in the opposite direction, as one of the edges may be delimited by
      * a boundary, seam or disjoint UV, or itself be one of these. See: #103670, #103787. */
     const float *luv_prev_fan = BM_ELEM_CD_GET_FLOAT_P(loop_a->prev, cd_loop_uv_offset);
-    result = seam_connected_recursive(
+    result = seam_connected_walk(
         loop_a->prev->e, luv_anchor, luv_prev_fan, loop_b, visited, cd_loop_uv_offset);
   }
 
