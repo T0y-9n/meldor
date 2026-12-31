@@ -86,7 +86,7 @@ pub unsafe extern "C" fn polaris_evaluate_binary(
     if !command.bytes().all(|c| (32..=126).contains(&c)) {
         return std::ptr::null_mut();
     }
-    if matches!(command, "uv_offset 1" | "uv_triangles 1" | "uv_planar 1") {
+    if matches!(command, "uv_edge_faces 1" | "uv_indexed 1" | "uv_indexed 2" | "uv_offset 1" | "uv_triangles 1" | "uv_planar 1") {
         let input = std::slice::from_raw_parts(data, len);
         return run_checked_reply(reply, || {
             let result = uv_reply(command, input).ok_or("Invalid UV batch")?;
@@ -835,11 +835,15 @@ pub unsafe extern "C" fn meldor_uv_arrange_triangles(
     true
 }
 
+mod uv_edge_faces;
+mod indexed_planar;
+mod uv_bounds;
+mod fused_planar;
 mod mesh_support_uv;
 mod normal_image_uv;
 mod parts_uv_read;
 
-// Wire conversion only. All three UV calculations live in the Rattle sources.
+// Wire conversion only. UV calculations live in the Rattle sources.
 fn uv_reply(command: &str, mut data: &[u8]) -> Option<String> {
     const MAX_CORNERS: usize = 4_194_304;
     fn take<const N: usize>(s: &mut &[u8]) -> Option<[u8; N]> {
@@ -863,6 +867,75 @@ fn uv_reply(command: &str, mut data: &[u8]) -> Option<String> {
     }
     let mut out = String::new();
     match command {
+        "uv_edge_faces 1" => {
+            let ne = u32::from_le_bytes(take(&mut data)?) as usize;
+            let nf = u32::from_le_bytes(take(&mut data)?) as usize;
+            let nc = u32::from_le_bytes(take(&mut data)?) as usize;
+            if ne > MAX_CORNERS || nc > MAX_CORNERS || nf > nc / 3
+                || data.len() != 4 * (nf + 1 + nc) + nf
+            {
+                return None;
+            }
+            let mut starts = Vec::with_capacity(nf + 1);
+            let mut edges = Vec::with_capacity(nc);
+            for _ in 0..=nf {
+                starts.push(u32::from_le_bytes(take(&mut data)?));
+            }
+            for _ in 0..nc {
+                edges.push(u32::from_le_bytes(take(&mut data)?));
+            }
+            let mask = uv_edge_faces::angle_candidates(ne, &starts, &edges, data)?;
+            out.reserve(mask.len());
+            for bit in mask {
+                out.push(if bit == 1 { '1' } else { '0' });
+            }
+        }
+        "uv_indexed 1" | "uv_indexed 2" => {
+            let bounds = if command == "uv_indexed 1" {
+                let mut low = [0.0; 3];
+                let mut size = [0.0; 3];
+                for x in low.iter_mut().chain(size.iter_mut()) {
+                    *x = f64::from_le_bytes(take(&mut data)?);
+                }
+                Some((low, size))
+            } else {
+                None
+            };
+            let nv = u32::from_le_bytes(take(&mut data)?) as usize;
+            let nf = u32::from_le_bytes(take(&mut data)?) as usize;
+            let nc = u32::from_le_bytes(take(&mut data)?) as usize;
+            if !(1..=MAX_CORNERS).contains(&nv) || !(1..=MAX_CORNERS).contains(&nf)
+                || !(3..=MAX_CORNERS).contains(&nc) || nf > nc / 3
+                || data.len() != 12 * nv + 16 * nf + 4 + 4 * nc
+            {
+                return None;
+            }
+            let mut xyz = Vec::with_capacity(3 * nv);
+            let mut normals = Vec::with_capacity(3 * nf);
+            let mut starts = Vec::with_capacity(nf + 1);
+            let mut corners = Vec::with_capacity(nc);
+            for _ in 0..3 * nv {
+                xyz.push(f32::from_le_bytes(take(&mut data)?));
+            }
+            for _ in 0..3 * nf {
+                normals.push(f32::from_le_bytes(take(&mut data)?));
+            }
+            for _ in 0..=nf {
+                starts.push(u32::from_le_bytes(take(&mut data)?));
+            }
+            for _ in 0..nc {
+                corners.push(u32::from_le_bytes(take(&mut data)?));
+            }
+            let pairs = match bounds {
+                Some((low, size)) => indexed_planar::project(&xyz, &normals, &starts, &corners, low, size)?,
+                None => fused_planar::project(&xyz, &normals, &starts, &corners)?,
+            };
+            out.reserve(nc * 16);
+            for [u, v] in pairs {
+                append(&mut out, u);
+                append(&mut out, v);
+            }
+        }
         "uv_offset 1" => {
             let du = f64::from_le_bytes(take(&mut data)?);
             let dv = f64::from_le_bytes(take(&mut data)?);

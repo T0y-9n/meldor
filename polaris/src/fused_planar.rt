@@ -1,0 +1,20 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+/// Map indexed faces using the bounds of all vertices, including loose ones.
+pub fn project(
+    xyz: &[f32],
+    normals: &[f32],
+    starts: &[u32],
+    corners: &[u32],
+) -> Option<Vec<[f32; 2]>> {
+    // Reject oversized vertex buffers before scanning them for bounds.
+    if xyz.len() > 3 * 4_194_304 {
+        return None;
+    }
+    let bounds = crate::uv_bounds::bounds(xyz)?;
+    let low = bounds[0];
+    let high = bounds[1];
+    let size = [high[0] - low[0], high[1] - low[1], high[2] - low[2]];
+    crate::indexed_planar::project(xyz, normals, starts, corners, low, size)
+}

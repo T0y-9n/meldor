@@ -1,11 +1,16 @@
-# Meldor 0.29.16
+# Meldor 0.29.17
 
 Meldor is a Blender 5.3.1 fork for modeling game assets. Build a part from a script, check how it fits, and edit the mesh in the 3D Viewport.
 
-[**Download for Windows x64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.16)  
-[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.16/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.16/meldor/AI.en.md)
+[**Download for Windows x64 and Linux x86_64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.17)
 
-## What's new in 0.29.16
+[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.17/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.17/meldor/AI.en.md)
+
+## What's new in 0.29.17
+
+For scripted parts with automatic planar UVs, Rattle now reads shared vertices directly and identifies which edges need an angle check. Blender still measures those angles. Existing UV coordinates supplied by a script keep their corner order.
+
+## Changes in 0.29.16
 
 In the UV Editor, **Arrange/Align Islands** can now use Rattle on triangulated meshes where many faces meet at a vertex. One example is the cap of a cone with hundreds of sides.
 
@@ -123,7 +128,7 @@ Local commands work offline. Try `rotate 0 0 30` or `scale 1.2 1.2 1.2`. For fre
 
 Use **Start AI Live** only with a trusted local agent. While that session is open, local programs can submit edits directly. Choose **Stop AI Live** when you finish.
 
-The Windows build compiles Meldor’s Rattle geometry modules in Rust compatibility mode.
+Both the Windows and Linux builds compile Meldor’s Rattle geometry modules in Rust compatibility mode. We tested the Linux build on Ubuntu 24.04.
 
 ---
 
@@ -131,8 +136,13 @@ The Windows build compiles Meldor’s Rattle geometry modules in Rust compatibil
 
 MeldorはBlender 5.3.1を基にしたゲーム素材向けの3D造形ソフトです。台本から部品を作り、組み合わせたときの収まりを調べ、3Dビューで形を調整できます。
 
-[**Windows x64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.16)  
-[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.16/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.16/meldor/AI.ja.md)
+[**Windows x64 版と Linux x86_64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.17)
+
+[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.17/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.17/meldor/AI.ja.md)
+
+### 0.29.17 の変更点
+
+台本から部品を作るとき、自動の平面投影では Rattle が共有頂点を直接読み取り、角度の判定が必要な辺を選びます。角度は引き続き Blender が計算します。台本で指定した UV は面の角ごとの順序を保ちます。
 
 ### 0.29.16 の変更点
 
@@ -252,7 +262,7 @@ Build モディファイアでは、各フレームに表示する頂点・辺�
 
 「ライブ操作を開始」は信頼できる外部エージェントと連携するときだけ使ってください。連携中は同じパソコンのプログラムから直接操作できます。使い終わったら「ライブ操作を停止」を押してください。
 
-WindowsではRattleの形状計算モジュールをRust互換モードでビルドします。
+Windows 版と Linux 版では、Rattle の形状計算モジュールを Rust 互換モードでビルドします。Linux 版は Ubuntu 24.04 で動作を確認しました。
 
 ---
 

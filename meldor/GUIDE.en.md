@@ -134,7 +134,11 @@ A .pma design holds the dimensions and construction steps and can be up to 4 MiB
 
 Use the Windows x64 libraries for Blender 5.3.1, Visual Studio 2022 C++ tools, CMake, Python and the Rust MSVC toolchain. Put `rustc` on PATH, enable GMP and `WITH_POLARIS_BOOLEAN=ON`, and build the CMake install target in Release mode. On Windows, rustc compiles the .rt sources written in the Rust dialect of Rattle into a static library linked into the application.
 
-Start `meldor-launcher.exe` in the installation directory. To override the default settings directory, use `MELDOR_USER_CONFIG`. Other operating systems have not been tested.
+Start `meldor-launcher.exe` in the installation directory. To override the default settings directory, use `MELDOR_USER_CONFIG`.
+
+### Running on Linux x86_64
+
+We tested the Linux build on Ubuntu 24.04. Use `unzip` on a Linux filesystem to preserve symbolic links and executable permissions. Open the extracted folder and run `./meldor-launcher`. The interface requires X11 or XWayland and an OpenGL driver. Cycles uses the CPU.
 
 ## Bevel edges and vertices
 

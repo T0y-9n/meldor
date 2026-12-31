@@ -134,7 +134,11 @@ m.restore(g, 0)
 
 Blender 5.3.1 用の Windows x64 ライブラリ、Visual Studio 2022 の C++ ツール、CMake、Python と Rust の MSVC ツールチェーンを用意します。`rustc` にパスを通し、GMP と `WITH_POLARIS_BOOLEAN=ON` を有効にして、CMake で Release の install ターゲットをビルドします。Windows 版では Rattle の Rust 方言で書いた .rt を rustc でコンパイルし、本体に静的リンクします。
 
-インストール先の `meldor-launcher.exe` から起動します。設定先を指定する場合は `MELDOR_USER_CONFIG` などの専用環境変数を使います。ほかの OS は未検証です。
+インストール先の `meldor-launcher.exe` から起動します。設定先を指定する場合は `MELDOR_USER_CONFIG` などの専用環境変数を使います。
+
+### Linux x86_64 版の起動
+
+Linux 版は Ubuntu 24.04 で動作を確認しました。シンボリックリンクと実行権限を保つため、Linux のファイルシステム上で `unzip` を使って展開してください。展開したフォルダーに移動し、`./meldor-launcher` を実行します。画面表示には X11 または XWayland と OpenGL ドライバーが必要です。Cycles は CPU で動作します。
 
 ## 辺と頂点の面取り
 

@@ -1,0 +1,58 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+const MAX_ELEMENTS: usize = 4_194_304;
+
+/// Return 1 only for edges shared by exactly two smooth faces.
+/// A candidate still needs Blender's angle test. Keep the existing edge
+/// smoothness if it passes. Face offsets include the final corner count.
+pub fn angle_candidates(
+    edge_count: usize,
+    starts: &[u32],
+    edges: &[u32],
+    smooth: &[u8],
+) -> Option<Vec<u8>> {
+    let faces = smooth.len();
+    if edge_count > MAX_ELEMENTS
+        || edges.len() > MAX_ELEMENTS
+        || faces > edges.len() / 3
+        || starts.len() != faces + 1
+        || starts[0] != 0
+        || starts[faces] as usize != edges.len()
+    {
+        return None;
+    }
+    for face in 0..faces {
+        let begin = starts[face] as usize;
+        let end = starts[face + 1] as usize;
+        if end > edges.len() || end < begin + 3 || smooth[face] > 1 {
+            return None;
+        }
+    }
+
+    // Count smooth faces up to two. A flat face or a third use permanently
+    // disqualifies the edge (3). Reuse the count buffer for the final mask.
+    let mut state = vec![0u8; edge_count];
+    if faces == 0 {
+        return Some(state);
+    }
+    let mut last_face = vec![u32::MAX; edge_count];
+    for face in 0..faces {
+        for i in starts[face] as usize..starts[face + 1] as usize {
+            let edge = edges[i] as usize;
+            if edge >= edge_count || last_face[edge] == face as u32 {
+                return None;
+            }
+            last_face[edge] = face as u32;
+            if smooth[face] == 0 || state[edge] >= 2 {
+                state[edge] = 3;
+            } else {
+                state[edge] += 1;
+            }
+        }
+    }
+    for edge in 0..edge_count {
+        state[edge] = if state[edge] == 2 { 1 } else { 0 };
+    }
+    Some(state)
+}

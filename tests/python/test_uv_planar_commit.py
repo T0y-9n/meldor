@@ -14,7 +14,7 @@ def state(mesh):
     )
 
 
-def run():
+def run(command_name):
     mesh = bpy.data.meshes.new("Existing")
     mat = bpy.data.materials.new("Plane")
     mesh.from_pydata([(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)], [], [(0, 1, 2), (0, 2, 3)])
@@ -22,10 +22,11 @@ def run():
     original = dispatch.binary_query
 
     def reject(command, payload):
-        assert command == "uv_planar 1"
-        # The first face advertises one corner over the per-request cap.
+        assert command == command_name
+        # Advertise one corner over the per-request cap.
         request = bytearray(payload)
-        request[60:64] = (4194305).to_bytes(4, "little")
+        offset = 8 if command == "uv_indexed 2" else 60
+        request[offset:offset+4] = (4194305).to_bytes(4, "little")
         return original(command, bytes(request))
 
     try:
@@ -58,5 +59,11 @@ def run():
 
 
 if __name__ == "__main__":
-    run()
+    run("uv_indexed 2")
+    limit = dispatch.UV_BATCH_CORNERS
+    try:
+        dispatch.UV_BATCH_CORNERS = 4
+        run("uv_planar 1")
+    finally:
+        dispatch.UV_BATCH_CORNERS = limit
 

@@ -28,6 +28,45 @@ def build_material(name, params):
 _NO_EXPLICIT_UV = object()
 
 
+def _corner_indices(mesh, attribute, field, values):
+    # Read the packed corner buffer in loop order when Blender exposes it.
+    attr = mesh.attributes.get(attribute)
+    if (attr is not None and attr.domain == "CORNER" and attr.data_type == "INT"
+            and len(attr.data) == len(values) and not mesh.is_editmode):
+        attr.data.foreach_get("value", values)
+    else:
+        mesh.loops.foreach_get(field, values)
+
+
+def _indexed_planar(mesh, count):
+    import sys
+    from .dispatch import uv_vectors
+
+    nv, nf, nc = len(mesh.vertices), len(mesh.polygons), len(mesh.loops)
+    if not count:
+        return array("f", [0.0]) * (2 * nc)
+    xyz = array("f", [0.0]) * (3 * nv)
+    normals = array("f", [0.0]) * (3 * nf)
+    starts = array("i", [0]) * nf
+    corners = array("i", [0]) * nc
+    mesh.vertices.foreach_get("co", xyz)
+    mesh.polygons.foreach_get("normal", normals)
+    mesh.polygons.foreach_get("loop_start", starts)
+    _corner_indices(mesh, ".corner_vert", "vertex_index", corners)
+    starts.append(nc)
+    end = starts[count]
+    if sys.byteorder != "little":
+        for values in (xyz, normals, starts, corners):
+            values.byteswap()
+    payload = b"".join((pack("<III", nv, count, end), xyz,
+                        memoryview(normals)[:3 * count], memoryview(starts)[:count + 1],
+                        memoryview(corners)[:end]))
+    uv = uv_vectors("uv_indexed 2", payload, end)
+    if end < nc:
+        uv.extend(array("f", [0.0]) * (2 * (nc - end)))
+    return uv
+
+
 def uv_and_edges(mesh, faces, explicit_uv=_NO_EXPLICIT_UV):
     use_explicit_uv = explicit_uv is not _NO_EXPLICIT_UV
     if use_explicit_uv:
@@ -60,11 +99,19 @@ def uv_and_edges(mesh, faces, explicit_uv=_NO_EXPLICIT_UV):
     if angular:
         angles = [math.atan2(v.co.y, v.co.x) for v in mesh.vertices]
         span = max(angles) - min(angles)
+    from .dispatch import UV_BATCH_CORNERS, uv_vectors
+
+    # Mixed projections and oversized requests still use the streaming batches.
+    if (not angular and not use_explicit_uv and 0 < len(mesh.loops) <= UV_BATCH_CORNERS
+            and 0 < len(mesh.vertices) <= UV_BATCH_CORNERS):
+        from itertools import islice
+        smoothing = list(islice(faces, len(mesh.polygons)))
+        values = _indexed_planar(mesh, len(smoothing))
+        return _commit_uv_and_edges(mesh, values, smoothing)
+
     axes = list(zip(*[tuple(v.co) for v in mesh.vertices]))
     low = list(map(min, axes))
     size = [max(vals) - mn for vals, mn in zip(axes, low)]
-    from .dispatch import UV_BATCH_CORNERS, uv_vectors
-
     values = array('f', [0.0]) * (2 * len(mesh.loops))
     smoothing = []
     planar = bytearray(pack("<6d", *low, *size)) if low else bytearray()
@@ -143,6 +190,77 @@ def uv_and_edges(mesh, faces, explicit_uv=_NO_EXPLICIT_UV):
                 indices.append(i)
     if indices:
         project_batch()
+    return _commit_uv_and_edges(mesh, values, smoothing)
+
+
+def _edge_angle_mask(mesh, smoothing):
+    import sys
+    from .dispatch import UV_BATCH_CORNERS, binary_query
+
+    ne, nf, nc = len(mesh.edges), len(mesh.polygons), len(mesh.loops)
+    if not ne or not nf or max(ne, nc) > UV_BATCH_CORNERS:
+        return None, None
+    # Leave other input types to Blender's own property conversion.
+    if not all(type(value) is bool for value in smoothing):
+        return None, None
+    flags = array("b", smoothing)
+    if len(flags) < nf:
+        existing = array("b", [0]) * nf
+        mesh.polygons.foreach_get("use_smooth", existing)
+        existing[:len(flags)] = flags
+        flags = existing
+    starts = array("i", [0]) * nf
+    edges = array("i", [0]) * nc
+    mesh.polygons.foreach_get("loop_start", starts)
+    _corner_indices(mesh, ".corner_edge", "edge_index", edges)
+    starts.append(nc)
+    if sys.byteorder != "little":
+        starts.byteswap()
+        edges.byteswap()
+    payload = b"".join((pack("<III", ne, nf, nc), starts, edges, flags))
+    mask = binary_query("uv_edge_faces 1", payload)
+    if len(mask) != ne or mask.strip("01"):
+        raise RuntimeError("Invalid UV edge mask")
+    return flags, mask
+
+
+def _write_smoothing(mesh, flags):
+    """Write a complete use_smooth mask through Blender's inverse face attribute."""
+    faces = mesh.polygons
+    if mesh.is_editmode or len(flags) != len(faces) or getattr(flags, "typecode", None) != "b":
+        faces.foreach_set("use_smooth", flags)
+        return
+    if not flags:
+        return
+
+    raw = flags.tobytes()
+    if raw.count(0) + raw.count(1) != len(raw):
+        faces.foreach_set("use_smooth", flags)
+        return
+
+    attr = mesh.attributes.get("sharp_face")
+    if attr is None:
+        # An absent sharp_face means every face is smooth. Let Blender create
+        # the built-in attribute only when a flat face is actually needed.
+        first_flat = raw.find(b"\x00")
+        if first_flat < 0:
+            return
+        faces[first_flat].use_smooth = False
+        attr = mesh.attributes.get("sharp_face")
+
+    if (attr is None or attr.domain != "FACE" or attr.data_type != "BOOLEAN"
+            or len(attr.data) != len(faces)):
+        faces.foreach_set("use_smooth", flags)
+        return
+
+    # Preserve an existing attribute even when all its values become false.
+    # RNA's Boolean buffer fast path expects '?' rather than a signed byte.
+    sharp = raw.translate(bytes.maketrans(b"\x00\x01", b"\x01\x00"))
+    attr.data.foreach_set("value", memoryview(sharp).cast("?"))
+
+
+def _commit_uv_and_edges(mesh, values, smoothing):
+    flags, mask = _edge_angle_mask(mesh, smoothing)
     # Defer mesh changes until every planar face has been accepted.
     layer = mesh.uv_layers.new(name="UVMap")
     if values:
@@ -152,18 +270,29 @@ def uv_and_edges(mesh, faces, explicit_uv=_NO_EXPLICIT_UV):
             layer.uv.foreach_get("vector", initial)
             values[first:] = initial[first:]
         layer.uv.foreach_set("vector", values)
-    for f, smooth in zip(mesh.polygons, smoothing):
-        f.use_smooth = smooth
-    bm = bmesh.new()
-    bm.from_mesh(mesh)
-    bm.normal_update()
-    for e in bm.edges:
-        if (
-            len(e.link_faces) != 2
-            or e.calc_face_angle(0) > 0.55
-            or not all(f.smooth for f in e.link_faces)
-        ):
-            e.smooth = False
-    bm.to_mesh(mesh)
-    bm.free()
+    if flags is None:
+        for f, smooth in zip(mesh.polygons, smoothing):
+            f.use_smooth = smooth
+    elif smoothing:
+        _write_smoothing(mesh, flags)
+    # Only edge flags change. The angle test needs the face normals from import.
+    bm = bmesh.new(use_operators=False)
+    try:
+        bm.from_mesh(mesh, face_normals=True, vertex_normals=False)
+        if mask is not None:
+            # A fresh BMesh retains mesh edge indices. Never clear an existing sharp mark.
+            for e in bm.edges:
+                if mask[e.index] == "0" or e.calc_face_angle(0) > 0.55:
+                    e.smooth = False
+        else:
+            for e in bm.edges:
+                if (
+                    len(e.link_faces) != 2
+                    or e.calc_face_angle(0) > 0.55
+                    or not all(f.smooth for f in e.link_faces)
+                ):
+                    e.smooth = False
+        bm.to_mesh(mesh)
+    finally:
+        bm.free()
     mesh.update()

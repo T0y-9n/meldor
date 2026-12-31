@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Exercise all three compiled commands and track actual calls from Meldor."""
+"""Exercise compiled UV commands and track actual calls from Meldor."""
 from collections import Counter
 from struct import pack
 
@@ -32,7 +32,15 @@ def test():
         _, faces, uv, name = normal_image._surface(obj, graph, target=True)
         assert name == "UVMap" and len(faces) == 2
         assert uv == [[expected[i] for i in face] for face in faces]
-        assert calls == {"uv_planar 1": 1, "uv_offset 1": 1, "uv_triangles 1": 1}, calls
+        # Check both previous input formats as well as the live indexed path.
+        header = pack("<6d", 0, 0, 0, 1, 1, 0)
+        points = pack("<9f", 0, 0, 0, 1, 0, 0, 0, 1, 0)
+        planar = header + pack("<3fI", 0, 0, 1, 3) + points
+        indexed = header + pack("<III", 3, 1, 3) + points + pack("<3f5I", 0, 0, 1, 0, 3, 0, 1, 2)
+        for cmd, data in (("uv_planar 1", planar), ("uv_indexed 1", indexed)):
+            assert list(dispatch.uv_vectors(cmd, data, 3)) == [0, 0, 1, 0, 0, 1]
+        assert calls == {"uv_indexed 2": 1, "uv_edge_faces 1": 1, "uv_indexed 1": 1,
+                         "uv_planar 1": 1, "uv_offset 1": 1, "uv_triangles 1": 1}, calls
         print("PASS native dispatch", dict(calls))
     finally:
         dispatch.binary_query = original
@@ -43,6 +51,9 @@ def test():
         bpy.data.materials.remove(material)
 
     for cmd, payload in (
+        ("uv_indexed 1", indexed[:-1]),
+        ("uv_indexed 2", indexed[48:-1]),
+        ("uv_edge_faces 1", pack("<III", 4, 1, 4)),
         ("uv_offset 1", pack("<ddf", 1, 2, 0.0)),
         ("uv_triangles 1", pack("<IffIII", 1, 0.0, 1.0, 0, 1, 0)),
         ("uv_planar 1", pack("<6d3fI", 0, 0, 0, 1, 1, 1, 0, 0, 1, 3)),

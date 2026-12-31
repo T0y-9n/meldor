@@ -1,0 +1,82 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+const MAX_ELEMENTS: usize = 4_194_304;
+
+fn point(data: &[f32], index: usize) -> [f64; 3] {
+    let i = 3 * index;
+    [
+        f64::from(data[i]),
+        f64::from(data[i + 1]),
+        f64::from(data[i + 2]),
+    ]
+}
+
+/// Project indexed faces in loop order using the bounds of the entire mesh.
+/// The last offset is the total corner count. XYZ and normals are packed triples.
+pub fn project(
+    xyz: &[f32],
+    normals: &[f32],
+    starts: &[u32],
+    corners: &[u32],
+    low: [f64; 3],
+    size: [f64; 3],
+) -> Option<Vec<[f32; 2]>> {
+    let vertices = xyz.len() / 3;
+    let faces = normals.len() / 3;
+    if xyz.len() % 3 != 0
+        || normals.len() % 3 != 0
+        || vertices == 0
+        || vertices > MAX_ELEMENTS
+        || faces == 0
+        || faces > MAX_ELEMENTS
+        || corners.len() > MAX_ELEMENTS
+        || starts.len() != faces + 1
+        || starts[0] != 0
+        || starts[faces] as usize != corners.len()
+    {
+        return None;
+    }
+
+    // Check offsets and indices before allocating the output. Only the triples
+    // for the current face need to be widened and gathered at a time.
+    for face in 0..faces {
+        let begin = starts[face] as usize;
+        let end = starts[face + 1] as usize;
+        if end > corners.len() || end < begin + 3 {
+            return None;
+        }
+    }
+    for index in corners {
+        if *index as usize >= vertices {
+            return None;
+        }
+    }
+    // Unused vertices are part of the same input and must also be finite.
+    for v in xyz {
+        if !v.is_finite() {
+            return None;
+        }
+    }
+
+    let mut result = Vec::with_capacity(corners.len());
+    let mut points = Vec::new();
+    for face in 0..faces {
+        points.clear();
+        for i in starts[face] as usize..starts[face + 1] as usize {
+            points.push(point(xyz, corners[i] as usize));
+        }
+        // The shared projector checks the normal, origin and nonnegative extent.
+        let normal = point(normals, face);
+        let uv = crate::mesh_support_uv::project_planar_uv(&points, normal, low, size).ok()?;
+        for pair in uv {
+            let u = pair[0] as f32;
+            let v = pair[1] as f32;
+            if !u.is_finite() || !v.is_finite() {
+                return None;
+            }
+            result.push([u, v]);
+        }
+    }
+    Some(result)
+}

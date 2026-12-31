@@ -1,0 +1,31 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Global [minimum, maximum] for mesh_support.uv_and_edges, in XYZ order.
+// Leave the subtraction to the caller so it can use the original X maximum.
+pub fn bounds(xyz: &[f32]) -> Option<[[f64; 3]; 2]> {
+    if xyz.is_empty() || xyz.len() % 3 != 0 {
+        return None;
+    }
+
+    let mut low = [xyz[0], xyz[1], xyz[2]];
+    let mut high = low;
+    for point in xyz.chunks_exact(3) {
+        for axis in 0..3 {
+            let v = point[axis];
+            if !v.is_finite() {
+                return None;
+            }
+            // Python min and max keep the first equal value, including signed zero.
+            if v < low[axis] {
+                low[axis] = v;
+            }
+            if v > high[axis] {
+                high[axis] = v;
+            }
+        }
+    }
+    Some([
+        [f64::from(low[0]), f64::from(low[1]), f64::from(low[2])],
+        [f64::from(high[0]), f64::from(high[1]), f64::from(high[2])],
+    ])
+}
