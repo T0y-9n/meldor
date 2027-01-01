@@ -4,6 +4,7 @@
 import hashlib
 import json
 import re
+from itertools import chain
 from array import array
 
 import bpy
@@ -206,10 +207,14 @@ def _build_mesh(name, raw, meshes, mats, materials):
         mesh.materials.append(materials[key])
     if raw["slots"]:
         mesh.polygons.foreach_set("material_index", array("i", raw["materials"]))
-    mesh.polygons.foreach_set("use_smooth", array("b", raw["smooth"]))
+    # from_pydata creates the flat shading attribute. Assign all face flags
+    # in one call instead of opening an attribute writer for every polygon.
+    if any(raw["smooth"]):
+        flat = array("b", (not smooth for smooth in raw["smooth"]))
+        mesh.attributes["sharp_face"].data.foreach_set("value", flat)
     if raw["uvs"]:
         layer = mesh.uv_layers.new(name="UVMap", do_init=False)
-        layer.uv.foreach_set("vector", array("f", (v for pair in raw["uvs"] for v in pair)))
+        layer.uv.foreach_set("vector", array("f", chain.from_iterable(raw["uvs"])))
     for field, prop in (("sharp", "use_edge_sharp"), ("seams", "use_seam")):
         if raw[field]:
             pairs = {tuple(sorted(x)) for x in raw[field]}

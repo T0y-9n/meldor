@@ -82,14 +82,32 @@ def _mesh_stamp(mesh):
         values = array(code, [0]) * (len(items) * width)
         if values:
             items.foreach_get(prop, values)
-        h.update(values.tobytes())
+        h.update(values)
 
-    feed(mesh.vertices, "co", 'f', 3)
-    feed(mesh.edges, "vertices", 'i', 2)
-    feed(mesh.loops, "vertex_index", 'i', 1)
+    # These built-in Blender attributes store the exact data exposed through
+    # the per-element RNA properties. Read them in bulk, in the same order.
+    attrs = mesh.attributes
+    if mesh.vertices:
+        feed(attrs["position"].data, "vector", 'f', 3)
+    if mesh.edges:
+        feed(attrs[".edge_verts"].data, "value", 'i', 2)
+    if mesh.loops:
+        feed(attrs[".corner_vert"].data, "value", 'i', 1)
     feed(mesh.polygons, "loop_start", 'i', 1)
-    feed(mesh.polygons, "material_index", 'i', 1)
-    feed(mesh.polygons, "use_smooth", 'b', 1)
+    if mesh.polygons:
+        materials = attrs.get("material_index")
+        if materials is None:
+            h.update(bytes(len(mesh.polygons) * array("i").itemsize))
+        else:
+            feed(materials.data, "value", 'i', 1)
+        # Blender stores flat shading; use_smooth is its inverse.
+        sharp = attrs.get("sharp_face")
+        if sharp is None:
+            h.update(b"\x01" * len(mesh.polygons))
+        else:
+            flags = array("b", [0]) * len(mesh.polygons)
+            sharp.data.foreach_get("value", flags)
+            h.update(flags.tobytes().translate(bytes.maketrans(b"\0\1", b"\1\0")))
     for attr in sorted(mesh.attributes, key=lambda a: a.name):
         if attr.name.startswith((".select", ".hide", "." + "uv_select")):
             continue

@@ -99,6 +99,8 @@ The reduction can stop short of the target to preserve UV seams and the shape of
 
 ## Review assemblies and bevels
 
+Meldor reads Blender mesh attributes in bulk when checking for hand edits. Modeling scripts also apply face shading in one pass and transfer UV coordinates more efficiently. Saved recipes keep their existing part identifiers.
+
 Modeling scripts now reuse checked mesh data from Rattle to identify unchanged parts. This avoids writing the same arrays as JSON a second time. When you update an older recipe, Meldor checks the saved geometry before upgrading its identifier.
 
 Modeling scripts now count edge uses directly when reporting mesh properties. This reduces the time spent on repeated edits and checks. Meldor computes signed volume only for closed meshes with consistent face orientation.
