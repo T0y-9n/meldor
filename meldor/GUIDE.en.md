@@ -99,6 +99,8 @@ The reduction can stop short of the target to preserve UV seams and the shape of
 
 ## Review assemblies and bevels
 
+UV sphere creation now computes the radius and height once per latitude and the direction once per longitude.
+
 Modeling scripts and material baking now encode mesh and image data in blocks. Saved data and the transfer format are unchanged.
 
 Grid creation now writes face offsets and corners directly into their final arrays, avoiding a temporary allocation per face.

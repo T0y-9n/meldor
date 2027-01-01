@@ -293,20 +293,23 @@ pub fn uv_sphere(name: &[u8], serial: usize, seg: usize, rings: usize, r: f64) -
     };
     let top = 0usize;
     let bottom = rings;
-    let at = |s: usize, k: usize| -> [f64; 3] {
-        let th = 0.5 * TAU * real_of(k) / real_of(rings);
-        let ph = TAU * real_of(s) / real_of(seg);
-        let st = sine(th);
-        [r * st * sine(ph), r * st * cosine(ph), r * cosine(th)]
-    };
-    p.push([0.0, 0.0, r]);
+    // Each latitude uses the same radius and height in every column.
+    // Preserve the original multiplication order and the pole after column zero.
+    let mut profile = Vec::with_capacity(rings - 1);
     for k in 1..rings {
-        p.push(at(0, k));
+        let th = 0.5 * TAU * real_of(k) / real_of(rings);
+        profile.push([r * sine(th), r * cosine(th)]);
     }
-    p.push([0.0, 0.0, -r]);
-    for s in 1..seg {
-        for k in 1..rings {
-            p.push(at(s, k));
+    p.push([0.0, 0.0, r]);
+    for s in 0..seg {
+        let ph = TAU * real_of(s) / real_of(seg);
+        let x = sine(ph);
+        let y = cosine(ph);
+        for ring in &profile {
+            p.push([ring[0] * x, ring[0] * y, ring[1]]);
+        }
+        if s == 0 {
+            p.push([0.0, 0.0, -r]);
         }
     }
     // u of column s: Blender starts at the multiple of 1/seg at or below 0.75.
