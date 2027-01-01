@@ -268,7 +268,7 @@ Use a static mesh with at most 65,536 triangles and one UV map. Apply modifiers 
 
 ## Automatic UVs for curved parts
 
-Meldor now calculates automatic UVs for curved scripted parts in one batch when every face is smooth and the finish is `wide`, `narrow`, `panorama` or `armor`. Each finish keeps its own texture scale and placement. Meldor uses the previous method in Edit Mode, for partial face selections, flat-shaded faces or explicit UVs, and when the mesh exceeds 4,194,304 vertices or 4,194,304 face corners.
+When all faces are smooth, Meldor now calculates vertex and face-center angles in one batch for automatic UVs on curved parts with the `wide`, `narrow`, `panorama` or `armor` finish. Rattle determines the angular span and height range, as well as the number of texture repeats for `armor`. The same meshes qualify for this operation as before. This release also fixes a bug that could collapse the texture into a vertical line when the angular span was very small. Meldor uses the previous method in Edit Mode, for partial face selections, flat-shaded faces or explicit UVs, and when the mesh exceeds 4,194,304 vertices or 4,194,304 face corners.
 
 ## Sharp edges on scripted parts
 

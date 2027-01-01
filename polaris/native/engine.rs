@@ -86,7 +86,7 @@ pub unsafe extern "C" fn polaris_evaluate_binary(
     if !command.bytes().all(|c| (32..=126).contains(&c)) {
         return std::ptr::null_mut();
     }
-    if matches!(command, "uv_curved_indexed 1" | "uv_edge_faces 1" | "uv_edge_faces 2" | "uv_edge_geometry 1" | "uv_indexed 1" | "uv_indexed 2" | "uv_offset 1" | "uv_triangles 1" | "uv_planar 1") {
+    if matches!(command, "uv_curved_indexed 1" | "uv_curved_indexed 2" | "uv_edge_faces 1" | "uv_edge_faces 2" | "uv_edge_geometry 1" | "uv_indexed 1" | "uv_indexed 2" | "uv_offset 1" | "uv_triangles 1" | "uv_planar 1") {
         let input = std::slice::from_raw_parts(data, len);
         return run_checked_reply(reply, || {
             let result = uv_reply(command, input).ok_or("Invalid UV batch")?;
@@ -921,14 +921,19 @@ fn uv_reply(command: &str, mut data: &[u8]) -> Option<String> {
                 out.push(if bit == 1 { '1' } else { '0' });
             }
         }
-        "uv_curved_indexed 1" => {
+        "uv_curved_indexed 1" | "uv_curved_indexed 2" => {
             let kind = u32::from_le_bytes(take(&mut data)?);
             let nv = u32::from_le_bytes(take(&mut data)?) as usize;
             let nf = u32::from_le_bytes(take(&mut data)?) as usize;
             let nc = u32::from_le_bytes(take(&mut data)?) as usize;
-            let repeats = f64::from_le_bytes(take(&mut data)?);
+            let auto = command == "uv_curved_indexed 2";
             if kind > 3 || nv == 0 || nv > MAX_CORNERS || nf == 0 || nf > nc / 3
-                || nc > MAX_CORNERS || data.len() != 20 * nv + 12 * nf + 4 + 4 * nc {
+                || nc > MAX_CORNERS {
+                return None;
+            }
+            let repeats = if auto { None } else { Some(f64::from_le_bytes(take(&mut data)?)) };
+            let extra = if auto { 12 * nf } else { 8 * (nv + nf) };
+            if data.len() != 12 * nv + 4 * (nf + 1 + nc) + extra {
                 return None;
             }
             let mut xyz = Vec::with_capacity(3 * nv);
@@ -939,9 +944,29 @@ fn uv_reply(command: &str, mut data: &[u8]) -> Option<String> {
             for _ in 0..3 * nv { xyz.push(f32::from_le_bytes(take(&mut data)?)); }
             for _ in 0..=nf { starts.push(u32::from_le_bytes(take(&mut data)?)); }
             for _ in 0..nc { corners.push(u32::from_le_bytes(take(&mut data)?)); }
-            for _ in 0..nv { angles.push(f64::from_le_bytes(take(&mut data)?)); }
-            for _ in 0..nf { centers.push(f64::from_le_bytes(take(&mut data)?)); }
-            let values = curved_indexed::project(kind, &xyz, &starts, &corners, &angles, &centers, repeats)?;
+            let values = if let Some(scale) = repeats {
+                for _ in 0..nv { angles.push(f64::from_le_bytes(take(&mut data)?)); }
+                for _ in 0..nf { centers.push(f64::from_le_bytes(take(&mut data)?)); }
+                curved_indexed::project(kind, &xyz, &starts, &corners, &angles, &centers, scale)?
+            } else {
+                // Match math.atan2, including signed zero at the seam. Use the
+                // original Blender centers; polygon averaging order matters.
+                for p in xyz.chunks_exact(3) {
+                    angles.push(f64::from(p[1]).atan2(f64::from(p[0])));
+                }
+                for _ in 0..nf {
+                    let [x, y, z] = point(&mut data)?;
+                    if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                        return None;
+                    }
+                    centers.push(y.atan2(x));
+                }
+                let uv = curved_indexed::project_auto(kind, &xyz, &starts, &corners, &angles, &centers)?;
+                if uv.is_empty() {
+                    return Some("zero_extent".to_owned());
+                }
+                uv
+            };
             out.reserve(16 * nc);
             for value in values { append(&mut out, value); }
         }

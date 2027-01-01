@@ -84,21 +84,11 @@ def _indexed_curved(mesh, kind):
     starts.append(nc)
     _corner_indices(mesh, ".corner_vert", "vertex_index", corners)
 
-    # Keep the platform's atan2 and ties-to-even rounding at the input boundary.
-    angles = array("d", map(math.atan2, xyz[1::3], xyz[0::3]))
-    centers = array("d", map(math.atan2, center_xyz[1::3], center_xyz[0::3]))
-    span = max(angles) - min(angles)
-    z = xyz[2::3]
-    height = max(z) - min(z)
-    if not span or not height:
-        raise ZeroDivisionError("float division by zero")
-    repeats = max(1, round(max(xyz[0::3]) * span / height)) if kind == 3 else 1
     if sys.byteorder != "little":
-        for buf in (xyz, starts, corners, angles, centers):
+        for buf in (xyz, starts, corners, center_xyz):
             buf.byteswap()
-    payload = b"".join((pack("<IIIId", kind, nv, nf, nc, repeats),
-                        xyz, starts, corners, angles, centers))
-    return uv_vectors("uv_curved_indexed 1", payload, nc), (xyz, starts, corners)
+    payload = b"".join((pack("<IIII", kind, nv, nf, nc), xyz, starts, corners, center_xyz))
+    return uv_vectors("uv_curved_indexed 2", payload, nc), (xyz, starts, corners)
 
 
 def uv_and_edges(mesh, faces, explicit_uv=_NO_EXPLICIT_UV):
@@ -143,7 +133,10 @@ def uv_and_edges(mesh, faces, explicit_uv=_NO_EXPLICIT_UV):
 
     if angular:
         angles = [math.atan2(v.co.y, v.co.x) for v in mesh.vertices]
-        span = max(angles) - min(angles)
+        left, right = min(angles), max(angles)
+        span = right - left
+        # Binary32 U spacing reaches a whole unit at 2**23.
+        local = finish in _CURVED_FINISH and max(abs(left), abs(right)) >= span * 8388608
     # Mixed projections and oversized requests still use the streaming batches.
     if (not angular and not use_explicit_uv and 0 < len(mesh.loops) <= UV_BATCH_CORNERS
             and 0 < len(mesh.vertices) <= UV_BATCH_CORNERS):
@@ -209,7 +202,7 @@ def uv_and_edges(mesh, faces, explicit_uv=_NO_EXPLICIT_UV):
                 if abs(p.x) + abs(p.y) < 1e-9:
                     theta = center
                 theta = center + math.remainder(theta - center, math.tau)
-                a = theta / span + 0.5
+                a = (theta - left) / span if local else theta / span + 0.5
                 b = (p.z - low[2]) / size[2]
                 if finish == "armor":
                     a *= repeats

@@ -1,12 +1,16 @@
-# Meldor 0.29.19
+# Meldor 0.29.20
 
 Meldor is a Blender 5.3.1 fork for modeling game assets. Build a part from a script, check how it fits, and edit the mesh in the 3D Viewport.
 
-[**Download for Windows x64 and Linux x86_64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.19)
+[**Download for Windows x64 and Linux x86_64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.20)
 
-[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.19/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.19/meldor/AI.en.md)
+[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.20/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.20/meldor/AI.en.md)
 
-## What's new in 0.29.19
+## What's new in 0.29.20
+
+When all faces are smooth, Meldor now calculates vertex and face-center angles in one batch for automatic UVs on curved parts with the `wide`, `narrow`, `panorama` or `armor` finish. Rattle determines the angular span and height range, as well as the number of texture repeats for `armor`. The same meshes qualify for this operation as before. This release also fixes a bug that could collapse the texture into a vertical line when the angular span was very small.
+
+## Changes in 0.29.19
 
 Meldor now calculates automatic UVs for curved scripted parts in one batch when every face is smooth and the finish is `wide`, `narrow`, `panorama` or `armor`. Each finish keeps its own texture scale and placement. Meldor uses the previous method in Edit Mode, for partial face selections, flat-shaded faces or explicit UVs, and when the mesh exceeds 4,194,304 vertices or 4,194,304 face corners.
 
@@ -144,9 +148,13 @@ Both the Windows and Linux builds compile Meldor’s Rattle geometry modules in 
 
 MeldorはBlender 5.3.1を基にしたゲーム素材向けの3D造形ソフトです。台本から部品を作り、組み合わせたときの収まりを調べ、3Dビューで形を調整できます。
 
-[**Windows x64 版と Linux x86_64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.19)
+[**Windows x64 版と Linux x86_64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.20)
 
-[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.19/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.19/meldor/AI.ja.md)
+[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.20/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.20/meldor/AI.ja.md)
+
+### 0.29.20 の変更点
+
+すべての面が平滑な曲面の部品で、仕上げが `wide`、`narrow`、`panorama`、`armor` のいずれかなら、自動で UV を付けるときに、頂点と面の中心の角度を Meldor 本体でまとめて計算します。角度と高さの範囲、装甲（`armor`）の模様を何回繰り返すかは Rattle で決めます。対象になる部品の条件は変わりません。頂点間の角度の差がごく小さいときに、模様の横幅が潰れて縦線になる不具合も修正しました。
 
 ### 0.29.19 の変更点
 

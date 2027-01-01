@@ -47,6 +47,8 @@ def uv_vectors(command, payload, corners):
     import sys
 
     response = binary_query(command, bytes(payload))
+    if command == "uv_curved_indexed 2" and response == "zero_extent":
+        raise ZeroDivisionError("float division by zero")
     if len(response) != corners * 16:
         raise RuntimeError("Unexpected number of UV coordinates")
     values = array('f')

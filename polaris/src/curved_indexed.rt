@@ -1,7 +1,7 @@
 #![dialect(Rust)]
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Indexed all-smooth skin projection from Meldor 0.29.18 mesh_support.py.
-// Host atan2 values and the single repeat count keep the same branch decisions.
+// Both entry points use the host's binary64 atan2 values.
 
 const MAX_ELEMENTS: usize = 4_194_304;
 
@@ -27,6 +27,54 @@ pub fn project(
     centers: &[f64],
     repeats: f64,
 ) -> Option<Vec<f32>> {
+    if !repeats.is_finite()
+        || repeats < 1.0
+        || (kind != 3 && repeats != 1.0)
+        || crate::numeric::fmod(repeats, 1.0) != 0.0
+    {
+        return None;
+    }
+    project_impl(kind, xyz, starts, corners, angles, centers, Some(repeats))
+}
+
+/// Compute the armor scale from the same whole-mesh bounds as the UVs.
+/// A valid mesh with zero angular span or height returns an empty vector
+/// so the host can restore the original ZeroDivisionError.
+pub fn project_auto(
+    kind: u32,
+    xyz: &[f32],
+    starts: &[u32],
+    corners: &[u32],
+    angles: &[f64],
+    centers: &[f64],
+) -> Option<Vec<f32>> {
+    project_impl(kind, xyz, starts, corners, angles, centers, None)
+}
+
+fn armor_repeats(max_x: f64, span: f64, height: f64) -> f64 {
+    // Preserve Python's multiply-then-divide order and max(1, round(...)).
+    // As in numeric::floor_count, adding 2^52 rounds to nearest, ties to even.
+    // At or above 2^52 every binary64 value is already an integer.
+    let scale = max_x * span / height;
+    let whole = 4_503_599_627_370_496.0;
+    if scale <= 1.0 {
+        1.0
+    } else if scale >= whole {
+        scale
+    } else {
+        (scale + whole) - whole
+    }
+}
+
+fn project_impl(
+    kind: u32,
+    xyz: &[f32],
+    starts: &[u32],
+    corners: &[u32],
+    angles: &[f64],
+    centers: &[f64],
+    supplied: Option<f64>,
+) -> Option<Vec<f32>> {
     let vertices = angles.len();
     let faces = centers.len();
     if kind > 3
@@ -39,10 +87,6 @@ pub fn project(
         || starts.len() != faces + 1
         || starts[0] != 0
         || starts[faces] as usize != corners.len()
-        || !repeats.is_finite()
-        || repeats < 1.0
-        || (kind != 3 && repeats != 1.0)
-        || crate::numeric::fmod(repeats, 1.0) != 0.0
     {
         return None;
     }
@@ -63,17 +107,22 @@ pub fn project(
     }
 
     // Unused vertices also contribute to both ranges. Widen before subtracting.
+    let mut max_x = xyz[0];
     let mut left = angles[0];
     let mut right = angles[0];
     let mut low = f64::from(xyz[2]);
     let mut high = low;
     for i in 0..vertices {
+        let x = xyz[3 * i];
         let angle = angles[i];
         let z = f64::from(xyz[3 * i + 2]);
         if !angle.is_finite() || angle.abs() > pi
-            || !xyz[3 * i].is_finite() || !xyz[3 * i + 1].is_finite() || !z.is_finite()
+            || !x.is_finite() || !xyz[3 * i + 1].is_finite() || !z.is_finite()
         {
             return None;
+        }
+        if x > max_x {
+            max_x = x;
         }
         if angle < left {
             left = angle;
@@ -91,8 +140,18 @@ pub fn project(
     let span = right - left;
     let height = high - low;
     if span == 0.0 || height == 0.0 {
+        if supplied.is_none() {
+            return Some(Vec::new());
+        }
         return None;
     }
+    // At 2^23 the binary32 spacing reaches one whole UV unit. Move
+    // the origin before division so the two ends cannot round together.
+    let local = left.abs() >= span * 8_388_608.0 || right.abs() >= span * 8_388_608.0;
+    let repeats = match supplied {
+        Some(value) => value,
+        None => if kind == 3 { armor_repeats(f64::from(max_x), span, height) } else { 1.0 },
+    };
 
     let mut out = Vec::with_capacity(2 * corners.len());
     for f in 0..faces {
@@ -112,7 +171,7 @@ pub fn project(
                 delta += crate::numeric::TAU;
             }
             let theta = center + delta;
-            let mut a = theta / span + 0.5;
+            let mut a = if local { (theta - left) / span } else { theta / span + 0.5 };
             let mut b = (z - low) / height;
             if kind == 0 {
                 a = (a - 0.5) * 0.656 + 0.5;
