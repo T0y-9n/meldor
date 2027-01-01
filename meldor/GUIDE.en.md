@@ -266,6 +266,10 @@ The original’s longer projected side spans 360 pixels for medium views and 120
 
 Use a static mesh with at most 65,536 triangles and one UV map. Apply modifiers on a copy first. Rigged meshes and shape keys are unsupported. Set up distance switching in the game engine.
 
+## Sharp edges on scripted parts
+
+When Meldor generates UVs for scripted parts, it keeps existing sharp edges. For an edge shared by two smooth faces, it now compares the dot product of the face normals with the cosine of 0.55 radians (about 31.5 degrees). Close to this threshold, rounding can change which edges are marked sharp compared with 0.29.17. Check the shading along shallow folds when you rebuild a part.
+
 ## Unwrap, pack and inspect UVs
 
 In Object Mode, select a mesh and open **Object > UV > UV Unwrap and Pack**. Keep existing seams, fill in missing cuts or let Meldor choose the seams. Set the texture dimensions to control spacing in pixels. The original mesh stays intact.

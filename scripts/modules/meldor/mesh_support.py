@@ -3,9 +3,7 @@ import math
 from array import array
 from struct import pack
 
-import bmesh
 import bpy
-from mathutils import Vector
 
 
 def build_material(name, params):
@@ -44,7 +42,7 @@ def _indexed_planar(mesh, count):
 
     nv, nf, nc = len(mesh.vertices), len(mesh.polygons), len(mesh.loops)
     if not count:
-        return array("f", [0.0]) * (2 * nc)
+        return array("f", [0.0]) * (2 * nc), None
     xyz = array("f", [0.0]) * (3 * nv)
     normals = array("f", [0.0]) * (3 * nf)
     starts = array("i", [0]) * nf
@@ -64,7 +62,8 @@ def _indexed_planar(mesh, count):
     uv = uv_vectors("uv_indexed 2", payload, end)
     if end < nc:
         uv.extend(array("f", [0.0]) * (2 * (nc - end)))
-    return uv
+    # Reuse little-endian buffers for the whole mesh even on a partial projection.
+    return uv, (xyz, starts, corners)
 
 
 def uv_and_edges(mesh, faces, explicit_uv=_NO_EXPLICIT_UV):
@@ -106,8 +105,8 @@ def uv_and_edges(mesh, faces, explicit_uv=_NO_EXPLICIT_UV):
             and 0 < len(mesh.vertices) <= UV_BATCH_CORNERS):
         from itertools import islice
         smoothing = list(islice(faces, len(mesh.polygons)))
-        values = _indexed_planar(mesh, len(smoothing))
-        return _commit_uv_and_edges(mesh, values, smoothing)
+        values, geometry = _indexed_planar(mesh, len(smoothing))
+        return _commit_uv_and_edges(mesh, values, smoothing, geometry)
 
     axes = list(zip(*[tuple(v.co) for v in mesh.vertices]))
     low = list(map(min, axes))
@@ -193,7 +192,31 @@ def uv_and_edges(mesh, faces, explicit_uv=_NO_EXPLICIT_UV):
     return _commit_uv_and_edges(mesh, values, smoothing)
 
 
-def _edge_angle_mask(mesh, smoothing):
+def _read_sharp(mesh):
+    previous = bytearray(len(mesh.edges))
+    attr = mesh.attributes.get("sharp_edge")
+    if attr is not None:
+        if attr.domain != "EDGE" or attr.data_type != "BOOLEAN" or len(attr.data) != len(previous):
+            raise ValueError("Invalid sharp_edge attribute")
+        attr.data.foreach_get("value", memoryview(previous).cast("?"))
+    return previous
+
+
+def _edge_normals(mesh):
+    # Polygon.normal returns +Z for a zero normal. Edit-mode sharp selection
+    # uses the zero vector instead. Never change the UV projection's input.
+    normals = array("f", [0.0]) * (3 * len(mesh.polygons))
+    mesh.polygons.foreach_get("normal", normals)
+    areas = array("f", [0.0]) * len(mesh.polygons)
+    mesh.polygons.foreach_get("area", areas)
+    for face, area in enumerate(areas):
+        if area == 0.0:
+            i = 3 * face
+            normals[i] = normals[i + 1] = normals[i + 2] = 0.0
+    return normals
+
+
+def _edge_sharp_mask(mesh, smoothing, geometry, previous):
     import sys
     from .dispatch import UV_BATCH_CORNERS, binary_query
 
@@ -209,19 +232,82 @@ def _edge_angle_mask(mesh, smoothing):
         mesh.polygons.foreach_get("use_smooth", existing)
         existing[:len(flags)] = flags
         flags = existing
-    starts = array("i", [0]) * nf
+    nv = len(mesh.vertices)
+    if geometry is None:
+        starts = array("i", [0]) * nf
+        mesh.polygons.foreach_get("loop_start", starts)
+        starts.append(nc)
+        if sys.byteorder != "little":
+            starts.byteswap()
+        if nv <= UV_BATCH_CORNERS:
+            xyz = array("f", [0.0]) * (3 * nv)
+            corners = array("i", [0]) * nc
+            mesh.vertices.foreach_get("co", xyz)
+            _corner_indices(mesh, ".corner_vert", "vertex_index", corners)
+            if sys.byteorder != "little":
+                xyz.byteswap()
+                corners.byteswap()
+    else:
+        xyz, starts, corners = geometry
     edges = array("i", [0]) * nc
-    mesh.polygons.foreach_get("loop_start", starts)
     _corner_indices(mesh, ".corner_edge", "edge_index", edges)
-    starts.append(nc)
     if sys.byteorder != "little":
-        starts.byteswap()
         edges.byteswap()
-    payload = b"".join((pack("<III", ne, nf, nc), starts, edges, flags))
-    mask = binary_query("uv_edge_faces 1", payload)
-    if len(mask) != ne or mask.strip("01"):
+    if nv <= UV_BATCH_CORNERS:
+        payload = b"".join((pack("<IIII", ne, nf, nc, nv), starts, edges, flags, xyz, corners, previous))
+        reply = binary_query("uv_edge_geometry 1", payload)
+    else:
+        # Loose vertices can exceed the batch limit even when all faces fit.
+        normals = _edge_normals(mesh)
+        if sys.byteorder != "little":
+            normals.byteswap()
+        payload = b"".join((pack("<III", ne, nf, nc), starts, edges, flags, normals, previous))
+        reply = binary_query("uv_edge_faces 2", payload)
+    if not isinstance(reply, str) or len(reply) != ne or reply.strip("01"):
         raise RuntimeError("Invalid UV edge mask")
-    return flags, mask
+    sharp = reply.encode("ascii").translate(bytes.maketrans(b"01", b"\x00\x01"))
+    if previous != sharp and 1 in previous and any(a > b for a, b in zip(previous, sharp)):
+        raise RuntimeError("Invalid UV edge mask: existing sharp edge cleared")
+    return flags, sharp
+
+
+def _fallback_sharp(mesh, previous, normals):
+    # Outside the batch limit, or after Blender converted non-Boolean face values.
+    # Only a pair of smooth faces can leave an unmarked edge smooth.
+    first = array("i", [-1]) * len(mesh.edges)
+    sharp = bytearray(b"\x01") * len(mesh.edges)
+    # Match the f32 products, additions and cutoff used by the native operation.
+    threshold = array("f", [0.8525245])[0]
+    dot = array("f", [0.0]) * 3
+    polygons, loops = mesh.polygons, mesh.loops
+    for face in polygons:
+        for corner in face.loop_indices:
+            edge = loops[corner].edge_index
+            other = first[edge]
+            if other == -1:
+                first[edge] = face.index
+                continue
+            if other >= 0 and not previous[edge] and face.use_smooth and polygons[other].use_smooth:
+                a, b = 3 * face.index, 3 * other
+                dot[0] = normals[a] * normals[b]
+                dot[1] = normals[a + 1] * normals[b + 1]
+                dot[2] = normals[a + 2] * normals[b + 2]
+                dot[0] += dot[1]
+                dot[0] += dot[2]
+                sharp[edge] = dot[0] < threshold
+            else:
+                sharp[edge] = 1
+            first[edge] = -2
+    return sharp
+
+
+def _write_sharp(mesh, sharp):
+    attr = mesh.attributes.get("sharp_edge")
+    if attr is None:
+        # Only reached when at least one edge needs a new mark.
+        mesh.edges[sharp.index(1)].use_edge_sharp = True
+        attr = mesh.attributes["sharp_edge"]
+    attr.data.foreach_set("value", memoryview(sharp).cast("?"))
 
 
 def _write_smoothing(mesh, flags):
@@ -259,8 +345,9 @@ def _write_smoothing(mesh, flags):
     attr.data.foreach_set("value", memoryview(sharp).cast("?"))
 
 
-def _commit_uv_and_edges(mesh, values, smoothing):
-    flags, mask = _edge_angle_mask(mesh, smoothing)
+def _commit_uv_and_edges(mesh, values, smoothing, geometry=None):
+    previous = _read_sharp(mesh)
+    flags, sharp = _edge_sharp_mask(mesh, smoothing, geometry, previous)
     # Defer mesh changes until every planar face has been accepted.
     layer = mesh.uv_layers.new(name="UVMap")
     if values:
@@ -275,24 +362,8 @@ def _commit_uv_and_edges(mesh, values, smoothing):
             f.use_smooth = smooth
     elif smoothing:
         _write_smoothing(mesh, flags)
-    # Only edge flags change. The angle test needs the face normals from import.
-    bm = bmesh.new(use_operators=False)
-    try:
-        bm.from_mesh(mesh, face_normals=True, vertex_normals=False)
-        if mask is not None:
-            # A fresh BMesh retains mesh edge indices. Never clear an existing sharp mark.
-            for e in bm.edges:
-                if mask[e.index] == "0" or e.calc_face_angle(0) > 0.55:
-                    e.smooth = False
-        else:
-            for e in bm.edges:
-                if (
-                    len(e.link_faces) != 2
-                    or e.calc_face_angle(0) > 0.55
-                    or not all(f.smooth for f in e.link_faces)
-                ):
-                    e.smooth = False
-        bm.to_mesh(mesh)
-    finally:
-        bm.free()
+    if sharp is None:
+        sharp = _fallback_sharp(mesh, previous, _edge_normals(mesh))
+    if sharp != previous:
+        _write_sharp(mesh, sharp)
     mesh.update()

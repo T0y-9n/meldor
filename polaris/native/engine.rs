@@ -86,7 +86,7 @@ pub unsafe extern "C" fn polaris_evaluate_binary(
     if !command.bytes().all(|c| (32..=126).contains(&c)) {
         return std::ptr::null_mut();
     }
-    if matches!(command, "uv_edge_faces 1" | "uv_indexed 1" | "uv_indexed 2" | "uv_offset 1" | "uv_triangles 1" | "uv_planar 1") {
+    if matches!(command, "uv_edge_faces 1" | "uv_edge_faces 2" | "uv_edge_geometry 1" | "uv_indexed 1" | "uv_indexed 2" | "uv_offset 1" | "uv_triangles 1" | "uv_planar 1") {
         let input = std::slice::from_raw_parts(data, len);
         return run_checked_reply(reply, || {
             let result = uv_reply(command, input).ok_or("Invalid UV batch")?;
@@ -836,6 +836,8 @@ pub unsafe extern "C" fn meldor_uv_arrange_triangles(
 }
 
 mod uv_edge_faces;
+mod uv_edge_dot;
+mod uv_face_geometry;
 mod indexed_planar;
 mod uv_bounds;
 mod fused_planar;
@@ -867,12 +869,19 @@ fn uv_reply(command: &str, mut data: &[u8]) -> Option<String> {
     }
     let mut out = String::new();
     match command {
-        "uv_edge_faces 1" => {
+        "uv_edge_faces 1" | "uv_edge_faces 2" | "uv_edge_geometry 1" => {
+            let with_normals = command == "uv_edge_faces 2";
             let ne = u32::from_le_bytes(take(&mut data)?) as usize;
             let nf = u32::from_le_bytes(take(&mut data)?) as usize;
             let nc = u32::from_le_bytes(take(&mut data)?) as usize;
-            if ne > MAX_CORNERS || nc > MAX_CORNERS || nf > nc / 3
-                || data.len() != 4 * (nf + 1 + nc) + nf
+            let geometry = command == "uv_edge_geometry 1";
+            let nv = if geometry { u32::from_le_bytes(take(&mut data)?) as usize } else { 0 };
+            if ne > MAX_CORNERS || nv > MAX_CORNERS || nc > MAX_CORNERS || nf > nc / 3 {
+                return None;
+            }
+            let extra = if geometry { 12 * nv + 4 * nc + ne }
+                        else if with_normals { 12 * nf + ne } else { 0 };
+            if data.len() != 4 * (nf + 1 + nc) + nf + extra
             {
                 return None;
             }
@@ -884,7 +893,28 @@ fn uv_reply(command: &str, mut data: &[u8]) -> Option<String> {
             for _ in 0..nc {
                 edges.push(u32::from_le_bytes(take(&mut data)?));
             }
-            let mask = uv_edge_faces::angle_candidates(ne, &starts, &edges, data)?;
+            let mask = if geometry {
+                let (smooth, mut rest) = data.split_at(nf);
+                let mut xyz = Vec::with_capacity(3 * nv);
+                let mut corners = Vec::with_capacity(nc);
+                for _ in 0..3 * nv {
+                    xyz.push(f32::from_le_bytes(take(&mut rest)?));
+                }
+                for _ in 0..nc {
+                    corners.push(u32::from_le_bytes(take(&mut rest)?));
+                }
+                let normals = uv_face_geometry::normals(&xyz, &starts, &corners)?;
+                uv_edge_dot::sharp(ne, &starts, &edges, smooth, &normals, rest)?
+            } else if with_normals {
+                let (smooth, rest) = data.split_at(nf);
+                let (vectors, previous) = rest.split_at(12 * nf);
+                let normals: Vec<f32> = vectors.chunks_exact(4)
+                    .map(|v| f32::from_le_bytes([v[0], v[1], v[2], v[3]]))
+                    .collect();
+                uv_edge_dot::sharp(ne, &starts, &edges, smooth, &normals, previous)?
+            } else {
+                uv_edge_faces::angle_candidates(ne, &starts, &edges, data)?
+            };
             out.reserve(mask.len());
             for bit in mask {
                 out.push(if bit == 1 { '1' } else { '0' });

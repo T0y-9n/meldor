@@ -1,0 +1,115 @@
+#![dialect(Rust)]
+// SPDX-FileCopyrightText: 2023 Blender Authors
+// SPDX-FileCopyrightText: 2001-2002 NaN Holding BV. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Adapted from Blender 5.3.1 (GPL-2.0-or-later), source/blender/
+// bmesh/intern/bmesh_polygon.cc: BM_face_calc_normal, bm_face_calc_poly_normal
+// blenlib/intern/math_geom.cc: normal_tri_v3, normal_quad_v3
+// blenlib/intern/math_vector_inline.cc: add_newell_cross_v3_v3v3, normalize_v3_v3_length
+// Preserve the single-precision operations and the order of the original loops.
+
+const LIMIT: usize = 4_194_304;
+
+fn point(xyz: &[f32], index: u32) -> [f32; 3] {
+    let i = 3 * index as usize;
+    [xyz[i], xyz[i + 1], xyz[i + 2]]
+}
+
+fn difference(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn face_vector(xyz: &[f32], face: &[u32]) -> [f32; 3] {
+    if face.len() == 3 {
+        let a = point(xyz, face[0]);
+        let b = point(xyz, face[1]);
+        let c = point(xyz, face[2]);
+        return cross(difference(a, b), difference(b, c));
+    }
+    if face.len() == 4 {
+        let a = difference(point(xyz, face[0]), point(xyz, face[2]));
+        let b = difference(point(xyz, face[1]), point(xyz, face[3]));
+        return cross(a, b);
+    }
+    // Newell's first term uses the closing edge.
+    let mut n = [0.0f32; 3];
+    let mut p = point(xyz, face[face.len() - 1]);
+    for id in face {
+        let q = point(xyz, *id);
+        n[0] += (p[1] - q[1]) * (p[2] + q[2]);
+        n[1] += (p[2] - q[2]) * (p[0] + q[0]);
+        n[2] += (p[0] - q[0]) * (p[1] + q[1]);
+        p = q;
+    }
+    n
+}
+
+/// Packed XYZ in, one BMesh normal per face out. Offsets include the final corner count.
+pub fn normals(xyz: &[f32], starts: &[u32], corners: &[u32]) -> Option<Vec<f32>> {
+    let vertices = xyz.len() / 3;
+    if xyz.len() % 3 != 0
+        || vertices > LIMIT
+        || corners.len() > LIMIT
+        || starts.is_empty()
+        || starts.len() - 1 > corners.len() / 3
+        || starts[0] != 0
+        || starts[starts.len() - 1] as usize != corners.len()
+    {
+        return None;
+    }
+    let faces = starts.len() - 1;
+    for i in 0..faces {
+        let start = starts[i] as usize;
+        let end = starts[i + 1] as usize;
+        if end > corners.len() || end < start + 3 {
+            return None;
+        }
+    }
+    for x in xyz {
+        if !x.is_finite() {
+            return None;
+        }
+    }
+    for index in corners {
+        if *index as usize >= vertices {
+            return None;
+        }
+    }
+    let mut out = Vec::with_capacity(3 * faces);
+    for i in 0..faces {
+        let face = &corners[starts[i] as usize..starts[i + 1] as usize];
+        let n = face_vector(xyz, face);
+        if !n[0].is_finite() || !n[1].is_finite() || !n[2].is_finite() {
+            return None;
+        }
+        let d = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
+        if d > 1.0e-35f32 {
+            // Round the length to binary32 before division, as in Blender's
+            // sqrtf path. The shared root requires a finite argument.
+            let factor = if d.is_finite() {
+                let length = crate::numeric::single(crate::numeric::root(f64::from(d)));
+                1.0f32 / length
+            } else {
+                // A finite vector can have an infinite squared length.
+                0.0f32
+            };
+            out.push(n[0] * factor);
+            out.push(n[1] * factor);
+            out.push(n[2] * factor);
+        } else {
+            out.push(0.0);
+            out.push(0.0);
+            out.push(0.0);
+        }
+    }
+    Some(out)
+}
