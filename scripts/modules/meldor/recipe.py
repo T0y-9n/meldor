@@ -2,7 +2,6 @@
 """Replay a local modeling script without reading files or evaluating Python."""
 
 import json
-import math
 import re
 from array import array
 
@@ -40,35 +39,74 @@ def _source(script):
     return script
 
 
-def _index(i, size):
-    return type(i) is int and 0 <= i < size
-
-
 def _vector(row, width):
     return (isinstance(row, list) and len(row) == width and
-            all(type(v) in (int, float) and math.isfinite(v) and abs(v) <= 1e6 for v in row))
+            all(type(v) in (int, float) and -1_000_000 <= v <= 1_000_000 for v in row))
 
 
 def _validate(item):
     points, starts, corners = item["positions"], item["starts"], item["corners"]
     nv, nf, nc = len(points), len(starts) - 1, len(corners)
-    if not (nv >= 3 and nf > 0 and all(_vector(v, 3) for v in points) and
-            starts[0] == 0 and starts[-1] == nc and
-            all(_index(x, nc + 1) for x in starts) and all(_index(x, nv) for x in corners) and
-            all(3 <= b - a == len(set(corners[a:b])) for a, b in zip(starts, starts[1:]))):
+    # Match the sender limits in command_bridge.rs before traversing the payload.
+    if not (3 <= nv <= 262_144 and 1 <= nf <= nc // 3 and nc <= 1_048_576):
         raise ValueError("Invalid face or coordinate")
-    if not (len(item["materials"]) == len(item["smooth"]) == len(item["face_sources"]) == nf and
-            all(_index(i, max(1, len(item["slots"]))) for i in item["materials"]) and
-            all(type(i) is bool for i in item["smooth"]) and
-            all(len(i) == 2 and all(_index(j, 1 << 64) for j in i) for i in item["face_sources"])):
+    if type(starts[0]) is not int or starts[0] != 0 or starts[-1] != nc:
+        raise ValueError("Invalid face or coordinate")
+    for vertex in corners:
+        if type(vertex) is not int or not 0 <= vertex < nv:
+            raise ValueError("Invalid face or coordinate")
+    start = 0
+    for i in range(1, nf + 1):
+        end = starts[i]
+        if type(end) is not int or not start + 3 <= end <= nc:
+            raise ValueError("Invalid face or coordinate")
+        if len(set(corners[start:end])) != end - start:
+            raise ValueError("Invalid face or coordinate")
+        start = end
+
+    # Ordered bounds reject NaN and both infinities without converting large ints.
+    for key, width, count, error in (
+            ("positions", 3, nv, "Invalid face or coordinate"),
+            ("uvs", 2, nc, "Invalid corner data"),
+            ("normals", 3, nc, "Invalid corner data")):
+        rows = item[key]
+        if not rows:
+            continue
+        if len(rows) != count:
+            raise ValueError(error)
+        for row in rows:
+            if not isinstance(row, list) or len(row) != width:
+                raise ValueError(error)
+            for value in row:
+                kind = type(value)
+                if (kind is not float and kind is not int) or not -1_000_000 <= value <= 1_000_000:
+                    raise ValueError(error)
+
+    materials, smooth, sources = item["materials"], item["smooth"], item["face_sources"]
+    if not len(materials) == len(smooth) == len(sources) == nf:
         raise ValueError("Invalid face attributes")
-    for key, width in (("uvs", 2), ("normals", 3)):
-        values = item[key]
-        if values and (len(values) != nc or not all(_vector(v, width) for v in values)):
-            raise ValueError("Invalid corner data")
-    for pair in item["sharp"] + item["seams"]:
-        if len(pair) != 2 or pair[0] == pair[1] or not all(_index(i, nv) for i in pair):
-            raise ValueError("Invalid edge data")
+    slots = max(1, len(item["slots"]))
+    for material in materials:
+        if type(material) is not int or not 0 <= material < slots:
+            raise ValueError("Invalid face attributes")
+    for flag in smooth:
+        if type(flag) is not bool:
+            raise ValueError("Invalid face attributes")
+    for pair in sources:
+        if type(pair) is not list or len(pair) != 2:
+            raise ValueError("Invalid face attributes")
+        obj, face = pair
+        if (type(obj) is not int or type(face) is not int or
+                not 0 <= obj < 1 << 64 or not 0 <= face < 1 << 64):
+            raise ValueError("Invalid face attributes")
+    for edges in (item["sharp"], item["seams"]):
+        for pair in edges:
+            if type(pair) is not list or len(pair) != 2:
+                raise ValueError("Invalid edge data")
+            a, b = pair
+            if (type(a) is not int or type(b) is not int or
+                    not 0 <= a < nv or not 0 <= b < nv or a == b):
+                raise ValueError("Invalid edge data")
 
 
 def _decode(reply):
