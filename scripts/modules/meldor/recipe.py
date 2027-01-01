@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Replay a local modeling script without reading files or evaluating Python."""
 
+import hashlib
 import json
 import re
 from array import array
@@ -109,7 +110,7 @@ def _validate(item):
                 raise ValueError("Invalid edge data")
 
 
-def _decode(reply):
+def _decode(reply, *, geometry_keys=None):
     if reply.startswith("error "):
         reason = reply[6:][:512]
         _reject("Cannot run the script. " + reason, "台本の処理を中止しました。 " + reason)
@@ -119,14 +120,16 @@ def _decode(reply):
         if kind != "recipe" or version != "1" or not 0 <= int(count) <= 128:
             raise ValueError("Unexpected recipe header")
         objects, names = [], set()
+        keys = {}
         for _ in range(int(count)):
             kind, name, slots = next(lines).split()
             if kind != "mesh" or not _NAME.fullmatch(name) or name in names or not 0 <= int(slots) <= 4096:
                 raise ValueError("Unexpected object header")
             names.add(name)
             obj = {"name": name, "slots": []}
-            for key in _FIELDS:
-                data = json.loads(next(lines))
+            fields = [next(lines) for _ in _FIELDS]
+            for key, line in zip(_FIELDS, fields):
+                data = json.loads(line)
                 if not isinstance(data, list):
                     raise ValueError("Expected an array of mesh data")
                 obj[key] = data
@@ -138,12 +141,22 @@ def _decode(reply):
                     raise ValueError("Invalid material")
                 obj["slots"].append((title, color, *factors))
             _validate(obj)
+            if geometry_keys is not None:
+                # The bridge emits one numeric JSON array per line in _FIELDS order.
+                # Hash the validated lines with their boundaries, excluding the report.
+                stamp = hashlib.sha256(parts.pack([name, obj["slots"]]).encode("utf-8"))
+                for line in fields:
+                    stamp.update(b"\n")
+                    stamp.update(line.encode("utf-8"))
+                keys[name] = "wire1:" + stamp.hexdigest()
             objects.append(obj)
         if next(lines) != "report":
             raise ValueError("No command report")
         report = "\n".join(lines)
         if not re.search(r"(?:^|\n)end status=done lines=\d+ objects=" + count + r"\Z", report):
             raise ValueError("Incomplete command report")
+        if geometry_keys is not None:
+            geometry_keys.update(keys)
         return {"objects": objects, "report": report}
     except (StopIteration, TypeError, OverflowError, ValueError) as err:
         raise ValueError("Incomplete modeling result") from err
@@ -217,7 +230,8 @@ def _build_mesh(name, raw, meshes, mats, materials):
 
 
 def _apply(source, label, group=None, original=None):
-    result = command_preview(source)
+    geometry_keys = {}
+    result = _decode(binary_query("commands 1", source.encode("utf-8")), geometry_keys=geometry_keys)
     geom = {"instances": {}, "meshes": {}, "materials": {}}
     for row in result["objects"]:
         name = row["name"]
@@ -227,7 +241,8 @@ def _apply(source, label, group=None, original=None):
     revision = {"source": source, "label": label}
     group, _ = parts.commit(bpy.context, group, geom, [revision], 0,
                             expected=parts.digest(original) if original else None,
-                            storage=_KEY, format_name=_FORMAT, mesh_builder=_build_mesh)
+                            storage=_KEY, format_name=_FORMAT, mesh_builder=_build_mesh,
+                            geometry_keys=geometry_keys)
     return group
 
 

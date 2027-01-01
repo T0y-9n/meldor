@@ -166,9 +166,13 @@ def differences(group, state=None, objects=None):
     return sorted(changed)
 
 
-def _specifications(geo):
-    mesh_keys = {key: digest([mesh, geo["materials"][mesh["material"]]])
-                 for key, mesh in geo["meshes"].items()}
+def _geometry_key(geo, mesh):
+    return digest([mesh, geo["materials"][mesh["material"]]])
+
+
+def _specifications(geo, mesh_keys=None):
+    if mesh_keys is None:
+        mesh_keys = {key: _geometry_key(geo, mesh) for key, mesh in geo["meshes"].items()}
     return {key: {"prototype": pose["mesh"], "geometry": mesh_keys[pose["mesh"]],
                   "pose": digest(pose)} for key, pose in geo["instances"].items()}
 
@@ -231,7 +235,7 @@ def referenced_part(obj):
 
 
 def commit(context, group, geo, revisions, cursor, expected=None, *,
-           storage=KEY, format_name=FORMAT, mesh_builder=None):
+           storage=KEY, format_name=FORMAT, mesh_builder=None, geometry_keys=None):
     """Validate all replacements first, then change only affected objects."""
     if context.mode != 'OBJECT':
         raise ValueError("Return to Object Mode to update an assembly")
@@ -247,7 +251,16 @@ def commit(context, group, geo, revisions, cursor, expected=None, *,
         raise ValueError("The assembly changed after the preview")
     existing = members(group, original) if original else {}
     manual = set(differences(group, original, existing)) if original else set()
-    specs = _specifications(geo)
+    specs = _specifications(geo, geometry_keys)
+    if geometry_keys is not None and original:
+        # Upgrade a saved recipe only after comparing its old key. The in-memory
+        # copy is written together with the revision only if the commit succeeds.
+        for name, spec in specs.items():
+            prior = original["members"].get(name)
+            if prior and not prior["geometry"].startswith("wire1:"):
+                mesh = geo["meshes"][spec["prototype"]]
+                if prior["geometry"] == _geometry_key(geo, mesh):
+                    prior["geometry"] = spec["geometry"]
     changes = _plan_members(specs, original)
     touched = set(changes["update"] + changes["remove"])
     blocked = manual & touched
