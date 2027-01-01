@@ -99,6 +99,8 @@ The reduction can stop short of the target to preserve UV seams and the shape of
 
 ## Review assemblies and bevels
 
+Grid creation now writes face offsets and corners directly into their final arrays, avoiding a temporary allocation per face.
+
 On Windows, checking large meshes for manual edits is faster. Saved checksums remain unchanged.
 
 Modeling scripts now apply flat and smooth shading in one pass. Large meshes also use bulk transfers for integer attributes.

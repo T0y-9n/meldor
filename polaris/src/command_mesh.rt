@@ -62,7 +62,13 @@ pub fn new_object(name: &[u8], serial: usize, positions: Vec<[f64; 3]>, faces: V
         }
         fs.push(corners.len());
     }
-    let nf = faces.len();
+    object_from_corners(name, serial, positions, fs, corners)
+}
+
+// Both callers supply the leading zero and one end offset per face.
+fn object_from_corners(name: &[u8], serial: usize, positions: Vec<[f64; 3]>,
+                       fs: Vec<usize>, corners: Vec<usize>) -> Object {
+    let nf = fs.len() - 1;
     let mut sources = Vec::with_capacity(nf);
     for f in 0..nf {
         sources.push([serial, f]);
@@ -180,18 +186,26 @@ pub fn cube(name: &[u8], serial: usize, size: f64) -> Object {
 // is the 1 x 1 grid).
 pub fn grid(name: &[u8], serial: usize, nx: usize, ny: usize, size: f64) -> Object {
     let h = 0.5 * size;
-    let mut p = Vec::new();
+    let w = nx + 1;
+    let mut p = Vec::with_capacity(w * (ny + 1));
     for j in 0..=ny {
         for i in 0..=nx {
             p.push([-h + size * real_of(i) / real_of(nx), -h + size * real_of(j) / real_of(ny), 0.0]);
         }
     }
-    let w = nx + 1;
-    let mut faces = Vec::new();
-    let mut uvs = Vec::new();
+    let nf = nx * ny;
+    let mut fs = Vec::with_capacity(nf + 1);
+    let mut corners = Vec::with_capacity(4 * nf);
+    let mut uvs = Vec::with_capacity(4 * nf);
+    fs.push(0);
     for j in 0..ny {
         for i in 0..nx {
-            faces.push(vec![j * w + i, j * w + i + 1, (j + 1) * w + i + 1, (j + 1) * w + i]);
+            let first = j * w + i;
+            corners.push(first);
+            corners.push(first + 1);
+            corners.push(first + w + 1);
+            corners.push(first + w);
+            fs.push(corners.len());
             let u0 = real_of(i) / real_of(nx);
             let u1 = real_of(i + 1) / real_of(nx);
             let v0 = real_of(j) / real_of(ny);
@@ -202,7 +216,7 @@ pub fn grid(name: &[u8], serial: usize, nx: usize, ny: usize, size: f64) -> Obje
             uvs.push([u0, v1]);
         }
     }
-    let mut o = new_object(name, serial, p, faces);
+    let mut o = object_from_corners(name, serial, p, fs, corners);
     o.uvs = uvs;
     o
 }
