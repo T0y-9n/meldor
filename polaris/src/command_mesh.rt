@@ -505,47 +505,79 @@ pub fn stats(o: &Object) -> Stats {
             }
         }
     }
-    let uses = edge_uses(o);
-    let mut edges = 0;
-    let mut boundary = 0;
-    let mut nonman = 0;
-    let mut consistent = true;
-    let mut i = 0;
-    while i < uses.len() {
-        let mut j = i + 1;
-        while j < uses.len() && uses[j].0 == uses[i].0 {
-            j += 1;
-        }
-        edges += 1;
-        let n = j - i;
-        if n == 1 {
-            boundary += 1;
-        } else if n > 2 {
-            nonman += 1;
-        } else {
-            // two faces: they must run the edge in opposite directions
-            let c1 = uses[i].2;
-            let c2 = uses[i + 1].2;
-            if o.corners[c1] == o.corners[c2] {
-                consistent = false;
-            }
-        }
-        i = j;
-    }
+    // Group directed uses by the lower endpoint. Each corner links to
+    // the previous use in its group; no ordered edge list is needed here.
+    let nv = o.positions.len();
+    let mut head = vec![NONE; nv];
+    let mut links = Vec::with_capacity(o.corners.len());
     let mut tris = 0;
-    let mut vol = 0.0;
     for f in 0..face_count(o) {
         let a = o.face_starts[f];
         let b = o.face_starts[f + 1];
         tris += b - a - 2;
-        let p0 = o.positions[o.corners[a]];
-        for c in a + 1..b - 1 {
-            let p1 = o.positions[o.corners[c]];
-            let p2 = o.positions[o.corners[c + 1]];
-            vol += dot(p0, cross(p1, p2)) / 6.0;
+        for c in a..b {
+            let next = if c + 1 < b { c + 1 } else { a };
+            let x = o.corners[c];
+            let y = o.corners[next];
+            let (low, high) = if x < y { (x, y) } else { (y, x) };
+            links.push((high, head[low]));
+            head[low] = c;
         }
     }
+
+    // For a fixed low endpoint, the high endpoint identifies the edge.
+    // Keep the first direction and cap the use count at three.
+    let mut uses = vec![(0u8, false); nv];
+    let mut touched = Vec::new();
+    let mut edges = 0;
+    let mut boundary = 0;
+    let mut nonman = 0;
+    let mut consistent = true;
+    for low in 0..nv {
+        let mut c = head[low];
+        while c != NONE {
+            let (high, previous) = links[c];
+            let (count, first_forward) = uses[high];
+            let forward = o.corners[c] == low;
+            if count == 0 {
+                touched.push(high);
+                uses[high] = (1, forward);
+            } else if count == 1 {
+                if first_forward == forward {
+                    consistent = false;
+                }
+                uses[high] = (2, first_forward);
+            } else {
+                uses[high] = (3, first_forward);
+            }
+            c = previous;
+        }
+        edges += touched.len();
+        for high in &touched {
+            if uses[*high].0 == 1 {
+                boundary += 1;
+            } else if uses[*high].0 == 3 {
+                nonman += 1;
+            }
+            uses[*high] = (0, false);
+        }
+        touched.clear();
+    }
+
     let closed = boundary == 0 && nonman == 0 && consistent && face_count(o) > 0;
+    let mut vol = 0.0;
+    if closed {
+        for f in 0..face_count(o) {
+            let a = o.face_starts[f];
+            let b = o.face_starts[f + 1];
+            let p0 = o.positions[o.corners[a]];
+            for c in a + 1..b - 1 {
+                let p1 = o.positions[o.corners[c]];
+                let p2 = o.positions[o.corners[c + 1]];
+                vol += dot(p0, cross(p1, p2)) / 6.0;
+            }
+        }
+    }
     Stats {
         vertices: o.positions.len(),
         faces: face_count(o),
@@ -554,7 +586,7 @@ pub fn stats(o: &Object) -> Stats {
         boundary_edges: boundary,
         nonmanifold_edges: nonman,
         closed: closed,
-        volume: if closed { vol } else { 0.0 },
+        volume: vol,
         lo: lo,
         hi: hi,
     }

@@ -1,12 +1,16 @@
-# Meldor 0.29.24
+# Meldor 0.29.25
 
 Meldor is a Blender 5.3.1 fork for modeling game assets. Build a part from a script, check how it fits, and edit the mesh in the 3D Viewport.
 
-[**Download for Windows x64 and Linux x86_64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.24)
+[**Download for Windows x64 and Linux x86_64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.25)
 
-[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.24/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.24/meldor/AI.en.md)
+[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.25/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.25/meldor/AI.en.md)
 
-## What's new in 0.29.24
+## What's new in 0.29.25
+
+Modeling scripts now count edge uses directly when reporting mesh properties. This reduces the time spent on repeated edits and checks. Meldor computes signed volume only for closed meshes with consistent face orientation.
+
+## Changes in 0.29.24
 
 The rotate command in modeling scripts now accepts large angles throughout its documented range. For example, rotate A z 6000 now gives the same orientation as rotate A z 240. The angle must be strictly between -36,000 and 36,000 degrees.
 
@@ -164,9 +168,13 @@ Both the Windows and Linux builds compile Meldor’s Rattle geometry modules in 
 
 MeldorはBlender 5.3.1を基にしたゲーム素材向けの3D造形ソフトです。台本から部品を作り、組み合わせたときの収まりを調べ、3Dビューで形を調整できます。
 
-[**Windows x64 版と Linux x86_64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.24)
+[**Windows x64 版と Linux x86_64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.25)
 
-[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.24/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.24/meldor/AI.ja.md)
+[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.25/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.25/meldor/AI.ja.md)
+
+### 0.29.25 の変更点
+
+造形台本で形状を報告するとき、辺を並べ替えずに面ごとの使用回数を数えるようにしました。連続して編集や検査を行うときの集計時間を短縮します。符号付き体積は、面の向きがそろった閉じた形状だけで計算します。
 
 ### 0.29.24 の変更点
 
