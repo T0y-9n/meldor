@@ -364,11 +364,13 @@ def _build_packed(name, raw, meshes, mats, materials):
     # The decoder limits all indices to the signed RNA range. Reinterpret the
     # native uint32 buffers without modifying or requiring writable input.
     def indices(values):
-        return np.ascontiguousarray(values, dtype=np.uint32).view(np.int32)
+        return np.ascontiguousarray(values, dtype=np.uint32).view(np.intc)
 
     mesh.polygons.foreach_set("loop_start", indices(starts[:-1]))
     attrs[".corner_vert"].data.foreach_set("value", indices(corners))
-    mesh.shade_flat()
+    # Write the requested shading once, including all-flat and all-smooth meshes.
+    sharp = attrs.new("sharp_face", 'BOOLEAN', 'FACE')
+    sharp.data.foreach_set("value", np.logical_not(raw["smooth"]))
     mesh.update(calc_edges=True, calc_edges_loose=False)
 
     for slot in raw["slots"]:
@@ -381,8 +383,6 @@ def _build_packed(name, raw, meshes, mats, materials):
         if material is None:
             material = attrs.new("material_index", 'INT', 'FACE')
         material.data.foreach_set("value", indices(raw["materials"]))
-    if raw["smooth"].any():
-        attrs["sharp_face"].data.foreach_set("value", np.logical_not(raw["smooth"]))
     if len(raw["uvs"]):
         layer = mesh.uv_layers.new(name="UVMap", do_init=False)
         layer.uv.foreach_set("vector", np.ascontiguousarray(raw["uvs"], dtype=np.float32).ravel())
@@ -397,7 +397,7 @@ def _build_packed(name, raw, meshes, mats, materials):
         if not len(raw[field]):
             continue
         if edge_ids is None:
-            endpoints = np.empty((len(mesh.edges), 2), dtype=np.int32)
+            endpoints = np.empty((len(mesh.edges), 2), dtype=np.intc)
             attrs[".edge_verts"].data.foreach_get("value", endpoints.ravel())
             edge_ids = edge_keys(endpoints)
             del endpoints
@@ -417,7 +417,7 @@ def _build_packed(name, raw, meshes, mats, materials):
 
     for i, label in enumerate(("meldor_source_object", "meldor_source_face")):
         source = raw["face_sources"][:, i]
-        values = source.astype(np.int32)
+        values = source.astype(np.intc)
         values[source > 2147483647] = -1
         attr = attrs.new(label, 'INT', 'FACE')
         attr.data.foreach_set("value", values)

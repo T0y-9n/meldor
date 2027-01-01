@@ -99,6 +99,8 @@ The reduction can stop short of the target to preserve UV seams and the shape of
 
 ## Review assemblies and bevels
 
+Modeling scripts now apply flat and smooth shading in one pass. Large meshes also use bulk transfers for integer attributes.
+
 When you apply a modeling script, Meldor now transfers mesh data in arrays. When you first update a saved script from an earlier version, Meldor checks both formats before replacing any parts.
 
 Meldor reads Blender mesh attributes in bulk when checking for hand edits. Modeling scripts also apply face shading in one pass and transfer UV coordinates more efficiently. Saved recipes keep their existing part identifiers.
