@@ -1,12 +1,16 @@
-# Meldor 0.29.20
+# Meldor 0.29.21
 
 Meldor is a Blender 5.3.1 fork for modeling game assets. Build a part from a script, check how it fits, and edit the mesh in the 3D Viewport.
 
-[**Download for Windows x64 and Linux x86_64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.20)
+[**Download for Windows x64 and Linux x86_64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.21)
 
-[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.20/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.20/meldor/AI.en.md)
+[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.21/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.21/meldor/AI.en.md)
 
-## What's new in 0.29.20
+## What's new in 0.29.21
+
+Creating or updating an assembly now computes each part’s geometry and pose fingerprints once. Meldor uses those same values to identify changes and save the assembly. This also speeds up large grid recipes. The checks that protect hand edits and external references still apply.
+
+## Changes in 0.29.20
 
 When all faces are smooth, Meldor now calculates vertex and face-center angles in one batch for automatic UVs on curved parts with the `wide`, `narrow`, `panorama` or `armor` finish. Rattle determines the angular span and height range, as well as the number of texture repeats for `armor`. The same meshes qualify for this operation as before. This release also fixes a bug that could collapse the texture into a vertical line when the angular span was very small.
 
@@ -148,9 +152,13 @@ Both the Windows and Linux builds compile Meldor’s Rattle geometry modules in 
 
 MeldorはBlender 5.3.1を基にしたゲーム素材向けの3D造形ソフトです。台本から部品を作り、組み合わせたときの収まりを調べ、3Dビューで形を調整できます。
 
-[**Windows x64 版と Linux x86_64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.20)
+[**Windows x64 版と Linux x86_64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.21)
 
-[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.20/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.20/meldor/AI.ja.md)
+[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.21/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.21/meldor/AI.ja.md)
+
+### 0.29.21 の変更点
+
+部品の組み立てや更新で、形状と配置を識別する値を一度だけ計算し、変更の判定と保存の両方に使います。大きな格子を作る造形台本でも処理時間が短くなります。手作業で編集した部品や外部から参照されている部品の保護は引き続き有効です。
 
 ### 0.29.20 の変更点
 

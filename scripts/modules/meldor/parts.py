@@ -174,8 +174,11 @@ def _specifications(geo):
 
 
 def plan(geo, state=None):
+    return _plan_members(_specifications(geo), state)
+
+
+def _plan_members(after, state):
     before = state["members"] if state else {}
-    after = _specifications(geo)
     shared = before.keys() & after.keys()
     changed = [k for k in shared if any(before[k][f] != after[k][f] for f in after[k])]
     return {"add": sorted(after.keys() - before.keys()), "remove": sorted(before.keys() - after.keys()),
@@ -244,7 +247,8 @@ def commit(context, group, geo, revisions, cursor, expected=None, *,
         raise ValueError("The assembly changed after the preview")
     existing = members(group, original) if original else {}
     manual = set(differences(group, original, existing)) if original else set()
-    changes = plan(geo, original)
+    specs = _specifications(geo)
+    changes = _plan_members(specs, original)
     touched = set(changes["update"] + changes["remove"])
     blocked = manual & touched
     if blocked:
@@ -268,7 +272,7 @@ def commit(context, group, geo, revisions, cursor, expected=None, *,
         raise ValueError("Too many objects for one assembly")
     saved = original["members"] if original else {}
     state = {"id": original["id"] if original else uuid4().hex, "format": format_name,
-             "cursor": cursor, "revisions": revisions, "members": _specifications(geo)}
+             "cursor": cursor, "revisions": revisions, "members": specs}
     meshes, materials = {}, {}
     for key, obj in existing.items():
         prev = saved[key]

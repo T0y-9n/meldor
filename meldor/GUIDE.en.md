@@ -99,6 +99,8 @@ The reduction can stop short of the target to preserve UV seams and the shape of
 
 ## Review assemblies and bevels
 
+Creating or updating an assembly now computes each part’s geometry and pose fingerprints once. Meldor uses those same values to identify changes and save the assembly. This also speeds up large grid recipes. The checks that protect hand edits and external references still apply.
+
 Use **Compare** in the top bar to adjust an assembly or preview a bevel. In the detailed view, you can switch base color, normal, roughness, metallic and emission images on and off separately. The detailed view and UV grid use a simplified shader. Check complex materials and transparency in the regular viewport too.
 
 Applying a change to an assembly updates only the affected parts. Protected parts block the change. Bevel creates a copy beside the original.
