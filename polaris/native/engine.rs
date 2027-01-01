@@ -95,11 +95,12 @@ pub unsafe extern "C" fn polaris_evaluate_binary(
             Ok(())
         });
     }
-    if command == "commands 1" {
+    if matches!(command, "commands 1" | "commands 2") {
         let input = std::slice::from_raw_parts(data, len);
-        return run_reply(reply, || {
-            command_bridge::execute(input);
+        return run_checked_reply(reply, || {
+            command_bridge::execute(input, command == "commands 2")?;
             println!("end");
+            Ok(())
         });
     }
     if command == "bloom 1" {

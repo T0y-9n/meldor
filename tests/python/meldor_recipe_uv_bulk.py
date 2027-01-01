@@ -15,18 +15,19 @@ import sys
 
 
 def raw_mesh(uvs: list[tuple[float, float]]) -> dict:
+    import numpy as np
     return {
-        "positions": [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)],
-        "starts": [0, 3, 6],
-        "corners": [0, 1, 2, 0, 2, 3],
+        "positions": np.array([(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)], dtype="<f8"),
+        "starts": np.array([0, 3, 6], dtype="<u4"),
+        "corners": np.array([0, 1, 2, 0, 2, 3], dtype="<u4"),
         "slots": [],
-        "materials": [],
-        "smooth": [False, False],
-        "uvs": uvs,
-        "sharp": [],
-        "seams": [],
-        "normals": [],
-        "face_sources": [(0, 0), (0, 1)],
+        "materials": np.zeros(2, dtype="<u4"),
+        "smooth": np.zeros(2, dtype="u1"),
+        "uvs": np.asarray(uvs, dtype="<f8").reshape(-1, 2),
+        "sharp": np.empty((0, 2), dtype="<u4"),
+        "seams": np.empty((0, 2), dtype="<u4"),
+        "normals": np.empty((0, 3), dtype="<f8"),
+        "face_sources": np.array([(0, 0), (0, 1)], dtype="<u8"),
     }
 
 
@@ -40,7 +41,7 @@ def main() -> None:
     sys.path.insert(0, str(modules))
 
     import bpy
-    from meldor.recipe import _build_mesh
+    from meldor.recipe import _build_packed
     recipe_module = importlib.import_module("meldor.recipe")
 
     if Path(recipe_module.__file__).resolve() != modules / "meldor" / "recipe.py":
@@ -56,7 +57,7 @@ def main() -> None:
         meshes = []
         mesh = None
         try:
-            mesh = _build_mesh("Meldor recipe UV test " + name, raw_mesh(uvs), meshes, [], {})
+            mesh = _build_packed("Meldor recipe UV test " + name, raw_mesh(uvs), meshes, [], {})
             if name == "with_uv":
                 layer = mesh.uv_layers.get("UVMap")
                 if layer is None or len(layer.uv) != len(expected) // 2:
@@ -73,7 +74,7 @@ def main() -> None:
             if mesh is not None:
                 bpy.data.meshes.remove(mesh)
 
-    print("OK: _build_mesh preserves UV corner values, shared-point seams, and empty input")
+    print("OK: _build_packed preserves UV corner values, shared-point seams, and empty input")
 
 
 if __name__ == "__main__":

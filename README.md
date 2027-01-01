@@ -1,12 +1,16 @@
-# Meldor 0.29.27
+# Meldor 0.29.28
 
 Meldor is a Blender 5.3.1 fork for modeling game assets. Build a part from a script, check how it fits, and edit the mesh in the 3D Viewport.
 
-[**Download for Windows x64 and Linux x86_64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.27)
+[**Download for Windows x64 and Linux x86_64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.28)
 
-[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.27/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.27/meldor/AI.en.md)
+[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.28/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.28/meldor/AI.en.md)
 
-## What's new in 0.29.27
+## What's new in 0.29.28
+
+When you apply a modeling script, Meldor now transfers mesh data in arrays. When you first update a saved script from an earlier version, Meldor checks both formats before replacing any parts.
+
+## Changes in 0.29.27
 
 Meldor reads Blender mesh attributes in bulk when checking for hand edits. Modeling scripts also apply face shading in one pass and transfer UV coordinates more efficiently. Saved recipes keep their existing part identifiers.
 
@@ -176,9 +180,13 @@ Both the Windows and Linux builds compile Meldor’s Rattle geometry modules in 
 
 MeldorはBlender 5.3.1を基にしたゲーム素材向けの3D造形ソフトです。台本から部品を作り、組み合わせたときの収まりを調べ、3Dビューで形を調整できます。
 
-[**Windows x64 版と Linux x86_64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.27)
+[**Windows x64 版と Linux x86_64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.28)
 
-[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.27/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.27/meldor/AI.ja.md)
+[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.28/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.28/meldor/AI.ja.md)
+
+### 0.29.28 の変更点
+
+造形台本の適用時に、メッシュのデータを配列でまとめて転送するようにしました。旧版で保存した台本を初めて更新するときは、部品を置き換える前に新旧の形式で形状を照合します。
 
 ### 0.29.27 の変更点
 

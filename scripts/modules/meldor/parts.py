@@ -253,7 +253,8 @@ def referenced_part(obj):
 
 
 def commit(context, group, geo, revisions, cursor, expected=None, *,
-           storage=KEY, format_name=FORMAT, mesh_builder=None, geometry_keys=None):
+           storage=KEY, format_name=FORMAT, mesh_builder=None, geometry_keys=None,
+           previous_keys=None):
     """Validate all replacements first, then change only affected objects."""
     if context.mode != 'OBJECT':
         raise ValueError("Return to Object Mode to update an assembly")
@@ -270,15 +271,13 @@ def commit(context, group, geo, revisions, cursor, expected=None, *,
     existing = members(group, original) if original else {}
     manual = set(differences(group, original, existing)) if original else set()
     specs = _specifications(geo, geometry_keys)
-    if geometry_keys is not None and original:
-        # Upgrade a saved recipe only after comparing its old key. The in-memory
-        # copy is written together with the revision only if the commit succeeds.
+    if previous_keys and original:
+        # Update the in-memory key only after the saved representation matches.
+        # The new key persists only when the whole edit succeeds.
         for name, spec in specs.items():
             prior = original["members"].get(name)
-            if prior and not prior["geometry"].startswith("wire1:"):
-                mesh = geo["meshes"][spec["prototype"]]
-                if prior["geometry"] == _geometry_key(geo, mesh):
-                    prior["geometry"] = spec["geometry"]
+            if prior and prior["geometry"] == previous_keys.get(name):
+                prior["geometry"] = spec["geometry"]
     changes = _plan_members(specs, original)
     touched = set(changes["update"] + changes["remove"])
     blocked = manual & touched

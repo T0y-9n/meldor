@@ -4,8 +4,6 @@
 import hashlib
 import json
 import re
-from itertools import chain
-from array import array
 
 import bpy
 
@@ -194,49 +192,268 @@ def _material(slot, created):
     return mat
 
 
-def _build_mesh(name, raw, meshes, mats, materials):
+def _decode_packed(reply, *, geometry_keys=None):
+    """Read a commands 2 reply. The arrays are immutable views of decoded bytes."""
+    import base64
+    import numpy as np
+
+    if not isinstance(reply, str) or len(reply) > 128 * 1024 * 1024:
+        raise ValueError("Incomplete modeling result")
+    if reply.startswith("error "):
+        reason = reply[6:518]
+        _reject("Cannot run the script. " + reason, "台本の処理を中止しました。 " + reason)
+
+    offset = 0
+
+    def line():
+        # Keep empty fields. Do not allocate a list for the entire reply.
+        nonlocal offset
+        end = reply.find("\n", offset)
+        if end < 0:
+            raise ValueError("Missing record")
+        value = reply[offset:end]
+        offset = end + 1
+        return value
+
+    def field(dtype, width, limit):
+        text = line()
+        stride = np.dtype(dtype).itemsize * width
+        if len(text) % 4 or len(text) > 4 * ((limit * stride + 2) // 3):
+            raise ValueError("Invalid field size")
+        encoded = text.encode("ascii")
+        data = base64.b64decode(encoded, validate=True)
+        if len(data) % stride or len(data) > limit * stride:
+            raise ValueError("Invalid field size")
+        # Strict decoding checks the alphabet but can still accept nonzero pad bits.
+        tail = len(data) % 3
+        if len(encoded) != 4 * ((len(data) + 2) // 3) or (
+                tail and encoded[-4:] != base64.b64encode(data[-tail:])):
+            raise ValueError("Invalid field padding")
+        if geometry_keys is not None:
+            fields.append(encoded)
+        values = np.frombuffer(data, dtype=dtype)
+        return values if width == 1 else values.reshape(-1, width)
+
+    def check_faces(starts, corners, nv):
+        nc = len(corners)
+        if (len(starts) < 2 or starts[0] != 0 or starts[-1] != nc or
+                starts.max() > nc or nc < 3 or corners.max() >= nv):
+            raise ValueError("Invalid face or coordinate")
+        # Subtract as signed integers only after bounding every offset.
+        sizes = np.diff(starts.astype(np.int32))
+        width = int(sizes.min())
+        if width < 3:
+            raise ValueError("Invalid face or coordinate")
+        if width * len(sizes) == nc:
+            # All faces have the same size. Sort each face independently.
+            ordered = np.sort(corners.reshape(-1, width), axis=1)
+        else:
+            # A vertex can occur on different faces. Tag it with the face index.
+            ordered = np.repeat(np.arange(len(sizes), dtype=np.uint64), sizes)
+            ordered <<= 18  # the vertex count never exceeds 2**18
+            ordered |= corners
+            ordered.sort()
+        if np.any(ordered[..., 1:] == ordered[..., :-1]):
+            raise ValueError("Repeated face vertex")
+
+    def edge_ids(a, b):
+        return (np.minimum(a, b).astype(np.uint64) << 18) | np.maximum(a, b)
+
+    def check_edges(starts, corners, nv, sharp, seams):
+        if not len(sharp) and not len(seams):
+            return
+        following = np.roll(corners, -1)
+        following[starts[1:] - 1] = corners[starts[:-1]]
+        edges = edge_ids(corners, following)
+        edges.sort()
+        for pairs in (sharp, seams):
+            if not len(pairs):
+                continue
+            a, b = pairs.T
+            if pairs.max() >= nv or np.any(a == b):
+                raise ValueError("Invalid edge data")
+            marked = edge_ids(a, b)
+            indices = np.searchsorted(edges, marked)
+            if indices.max() >= len(edges) or np.any(edges[indices] != marked):
+                raise ValueError("Edge marking refers to a missing edge")
+
+    try:
+        kind, version, count = line().split()
+        if (kind != "recipe" or version != "2" or not re.fullmatch(r"[0-9]{1,3}", count)
+                or int(count) > 128):
+            raise ValueError("Unexpected recipe header")
+        objects, names, keys = [], set(), {}
+        points_left, corners_left = 262_144, 1_048_576
+        for _ in range(int(count)):
+            kind, name, slots = line().split()
+            if (kind != "mesh" or not _NAME.fullmatch(name) or name in names
+                    or not re.fullmatch(r"[0-9]{1,4}", slots) or int(slots) > 4096):
+                raise ValueError("Unexpected object header")
+            names.add(name)
+            fields = []
+            points = field("<f8", 3, points_left)
+            starts = field("<u4", 1, corners_left // 3 + 1)
+            corners = field("<u4", 1, corners_left)
+            nv, nf, nc = len(points), len(starts) - 1, len(corners)
+            if nv < 3 or not 1 <= nf <= nc // 3:
+                raise ValueError("Invalid face or coordinate")
+            points_left -= nv
+            corners_left -= nc
+            check_faces(starts, corners, nv)
+            materials = field("<u4", 1, nf)
+            uvs = field("<f8", 2, nc)
+            sharp = field("<u4", 2, nc)
+            seams = field("<u4", 2, nc)
+            smooth = field("u1", 1, nf)
+            normals = field("<f8", 3, nc)
+            sources = field("<u8", 2, nf)
+            if (len(materials) != nf or len(smooth) != nf or len(sources) != nf or
+                    materials.max() >= max(1, int(slots)) or smooth.max() > 1):
+                raise ValueError("Invalid face attributes")
+            if len(uvs) not in (0, nc) or len(normals) not in (0, nc):
+                raise ValueError("Invalid corner data")
+            for values in (points, uvs, normals):
+                # min/max propagate NaN. Ordered comparisons also reject infinities.
+                if len(values) and not (values.min() >= -1_000_000 and values.max() <= 1_000_000):
+                    raise ValueError("Invalid face or coordinate")
+            check_edges(starts, corners, nv, sharp, seams)
+            obj = dict(name=name, slots=[], positions=points, starts=starts, corners=corners,
+                       materials=materials, uvs=uvs, sharp=sharp, seams=seams, smooth=smooth,
+                       normals=normals, face_sources=sources)
+            for _ in range(int(slots)):
+                kind, title = line().split()
+                color, factors = json.loads(line()), json.loads(line())
+                if (kind != "slot" or not _NAME.fullmatch(title) or not _vector(color, 4) or
+                        not _vector(factors, 2) or not all(0 <= x <= 1 for x in color + factors)):
+                    raise ValueError("Invalid material")
+                obj["slots"].append((title, color, *factors))
+            if geometry_keys is not None:
+                stamp = hashlib.sha256(parts.pack([name, obj["slots"]]).encode("utf-8"))
+                for encoded in fields:
+                    stamp.update(b"\n")
+                    stamp.update(encoded)
+                keys[name] = "wire2:" + stamp.hexdigest()
+            objects.append(obj)
+        if line() != "report":
+            raise ValueError("No command report")
+        report = reply[offset:]
+        if not re.search(r"(?:^|\n)end status=done lines=[0-9]+ objects=" + count + r"\Z", report):
+            raise ValueError("Incomplete command report")
+    except (TypeError, ValueError, OverflowError, RecursionError) as err:
+        raise ValueError("Incomplete modeling result") from err
+    if geometry_keys is not None:
+        geometry_keys.update(keys)
+    return {"objects": objects, "report": report}
+
+
+def _build_packed(name, raw, meshes, mats, materials):
+    """Build one mesh from validated packed arrays, keeping Blender's edge order."""
+    import numpy as np
+
     mesh = bpy.data.meshes.new(name)
-    meshes.append(mesh)
-    starts, corners = raw["starts"], raw["corners"]
-    faces = [corners[a:b] for a, b in zip(starts, starts[1:])]
-    mesh.from_pydata(raw["positions"], [], faces)
+    meshes.append(mesh)  # parts.commit owns cleanup even if a later write fails.
+    points, starts, corners = raw["positions"], raw["starts"], raw["corners"]
+    # Match Mesh.from_pydata with no supplied edges. Blender derives the edges
+    # and the loop-to-edge mapping from the ordered polygon corners.
+    mesh.vertices.add(len(points))
+    mesh.loops.add(len(corners))
+    mesh.polygons.add(len(starts) - 1)
+    attrs = mesh.attributes
+    attrs["position"].data.foreach_set("vector", np.ascontiguousarray(points, dtype=np.float32).ravel())
+
+    # The decoder limits all indices to the signed RNA range. Reinterpret the
+    # native uint32 buffers without modifying or requiring writable input.
+    def indices(values):
+        return np.ascontiguousarray(values, dtype=np.uint32).view(np.int32)
+
+    mesh.polygons.foreach_set("loop_start", indices(starts[:-1]))
+    attrs[".corner_vert"].data.foreach_set("value", indices(corners))
+    mesh.shade_flat()
+    mesh.update(calc_edges=True, calc_edges_loose=False)
+
     for slot in raw["slots"]:
         key = slot[0], parts.digest(slot)
         if key not in materials:
             materials[key] = _material(slot, mats)
         mesh.materials.append(materials[key])
     if raw["slots"]:
-        mesh.polygons.foreach_set("material_index", array("i", raw["materials"]))
-    # from_pydata creates the flat shading attribute. Assign all face flags
-    # in one call instead of opening an attribute writer for every polygon.
-    if any(raw["smooth"]):
-        flat = array("b", (not smooth for smooth in raw["smooth"]))
-        mesh.attributes["sharp_face"].data.foreach_set("value", flat)
-    if raw["uvs"]:
+        material = attrs.get("material_index")
+        if material is None:
+            material = attrs.new("material_index", 'INT', 'FACE')
+        material.data.foreach_set("value", indices(raw["materials"]))
+    if raw["smooth"].any():
+        attrs["sharp_face"].data.foreach_set("value", np.logical_not(raw["smooth"]))
+    if len(raw["uvs"]):
         layer = mesh.uv_layers.new(name="UVMap", do_init=False)
-        layer.uv.foreach_set("vector", array("f", chain.from_iterable(raw["uvs"])))
-    for field, prop in (("sharp", "use_edge_sharp"), ("seams", "use_seam")):
-        if raw[field]:
-            pairs = {tuple(sorted(x)) for x in raw[field]}
-            marked = array("b", (edge.key in pairs for edge in mesh.edges))
-            if sum(marked) != len(pairs):
-                raise ValueError("Edge marking refers to a missing edge")
-            mesh.edges.foreach_set(prop, marked)
+        layer.uv.foreach_set("vector", np.ascontiguousarray(raw["uvs"], dtype=np.float32).ravel())
+
+    def edge_keys(pairs):
+        a, b = pairs.T
+        lo = np.minimum(a, b).astype(np.uint64)
+        return (lo << 32) | np.maximum(a, b).astype(np.uint64)
+
+    edge_ids = None
+    for field, label in (("sharp", "sharp_edge"), ("seams", "uv_seam")):
+        if not len(raw[field]):
+            continue
+        if edge_ids is None:
+            endpoints = np.empty((len(mesh.edges), 2), dtype=np.int32)
+            attrs[".edge_verts"].data.foreach_get("value", endpoints.ravel())
+            edge_ids = edge_keys(endpoints)
+            del endpoints
+        # Only the requested pairs are sorted. Match them in Blender edge order
+        # and collapse reversed duplicates in the same way as the original set.
+        requested = np.unique(edge_keys(raw[field]))
+        offsets = np.searchsorted(requested, edge_ids)
+        marked = np.take(requested, offsets, mode="clip") == edge_ids
+        if np.count_nonzero(marked) != len(requested):
+            raise ValueError("Edge marking refers to a missing edge")
+        flag = attrs.get(label)
+        if flag is None:
+            flag = attrs.new(label, 'BOOLEAN', 'EDGE')
+        flag.data.foreach_set("value", marked)
+        del offsets, marked, requested
+    del edge_ids
+
     for i, label in enumerate(("meldor_source_object", "meldor_source_face")):
-        values = array("i", (v[i] if v[i] <= 2147483647 else -1 for v in raw["face_sources"]))
-        attr = mesh.attributes.new(label, 'INT', 'FACE')
+        source = raw["face_sources"][:, i]
+        values = source.astype(np.int32)
+        values[source > 2147483647] = -1
+        attr = attrs.new(label, 'INT', 'FACE')
         attr.data.foreach_set("value", values)
     if mesh.validate(verbose=False):
         raise ValueError("Mesh validation required repairs. " + name)
-    if raw["normals"]:
-        mesh.normals_split_custom_set(raw["normals"])
+    if len(raw["normals"]):
+        # This RNA method requires a sequence of triples, not a flat buffer.
+        mesh.normals_split_custom_set(raw["normals"].tolist())
     mesh.update()
     return mesh
 
 
+def _previous_keys(source, original, result):
+    """Compare the previous encoding just once when editing an older file."""
+    if not original:
+        return {}
+    previous = original["members"]
+    if all(row["geometry"].startswith("wire2:") for row in previous.values()):
+        return {}
+    keys = {}
+    text = _decode(binary_query("commands 1", source.encode("utf-8")), geometry_keys=keys)
+    if (len(text["objects"]) != len(result["objects"]) or text["report"] != result["report"]):
+        raise ValueError("Inconsistent mesh replies")
+    for row, packed in zip(text["objects"], result["objects"]):
+        name = row["name"]
+        if (name != packed["name"] or row["slots"] != packed["slots"] or
+                any(row[key] != packed[key].tolist() for key in _FIELDS)):
+            raise ValueError("Inconsistent mesh data")
+        if name in previous and not previous[name]["geometry"].startswith("wire1:"):
+            keys[name] = parts.digest([{**row, "material": name}, row["slots"]])
+    return keys
+
+
 def _apply(source, label, group=None, original=None):
     geometry_keys = {}
-    result = _decode(binary_query("commands 1", source.encode("utf-8")), geometry_keys=geometry_keys)
+    result = _decode_packed(binary_query("commands 2", source.encode("utf-8")), geometry_keys=geometry_keys)
     geom = {"instances": {}, "meshes": {}, "materials": {}}
     for row in result["objects"]:
         name = row["name"]
@@ -246,8 +463,9 @@ def _apply(source, label, group=None, original=None):
     revision = {"source": source, "label": label}
     group, _ = parts.commit(bpy.context, group, geom, [revision], 0,
                             expected=parts.digest(original) if original else None,
-                            storage=_KEY, format_name=_FORMAT, mesh_builder=_build_mesh,
-                            geometry_keys=geometry_keys)
+                            storage=_KEY, format_name=_FORMAT, mesh_builder=_build_packed,
+                            geometry_keys=geometry_keys,
+                            previous_keys=_previous_keys(source, original, result))
     return group
 
 

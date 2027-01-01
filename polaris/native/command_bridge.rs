@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The live editor accepts only geometry commands. File I/O belongs to the CLI.
 use std::cell::RefCell;
+use std::convert::TryFrom;
 
-use crate::{command, command_text};
+use crate::{command, command_mesh, command_text};
 
 const MAX_TEXT: usize = 256 * 1024;
 const MAX_LINES: usize = 4096;
@@ -20,8 +21,9 @@ thread_local! {
     static LAST: RefCell<Option<Cached>> = const { RefCell::new(None) };
 }
 
-fn fail(index: usize, reason: &str) {
+fn fail(index: usize, reason: &str) -> Result<(), &'static str> {
     println!("error {} {}", index, reason);
+    Ok(())
 }
 
 fn within_limits(s: &command::Session) -> bool {
@@ -34,7 +36,40 @@ fn within_limits(s: &command::Session) -> bool {
     s.objects.len() <= 128 && points <= MAX_POINTS && corners <= MAX_CORNERS
 }
 
-pub fn execute(input: &[u8]) {
+// One standard base64 record per field, including a blank line for an empty field.
+// The host discards the whole reply on a conversion error, never a partial mesh.
+fn packed_line<T: Copy, const N: usize>(
+    bytes: &mut Vec<u8>,
+    values: &[T],
+    encode: impl Fn(T) -> Option<[u8; N]>,
+) -> Result<(), &'static str> {
+    bytes.clear();
+    let size = values.len().checked_mul(N).ok_or("Mesh field too large")?;
+    bytes.try_reserve_exact(size).map_err(|_| "Mesh field too large")?;
+    for &value in values {
+        bytes.extend_from_slice(&encode(value).ok_or("Mesh index out of range")?);
+    }
+    println!("{}", crate::material_io::encode(bytes));
+    Ok(())
+}
+
+fn packed_fields(obj: &command_mesh::Object, bytes: &mut Vec<u8>) -> Result<(), &'static str> {
+    let real = |x: f64| Some(x.to_le_bytes());
+    let index = |x: usize| u32::try_from(x).ok().map(u32::to_le_bytes);
+    let source = |x: usize| u64::try_from(x).ok().map(u64::to_le_bytes);
+    packed_line(bytes, obj.positions.as_flattened(), real)?;
+    packed_line(bytes, &obj.face_starts, index)?;
+    packed_line(bytes, &obj.corners, index)?;
+    packed_line(bytes, &obj.materials, index)?;
+    packed_line(bytes, obj.uvs.as_flattened(), real)?;
+    packed_line(bytes, obj.sharp.as_flattened(), index)?;
+    packed_line(bytes, obj.seams.as_flattened(), index)?;
+    packed_line(bytes, &obj.smooth, |x| Some([u8::from(x)]))?;
+    packed_line(bytes, obj.normals.as_flattened(), real)?;
+    packed_line(bytes, obj.face_sources.as_flattened(), source)
+}
+
+pub fn execute(input: &[u8], packed: bool) -> Result<(), &'static str> {
     if input.is_empty() || input.len() > MAX_TEXT || !input.ends_with(b"\n")
         || std::str::from_utf8(input).is_err() || input.contains(&0)
     {
@@ -88,30 +123,34 @@ pub fn execute(input: &[u8]) {
             .find(|l| l.starts_with("failed ") || l.starts_with("error "))
             .unwrap_or("error 0 failed");
         println!("error {}", message);
-        return;
+        return Ok(());
     }
     if !within_limits(&s) {
         return fail(s.lines, "scene_limit");
     }
     if let Some(line) = report.lines().find(|l| l.contains(" passed=false")) {
         println!("error {}", line);
-        return;
+        return Ok(());
     }
-    // One length-independent JSON array per field. No text from a command can
-    // inject a record: identifiers are checked ASCII, all other fields numeric.
-    println!("recipe 1 {}", s.objects.len());
+    // Both encodings use the same validated objects, slots and command report.
+    let mut bytes = Vec::new();
+    println!("recipe {} {}", if packed { 2 } else { 1 }, s.objects.len());
     for obj in &s.objects {
         println!("mesh {} {}", String::from_utf8_lossy(&obj.name), obj.slots.len());
-        println!("{:?}", obj.positions);
-        println!("{:?}", obj.face_starts);
-        println!("{:?}", obj.corners);
-        println!("{:?}", obj.materials);
-        println!("{:?}", obj.uvs);
-        println!("{:?}", obj.sharp);
-        println!("{:?}", obj.seams);
-        println!("{:?}", obj.smooth);
-        println!("{:?}", obj.normals);
-        println!("{:?}", obj.face_sources);
+        if packed {
+            packed_fields(obj, &mut bytes)?;
+        } else {
+            println!("{:?}", obj.positions);
+            println!("{:?}", obj.face_starts);
+            println!("{:?}", obj.corners);
+            println!("{:?}", obj.materials);
+            println!("{:?}", obj.uvs);
+            println!("{:?}", obj.sharp);
+            println!("{:?}", obj.seams);
+            println!("{:?}", obj.smooth);
+            println!("{:?}", obj.normals);
+            println!("{:?}", obj.face_sources);
+        }
         for mat in &obj.slots {
             println!("slot {}", String::from_utf8_lossy(&mat.name));
             println!("{:?}", mat.color);
@@ -125,4 +164,5 @@ pub fn execute(input: &[u8]) {
         s.report.truncate(i);
         LAST.with(|cell| cell.replace(Some(Cached { script: input.to_vec(), session: s })));
     }
+    Ok(())
 }
