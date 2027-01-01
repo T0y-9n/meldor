@@ -99,6 +99,8 @@ The reduction can stop short of the target to preserve UV seams and the shape of
 
 ## Review assemblies and bevels
 
+When a modeling script joins a painted part and a part without a material, the unpainted faces keep their default appearance in either order. Meldor reuses a matching default material slot when available. If joining parts or assigning a material would exceed 4,096 slots across the session, Meldor stops before changing either part.
+
 Creating or updating an assembly now computes each part’s geometry and pose fingerprints once. Meldor uses those same values to identify changes and save the assembly. This also speeds up large grid recipes. The checks that protect hand edits and external references still apply.
 
 Use **Compare** in the top bar to adjust an assembly or preview a bevel. In the detailed view, you can switch base color, normal, roughness, metallic and emission images on and off separately. The detailed view and UV grid use a simplified shader. Check complex materials and transparency in the regular viewport too.

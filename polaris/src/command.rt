@@ -55,6 +55,7 @@ pub const RUN_ERROR: usize = 2;  // a line could not be run
 pub const MAX_OBJECTS: usize = 512;
 pub const MAX_VERTICES: usize = 1_000_000;
 pub const MAX_CORNERS: usize = 4_000_000;
+const MAX_SLOTS: usize = 4096;
 const MAX_FILE_BYTES: usize = 256 * 1024 * 1024;
 const MAX_SCRIPT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SCRIPT_LINES: usize = 131_072;
@@ -73,7 +74,17 @@ fn fits(s: &Session, extra: &Object, skip: usize, other: usize) -> bool {
             slots += s.objects[i].slots.len();
         }
     }
-    vertices <= MAX_VERTICES && corners <= MAX_CORNERS && slots <= 4096
+    vertices <= MAX_VERTICES && corners <= MAX_CORNERS && slots <= MAX_SLOTS
+}
+
+// Joining objects and assigning their first material can each add one slot
+// without changing the session's vertex or corner totals.
+fn can_add_slot(s: &Session) -> bool {
+    let mut slots = 0;
+    for o in &s.objects {
+        slots += o.slots.len();
+    }
+    slots < MAX_SLOTS
 }
 
 fn safe_coordinates(o: &Object) -> bool {
@@ -639,9 +650,10 @@ pub fn step<F: Fn(&[u8]) -> Option<Vec<u8>>>(s: &mut Session, text: &[u8], read:
             error(s, line, &[b"no other object named", &w[2]]);
             return;
         }
-        let other = s.objects[bi].clone();
-        join(&mut s.objects[oi], &other);
-        s.objects.remove(bi);
+        if !join(s, oi, bi) {
+            error(s, line, &[b"material_limit"]);
+            return;
+        }
         put_object_line(s, line, &cmd, &name, DONE, true, &Vec::new());
         return;
     }
@@ -974,7 +986,43 @@ fn from_glb(bytes: &[u8], name: &[u8], serial: usize) -> Option<Object> {
     Some(o)
 }
 
-fn join(a: &mut Object, b: &Object) {
+fn join(s: &mut Session, ai: usize, bi: usize) -> bool {
+    // Faces with no material must keep their default appearance in either
+    // order. A user material called "Material" can have different settings.
+    let a_empty = s.objects[ai].slots.len() == 0;
+    let mut plain = 0;
+    if a_empty != (s.objects[bi].slots.len() == 0) {
+        let colored = if a_empty { bi } else { ai };
+        let default = default_material();
+        plain = NONE;
+        for i in 0..s.objects[colored].slots.len() {
+            let m = &s.objects[colored].slots[i];
+            if same(&m.name, &default.name) && m.metallic == default.metallic
+                && m.roughness == default.roughness && m.color[0] == default.color[0]
+                && m.color[1] == default.color[1] && m.color[2] == default.color[2]
+                && m.color[3] == default.color[3] {
+                plain = i;
+                break;
+            }
+        }
+        if plain == NONE {
+            if !can_add_slot(s) {
+                return false;
+            }
+            plain = s.objects[ai].slots.len();
+            s.objects[ai].slots.push(default);
+        }
+    }
+    // Move the consumed mesh only after all checks have passed.
+    let b = s.objects.remove(bi);
+    let target = if bi < ai { ai - 1 } else { ai };
+    let a = &mut s.objects[target];
+    if a_empty && plain != 0 {
+        for f in 0..a.materials.len() {
+            a.materials[f] = plain;
+        }
+    }
+    let slot_base = a.slots.len();
     let base = a.positions.len();
     let cbase = a.corners.len();
     let had_uv = a.uvs.len() == a.corners.len() && a.corners.len() > 0;
@@ -982,14 +1030,10 @@ fn join(a: &mut Object, b: &Object) {
     if !had_uv && b_uv {
         a.uvs = vec![[0.0, 0.0]; cbase];
     }
-    let slot_base = a.slots.len().max(if a.slots.len() == 0 && b.slots.len() > 0 { 1 } else { 0 });
-    if a.slots.len() == 0 && b.slots.len() > 0 {
-        a.slots.push(default_material());
-    }
     for p in &b.positions {
         a.positions.push(*p);
     }
-    for f in 0..face_count(b) {
+    for f in 0..face_count(&b) {
         for c in b.face_starts[f]..b.face_starts[f + 1] {
             a.corners.push(b.corners[c] + base);
             if had_uv || b_uv {
@@ -997,7 +1041,7 @@ fn join(a: &mut Object, b: &Object) {
             }
         }
         a.face_starts.push(a.corners.len());
-        a.materials.push(if b.slots.len() == 0 { 0 } else { slot_base + b.materials[f] });
+        a.materials.push(if b.slots.len() == 0 { plain } else { slot_base + b.materials[f] });
         a.smooth.push(b.smooth[f]);
         a.face_sources.push(b.face_sources[f]);
     }
@@ -1013,6 +1057,7 @@ fn join(a: &mut Object, b: &Object) {
     if a.normals.len() > 0 || b.normals.len() > 0 {
         a.normals = Vec::new();
     }
+    true
 }
 
 fn transform(s: &mut Session, line: usize, cmd: &[u8], oi: usize, w: &[Vec<u8>]) {
@@ -1111,6 +1156,10 @@ fn material(s: &mut Session, line: usize, oi: usize, w: &[Vec<u8>]) {
             error(s, line, &[b"metallic and roughness go from 0 to 1"]);
             return;
         }
+    }
+    if s.objects[oi].slots.len() == 0 && !can_add_slot(s) {
+        error(s, line, &[b"material_limit"]);
+        return;
     }
     let ob = &mut s.objects[oi];
     ob.slots = vec![m];
