@@ -16,6 +16,8 @@ Select Bézier curves and change the spline type to NURBS. When converting all s
 
 ## Arrange UV islands
 
+Merge at Center and Align X, Y and Auto in the UV Editor now use the selection at the start of the operation. Shared UVs move together, and alignment averages use double precision.
+
 In the UV Editor, **Arrange/Align Islands** can now use Rattle on triangulated meshes where many faces meet at a vertex. One example is the cap of a cone with hundreds of sides.
 
 In Edit Mode, select all faces of one mesh and all its UVs. With the pointer over the UV Editor, press **F3** and search for **Arrange/Align Islands**. Meldor uses the existing calculation for partial selections, marked seams between faces and tiny gaps between neighboring UVs.

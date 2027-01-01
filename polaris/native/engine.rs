@@ -1093,3 +1093,48 @@ fn uv_reply(command: &str, mut data: &[u8]) -> Option<String> {
     }
     Some(out)
 }
+
+
+// SPDX-License-Identifier: GPL-3.0-or-later
+mod uv_align_reduce;
+
+/// # Safety
+/// The caller exclusively owns seven initialized doubles and supplies count readable
+/// pairs of UVs for this call. The two buffers must be disjoint.
+#[no_mangle]
+pub unsafe extern "C" fn meldor_uv_align_reduce(
+    state: *mut f64, points: *const [f32; 2], count: i32,
+) -> bool {
+    if state.is_null() || points.is_null() || !state.is_aligned() || !points.is_aligned()
+        || !(1..=1024).contains(&count)
+    {
+        return false;
+    }
+    let mut local = unsafe { state.cast::<[f64; 7]>().read() };
+    let batch = unsafe { std::slice::from_raw_parts(points, count as usize) };
+    if !uv_align_reduce::reduce(&mut local, batch) {
+        return false;
+    }
+    unsafe { state.cast::<[f64; 7]>().write(local) };
+    true
+}
+
+/// # Safety
+/// The caller supplies seven initialized doubles and a separate writable pair of floats.
+/// Return 0 for weld, 1 or 2 for the resolved axis, or -1 without touching the result.
+#[no_mangle]
+pub unsafe extern "C" fn meldor_uv_align_finish(
+    state: *const f64, mode: i32, result: *mut f32,
+) -> i32 {
+    if state.is_null() || result.is_null() || !state.is_aligned() || !result.is_aligned() {
+        return -1;
+    }
+    let local = unsafe { state.cast::<[f64; 7]>().read() };
+    match uv_align_reduce::finish(&local, mode as u32) {
+        Some((axis, pos)) => {
+            unsafe { result.cast::<[f32; 2]>().write(pos) };
+            axis as i32
+        }
+        None => -1,
+    }
+}

@@ -1014,6 +1014,91 @@ static void UV_OT_arrange_islands(wmOperatorType *ot)
       ot->srna, "margin", 0.05f, 0.0f, 1.0f, "Margin", "Space between islands", 0.0f, 1.0f);
 }
 
+#ifdef WITH_MELDOR_UV_ARRANGE
+extern "C" bool meldor_uv_align_reduce(double *state, const float (*points)[2], int count);
+extern "C" int meldor_uv_align_finish(const double *state, int mode, float *result);
+
+/* Keep only selected UV addresses until all writes are complete. The BMesh layout
+ * stays unchanged between gathering the addresses and the first notification. */
+static void meldor_uv_align_selected(bContext *C, const int mode)
+{
+  const Main *bmain = CTX_data_main(C);
+  Scene *scene = CTX_data_scene(C);
+  ViewLayer *view_layer = CTX_data_view_layer(C);
+  SpaceImage *sima = CTX_wm_space_image(C);
+  Vector<Object *> objects = BKE_view_layer_array_from_objects_in_edit_mode_unique_data_with_uvs(
+      *bmain, scene, view_layer, nullptr);
+
+  Vector<float *, 256> selected;
+  /* Avoid growing the pointer array repeatedly on dense selections.
+   * Limit speculative space for mostly unselected meshes to 512 KiB. */
+  int64_t reserve = 0;
+  for (Object *obedit : objects) {
+    const BMesh *bm = BKE_editmesh_bmesh_get_for_write(obedit);
+    reserve = std::min<int64_t>(65536, reserve + bm->totloop);
+  }
+  selected.reserve(reserve);
+  Vector<int64_t> ends;
+  for (Object *obedit : objects) {
+    BMesh *bm = BKE_editmesh_bmesh_get_for_write(obedit);
+    ED_uvedit_foreach_uv(scene, bm, true, true, [&](float uv[2]) { selected.append(uv); });
+    ends.append(selected.size());
+  }
+
+  constexpr int batch_size = 1024;
+  float points[batch_size][2];
+  double state[7] = {};
+  for (int64_t start = 0; start < selected.size(); start += batch_size) {
+    const int count = int(std::min<int64_t>(batch_size, selected.size() - start));
+    for (int j = 0; j < count; j++) {
+      copy_v2_v2(points[j], selected[start + j]);
+    }
+    if (!meldor_uv_align_reduce(state, points, count)) {
+      return;
+    }
+  }
+  float pos[2];
+  const int axis = meldor_uv_align_finish(state, mode, pos);
+  if (axis < 0) {
+    return;
+  }
+  Vector<Object *> changed;
+  int64_t first = 0;
+  for (const int64_t i : objects.index_range()) {
+    Object *obedit = objects[i];
+    BMesh *bm = BKE_editmesh_bmesh_get_for_write(obedit);
+    bool dirty = false;
+    if (bm->totvertsel != 0) {
+      for (int64_t j = first; j < ends[i]; j++) {
+        float *uv = selected[j];
+        if (axis != 2 && uv[0] != pos[0]) {
+          uv[0] = pos[0];
+          dirty = true;
+        }
+        if (axis != 1 && uv[1] != pos[1]) {
+          uv[1] = pos[1];
+          dirty = true;
+        }
+      }
+    }
+    first = ends[i];
+    if (dirty) {
+      changed.append(obedit);
+    }
+  }
+  for (Object *obedit : changed) {
+    uvedit_live_unwrap_update(sima, scene, obedit);
+    DEG_id_tag_update(obedit->data, 0);
+    WM_event_add_notifier(C, NC_GEOM | ND_DATA, obedit->data);
+  }
+}
+
+static void uv_weld(bContext *C)
+{
+  meldor_uv_align_selected(C, 0);
+}
+
+#else
 static void uv_weld(bContext *C)
 {
   const Main *bmain = CTX_data_main(C);
@@ -1045,19 +1130,34 @@ static void uv_weld(bContext *C)
   }
 }
 
+#endif
 static void uv_align(bContext *C, eUVWeldAlign tool, UVAlignPositionMode position_mode)
 {
+#ifdef WITH_MELDOR_UV_ARRANGE
+  if (tool == UV_ALIGN_AUTO ||
+      (ELEM(tool, UV_ALIGN_X, UV_ALIGN_Y) &&
+       !ELEM(position_mode, UVAlignPositionMode::Min, UVAlignPositionMode::Max)))
+  {
+    meldor_uv_align_selected(C, tool == UV_ALIGN_X ? 1 : tool == UV_ALIGN_Y ? 2 : 3);
+    return;
+  }
+#endif
   const Main *bmain = CTX_data_main(C);
   Scene *scene = CTX_data_scene(C);
   ViewLayer *view_layer = CTX_data_view_layer(C);
   SpaceImage *sima = CTX_wm_space_image(C);
   float pos[2], min[2], max[2];
+#ifndef WITH_MELDOR_UV_ARRANGE
   const bool align_auto = (tool == UV_ALIGN_AUTO);
+#endif
   INIT_MINMAX2(min, max);
 
   Vector<Object *> objects = BKE_view_layer_array_from_objects_in_edit_mode_unique_data_with_uvs(
       *bmain, scene, view_layer, nullptr);
 
+#ifdef WITH_MELDOR_UV_ARRANGE
+  if (ELEM(tool, UV_ALIGN_X, UV_ALIGN_Y) &&
+#else
   if (tool == UV_ALIGN_AUTO) {
     ED_uvedit_foreach_uv_multi(
         scene, objects, true, true, [&](float luv[2]) { minmax_v2v2_v2(min, max, luv); });
@@ -1065,6 +1165,7 @@ static void uv_align(bContext *C, eUVWeldAlign tool, UVAlignPositionMode positio
   }
 
   if (!align_auto && ELEM(tool, UV_ALIGN_X, UV_ALIGN_Y) &&
+#endif
       ELEM(position_mode, UVAlignPositionMode::Min, UVAlignPositionMode::Max))
   {
     ED_uvedit_minmax_multi(scene, objects, min, max);

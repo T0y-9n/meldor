@@ -1,0 +1,78 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// #224 の uv_weld と uv_align。選択した角を順番に受け取り、UV の一覧を保持しない。
+// state = [min_u, min_v, max_u, max_v, sum_u, sum_v, count]
+
+// f64 で 1 ずつ正確に数えられる上限。
+const MAX_COUNT: f64 = 9007199254740992.0;
+
+fn valid(state: &[f64; 7]) -> bool {
+    let count = state[6];
+    if !count.is_finite() || count < 0.0 || count > MAX_COUNT || count.fract() != 0.0 {
+        return false;
+    }
+    if count == 0.0 {
+        return *state == [0.0; 7];
+    }
+    for k in 0..2 {
+        let lo = state[k];
+        let hi = state[k + 2];
+        if !(lo >= -f64::from(f32::MAX) && lo <= hi && hi <= f64::from(f32::MAX))
+            || !((state[k + 4] / count) as f32).is_finite()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// 失敗時は直前のまとまりまでの集計を保つ。
+pub fn reduce(state: &mut [f64; 7], points: &[[f32; 2]]) -> bool {
+    if points.is_empty() || points.len() > 1024 || !valid(state) {
+        return false;
+    }
+    let mut next = *state;
+    for point in points {
+        if next[6] >= MAX_COUNT {
+            return false;
+        }
+        for k in 0..2 {
+            let x = f64::from(point[k]);
+            if !x.is_finite() {
+                return false;
+            }
+            if next[6] == 0.0 || x < next[k] {
+                next[k] = x;
+            }
+            if next[6] == 0.0 || x > next[k + 2] {
+                next[k + 2] = x;
+            }
+            next[k + 4] += x;
+        }
+        next[6] += 1.0;
+    }
+    *state = next;
+    true
+}
+
+/// 中心結合は両軸の中点。整列は両軸の平均を返し、呼び出し元で指定軸だけに適用する。
+pub fn finish(state: &[f64; 7], mode: u32) -> Option<(u32, [f32; 2])> {
+    let count = state[6];
+    if count == 0.0 || mode > 3 || !valid(state) {
+        return None;
+    }
+    if mode == 0 {
+        let u = (state[0] + state[2]) * 0.5;
+        let v = (state[1] + state[3]) * 0.5;
+        return Some((0, [u as f32, v as f32]));
+    }
+    // 自動整列は幅の狭い軸をそろえ、同じ幅なら Y を選ぶ。
+    let axis = if mode != 3 {
+        mode
+    } else if state[2] - state[0] < state[3] - state[1] {
+        1
+    } else {
+        2
+    };
+    Some((axis, [(state[4] / count) as f32, (state[5] / count) as f32]))
+}

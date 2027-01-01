@@ -1,12 +1,16 @@
-# Meldor 0.29.33
+# Meldor 0.29.34
 
 Meldor is a Blender 5.3.1 fork for modeling game assets. Build a part from a script, check how it fits, and edit the mesh in the 3D Viewport.
 
-[**Download for Windows x64 and Linux x86_64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.33)
+[**Download for Windows x64 and Linux x86_64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.34)
 
-[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.33/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.33/meldor/AI.en.md)
+[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.34/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.34/meldor/AI.en.md)
 
-## What's new in 0.29.33
+## What's new in 0.29.34
+
+Merge at Center and Align X, Y and Auto in the UV Editor now use the selection at the start of the operation. Shared UVs move together, and alignment averages use double precision.
+
+## Changes in 0.29.33
 
 UV sphere creation now computes the radius and height once per latitude and the direction once per longitude.
 
@@ -200,9 +204,13 @@ Both the Windows and Linux builds compile Meldor’s Rattle geometry modules in 
 
 MeldorはBlender 5.3.1を基にしたゲーム素材向けの3D造形ソフトです。台本から部品を作り、組み合わせたときの収まりを調べ、3Dビューで形を調整できます。
 
-[**Windows x64 版と Linux x86_64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.33)
+[**Windows x64 版と Linux x86_64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.34)
 
-[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.33/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.33/meldor/AI.ja.md)
+[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.34/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.34/meldor/AI.ja.md)
+
+### 0.29.34 の変更点
+
+UVエディターの中心結合とX・Y・自動整列では、操作開始時の選択を使います。共有位置にある選択済みのUVが一緒に動き、整列の平均値は倍精度で計算します。
 
 ### 0.29.33 の変更点
 
