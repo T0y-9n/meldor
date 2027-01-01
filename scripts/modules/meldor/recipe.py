@@ -328,11 +328,7 @@ def _decode_packed(reply, *, geometry_keys=None):
                     raise ValueError("Invalid material")
                 obj["slots"].append((title, color, *factors))
             if geometry_keys is not None:
-                stamp = hashlib.sha256(parts.pack([name, obj["slots"]]).encode("utf-8"))
-                for encoded in fields:
-                    stamp.update(b"\n")
-                    stamp.update(encoded)
-                keys[name] = "wire2:" + stamp.hexdigest()
+                keys[name] = "wire2:" + parts._geometry_stamp(name, obj["slots"], fields, nc)
             objects.append(obj)
         if line() != "report":
             raise ValueError("No command report")

@@ -2,9 +2,11 @@
 """Apply a validated assembly revision. Never reset or rename the user's scene."""
 
 from array import array
+from functools import lru_cache
 import hashlib
 import json
 import math
+import sys
 from uuid import uuid4
 
 import bpy
@@ -73,10 +75,89 @@ def assembly(obj):
     return groups[0]
 
 
+# Both paths must produce the same SHA-256 for saved parts and recipe geometry.
+# Below this size the Windows API setup costs more than it saves.
+_CNG_MIN_CORNERS = 4096
+
+
+@lru_cache(maxsize=1)
+def _cng():
+    from ctypes import WinDLL, POINTER, c_void_p, c_uint32, c_int32
+
+    dll = WinDLL("bcrypt.dll", winmode=0x800)  # LOAD_LIBRARY_SEARCH_SYSTEM32
+    dll.BCryptCreateHash.argtypes = (c_void_p, POINTER(c_void_p), c_void_p, c_uint32,
+                                     c_void_p, c_uint32, c_uint32)
+    dll.BCryptHashData.argtypes = dll.BCryptFinishHash.argtypes = (c_void_p, c_void_p, c_uint32, c_uint32)
+    dll.BCryptDestroyHash.argtypes = (c_void_p,)
+    for fn in (dll.BCryptCreateHash, dll.BCryptHashData, dll.BCryptFinishHash, dll.BCryptDestroyHash):
+        fn.restype = c_int32
+    return dll
+
+
+def _check_status(status):
+    if status < 0:
+        raise RuntimeError(f"Could not compute mesh fingerprint (0x{status & 0xffffffff:08x})")
+
+
+class _WindowsFingerprint:
+    def __enter__(self):
+        from ctypes import byref, c_void_p
+        self._dll = _cng()
+        self._handle = c_void_p()
+        # BCRYPT_SHA256_ALG_HANDLE on Windows 10 and later. CNG owns the storage.
+        _check_status(self._dll.BCryptCreateHash(0x41, byref(self._handle), None, 0, None, 0, 0))
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        handle, self._handle = self._handle, None
+        result = self._dll.BCryptDestroyHash(handle)
+        if exc_type is None:
+            _check_status(result)
+
+    def update(self, data):
+        from ctypes import byref, c_ubyte
+        # Only the private byte strings and arrays produced below are passed to CNG.
+        if not data:
+            return
+        if type(data) is bytes:
+            buf, size = data, len(data)
+        elif isinstance(data, array):
+            buf, size = byref(c_ubyte.from_buffer(data)), len(data) * data.itemsize
+        else:
+            raise TypeError("Expected mesh bytes or an array")
+        if size > 0xffffffff:
+            raise OverflowError("Mesh attribute exceeds Windows buffer limit")
+        _check_status(self._dll.BCryptHashData(self._handle, buf, size, 0))
+
+    def hexdigest(self):
+        from ctypes import c_ubyte
+        out = (c_ubyte * 32)()
+        _check_status(self._dll.BCryptFinishHash(self._handle, out, len(out), 0))
+        return bytes(out).hex()
+
+
+def _geometry_stamp(name, slots, fields, corner_count):
+    def sign(h):
+        h.update(pack([name, slots]).encode("utf-8"))
+        for encoded in fields:
+            h.update(b"\n")
+            h.update(encoded)
+        return h.hexdigest()
+
+    if sys.platform == "win32" and corner_count >= _CNG_MIN_CORNERS:
+        with _WindowsFingerprint() as h:
+            return sign(h)
+    return sign(hashlib.sha256())
+
+
 def _mesh_stamp(mesh):
-    # Fingerprint stored authoring data, excluding transient selection flags.
-    # Attributes also cover UV layers, material indices, sharp edges and creases.
-    h = hashlib.sha256()
+    if sys.platform == "win32" and len(mesh.loops) >= _CNG_MIN_CORNERS:
+        with _WindowsFingerprint() as h:
+            return _mesh_fingerprint(mesh, h)
+    return _mesh_fingerprint(mesh, hashlib.sha256())
+
+
+def _mesh_fingerprint(mesh, h):
 
     def feed(items, prop, code, width):
         values = array(code, [0]) * (len(items) * width)
