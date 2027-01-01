@@ -266,6 +266,10 @@ The original’s longer projected side spans 360 pixels for medium views and 120
 
 Use a static mesh with at most 65,536 triangles and one UV map. Apply modifiers on a copy first. Rigged meshes and shape keys are unsupported. Set up distance switching in the game engine.
 
+## Automatic UVs for curved parts
+
+Meldor now calculates automatic UVs for curved scripted parts in one batch when every face is smooth and the finish is `wide`, `narrow`, `panorama` or `armor`. Each finish keeps its own texture scale and placement. Meldor uses the previous method in Edit Mode, for partial face selections, flat-shaded faces or explicit UVs, and when the mesh exceeds 4,194,304 vertices or 4,194,304 face corners.
+
 ## Sharp edges on scripted parts
 
 When Meldor generates UVs for scripted parts, it keeps existing sharp edges. For an edge shared by two smooth faces, it now compares the dot product of the face normals with the cosine of 0.55 radians (about 31.5 degrees). Close to this threshold, rounding can change which edges are marked sharp compared with 0.29.17. Check the shading along shallow folds when you rebuild a part.

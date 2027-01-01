@@ -86,7 +86,7 @@ pub unsafe extern "C" fn polaris_evaluate_binary(
     if !command.bytes().all(|c| (32..=126).contains(&c)) {
         return std::ptr::null_mut();
     }
-    if matches!(command, "uv_edge_faces 1" | "uv_edge_faces 2" | "uv_edge_geometry 1" | "uv_indexed 1" | "uv_indexed 2" | "uv_offset 1" | "uv_triangles 1" | "uv_planar 1") {
+    if matches!(command, "uv_curved_indexed 1" | "uv_edge_faces 1" | "uv_edge_faces 2" | "uv_edge_geometry 1" | "uv_indexed 1" | "uv_indexed 2" | "uv_offset 1" | "uv_triangles 1" | "uv_planar 1") {
         let input = std::slice::from_raw_parts(data, len);
         return run_checked_reply(reply, || {
             let result = uv_reply(command, input).ok_or("Invalid UV batch")?;
@@ -838,6 +838,7 @@ pub unsafe extern "C" fn meldor_uv_arrange_triangles(
 mod uv_edge_faces;
 mod uv_edge_dot;
 mod uv_face_geometry;
+mod curved_indexed;
 mod indexed_planar;
 mod uv_bounds;
 mod fused_planar;
@@ -919,6 +920,30 @@ fn uv_reply(command: &str, mut data: &[u8]) -> Option<String> {
             for bit in mask {
                 out.push(if bit == 1 { '1' } else { '0' });
             }
+        }
+        "uv_curved_indexed 1" => {
+            let kind = u32::from_le_bytes(take(&mut data)?);
+            let nv = u32::from_le_bytes(take(&mut data)?) as usize;
+            let nf = u32::from_le_bytes(take(&mut data)?) as usize;
+            let nc = u32::from_le_bytes(take(&mut data)?) as usize;
+            let repeats = f64::from_le_bytes(take(&mut data)?);
+            if kind > 3 || nv == 0 || nv > MAX_CORNERS || nf == 0 || nf > nc / 3
+                || nc > MAX_CORNERS || data.len() != 20 * nv + 12 * nf + 4 + 4 * nc {
+                return None;
+            }
+            let mut xyz = Vec::with_capacity(3 * nv);
+            let mut starts = Vec::with_capacity(nf + 1);
+            let mut corners = Vec::with_capacity(nc);
+            let mut angles = Vec::with_capacity(nv);
+            let mut centers = Vec::with_capacity(nf);
+            for _ in 0..3 * nv { xyz.push(f32::from_le_bytes(take(&mut data)?)); }
+            for _ in 0..=nf { starts.push(u32::from_le_bytes(take(&mut data)?)); }
+            for _ in 0..nc { corners.push(u32::from_le_bytes(take(&mut data)?)); }
+            for _ in 0..nv { angles.push(f64::from_le_bytes(take(&mut data)?)); }
+            for _ in 0..nf { centers.push(f64::from_le_bytes(take(&mut data)?)); }
+            let values = curved_indexed::project(kind, &xyz, &starts, &corners, &angles, &centers, repeats)?;
+            out.reserve(16 * nc);
+            for value in values { append(&mut out, value); }
         }
         "uv_indexed 1" | "uv_indexed 2" => {
             let bounds = if command == "uv_indexed 1" {

@@ -66,6 +66,41 @@ def _indexed_planar(mesh, count):
     return uv, (xyz, starts, corners)
 
 
+_CURVED_FINISH = {"wide": 0, "narrow": 1, "panorama": 2, "armor": 3}
+
+
+def _indexed_curved(mesh, kind):
+    import sys
+    from .dispatch import uv_vectors
+
+    nv, nf, nc = len(mesh.vertices), len(mesh.polygons), len(mesh.loops)
+    xyz = array("f", [0.0]) * (3 * nv)
+    center_xyz = array("f", [0.0]) * (3 * nf)
+    starts = array("i", [0]) * nf
+    corners = array("i", [0]) * nc
+    mesh.vertices.foreach_get("co", xyz)
+    mesh.polygons.foreach_get("center", center_xyz)
+    mesh.polygons.foreach_get("loop_start", starts)
+    starts.append(nc)
+    _corner_indices(mesh, ".corner_vert", "vertex_index", corners)
+
+    # Keep the platform's atan2 and ties-to-even rounding at the input boundary.
+    angles = array("d", map(math.atan2, xyz[1::3], xyz[0::3]))
+    centers = array("d", map(math.atan2, center_xyz[1::3], center_xyz[0::3]))
+    span = max(angles) - min(angles)
+    z = xyz[2::3]
+    height = max(z) - min(z)
+    if not span or not height:
+        raise ZeroDivisionError("float division by zero")
+    repeats = max(1, round(max(xyz[0::3]) * span / height)) if kind == 3 else 1
+    if sys.byteorder != "little":
+        for buf in (xyz, starts, corners, angles, centers):
+            buf.byteswap()
+    payload = b"".join((pack("<IIIId", kind, nv, nf, nc, repeats),
+                        xyz, starts, corners, angles, centers))
+    return uv_vectors("uv_curved_indexed 1", payload, nc), (xyz, starts, corners)
+
+
 def uv_and_edges(mesh, faces, explicit_uv=_NO_EXPLICIT_UV):
     use_explicit_uv = explicit_uv is not _NO_EXPLICIT_UV
     if use_explicit_uv:
@@ -95,11 +130,20 @@ def uv_and_edges(mesh, faces, explicit_uv=_NO_EXPLICIT_UV):
     # projection on the return walls and the other hard-surface parts.
     finish = mesh.materials[0].get("polaris_finish", mesh.materials[0].name)
     angular = finish in {"wide", "narrow", "panorama", "armor", "dock", "radome"}
+    from .dispatch import UV_BATCH_CORNERS, uv_vectors
+
+    if (finish in _CURVED_FINISH and not use_explicit_uv and not mesh.is_editmode
+            and 0 < len(mesh.loops) <= UV_BATCH_CORNERS
+            and 0 < len(mesh.vertices) <= UV_BATCH_CORNERS):
+        from itertools import islice
+        faces = list(islice(faces, len(mesh.polygons)))
+        if len(faces) == len(mesh.polygons) and all(flag is True for flag in faces):
+            values, geometry = _indexed_curved(mesh, _CURVED_FINISH[finish])
+            return _commit_uv_and_edges(mesh, values, faces, geometry)
+
     if angular:
         angles = [math.atan2(v.co.y, v.co.x) for v in mesh.vertices]
         span = max(angles) - min(angles)
-    from .dispatch import UV_BATCH_CORNERS, uv_vectors
-
     # Mixed projections and oversized requests still use the streaming batches.
     if (not angular and not use_explicit_uv and 0 < len(mesh.loops) <= UV_BATCH_CORNERS
             and 0 < len(mesh.vertices) <= UV_BATCH_CORNERS):

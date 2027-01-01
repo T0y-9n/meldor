@@ -1,0 +1,138 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Indexed all-smooth skin projection from Meldor 0.29.18 mesh_support.py.
+// Host atan2 values and the single repeat count keep the same branch decisions.
+
+const MAX_ELEMENTS: usize = 4_194_304;
+
+fn uv_single(value: f64) -> f32 {
+    // numeric::single flushes subnormals. Match Python array('f') for tiny
+    // nonzero UVs too, using the binary32 rounding from material_io::pixel_bits.
+    if value.abs() < 1.1754943508222875e-38 {
+        let rounded = value.abs() * 7.1362384635298e44 + 4_503_599_627_370_496.0;
+        let sign = ((value.to_bits() >> 63) as u32) << 31;
+        return f32::from_bits(sign | ((rounded.to_bits() & 0x000f_ffff_ffff_ffff) as u32));
+    }
+    crate::numeric::single(value)
+}
+
+/// Kind: 0 wide, 1 narrow, 2 panorama, 3 armor. Angles are radians in
+/// [-pi, pi]. Offsets include the final corner count. Return interleaved UVs.
+pub fn project(
+    kind: u32,
+    xyz: &[f32],
+    starts: &[u32],
+    corners: &[u32],
+    angles: &[f64],
+    centers: &[f64],
+    repeats: f64,
+) -> Option<Vec<f32>> {
+    let vertices = angles.len();
+    let faces = centers.len();
+    if kind > 3
+        || vertices == 0
+        || vertices > MAX_ELEMENTS
+        || xyz.len() != 3 * vertices
+        || corners.len() > MAX_ELEMENTS
+        || faces == 0
+        || faces > corners.len() / 3
+        || starts.len() != faces + 1
+        || starts[0] != 0
+        || starts[faces] as usize != corners.len()
+        || !repeats.is_finite()
+        || repeats < 1.0
+        || (kind != 3 && repeats != 1.0)
+        || crate::numeric::fmod(repeats, 1.0) != 0.0
+    {
+        return None;
+    }
+    let pi = crate::numeric::TAU * 0.5;
+    for f in 0..faces {
+        let begin = starts[f] as usize;
+        let end = starts[f + 1] as usize;
+        if end > corners.len() || end < begin + 3
+            || !centers[f].is_finite() || centers[f].abs() > pi
+        {
+            return None;
+        }
+    }
+    for index in corners {
+        if *index as usize >= vertices {
+            return None;
+        }
+    }
+
+    // Unused vertices also contribute to both ranges. Widen before subtracting.
+    let mut left = angles[0];
+    let mut right = angles[0];
+    let mut low = f64::from(xyz[2]);
+    let mut high = low;
+    for i in 0..vertices {
+        let angle = angles[i];
+        let z = f64::from(xyz[3 * i + 2]);
+        if !angle.is_finite() || angle.abs() > pi
+            || !xyz[3 * i].is_finite() || !xyz[3 * i + 1].is_finite() || !z.is_finite()
+        {
+            return None;
+        }
+        if angle < left {
+            left = angle;
+        }
+        if angle > right {
+            right = angle;
+        }
+        if z < low {
+            low = z;
+        }
+        if z > high {
+            high = z;
+        }
+    }
+    let span = right - left;
+    let height = high - low;
+    if span == 0.0 || height == 0.0 {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(2 * corners.len());
+    for f in 0..faces {
+        let center = centers[f];
+        for i in starts[f] as usize..starts[f + 1] as usize {
+            let v = corners[i] as usize;
+            let x = f64::from(xyz[3 * v]);
+            let y = f64::from(xyz[3 * v + 1]);
+            let z = f64::from(xyz[3 * v + 2]);
+            let angle = if x.abs() + y.abs() < 1e-9 { center } else { angles[v] };
+            // IEEE remainder for a difference in [-tau, tau]. Half turns
+            // round to quotient zero, leaving both signs of pi unchanged.
+            let mut delta = angle - center;
+            if delta > pi {
+                delta -= crate::numeric::TAU;
+            } else if delta < -pi {
+                delta += crate::numeric::TAU;
+            }
+            let theta = center + delta;
+            let mut a = theta / span + 0.5;
+            let mut b = (z - low) / height;
+            if kind == 0 {
+                a = (a - 0.5) * 0.656 + 0.5;
+            } else if kind == 1 {
+                a -= 0.059;
+                b -= 0.076;
+            } else if kind == 2 {
+                a = 0.38 + 0.24 * a;
+                b = 0.758 + 0.23 * b;
+            } else {
+                a *= repeats;
+            }
+            let u = uv_single(a);
+            let v_out = uv_single(b);
+            if !u.is_finite() || !v_out.is_finite() {
+                return None;
+            }
+            out.push(u);
+            out.push(v_out);
+        }
+    }
+    Some(out)
+}

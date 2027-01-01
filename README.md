@@ -1,12 +1,16 @@
-# Meldor 0.29.18
+# Meldor 0.29.19
 
 Meldor is a Blender 5.3.1 fork for modeling game assets. Build a part from a script, check how it fits, and edit the mesh in the 3D Viewport.
 
-[**Download for Windows x64 and Linux x86_64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.18)
+[**Download for Windows x64 and Linux x86_64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.19)
 
-[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.18/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.18/meldor/AI.en.md)
+[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.19/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.19/meldor/AI.en.md)
 
-## What's new in 0.29.18
+## What's new in 0.29.19
+
+Meldor now calculates automatic UVs for curved scripted parts in one batch when every face is smooth and the finish is `wide`, `narrow`, `panorama` or `armor`. Each finish keeps its own texture scale and placement. Meldor uses the previous method in Edit Mode, for partial face selections, flat-shaded faces or explicit UVs, and when the mesh exceeds 4,194,304 vertices or 4,194,304 face corners.
+
+## Changes in 0.29.18
 
 When Meldor generates UVs for scripted parts, it keeps existing sharp edges. For an edge shared by two smooth faces, it now compares the dot product of the face normals with the cosine of 0.55 radians (about 31.5 degrees). Close to this threshold, rounding can change which edges are marked sharp compared with 0.29.17. Check the shading along shallow folds when you rebuild a part.
 
@@ -140,9 +144,13 @@ Both the Windows and Linux builds compile Meldor’s Rattle geometry modules in 
 
 MeldorはBlender 5.3.1を基にしたゲーム素材向けの3D造形ソフトです。台本から部品を作り、組み合わせたときの収まりを調べ、3Dビューで形を調整できます。
 
-[**Windows x64 版と Linux x86_64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.18)
+[**Windows x64 版と Linux x86_64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.19)
 
-[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.18/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.18/meldor/AI.ja.md)
+[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.19/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.19/meldor/AI.ja.md)
+
+### 0.29.19 の変更点
+
+台本から曲面の部品を作るとき、全ての面が平滑で、仕上げが `wide`、`narrow`、`panorama`、`armor` のいずれかなら、自動生成する UV をまとめて計算します。仕上げごとの模様の大きさと位置は従来どおりです。編集モードでの処理、一部の面だけの指定、平滑でない面を含む部品、UV を指定した部品には従来の方法を使います。頂点数または面の角の総数が 4,194,304 を超える場合も同様です。
 
 ### 0.29.18 の変更点
 
