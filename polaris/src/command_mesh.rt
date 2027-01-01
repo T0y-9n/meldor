@@ -349,8 +349,15 @@ pub fn translate(o: &mut Object, d: [f64; 3]) {
 // Turn about the X, Y or Z axis through the origin by `deg` degrees.
 pub fn rotate(o: &mut Object, axis: usize, deg: f64) {
     let a = deg * TAU / 360.0;
-    let s = sine(a);
-    let c = cosine(a);
+    // cosine calls sine with a quarter-turn offset. Preserve the old
+    // rounding whenever both arguments lie in the open interval (-100, 100).
+    let angle = if a.abs() >= 100.0 || (a + TAU * 0.25).abs() >= 100.0 {
+        crate::numeric::fmod(deg, 360.0) * TAU / 360.0
+    } else {
+        a
+    };
+    let s = sine(angle);
+    let c = cosine(angle);
     let turn = |v: [f64; 3]| -> [f64; 3] {
         if axis == 0 {
             [v[0], c * v[1] - s * v[2], s * v[1] + c * v[2]]

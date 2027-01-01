@@ -99,6 +99,8 @@ The reduction can stop short of the target to preserve UV seams and the shape of
 
 ## Review assemblies and bevels
 
+The rotate command in modeling scripts now accepts large angles throughout its documented range. For example, rotate A z 6000 now gives the same orientation as rotate A z 240. The angle must be strictly between -36,000 and 36,000 degrees.
+
 Meldor checks the geometry returned by modeling scripts with fewer repeated calls and avoids copying edge lists during validation. Malformed edge records now produce a modeling error before any edits are applied.
 
 When a modeling script joins a painted part and a part without a material, the unpainted faces keep their default appearance in either order. Meldor reuses a matching default material slot when available. If joining parts or assigning a material would exceed 4,096 slots across the session, Meldor stops before changing either part.

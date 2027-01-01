@@ -1,12 +1,16 @@
-# Meldor 0.29.23
+# Meldor 0.29.24
 
 Meldor is a Blender 5.3.1 fork for modeling game assets. Build a part from a script, check how it fits, and edit the mesh in the 3D Viewport.
 
-[**Download for Windows x64 and Linux x86_64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.23)
+[**Download for Windows x64 and Linux x86_64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.24)
 
-[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.23/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.23/meldor/AI.en.md)
+[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.24/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.24/meldor/AI.en.md)
 
-## What's new in 0.29.23
+## What's new in 0.29.24
+
+The rotate command in modeling scripts now accepts large angles throughout its documented range. For example, rotate A z 6000 now gives the same orientation as rotate A z 240. The angle must be strictly between -36,000 and 36,000 degrees.
+
+## Changes in 0.29.23
 
 Meldor checks the geometry returned by modeling scripts with fewer repeated calls and avoids copying edge lists during validation. Malformed edge records now produce a modeling error before any edits are applied.
 
@@ -160,9 +164,13 @@ Both the Windows and Linux builds compile Meldor’s Rattle geometry modules in 
 
 MeldorはBlender 5.3.1を基にしたゲーム素材向けの3D造形ソフトです。台本から部品を作り、組み合わせたときの収まりを調べ、3Dビューで形を調整できます。
 
-[**Windows x64 版と Linux x86_64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.23)
+[**Windows x64 版と Linux x86_64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.24)
 
-[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.23/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.23/meldor/AI.ja.md)
+[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.24/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.24/meldor/AI.ja.md)
+
+### 0.29.24 の変更点
+
+造形台本の rotate で、大きな角度を指定すると回転に失敗する不具合を修正しました。たとえば rotate A z 6000 で、rotate A z 240 と同じ向きになります。指定できる角度はマイナス36,000度より大きく、36,000度より小さい範囲です。
 
 ### 0.29.23 の変更点
 
