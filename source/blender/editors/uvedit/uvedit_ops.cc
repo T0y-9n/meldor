@@ -1015,7 +1015,10 @@ static void UV_OT_arrange_islands(wmOperatorType *ot)
 }
 
 #ifdef WITH_MELDOR_UV_ARRANGE
-extern "C" bool meldor_uv_align_reduce(double *state, const float (*points)[2], int count);
+extern "C" bool meldor_uv_align_reduce_mode(double *state,
+                                            const float (*points)[2],
+                                            int count,
+                                            int mode);
 extern "C" int meldor_uv_align_finish(const double *state, int mode, float *result);
 
 /* Keep only selected UV addresses until all writes are complete. The BMesh layout
@@ -1039,23 +1042,30 @@ static void meldor_uv_align_selected(bContext *C, const int mode)
   }
   selected.reserve(reserve);
   Vector<int64_t> ends;
-  for (Object *obedit : objects) {
-    BMesh *bm = BKE_editmesh_bmesh_get_for_write(obedit);
-    ED_uvedit_foreach_uv(scene, bm, true, true, [&](float uv[2]) { selected.append(uv); });
-    ends.append(selected.size());
-  }
-
   constexpr int batch_size = 1024;
   float points[batch_size][2];
+  int count = 0;
   double state[7] = {};
-  for (int64_t start = 0; start < selected.size(); start += batch_size) {
-    const int count = int(std::min<int64_t>(batch_size, selected.size() - start));
-    for (int j = 0; j < count; j++) {
-      copy_v2_v2(points[j], selected[start + j]);
-    }
-    if (!meldor_uv_align_reduce(state, points, count)) {
+  bool valid = true;
+  /* Gather positions while visiting each selected UV. Keep the partial batch
+   * across objects, and do not write until every batch has succeeded. */
+  for (Object *obedit : objects) {
+    BMesh *bm = BKE_editmesh_bmesh_get_for_write(obedit);
+    ED_uvedit_foreach_uv(scene, bm, true, true, [&](float uv[2]) {
+      selected.append(uv);
+      copy_v2_v2(points[count], uv);
+      if (++count == batch_size) {
+        valid = valid && meldor_uv_align_reduce_mode(state, points, count, mode);
+        count = 0;
+      }
+    });
+    if (!valid) {
       return;
     }
+    ends.append(selected.size());
+  }
+  if (count != 0 && !meldor_uv_align_reduce_mode(state, points, count, mode)) {
+    return;
   }
   float pos[2];
   const int axis = meldor_uv_align_finish(state, mode, pos);

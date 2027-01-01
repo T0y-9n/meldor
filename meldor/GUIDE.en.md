@@ -14,6 +14,14 @@ Chat actions start at **2×**. Choose **1×** through **4×** in the panel or pr
 
 Select Bézier curves and change the spline type to NURBS. When converting all splines with at least 4,096 control points in total, Meldor can write positions and attributes directly to the destination if the only extra point attributes to transfer are radius and tilt. Partial selections and custom point attributes use the standard conversion. No extra controls are required.
 
+## Updates in 0.29.35
+
+In Geometry Nodes, Scale Elements now transforms each selected vertex once when the center and scale are constant. Use Uniform mode on faces or edges. If either input varies by element, the node still uses island averages.
+
+The uv_sphere command now writes face offsets, vertex indices and UVs directly into their final arrays.
+
+In the UV Editor, Merge at Center and Align X, Y and Auto now collect the coordinates needed for each operation while reading the selection.
+
 ## Arrange UV islands
 
 Merge at Center and Align X, Y and Auto in the UV Editor now use the selection at the start of the operation. Shared UVs move together, and alignment averages use double precision.

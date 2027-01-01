@@ -1138,3 +1138,56 @@ pub unsafe extern "C" fn meldor_uv_align_finish(
         None => -1,
     }
 }
+
+// SPDX-License-Identifier: GPL-3.0-or-later
+mod scale183_uniform;
+
+/// # Safety
+/// 呼び出し元は初期化済みの float3 を count 個、呼び出し中は排他的に渡す。
+/// 元のメッシュには書き込まず、全区間が成功したときだけ作業配列を採用する。
+#[no_mangle]
+pub unsafe extern "C" fn meldor_scale_uniform_183(
+    points: *mut [f32; 3],
+    count: i32,
+    cx: f32,
+    cy: f32,
+    cz: f32,
+    factor: f32,
+) -> bool {
+    if points.is_null()
+        || !points.is_aligned()
+        || count <= 0
+        || count as usize > isize::MAX as usize / std::mem::size_of::<[f32; 3]>()
+    {
+        return false;
+    }
+    let work = unsafe { std::slice::from_raw_parts_mut(points, count as usize) };
+    scale183_uniform::uniform(work, [cx, cy, cz], factor)
+}
+
+// SPDX-License-Identifier: GPL-3.0-or-later
+mod uv36_reduce;
+
+/// # Safety
+/// state は初期化済みの倍精度数七つを排他的に渡す。points は別領域にある
+/// 読み取り可能な UV 座標 count 組。一つの操作内では最後まで同じ mode を使う。
+#[no_mangle]
+pub unsafe extern "C" fn meldor_uv_align_reduce_mode(
+    state: *mut f64,
+    points: *const [f32; 2],
+    count: i32,
+    mode: i32,
+) -> bool {
+    if state.is_null()
+        || points.is_null()
+        || !state.is_aligned()
+        || !points.is_aligned()
+        || !(1..=1024).contains(&count)
+        || !(0..=3).contains(&mode)
+    {
+        return false;
+    }
+    let state = unsafe { &mut *state.cast::<[f64; 7]>() };
+    let batch = unsafe { std::slice::from_raw_parts(points, count as usize) };
+    uv36_reduce::reduce(state, batch, mode as u32)
+}

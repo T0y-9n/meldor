@@ -2,6 +2,8 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
+#include <atomic>
+
 #include "BLI_array.hh"
 #include "BLI_array_utils.hh"
 #include "BLI_atomic_disjoint_set.hh"
@@ -393,6 +395,56 @@ static void gather_edge_islands(const Mesh &mesh,
   }
 }
 
+#ifdef MELDOR_GEOMETRY_ACCEL
+extern "C" bool meldor_scale_uniform_183(float3 *, int, float, float, float, float);
+
+/* With a shared center and factor all islands have the same transform. Reuse the
+ * node's vertex selection so every shared vertex is updated exactly once. */
+static bool try_uniform_constant(Mesh &mesh,
+                                 const AttrDomain domain,
+                                 const IndexMask &elements,
+                                 const float3 center,
+                                 const float factor)
+{
+  static_assert(sizeof(float3) == 3 * sizeof(float) && alignof(float3) >= alignof(float));
+  IndexMaskMemory memory;
+  IndexMask verts;
+  if (domain == AttrDomain::Face) {
+    verts = geometry::vert_selection_from_face(
+        mesh.face_offsets(), elements, mesh.corner_verts(), mesh.verts_num, memory);
+  }
+  else if (domain == AttrDomain::Edge) {
+    verts = geometry::vert_selection_from_edge(mesh.edges(), elements, mesh.verts_num, memory);
+  }
+  else {
+    return false;
+  }
+
+  /* Stage only selected positions. A failed batch leaves the original mesh untouched. */
+  Array<float3> work(verts.size());
+  const Span<float3> positions = mesh.vert_positions();
+  verts.foreach_index_optimized<int>(
+      [&](const int v, const int i) { work[i] = positions[v]; }, exec_mode::grain_size(4096));
+  std::atomic<bool> valid{true};
+  threading::parallel_for(work.index_range(), 4096, [&](const IndexRange range) {
+    if (!meldor_scale_uniform_183(work.data() + range.start(),
+                                  int(range.size()),
+                                  center[0],
+                                  center[1],
+                                  center[2],
+                                  factor))
+    {
+      valid.store(false, std::memory_order_relaxed);
+    }
+  });
+  if (!valid.load(std::memory_order_relaxed)) {
+    return false;
+  }
+  array_utils::scatter<float3>(work.as_span(), verts, mesh.vert_positions_for_write());
+  return true;
+}
+#endif
+
 static void node_geo_exec(GeoNodeExecParams params)
 {
   const bNode &node = params.node();
@@ -420,6 +472,17 @@ static void node_geo_exec(GeoNodeExecParams params)
       if (mask.is_empty()) {
         return;
       }
+
+#ifdef MELDOR_GEOMETRY_ACCEL
+      if (scale_mode == GEO_NODE_SCALE_ELEMENTS_UNIFORM) {
+        const auto scale = evaluator.get_evaluated<float>(0).get_if_single();
+        const auto center = evaluator.get_evaluated<float3>(1).get_if_single();
+        if (scale && center && try_uniform_constant(*mesh, domain, mask, *center, *scale)) {
+          mesh->tag_positions_changed();
+          return;
+        }
+      }
+#endif
 
       Array<int> item_offsets;
       Array<int> item_indices;

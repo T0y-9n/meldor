@@ -1,12 +1,20 @@
-# Meldor 0.29.34
+# Meldor 0.29.35
 
 Meldor is a Blender 5.3.1 fork for modeling game assets. Build a part from a script, check how it fits, and edit the mesh in the 3D Viewport.
 
-[**Download for Windows x64 and Linux x86_64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.34)
+[**Download for Windows x64 and Linux x86_64**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.35)
 
-[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.34/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.34/meldor/AI.en.md)
+[User guide](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.35/meldor/GUIDE.en.md) · [Scripting examples](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.35/meldor/AI.en.md)
 
-## What's new in 0.29.34
+## What's new in 0.29.35
+
+In Geometry Nodes, Scale Elements now transforms each selected vertex once when the center and scale are constant. Use Uniform mode on faces or edges. If either input varies by element, the node still uses island averages.
+
+The uv_sphere command now writes face offsets, vertex indices and UVs directly into their final arrays.
+
+In the UV Editor, Merge at Center and Align X, Y and Auto now collect the coordinates needed for each operation while reading the selection.
+
+## Changes in 0.29.34
 
 Merge at Center and Align X, Y and Auto in the UV Editor now use the selection at the start of the operation. Shared UVs move together, and alignment averages use double precision.
 
@@ -204,9 +212,17 @@ Both the Windows and Linux builds compile Meldor’s Rattle geometry modules in 
 
 MeldorはBlender 5.3.1を基にしたゲーム素材向けの3D造形ソフトです。台本から部品を作り、組み合わせたときの収まりを調べ、3Dビューで形を調整できます。
 
-[**Windows x64 版と Linux x86_64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.34)
+[**Windows x64 版と Linux x86_64 版のダウンロード**](https://github.com/T0y-9n/meldor/releases/tag/meldor-v0.29.35)
 
-[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.34/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.34/meldor/AI.ja.md)
+[使い方](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.35/meldor/GUIDE.ja.md) · [スクリプトの使用例](https://github.com/T0y-9n/meldor/blob/meldor-v0.29.35/meldor/AI.ja.md)
+
+### 0.29.35 の変更点
+
+ジオメトリノードの「要素をスケール」で面または辺を選び、均一モードで中心と倍率を固定すると、共有する頂点も一度の計算で拡縮します。要素ごとに中心や倍率が変わる場合は、つながった部分ごとの平均を使います。
+
+モデリングスクリプトの uv_sphere は、面の開始位置、頂点番号、UV を出力用の配列に直接書き込みます。
+
+UV エディターの中心結合と X・Y・自動整列では、選択を読み取るときに操作に必要な座標を集計します。
 
 ### 0.29.34 の変更点
 

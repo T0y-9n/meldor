@@ -1,0 +1,21 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// #183 (916f1852) scaled_point の一様拡縮。中心と倍率が一定のときだけ使う。
+// 標準ノードと同じ演算順と単精度を保ち、要素のグループ分けを省く。
+// 入力は選択した頂点を重複なく集めた作業用の配列。失敗時は配列全体を破棄する。
+pub fn uniform(points: &mut [[f32; 3]], center: [f32; 3], factor: f32) -> bool {
+    if points.is_empty() || !factor.is_finite() || !center.iter().all(|x| x.is_finite()) {
+        return false;
+    }
+    for point in points {
+        for k in 0..3 {
+            let delta = point[k] - center[k];
+            let result = center[k] + delta * factor;
+            if !result.is_finite() {
+                return false;
+            }
+            point[k] = result;
+        }
+    }
+    true
+}

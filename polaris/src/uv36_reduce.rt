@@ -1,0 +1,70 @@
+#![dialect(Rust)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+// #224。旧集計と同じ七つの欄を使い、今回の操作で読まない欄はゼロのままにする。
+// 一つの操作の間、mode は固定。最後の位置と書き込む軸は既存の finish が決める。
+use super::uv_align_reduce;
+
+const MAX_COUNT: f64 = 9_007_199_254_740_992.0;
+
+fn accumulate<const BOUNDS: bool, const SUM_U: bool, const SUM_V: bool>(
+    state: &mut [f64; 7],
+    points: &[[f32; 2]],
+) -> bool {
+    let mut next = *state;
+    if BOUNDS && next[6] == 0.0 {
+        let [u, v] = points[0].map(f64::from);
+        next[0] = u;
+        next[1] = v;
+        next[2] = u;
+        next[3] = v;
+    }
+    for &[u, v] in points {
+        // 片軸だけをそろえる場合も、どちらか一方が不正なら全体を取り消す。
+        if !u.is_finite() || !v.is_finite() {
+            return false;
+        }
+        let u = f64::from(u);
+        let v = f64::from(v);
+        if BOUNDS {
+            if u < next[0] {
+                next[0] = u;
+            }
+            if v < next[1] {
+                next[1] = v;
+            }
+            if u > next[2] {
+                next[2] = u;
+            }
+            if v > next[3] {
+                next[3] = v;
+            }
+        }
+        // 区間ごとの部分和にせず、先頭の角から同じ順序で倍精度のまま加算する。
+        if SUM_U {
+            next[4] += u;
+        }
+        if SUM_V {
+            next[5] += v;
+        }
+    }
+    next[6] += points.len() as f64;
+    *state = next;
+    true
+}
+
+pub fn reduce(state: &mut [f64; 7], points: &[[f32; 2]], mode: u32) -> bool {
+    if points.is_empty() || points.len() > 1024 || state[6] > MAX_COUNT - points.len() as f64 {
+        return false;
+    }
+    // 未集計なら全欄ゼロ。続きなら前の区間の状態を既存の検査に通す。
+    if *state != [0.0; 7] && uv_align_reduce::finish(state, mode).is_none() {
+        return false;
+    }
+    match mode {
+        0 => accumulate::<true, false, false>(state, points),
+        1 => accumulate::<false, true, false>(state, points),
+        2 => accumulate::<false, false, true>(state, points),
+        3 => accumulate::<true, true, true>(state, points),
+        _ => false,
+    }
+}

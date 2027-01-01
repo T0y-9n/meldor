@@ -65,7 +65,7 @@ pub fn new_object(name: &[u8], serial: usize, positions: Vec<[f64; 3]>, faces: V
     object_from_corners(name, serial, positions, fs, corners)
 }
 
-// Both callers supply the leading zero and one end offset per face.
+// Callers supply the leading zero and one end offset per face.
 fn object_from_corners(name: &[u8], serial: usize, positions: Vec<[f64; 3]>,
                        fs: Vec<usize>, corners: Vec<usize>) -> Object {
     let nf = fs.len() - 1;
@@ -317,8 +317,12 @@ pub fn uv_sphere(name: &[u8], serial: usize, seg: usize, rings: usize, r: f64) -
     while real_of(first + 1) <= 0.75 * real_of(seg) {
         first += 1;
     }
-    let mut faces = Vec::new();
-    let mut uvs = Vec::new();
+    // Each column has two triangles at the poles and rings - 2 quads.
+    let nc = seg * (4 * rings - 2);
+    let mut fs = Vec::with_capacity(seg * rings + 1);
+    let mut corners = Vec::with_capacity(nc);
+    let mut uvs = Vec::with_capacity(nc);
+    fs.push(0);
     let du = 1.0 / real_of(seg);
     for s in 0..seg {
         let s2 = (s + 1) % seg;
@@ -334,23 +338,33 @@ pub fn uv_sphere(name: &[u8], serial: usize, seg: usize, rings: usize, r: f64) -
         let ub = ua - du;
         let v = |k: usize| -> f64 { 1.0 - real_of(k) / real_of(rings) };
         // top triangle
-        faces.push(vec![col(s, 1), top, col(s2, 1)]);
+        corners.push(col(s, 1));
+        corners.push(top);
+        corners.push(col(s2, 1));
+        fs.push(corners.len());
         uvs.push([ua, v(1)]);
         uvs.push([ua - 0.5 * du, 1.0]);
         uvs.push([ub, v(1)]);
         for k in 1..rings - 1 {
-            faces.push(vec![col(s, k + 1), col(s, k), col(s2, k), col(s2, k + 1)]);
+            corners.push(col(s, k + 1));
+            corners.push(col(s, k));
+            corners.push(col(s2, k));
+            corners.push(col(s2, k + 1));
+            fs.push(corners.len());
             uvs.push([ua, v(k + 1)]);
             uvs.push([ua, v(k)]);
             uvs.push([ub, v(k)]);
             uvs.push([ub, v(k + 1)]);
         }
-        faces.push(vec![bottom, col(s, rings - 1), col(s2, rings - 1)]);
+        corners.push(bottom);
+        corners.push(col(s, rings - 1));
+        corners.push(col(s2, rings - 1));
+        fs.push(corners.len());
         uvs.push([ua - 0.5 * du, 0.0]);
         uvs.push([ua, v(rings - 1)]);
         uvs.push([ub, v(rings - 1)]);
     }
-    let mut o = new_object(name, serial, p, faces);
+    let mut o = object_from_corners(name, serial, p, fs, corners);
     o.uvs = uvs;
     o
 }
