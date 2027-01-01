@@ -99,6 +99,8 @@ The reduction can stop short of the target to preserve UV seams and the shape of
 
 ## Review assemblies and bevels
 
+Modeling scripts and material baking now encode mesh and image data in blocks. Saved data and the transfer format are unchanged.
+
 Grid creation now writes face offsets and corners directly into their final arrays, avoiding a temporary allocation per face.
 
 On Windows, checking large meshes for manual edits is faster. Saved checksums remain unchanged.
